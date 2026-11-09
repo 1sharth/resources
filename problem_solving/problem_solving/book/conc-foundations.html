@@ -1,0 +1,1948 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Races, visibility &amp; deadlock · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+<script src="assets/viz-conc-foundations.js" defer></script>
+</head>
+<body data-page="conc-foundations">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 3 · Concurrency</p>
+  <h1>Races, visibility &amp; deadlock</h1>
+  <p class="lede">After this page you will be able to look at shared state in Java or Python, name the invariant each lock protects, find the interleaving that breaks it, and pick the cheapest fix. You will also see the same bugs one level up, in DynamoDB, SQL and Lambda, where they cost real money.</p>
+  <div class="ch-meta"><span><b>60 min</b> read</span><span><b>4</b> worked examples</span><span>Prerequisite: <a href="method.html">SOLVED</a>, <a href="moves-proof.html">certainty moves</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Four Java threads share one <code>static int count</code>. Each runs <code>count++</code> one million times. After all four finish, the program prints the total. You expect 4,000,000. On a 16-core laptop with JDK 21, three runs printed 994,042, then 1,010,457, then 1,012,339.</p>
+  <p>Two questions. Where did three million increments go? And why is the answer so close to <em>one</em> million, rather than something random like 2.7 million? Write down a guess for each. The second one is the more interesting, and we will come back to both.</p>
+</div>
+
+<h2 id="reasoning">Concurrency is a reasoning problem</h2>
+
+<p>Most bugs you meet are deterministic. Run the same input, get the same wrong output, set a breakpoint, find it. Concurrency bugs are different in kind. The same code, with the same input, produces different results on different runs, because the result depends on the <strong>interleaving</strong>: the order in which the steps of different threads happen to execute. You do not control that order. The operating system scheduler, the CPU and the JIT compiler do.</p>
+
+<p>That has one blunt consequence, and it is the thesis of this page: <strong>you cannot test your way to thread safety.</strong> A test runs one interleaving (or a few thousand). A shared counter with a handful of threads has more interleavings than any test suite will ever see. Thread safety is something you <em>argue</em>, the same way you argue that a loop terminates or a binary search never goes off by one. Tests support the argument. They do not replace it.</p>
+
+<h3 id="explosion">How many interleavings are there?</h3>
+
+<p>Take two threads, each doing three atomic steps (say read, add, write). An interleaving is any merge of the two sequences that keeps each thread's own steps in order. Counting them is choosing which 3 of the 6 slots belong to thread A: C(6, 3) = 20. That is small enough to draw. Now grow it.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Threads</th><th>Atomic steps each</th><th>Interleavings</th><th>Formula</th></tr></thead>
+  <tbody>
+    <tr><td class="num">2</td><td class="num">3</td><td class="num">20</td><td>C(6, 3)</td></tr>
+    <tr><td class="num">2</td><td class="num">10</td><td class="num">184,756</td><td>C(20, 10)</td></tr>
+    <tr><td class="num">4</td><td class="num">3</td><td class="num">369,600</td><td>12! / (3!)<sup>4</sup></td></tr>
+    <tr><td class="num">4</td><td class="num">10</td><td class="num">≈ 4.7 × 10<sup>21</sup></td><td>40! / (10!)<sup>4</sup></td></tr>
+    <tr><td class="num">2</td><td class="num">100</td><td class="num">≈ 9.1 × 10<sup>58</sup></td><td>C(200, 100)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>In general, k threads with n steps each have (kn)! / (n!)<sup>k</sup> interleavings. Four threads with ten steps each give about 4.7 × 10<sup>21</sup>. If you could test a billion interleavings per second, trying them all would take about 150,000 years. Real code has far more than ten steps per thread.</p>
+
+<p>And these are only the interleavings of the code <em>as written</em>. The compiler and CPU may also reorder steps within a thread (we will get there), which adds outcomes that no interleaving of the source code can explain.</p>
+
+<h3 id="solved-conc">SOLVED, applied to shared state</h3>
+
+<p>Because you cannot enumerate, you reason. The <a href="method.html">SOLVED loop</a> maps onto concurrency very directly:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Step</th><th>What it means for concurrent code</th></tr></thead>
+  <tbody>
+    <tr><td><b>S</b> State it</td><td>Which state is shared? Who reads it, who writes it? What must always be true about it (the invariant)? What are the liveness goals: must every request eventually finish?</td></tr>
+    <tr><td><b>O</b> Organise</td><td>Draw the threads as lanes on a timeline. Mark each shared read and write. Mark where locks are taken and released.</td></tr>
+    <tr><td><b>L</b> Look small</td><td>Two threads, one or two operations each. Hand-run the nastiest interleaving: both read before either writes; one thread pauses for an hour between check and act.</td></tr>
+    <tr><td><b>V</b> Venture</td><td>Pick the cheapest strategy that removes the bad interleaving: don't share, make it immutable, confine it, use a concurrent library type, lock, or CAS.</td></tr>
+    <tr><td><b>E</b> Examine</td><td>Write the argument: "lock L guards fields a and b; invariant I holds whenever L is free; every method that touches a or b holds L". Check liveness: lock order, no blocking call while holding a lock.</td></tr>
+    <tr><td><b>D</b> Deliver</td><td>Document the guard (a comment or <code>@GuardedBy</code>). Add a stress test that would catch a regression. Say the invariant out loud in the review.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The key move is the <a href="moves-proof.html">Invariant</a> move. In sequential code an invariant must hold at every loop iteration. In concurrent code it must hold <strong>at every moment another thread could look</strong>. A lock does not make code "thread safe" in some vague sense. It does one precise thing: it shrinks the set of moments at which another thread can look, so that it only ever sees states where the invariant holds.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The sentence to learn</p>
+  <p><b>"Lock L guards fields a and b. Invariant I relates them. I may be broken only while L is held, and holds again before L is released."</b> If you can say this sentence for every lock in a class, and check that every access to a and b happens while holding L, the class is safe with respect to I. If you cannot say it, nobody, including you, knows whether the class is safe.</p>
+</aside>
+
+<h2 id="races">Race conditions: three shapes</h2>
+
+<p>A <strong>race condition</strong> is a bug where correctness depends on the relative timing of threads. Almost all of them come in one of three shapes. Learn the shapes and you will spot them in code review the way you spot an off-by-one.</p>
+
+<h3 id="lost-update">Shape 1: read-modify-write (the lost update)</h3>
+
+<p>Back to the hook. <code>count++</code> looks like one operation. It is three: read <code>count</code> into a register, add one, write it back. If two threads both read 41 before either writes, both write 42. Two increments ran; the counter moved by one. That is a <strong>lost update</strong>.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 345" role="img" aria-label="Timeline of a lost update. Thread A reads 41, thread B reads 41, A writes 42, B writes 42. Two increments, but the counter only moved from 41 to 42.">
+      <defs>
+        <marker id="cf-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cf-f1-ahtrap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">A lost update: two increments, one survives</text>
+      <text x="16" y="50" class="t-small t-muted">each thread runs count++ = read, add, write · time flows left to right</text>
+
+      <text x="16" y="106" class="t-body">Thread A</text>
+      <text x="16" y="185" class="t-body">count</text>
+      <text x="16" y="266" class="t-body">Thread B</text>
+      <line x1="140" y1="101" x2="880" y2="101" class="grid-line"/>
+      <line x1="140" y1="180" x2="880" y2="180" class="grid-line"/>
+      <line x1="140" y1="261" x2="880" y2="261" class="grid-line"/>
+
+      <!-- t1: A reads -->
+      <rect x="160" y="80" width="140" height="42" rx="8" class="box"/>
+      <text x="230" y="106" text-anchor="middle">read: v = 41</text>
+      <rect x="200" y="162" width="60" height="36" rx="6" class="box-2"/>
+      <text x="230" y="185" text-anchor="middle">41</text>
+      <line x1="230" y1="160" x2="230" y2="125" class="edge-strong" marker-end="url(#cf-f1-ah)"/>
+      <text x="238" y="147" class="t-small t-muted">reads</text>
+
+      <!-- t2: B reads -->
+      <rect x="330" y="240" width="140" height="42" rx="8" class="box"/>
+      <text x="400" y="266" text-anchor="middle">read: v = 41</text>
+      <rect x="370" y="162" width="60" height="36" rx="6" class="box-2"/>
+      <text x="400" y="185" text-anchor="middle">41</text>
+      <line x1="400" y1="200" x2="400" y2="237" class="edge-strong" marker-end="url(#cf-f1-ah)"/>
+      <text x="408" y="224" class="t-small t-muted">reads</text>
+
+      <!-- t3: A writes -->
+      <rect x="500" y="80" width="140" height="42" rx="8" class="box"/>
+      <text x="570" y="106" text-anchor="middle">write v+1 = 42</text>
+      <rect x="540" y="162" width="60" height="36" rx="6" class="box-2"/>
+      <text x="570" y="185" text-anchor="middle">42</text>
+      <line x1="570" y1="124" x2="570" y2="159" class="edge-strong" marker-end="url(#cf-f1-ah)"/>
+      <text x="578" y="147" class="t-small t-muted">writes</text>
+
+      <!-- t4: B writes -->
+      <rect x="670" y="240" width="140" height="42" rx="8" class="box-trap"/>
+      <text x="740" y="266" text-anchor="middle">write v+1 = 42</text>
+      <rect x="710" y="162" width="60" height="36" rx="6" class="box-trap"/>
+      <text x="740" y="185" text-anchor="middle" class="t-trap">42</text>
+      <line x1="740" y1="238" x2="740" y2="201" class="edge-trap" marker-end="url(#cf-f1-ahtrap)"/>
+      <text x="748" y="224" class="t-small t-trap">overwrites</text>
+      <text x="780" y="185" class="t-small t-trap">expected 43</text>
+
+      <!-- time axis -->
+      <line x1="140" y1="312" x2="870" y2="312" class="edge" marker-end="url(#cf-f1-ah)"/>
+      <text x="230" y="332" text-anchor="middle" class="t-small t-muted">t1</text>
+      <text x="400" y="332" text-anchor="middle" class="t-small t-muted">t2</text>
+      <text x="570" y="332" text-anchor="middle" class="t-small t-muted">t3</text>
+      <text x="740" y="332" text-anchor="middle" class="t-small t-muted">t4</text>
+    </svg>
+  </div>
+  <figcaption><b>B's write is based on a value that was already stale.</b> At t2, B reads 41. At t3, A changes count to 42, but B's local copy still says 41. At t4, B writes 41 + 1 and erases A's work. Any interleaving where both reads happen before both writes loses an update.</figcaption>
+</figure>
+
+<p>Now the second hook question: why roughly one million, not some random number between one and four million? A plausible explanation (we did not inspect the generated machine code, so treat it as a hypothesis) is that the JIT compiler is allowed to treat a non-volatile field in a loop as if no other thread exists. It can keep <code>count</code> in a register for the whole loop and write it back once at the end, or even replace the loop with "add one million". Then each thread does one big read-modify-write, and whichever thread writes last erases the others. If the threads mostly overlap, you get about one million. The Java Memory Model permits this because the code has no synchronisation. The compiler did nothing wrong. The program did.</p>
+
+<p>Here is the same bug made <em>deterministic</em>. The trick is a test hook between the read and the write. A barrier forces both threads to finish reading before either writes, so the bad interleaving happens on every run. This is the single most useful technique for testing concurrent code: <strong>do not wait for the bad interleaving, force it.</strong></p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+import time
+from typing import Callable
+
+
+class UnsafeCounter:
+    def __init__(self) -&gt; None:
+        self.value = 0
+
+    def increment(self, between: Callable[[], None] = lambda: None) -&gt; None:
+        v = self.value          # 1. read
+        between()               # test hook: a place where a thread switch can happen
+        self.value = v + 1      # 2. write (the add happened in between)
+
+
+class SafeCounter:
+    def __init__(self) -&gt; None:
+        self._lock = threading.Lock()
+        self.value = 0          # guarded by _lock
+
+    def increment(self, between: Callable[[], None] = lambda: None) -&gt; None:
+        with self._lock:        # read and write now form one indivisible step
+            v = self.value
+            between()
+            self.value = v + 1
+
+
+def hammer(counter, threads: int, per_thread: int, between=lambda: None) -&gt; int:
+    start = threading.Barrier(threads)          # starting gun: maximise overlap
+
+    def work() -&gt; None:
+        start.wait()
+        for _ in range(per_thread):
+            counter.increment(between)
+
+    ts = [threading.Thread(target=work) for _ in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive(), "worker hung"
+    return counter.value
+
+
+def forced_lost_update() -&gt; int:
+    """Force the bad interleaving deterministically: both threads read, then both write."""
+    c = UnsafeCounter()
+    both_have_read = threading.Barrier(2)
+    hammer(c, threads=2, per_thread=1, between=lambda: both_have_read.wait(timeout=5))
+    return c.value
+
+
+if __name__ == "__main__":
+    # 1. Deterministic proof that the unsafe increment can lose an update.
+    assert forced_lost_update() == 1            # two increments, final value 1
+
+    # 2. Widen the window with sleep(0) (gives up the GIL). Lost updates become likely,
+    #    but "likely" is not "certain", so we only print this one.
+    widened = hammer(UnsafeCounter(), 8, 2_000, between=lambda: time.sleep(0))
+    print(f"unsafe, widened window: {widened} of 16000")
+
+    # 3. The plain loop. On recent CPython with the GIL this often prints the right
+    #    answer. That proves nothing about correctness.
+    plain = hammer(UnsafeCounter(), 4, 100_000)
+    print(f"unsafe, plain loop: {plain} of 400000")
+
+    # 4. The locked version is exact even with the window deliberately widened.
+    assert hammer(SafeCounter(), 8, 2_000, between=lambda: time.sleep(0)) == 16_000
+    assert hammer(SafeCounter(), 4, 100_000) == 400_000
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
+
+public class CounterRaces {
+    static final int THREADS = 4, N = 1_000_000;
+
+    static int plain;                                   // no protection at all
+    static int locked;                                  // guarded by LOCK
+    static final Object LOCK = new Object();
+    static final AtomicInteger atomic = new AtomicInteger();
+    static final LongAdder adder = new LongAdder();
+
+    // Runs body N times on each of THREADS threads, all released at once.
+    static void hammer(Runnable body) throws InterruptedException {
+        CountDownLatch go = new CountDownLatch(1);      // starting gun
+        Thread[] ts = new Thread[THREADS];
+        for (int i = 0; i &lt; THREADS; i++) {
+            ts[i] = new Thread(() -&gt; {
+                try { go.await(); } catch (InterruptedException e) { return; }
+                for (int j = 0; j &lt; N; j++) body.run();
+            });
+            ts[i].start();
+        }
+        go.countDown();
+        for (Thread t : ts) {
+            t.join(10_000);
+            check(!t.isAlive(), "worker hung");
+        }
+    }
+
+    // Two threads both read, meet at a barrier, then both write: one update is lost, every time.
+    static int forcedLostUpdate() throws Exception {
+        int[] box = {0};
+        CyclicBarrier bothHaveRead = new CyclicBarrier(2);
+        Runnable inc = () -&gt; {
+            try {
+                int v = box[0];                          // read
+                bothHaveRead.await(5, TimeUnit.SECONDS); // force the bad interleaving
+                box[0] = v + 1;                          // write
+            } catch (Exception e) { throw new RuntimeException(e); }
+        };
+        Thread a = new Thread(inc), b = new Thread(inc);
+        a.start(); b.start(); a.join(5_000); b.join(5_000);
+        return box[0];
+    }
+
+    public static void main(String[] args) throws Exception {
+        check(forcedLostUpdate() == 1, "forced interleaving should lose one update");
+
+        hammer(() -&gt; plain++);
+        System.out.println("plain int++   : " + plain + " (expected " + THREADS * N + ")");
+
+        hammer(() -&gt; { synchronized (LOCK) { locked++; } });
+        hammer(atomic::incrementAndGet);
+        hammer(adder::increment);
+        check(locked == THREADS * N, "synchronized");
+        check(atomic.get() == THREADS * N, "AtomicInteger");
+        check(adder.sum() == THREADS * N, "LongAdder");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">On CPython 3.14 with the GIL, the plain Python loop printed the correct 400,000 on every run we tried, while the widened window lost most of its updates. That is the trap in miniature: a passing test proved nothing, because the bug was always there and the scheduler just rarely switched threads in the middle of <code>+=</code>. In Java, <code>synchronized</code>, <code>AtomicInteger</code> and <code>LongAdder</code> all give exactly 4,000,000; the next sections explain when to pick which.</p>
+
+<details class="think">
+  <summary><span class="q">With two threads each doing count++ once, starting from 0, what final values are possible? With two threads each doing it twice?</span></summary>
+  <div class="a">
+    <p>Once each: 1 or 2. You get 1 when both reads happen before both writes, otherwise 2.</p>
+    <p>Twice each: 2, 3 or 4. Here is the surprise: with n increments per thread (n ≥ 2), the minimum is always 2, however large n is. One schedule: A reads 0 and pauses. B runs n − 1 complete increments (count = n − 1). A writes 0 + 1 = 1, wiping out all of B's work. B reads 1 and pauses. A runs its remaining n − 1 increments (count = n). B writes 1 + 1 = 2. A brute-force enumeration of every interleaving for n = 1 to 4 confirms the possible finals are exactly 2 to 2n (and 1 to 2 for n = 1). The lesson: the damage from a lost update is not bounded by "a few". It can erase almost everything.</p>
+  </div>
+</details>
+
+<h3 id="check-then-act">Shape 2: check-then-act</h3>
+
+<p>You check a condition, then act on it, assuming it is still true. Between the check and the act, another thread changes the world.</p>
+
+<pre data-norun><code class="language-java">// Lazy init: two threads can both see null and both create an instance.
+if (cache == null) {
+    cache = loadExpensiveCache();
+}
+
+// "Put if absent": two threads can both see "not present" and both insert.
+if (!seen.contains(orderId)) {
+    seen.add(orderId);
+    chargeCard(orderId);        // two charges
+}
+</code></pre>
+
+<p>The second example is the one that hurts. If two Lambda invocations or two threads process the same order ID concurrently, both pass the check and both charge the card. The fix is always the same in principle: make the check and the act <strong>one atomic step</strong>. In memory, that means doing both under one lock, or using an operation that does both for you (<code>Set.add</code> returns <code>false</code> if the element was already present, so <code>if (seen.add(id))</code> on a concurrent set is atomic). In DynamoDB, it is a <code>PutItem</code> with <code>attribute_not_exists</code>. In SQL, a unique constraint. Same idea at every scale.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: two thread-safe calls do not make a thread-safe sequence</p>
+  <p><code>Collections.synchronizedMap</code> makes each <code>get</code> and each <code>put</code> safe. <code>if (m.get(k) == null) m.put(k, v)</code> is still a race, because another thread can run between the two calls. Smallest counterexample: two threads, one key, both call <code>get</code> before either calls <code>put</code>. Both see <code>null</code>. We force exactly this in the <a href="#collections">concurrent collections</a> code below.</p>
+</aside>
+
+<h3 id="publication">Shape 3: publish before init</h3>
+
+<p>Thread A creates an object and stores a reference to it in a shared field. Thread B reads the field, sees a non-null reference, and uses the object. Surely B sees a fully constructed object? Not necessarily. Without synchronisation, nothing forces the writes inside the constructor to become visible to B before the write of the reference. B can see the reference and still read default values (0, <code>null</code>, <code>false</code>) from the object's fields. This is <strong>unsafe publication</strong>, and it is why the famous "double-checked locking" idiom was broken in Java for years. We fix it properly in <a href="#safe-publication">safe publication</a>.</p>
+
+<p>A cousin of this shape: letting <code>this</code> <strong>escape</strong> from a constructor. If a constructor starts a thread, registers a listener, or puts <code>this</code> into a shared map, another thread can call methods on a half-built object. Rule: constructors build; a separate <code>start()</code> or factory method publishes.</p>
+
+<dl class="terms">
+  <dt>Race condition</dt><dd>Correctness depends on timing. A design-level bug; can happen even when every individual access is synchronised (the check-then-act example above).</dd>
+  <dt>Data race</dt><dd>A precise memory-model term: two threads access the same variable, at least one access is a write, and there is no happens-before ordering between them (defined below). In Java, a correctly synchronised program (one with no data races) behaves as if every thread's steps were interleaved in some single order. A program with data races can see results no interleaving explains.</dd>
+  <dt>Critical section</dt><dd>A stretch of code that must not run in two threads at once, usually because the invariant is temporarily broken inside it.</dd>
+  <dt>Thread safe</dt><dd>A class is thread safe if it keeps its invariants and behaves according to its specification no matter how calls from multiple threads interleave, with no extra coordination by the caller (paraphrasing Goetz et al., <em>Java Concurrency in Practice</em>).</dd>
+</dl>
+
+<h2 id="three-properties">Atomicity, visibility, ordering</h2>
+
+<p>Every concurrency guarantee you will ever need breaks down into three separate properties. Engineers who mix them up write code like "I made it <code>volatile</code>, so it's thread safe". Keep them apart.</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Atomicity</div><h4>All or nothing, as seen by others</h4><p>No other thread can observe the operation half done, and no other thread's operation can slip into the middle of it. <code>count++</code> is not atomic. <code>AtomicInteger.incrementAndGet()</code> is.</p></div>
+  <div class="card"><div class="kicker">Visibility</div><h4>When does my write become visible to you?</h4><p>A write by thread A is not guaranteed to be seen by thread B at all, ever, unless something creates an ordering between them. Caches, registers and compiler optimisations all hold values locally.</p></div>
+  <div class="card"><div class="kicker">Ordering</div><h4>Do you see my writes in the order I made them?</h4><p>The compiler and CPU may reorder independent operations. If A writes <code>data</code> then <code>ready</code>, B may see <code>ready = true</code> and still read stale <code>data</code>, unless something forbids the reordering.</p></div>
+</div>
+
+<p>A lock gives you all three for the code inside it. <code>volatile</code> gives visibility and ordering, but <strong>not atomicity of compound actions</strong>: <code>volatileCount++</code> is still read, add, write, and still loses updates. An atomic variable gives all three for its own single operations, but not for a sequence of them.</p>
+
+<details class="think">
+  <summary><span class="q">A colleague says: "Our counter is a volatile int, so the increments can't be lost." Which property do they have, and which are they missing?</span></summary>
+  <div class="a"><p>They have visibility (every thread reads the latest written value) and ordering. They are missing atomicity. Two threads can still both read 41 and both write 42; <code>volatile</code> just guarantees each of them saw the genuinely latest 41. Use <code>AtomicInteger</code>, <code>LongAdder</code>, or a lock.</p></div>
+</details>
+
+<h2 id="jmm">The Java Memory Model in plain words</h2>
+
+<p>The Java Memory Model (JMM, chapter 17 of the Java Language Specification) answers one question: <em>when a thread reads a variable, which writes is it allowed to see?</em> The answer is built from one relation, <strong>happens-before</strong>.</p>
+
+<p>Intuition first. If action X happens-before action Y, then everything X wrote (and everything written before X in X's thread) is visible to Y, and the two cannot be reordered so that Y appears to come first. If there is <em>no</em> happens-before path between a write and a read of the same variable in different threads, you have a data race and the read may see the new value, an old value, or (for <code>long</code> and <code>double</code> without <code>volatile</code>) half of each.</p>
+
+<p>The edges you will actually use:</p>
+<ul>
+  <li><b>Program order.</b> Within one thread, each action happens-before the next one in the code.</li>
+  <li><b>Monitor lock.</b> Releasing a lock (leaving a <code>synchronized</code> block, <code>unlock()</code>) happens-before every later acquisition of the <em>same</em> lock.</li>
+  <li><b>Volatile.</b> A write to a volatile field happens-before every later read of that field that sees the write.</li>
+  <li><b>Thread start and join.</b> <code>t.start()</code> happens-before everything in <code>t</code>. Everything in <code>t</code> happens-before another thread returns from <code>t.join()</code>.</li>
+  <li><b>Library hand-offs.</b> Putting an object into a <code>java.util.concurrent</code> collection, submitting a task to an executor, completing a <code>Future</code>, counting down a latch: each happens-before the matching take, run, <code>get()</code> or <code>await()</code>. The <code>java.util.concurrent</code> package documentation lists these "memory consistency effects".</li>
+  <li><b>Transitivity.</b> If X happens-before Y and Y happens-before Z, then X happens-before Z. This is what lets a single volatile flag publish a whole batch of ordinary writes.</li>
+</ul>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 395" role="img" aria-label="Happens-before chain. In thread A, data = 42 comes before the volatile write ready = true by program order. The volatile write synchronizes-with thread B's volatile read of ready. In thread B the read of ready comes before print(data). By transitivity, B must print 42.">
+      <defs>
+        <marker id="cf-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cf-f2-ahacc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Happens-before: how one volatile write publishes a batch</text>
+      <text x="16" y="50" class="t-small t-muted">int data = 0; volatile boolean ready = false;</text>
+
+      <text x="230" y="82" text-anchor="middle" class="t-body">Thread A (writer)</text>
+      <text x="670" y="82" text-anchor="middle" class="t-body">Thread B (reader)</text>
+
+      <rect x="90" y="96" width="280" height="48" rx="8" class="box"/>
+      <text x="230" y="117" text-anchor="middle">data = 42</text>
+      <text x="230" y="134" text-anchor="middle" class="t-small t-muted">plain write</text>
+
+      <rect x="90" y="186" width="280" height="48" rx="8" class="box-accent"/>
+      <text x="230" y="207" text-anchor="middle">ready = true</text>
+      <text x="230" y="224" text-anchor="middle" class="t-small t-muted">volatile write</text>
+
+      <rect x="530" y="186" width="280" height="48" rx="8" class="box-accent"/>
+      <text x="670" y="207" text-anchor="middle">if (ready) ...</text>
+      <text x="670" y="224" text-anchor="middle" class="t-small t-muted">volatile read sees true</text>
+
+      <rect x="530" y="276" width="280" height="48" rx="8" class="box-drill"/>
+      <text x="670" y="297" text-anchor="middle">print(data)</text>
+      <text x="670" y="314" text-anchor="middle" class="t-small t-drill">guaranteed to print 42</text>
+
+      <line x1="230" y1="146" x2="230" y2="183" class="edge-strong" marker-end="url(#cf-f2-ah)"/>
+      <text x="240" y="170" class="t-small t-muted">program order</text>
+
+      <line x1="372" y1="210" x2="527" y2="210" class="edge-accent" marker-end="url(#cf-f2-ahacc)"/>
+      <text x="449" y="200" text-anchor="middle" class="t-small t-accent">synchronizes-with</text>
+
+      <line x1="670" y1="236" x2="670" y2="273" class="edge-strong" marker-end="url(#cf-f2-ah)"/>
+      <text x="680" y="260" class="t-small t-muted">program order</text>
+
+      <text x="16" y="358" class="t-small">Chain: data = 42 → ready = true → B reads ready → B reads data. Transitivity makes the first happen-before the last.</text>
+      <text x="16" y="380" class="t-small t-trap">Remove volatile and the middle edge disappears: B may never see ready, or see ready and still read data = 0.</text>
+    </svg>
+  </div>
+  <figcaption><b>Visibility travels along happens-before edges, and only along them.</b> The plain write of <code>data</code> becomes visible to B because it sits upstream of a volatile write that B observed. Follow the arrows: if there is a path from a write to a read, the read sees it (or something later). If there is no path, you are relying on luck.</figcaption>
+</figure>
+
+<h3 id="stop-flag">The loop that never stops</h3>
+
+<p>Here is the classic visibility bug. The main thread sets a flag to stop a worker. The flag is a plain <code>boolean</code>.</p>
+
+<pre data-norun><code class="language-java">public class StopFlagBroken {
+    static boolean stop = false;            // BUG: not volatile
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread worker = new Thread(() -&gt; {
+            long spins = 0;
+            while (!stop) {                 // the JIT may read stop once and loop forever
+                spins++;
+            }
+            System.out.println("stopped after " + spins + " spins");
+        });
+        worker.start();
+        Thread.sleep(500);
+        stop = true;                        // no happens-before edge to the worker's read
+        worker.join();                      // may wait forever
+    }
+}
+</code></pre>
+
+<p>On the same laptop as the hook (JDK 21), this worker was still spinning two seconds after the flag was set. The JIT saw a loop that never writes <code>stop</code>, with no synchronisation inside, and was entitled to hoist the read out of the loop: <code>if (!stop) while (true) spins++;</code>. That transformation is legal because, without a happens-before edge, the worker is not required to ever see main's write. Whether it hangs depends on JIT timing, CPU and JVM version, which is exactly why it slips through tests. (It is marked as not runnable here because it may never finish.)</p>
+
+<p>The fix is one keyword. A volatile read cannot be hoisted out of the loop, and the write happens-before the read that sees it.</p>
+
+<div class="code-tabs">
+<pre><code class="language-java">public class StopFlag {
+    // volatile: every read sees the latest write, and the write happens-before
+    // the read that observes it.
+    static volatile boolean stop = false;
+
+    public static void main(String[] args) throws InterruptedException {
+        long[] spins = {0};
+        Thread worker = new Thread(() -&gt; {
+            long n = 0;
+            while (!stop) n++;
+            spins[0] = n;                   // visible to main after join()
+        });
+        worker.start();
+        Thread.sleep(200);
+        stop = true;
+        worker.join(2_000);
+        if (worker.isAlive()) throw new AssertionError("worker never saw the flag");
+        System.out.println("worker stopped after " + spins[0] + " spins");
+        System.out.println("all checks passed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">In real code prefer interruption (<code>worker.interrupt()</code> and checking <code>Thread.currentThread().isInterrupted()</code>) or shutting down an executor, both of which carry their own happens-before edges and also wake a thread blocked in <code>sleep</code> or <code>take</code>. CPython re-reads a global or attribute on every loop iteration, so this exact hang does not show up there in practice; use <code>threading.Event</code> anyway, because it states the intent and lets the worker sleep until signalled.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: torn longs</p>
+  <p>The JLS (section 17.7) allows a write to a non-volatile <code>long</code> or <code>double</code> to be performed as two separate 32-bit writes. Another thread can then read the high half of the new value and the low half of the old one: a number nobody ever wrote. Most 64-bit JVMs write longs atomically in practice, but the language does not promise it. <b>Use it:</b> any <code>long</code> or <code>double</code> shared without a lock should be <code>volatile</code> or an <code>AtomicLong</code>. In a review, "is this 64-bit field ever read without the lock?" is a cheap question that occasionally finds a real bug.</p>
+</aside>
+
+<h3 id="safe-publication">Final fields and safe publication</h3>
+
+<p>The JMM gives <code>final</code> fields a special guarantee (JLS 17.5): if an object's constructor finishes without letting <code>this</code> escape, any thread that obtains a reference to the object sees the correct values of its final fields, <em>even if the reference itself was passed through a data race</em>. No other field type gets this. That makes immutable objects (all fields final, no mutation after construction, deep contents also immutable or defensively copied) the easiest thing in the language to share.</p>
+
+<p>For everything else you need <strong>safe publication</strong>: a happens-before edge between the constructor's writes and the other thread's reads. Goetz et al. list the standard ways:</p>
+<ol>
+  <li>Initialise the reference from a static initialiser (the JVM runs class initialisation under its own lock).</li>
+  <li>Store the reference in a <code>volatile</code> field or an <code>AtomicReference</code>.</li>
+  <li>Store it in a <code>final</code> field of a properly constructed object.</li>
+  <li>Store it in a field guarded by a lock, or hand it over through a concurrent collection, queue or executor.</li>
+</ol>
+
+<p>Double-checked locking is the idiom where all of this bites. You want a lazily created singleton, and you do not want to pay for a lock on every call. So you check, lock, check again, create. Before Java 5 there was no correct way to write it; since the revised memory model (JSR-133, Java 5) it works <em>only</em> if the field is volatile. Without volatile, a thread on the fast path can see a non-null reference to an object whose constructor's writes it cannot yet see. The holder-class idiom is usually the better answer: shorter, and it makes the JVM do the work.</p>
+
+<div class="code-tabs">
+<pre><code class="language-java">import java.util.List;
+import java.util.Map;
+
+public class SafePublication {
+
+    // Immutable: final fields, defensive copies, no setters. Once the constructor
+    // finishes (and `this` did not escape), any thread that sees the reference sees
+    // fully initialised fields, even if the reference was published without a lock.
+    record Config(String region, int maxRetries, List&lt;String&gt; streams) {
+        Config {
+            streams = List.copyOf(streams);         // freeze the caller's list
+        }
+    }
+
+    // Double-checked locking: correct ONLY because `instance` is volatile.
+    // Without volatile, another thread can see a non-null reference to an object
+    // whose constructor writes it cannot yet see.
+    static final class Registry {
+        private static volatile Registry instance;
+        final Map&lt;String, String&gt; routes;
+        private Registry() { routes = Map.of("orders", "orders-stream"); }
+
+        static Registry get() {
+            Registry r = instance;                  // one volatile read on the fast path
+            if (r == null) {
+                synchronized (Registry.class) {
+                    r = instance;
+                    if (r == null) instance = r = new Registry();
+                }
+            }
+            return r;
+        }
+    }
+
+    // Usually better: the holder idiom. The JVM runs class initialisation once,
+    // lazily, under its own lock, and publishes the result safely.
+    static final class Lazy {
+        private Lazy() {}
+        private static final class Holder { static final Lazy INSTANCE = new Lazy(); }
+        static Lazy get() { return Holder.INSTANCE; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Registry[] seen = new Registry[8];
+        Lazy[] seenLazy = new Lazy[8];
+        Thread[] ts = new Thread[8];
+        for (int i = 0; i &lt; 8; i++) {
+            final int k = i;
+            ts[i] = new Thread(() -&gt; { seen[k] = Registry.get(); seenLazy[k] = Lazy.get(); });
+            ts[i].start();
+        }
+        for (Thread t : ts) { t.join(5_000); check(!t.isAlive(), "hung"); }
+        for (int i = 1; i &lt; 8; i++) {
+            check(seen[i] == seen[0], "one Registry");
+            check(seenLazy[i] == seenLazy[0], "one Lazy");
+        }
+        check("orders-stream".equals(seen[0].routes.get("orders")), "initialised");
+
+        java.util.ArrayList&lt;String&gt; src = new java.util.ArrayList&lt;&gt;(List.of("a"));
+        Config c = new Config("ap-south-1", 3, src);
+        src.add("b");                                // caller mutates its own list later
+        check(c.streams().size() == 1, "config is unaffected");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">In Quarkus and Spring you rarely write singletons by hand: an <code>@ApplicationScoped</code> bean is created once by the container. The JMM still matters inside the bean: any mutable field on a singleton bean is shared by every request thread.</p>
+
+<details class="think">
+  <summary><span class="q">A record has only final fields. Is a record holding a java.util.ArrayList automatically safe to share between threads?</span></summary>
+  <div class="a"><p>No. The final-field guarantee covers the reference to the list and the state of the list as of the end of the constructor (the JMM extends it to objects reachable through the final field). It says nothing about later mutations. If anyone calls <code>add</code> after publication, you are back to a plain unsynchronised <code>ArrayList</code> shared between threads. That is why the <code>Config</code> record above copies its input with <code>List.copyOf</code>: deep immutability, not just final references.</p></div>
+</details>
+
+<h2 id="python">Python: the GIL is not a lock for your code</h2>
+
+<p>CPython (the standard interpreter) has a <strong>Global Interpreter Lock</strong>: in the default build, only one thread executes Python bytecode at a time. Threads take turns. A running thread is asked to release the GIL every 5 ms by default (<code>sys.getswitchinterval()</code>), and it also releases it around blocking I/O and <code>time.sleep</code>. Two consequences follow, and engineers usually learn only the first.</p>
+
+<ol>
+  <li><b>CPU-bound Python threads do not run in parallel.</b> Four threads crunching numbers take about as long as one. Use processes (<code>multiprocessing</code>, <code>ProcessPoolExecutor</code>) or native code for CPU parallelism. Threads are still excellent for I/O: while one thread waits on a socket, the GIL is free for others.</li>
+  <li><b>The GIL does not make your operations atomic.</b> It makes individual bytecodes run one at a time. A thread switch can happen between any two bytecodes of yours.</li>
+</ol>
+
+<p>Look at what <code>c.count += 1</code> compiles to on CPython 3.14:</p>
+
+<pre data-norun><code class="language-text">LOAD_FAST_BORROW   0 (c)
+COPY               1
+LOAD_ATTR          0 (count)      # read
+LOAD_SMALL_INT     1
+BINARY_OP         13 (+=)         # add
+SWAP               2
+STORE_ATTR         0 (count)      # write
+</code></pre>
+
+<p>Read, add, write, in separate instructions. A switch after <code>LOAD_ATTR</code> and before <code>STORE_ATTR</code> is the same lost update as in Java. The exact bytecode varies between versions, and so does how often switches land in that window. Recent CPython versions only check whether to switch threads at certain points in the instruction stream (such as loop back-edges and calls), so the plain loop in the counter demo above happened to give the correct answer on 3.14. Older versions were known to lose updates in this kind of demo far more readily. <strong>Code whose correctness depends on the interpreter's switch points is not correct.</strong> Put a <code>threading.Lock</code> around the read-modify-write.</p>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">What is atomic in CPython, in practice</p>
+  <p>Single operations on built-in types, such as <code>list.append</code>, <code>dict[k] = v</code>, <code>dict.get</code> and <code>deque.popleft</code>, behave atomically in CPython because each runs inside one bytecode or one C call. The Python FAQ discusses this, and it is why <code>queue.Queue</code> and <code>collections.deque</code> are used for hand-offs. But <code>d[k] += 1</code>, <code>if k not in d: d[k] = v</code> and <code>x = x + 1</code> are sequences, not single operations. Treat built-in atomicity as an implementation detail you may use for a single call, never as a design for compound actions.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: free-threaded Python is here (PEP 703)</p>
+  <p>PEP 703 makes the GIL optional. CPython 3.13 shipped an <em>experimental</em> free-threaded build (often installed as <code>python3.13t</code>). In 3.14, under PEP 779, the free-threaded build became officially supported, but it is still a separate, optional build; the default interpreter keeps the GIL. In a free-threaded build, Python threads really run in parallel on multiple cores. Built-in containers use internal per-object locks so single operations stay safe, but every compound-action race on this page that the GIL used to hide by luck becomes much more likely. C extension modules must declare that they support running without the GIL; importing one that does not re-enables the GIL for the process. <b>Use it:</b> if your team is excited about "Python without the GIL" for a data pipeline, the right question is "which of our shared mutable state was only correct because of the GIL?". Check with <code>sys._is_gil_enabled()</code> at runtime. Code that already locks its compound actions will be fine.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">A Lambda written in Python uses a ThreadPoolExecutor to call three downstream APIs in parallel, and appends each result to a shared list with results.append(r). Is that safe? What if each thread did results[i] = results[i] + r?</span></summary>
+  <div class="a"><p><code>append</code> is a single call on a built-in list: safe in CPython, including free-threaded builds. The order of results is not deterministic, so if you need order, collect the futures in submission order instead. <code>results[i] = results[i] + r</code> is a read-modify-write; if two threads ever touch the same index, it races. The cleanest design avoids the question: each thread returns its value and the main thread assembles them from the futures. That is thread confinement, covered below.</p></div>
+</details>
+
+<h2 id="locks">Locks, and how to state what they protect</h2>
+
+<p>A <strong>lock</strong> (or mutex, for mutual exclusion) lets at most one thread at a time hold it. Code between acquire and release is a critical section. Locks are the workhorse, and nearly every lock bug comes from one of two mistakes: some access to the guarded state happens <em>without</em> the lock, or the invariant is checked under one acquisition and acted on under another.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Java <code>synchronized</code></th><th>Java <code>ReentrantLock</code></th><th>Python <code>threading.Lock</code></th><th>Python <code>threading.RLock</code></th></tr></thead>
+  <tbody>
+    <tr><td>Reentrant (same thread can re-acquire)</td><td>Yes</td><td>Yes</td><td><b>No</b>: re-acquiring deadlocks the thread with itself</td><td>Yes</td></tr>
+    <tr><td>Released automatically</td><td>Yes, at block exit, even on exception</td><td>No: always <code>unlock()</code> in <code>finally</code></td><td>With <code>with lock:</code></td><td>With <code>with lock:</code></td></tr>
+    <tr><td>Try / timeout</td><td>No</td><td><code>tryLock()</code>, <code>tryLock(t, unit)</code></td><td><code>acquire(timeout=t)</code></td><td><code>acquire(timeout=t)</code></td></tr>
+    <tr><td>Interruptible wait</td><td>No</td><td><code>lockInterruptibly()</code></td><td>n/a</td><td>n/a</td></tr>
+    <tr><td>Fairness option</td><td>No</td><td><code>new ReentrantLock(true)</code></td><td>No</td><td>No</td></tr>
+    <tr><td>Condition variables</td><td>One per object: <code>wait</code>/<code>notify</code></td><td>Many: <code>newCondition()</code></td><td><code>threading.Condition(lock)</code></td><td><code>threading.Condition(rlock)</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Default to <code>synchronized</code> in Java (simple, cannot forget to release) and <code>with lock:</code> in Python. Reach for <code>ReentrantLock</code> when you need a timeout, interruptibility, fairness, or more than one condition.</p>
+
+<h3 id="guarded-by">The guard statement, worked</h3>
+
+<p>Take the money-transfer example. Five accounts, many threads moving money between random pairs. Use SOLVED in deep mode, briefly:</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Shared state: each account's balance. Invariant I: the sum of all balances is constant, and no balance is negative. Liveness goal: every transfer finishes.</li>
+  <li><span class="tag">O</span> A transfer is: check <code>src.balance ≥ amount</code>, subtract from src, add to dst. Between the subtract and the add, the sum is temporarily wrong. That window must be invisible to others.</li>
+  <li class="wrong"><span class="tag">V</span> One lock per account. A transfer locks <code>src</code>, then <code>dst</code>. Each account's lock guards its balance, the window is covered, done.</li>
+  <li><span class="tag">L</span> Two threads: T1 transfers A→B, T2 transfers B→A. T1 locks A. T2 locks B. T1 waits for B. T2 waits for A. Forever.</li>
+  <li class="aha"><span class="tag">E</span> Safety was right; liveness was wrong. The fix is a <b>global lock order</b>: always lock the account with the smaller id first, whatever the direction of the transfer. Then the guard statement: "each account's lock guards its balance; a transfer holds both locks for the whole check-subtract-add; I holds whenever no transfer holds locks". And the liveness argument: locks are always taken in ascending id order, so no cycle of waiting threads can form (proof in the <a href="#deadlock">deadlock</a> section).</li>
+  <li><span class="tag">D</span> Code below. The test demonstrates the naive deadlock deterministically (with timeouts, so the test finishes) and then checks the invariant after 8 threads of random transfers in both directions.</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import threading
+
+
+class Account:
+    def __init__(self, acct_id: int, balance: int) -&gt; None:
+        self.id = acct_id
+        self.lock = threading.Lock()
+        self.balance = balance          # guarded by self.lock
+
+
+def transfer(src: Account, dst: Account, amount: int) -&gt; bool:
+    """Invariant: the sum of all balances never changes, and no balance goes negative.
+
+    Deadlock freedom: every thread takes locks in ascending id order, so no cycle
+    of waiting threads can form.
+    """
+    if src is dst:
+        return False
+    first, second = (src, dst) if src.id &lt; dst.id else (dst, src)
+    with first.lock:
+        with second.lock:
+            if src.balance &lt; amount:
+                return False
+            src.balance -= amount
+            dst.balance += amount
+            return True
+
+
+def naive_deadlock_demo() -&gt; bool:
+    """Lock in argument order (src then dst). Force both threads to hold their first lock.
+    Returns True if both threads then failed to get their second lock (a deadlock, caught
+    only because we used timeouts)."""
+    a, b = Account(1, 100), Account(2, 100)
+    both_hold_first = threading.Barrier(2)
+    both_decided = threading.Barrier(2)     # nobody lets go until both have tried
+    stuck = []
+
+    def naive(src: Account, dst: Account) -&gt; None:
+        with src.lock:
+            both_hold_first.wait(timeout=5)
+            if dst.lock.acquire(timeout=0.3):   # a real deadlock would block forever here
+                dst.lock.release()
+            else:
+                stuck.append(src.id)
+            both_decided.wait(timeout=5)
+
+    t1 = threading.Thread(target=naive, args=(a, b))
+    t2 = threading.Thread(target=naive, args=(b, a))
+    t1.start(); t2.start(); t1.join(5); t2.join(5)
+    return sorted(stuck) == [1, 2]
+
+
+if __name__ == "__main__":
+    assert naive_deadlock_demo(), "naive ordering should deadlock under this interleaving"
+
+    accounts = [Account(i, 1_000) for i in range(5)]
+    total = sum(a.balance for a in accounts)
+
+    def worker(seed: int) -&gt; None:
+        rng = random.Random(seed)
+        for _ in range(3_000):
+            s, d = rng.sample(accounts, 2)       # both directions occur: A-&gt;B and B-&gt;A
+            transfer(s, d, rng.randint(1, 50))
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive(), "deadlock: a worker never finished"
+    assert sum(a.balance for a in accounts) == total
+    assert all(a.balance &gt;= 0 for a in accounts)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Random;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class BankTransfer {
+
+    static final class Account {
+        final int id;
+        final ReentrantLock lock = new ReentrantLock();
+        long balance;                        // guarded by lock
+        Account(int id, long balance) { this.id = id; this.balance = balance; }
+    }
+
+    // Invariant: the sum of balances never changes; no balance goes negative.
+    // Deadlock freedom: locks are always taken in ascending id order.
+    static boolean transfer(Account src, Account dst, long amount) {
+        if (src == dst) return false;
+        Account first = src.id &lt; dst.id ? src : dst;
+        Account second = first == src ? dst : src;
+        first.lock.lock();
+        try {
+            second.lock.lock();
+            try {
+                if (src.balance &lt; amount) return false;
+                src.balance -= amount;
+                dst.balance += amount;
+                return true;
+            } finally { second.lock.unlock(); }
+        } finally { first.lock.unlock(); }
+    }
+
+    // Lock in argument order, force both threads to hold their first lock, then try the
+    // second with a timeout. Both time out: that is the deadlock, made visible.
+    static boolean naiveDeadlockDemo() throws Exception {
+        Account a = new Account(1, 100), b = new Account(2, 100);
+        CyclicBarrier bothHoldFirst = new CyclicBarrier(2);
+        CyclicBarrier bothDecided = new CyclicBarrier(2);   // nobody lets go until both have tried
+        AtomicInteger stuck = new AtomicInteger();
+        class Naive implements Runnable {
+            final Account src, dst;
+            Naive(Account s, Account d) { src = s; dst = d; }
+            public void run() {
+                src.lock.lock();
+                try {
+                    bothHoldFirst.await(5, TimeUnit.SECONDS);
+                    if (dst.lock.tryLock(300, TimeUnit.MILLISECONDS)) dst.lock.unlock();
+                    else stuck.incrementAndGet();
+                    bothDecided.await(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                } finally { src.lock.unlock(); }
+            }
+        }
+        Thread t1 = new Thread(new Naive(a, b)), t2 = new Thread(new Naive(b, a));
+        t1.start(); t2.start(); t1.join(5_000); t2.join(5_000);
+        return stuck.get() == 2;
+    }
+
+    public static void main(String[] args) throws Exception {
+        check(naiveDeadlockDemo(), "naive ordering should deadlock under this interleaving");
+
+        Account[] accts = new Account[5];
+        for (int i = 0; i &lt; accts.length; i++) accts[i] = new Account(i, 1_000);
+        Thread[] ts = new Thread[8];
+        for (int t = 0; t &lt; ts.length; t++) {
+            final long seed = t;
+            ts[t] = new Thread(() -&gt; {
+                Random rng = new Random(seed);
+                for (int k = 0; k &lt; 20_000; k++) {
+                    Account s = accts[rng.nextInt(5)], d = accts[rng.nextInt(5)];
+                    transfer(s, d, 1 + rng.nextInt(50));
+                }
+            });
+            ts[t].start();
+        }
+        for (Thread t : ts) {
+            t.join(10_000);
+            check(!t.isAlive(), "deadlock: a worker never finished");
+        }
+        long total = 0;
+        for (Account a : accts) { total += a.balance; check(a.balance &gt;= 0, "negative balance"); }
+        check(total == 5_000, "money created or destroyed");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">The check <code>src.balance &lt; amount</code> is inside both locks. Moving it before the locks would turn a correct method into a check-then-act race that can drive a balance negative. Join with a timeout and assert the thread is dead: that turns "the test hangs in CI" into "the test fails with a message", which is the difference between a ten-minute and a two-day investigation.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: calling out while holding a lock</p>
+  <p>Never call code you do not control (a listener, a callback, an overridable method, a network or database call) while holding a lock. You do not know what locks it takes (deadlock), and you do not know how long it takes (every other thread queues behind a slow HTTP call). Copy what you need under the lock, release, then call out. In Goetz's terms these are <em>alien methods</em>, and calling them without holding locks is an <em>open call</em>.</p>
+</aside>
+
+<h3 id="granularity">Lock granularity</h3>
+
+<p>One lock for a whole object (coarse-grained) is easy to reason about: one guard statement covers everything. Many small locks (fine-grained) allow more parallelism but multiply the guard statements and introduce ordering problems. The pragmatic sequence is: start coarse, measure, and split a lock only when a profiler shows threads waiting on it. When you split, each new lock must guard a set of fields whose invariants do not cross into another lock's set. If an invariant relates fields under two different locks, you must hold both, which brings back lock ordering. <code>ConcurrentHashMap</code> is the industrial version of this: it locks at the level of a hash bin, which works because its invariants are per-bin.</p>
+
+<h2 id="conditions">Condition variables: always wait in a loop</h2>
+
+<p>A lock stops two threads being in the same place at once. Often you also need a thread to <em>wait until something is true</em>: a queue is non-empty, a count reached zero, a slot is free. Spinning (<code>while (!ready) {}</code>) burns a CPU. A <strong>condition variable</strong> lets a thread sleep until another thread signals that the state changed.</p>
+
+<p>The protocol has three rules. Every bug with condition variables breaks one of them.</p>
+<ol>
+  <li><b>Check and wait under the same lock that guards the state.</b> Otherwise the signal can arrive between your check and your wait, and you sleep forever (a <em>lost wakeup</em>). The condition variable releases the lock atomically as it puts you to sleep and re-acquires it before returning.</li>
+  <li><b>Always wait in a <code>while</code> loop, never an <code>if</code>.</b> When <code>wait</code> returns, re-check the predicate.</li>
+  <li><b>Signal after changing the state, while holding the lock</b> (in Python and with Java's <code>Condition</code>, you must hold it). Use <code>notifyAll</code>/<code>signalAll</code>/<code>notify_all</code> unless you can prove that any single waiter can make progress.</li>
+</ol>
+
+<p>Why the loop? Two reasons. First, <strong>spurious wakeups</strong>: the Java documentation for <code>Object.wait</code> explicitly says a thread can wake up without being notified, and that waits should always occur in loops. POSIX condition variables say the same. Second, and more common in practice, <strong>stolen wakeups</strong>: the condition was true when you were signalled, but another thread got the lock first and made it false again.</p>
+
+<p>Here is a stolen wakeup in a one-slot mailbox where <code>take()</code> uses <code>if</code> instead of <code>while</code>:</p>
+
+<ol class="trace">
+  <li><span class="tag">t1</span> Consumer C1 calls <code>take()</code>. The slot is empty, so C1 waits (and releases the lock).</li>
+  <li><span class="tag">t2</span> Producer P calls <code>put(x)</code>. It fills the slot and signals. C1 is now runnable but must re-acquire the lock first.</li>
+  <li><span class="tag">t3</span> Before C1 gets the lock, consumer C2 arrives, sees the slot full, takes <code>x</code>, empties the slot.</li>
+  <li class="wrong"><span class="tag">t4</span> C1 finally gets the lock and returns from <code>wait</code>. With <code>if</code>, it does not re-check. It reads the empty slot: <code>null</code>, or an exception, or a duplicate of a stale value.</li>
+  <li class="aha"><span class="tag">fix</span> With <code>while (slot == null) wait();</code>, C1 re-checks at t4, sees the slot empty, and waits again. Correct, whatever the scheduler does.</li>
+</ol>
+
+<p>The code below builds a latch (a one-shot gate that opens after N events) from a lock and a condition, in both languages. Python's <code>Condition.wait_for(predicate)</code> is the while loop packaged for you; in Java the loop is explicit, including the bookkeeping for a timeout across multiple wake-ups.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+import time
+
+
+class Latch:
+    """A one-shot gate: wait() blocks until count_down() has been called `count` times.
+
+    Lock: _cond's lock guards _count.
+    Invariant (whenever the lock is free): _count &gt;= 0, and every waiter that has
+    returned True observed _count == 0.
+    """
+
+    def __init__(self, count: int) -&gt; None:
+        self._cond = threading.Condition()
+        self._count = count
+
+    def count_down(self) -&gt; None:
+        with self._cond:
+            if self._count &gt; 0:
+                self._count -= 1
+                if self._count == 0:
+                    self._cond.notify_all()      # wake every waiter, not just one
+
+    def wait(self, timeout: float | None = None) -&gt; bool:
+        with self._cond:
+            # wait_for is the while loop: re-check the predicate after every wake-up
+            return self._cond.wait_for(lambda: self._count == 0, timeout)
+
+
+def wait_explicit_loop(cond: threading.Condition, ready) -&gt; None:
+    """What wait_for does for you. Never use `if` here."""
+    with cond:
+        while not ready():
+            cond.wait()
+
+
+if __name__ == "__main__":
+    gate = Latch(3)
+    passed: list[int] = []
+    passed_lock = threading.Lock()
+
+    def waiter(i: int) -&gt; None:
+        if gate.wait(timeout=5):
+            with passed_lock:
+                passed.append(i)
+
+    ws = [threading.Thread(target=waiter, args=(i,)) for i in range(5)]
+    for w in ws:
+        w.start()
+    time.sleep(0.05)
+    assert passed == []                          # nobody passes early
+    for _ in range(3):
+        threading.Thread(target=gate.count_down).start()
+    for w in ws:
+        w.join(timeout=5)
+        assert not w.is_alive()
+    assert sorted(passed) == [0, 1, 2, 3, 4]     # everyone passes once open
+    assert gate.wait(timeout=0)                  # stays open
+    assert Latch(1).wait(timeout=0.05) is False  # times out while closed
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class HandmadeLatch {
+
+    // lock guards count. Invariant whenever lock is free: count &gt;= 0.
+    static final class Latch {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition opened = lock.newCondition();
+        private int count;
+
+        Latch(int count) { this.count = count; }
+
+        void countDown() {
+            lock.lock();
+            try {
+                if (count &gt; 0 &amp;&amp; --count == 0) opened.signalAll();
+            } finally { lock.unlock(); }
+        }
+
+        boolean await(long timeout, TimeUnit unit) throws InterruptedException {
+            long nanos = unit.toNanos(timeout);
+            lock.lock();
+            try {
+                while (count &gt; 0) {                 // while, never if: wake-ups can be
+                    if (nanos &lt;= 0) return false;   // spurious or already "used up"
+                    nanos = opened.awaitNanos(nanos);
+                }
+                return true;
+            } finally { lock.unlock(); }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Latch gate = new Latch(3);
+        List&lt;Integer&gt; passed = new CopyOnWriteArrayList&lt;&gt;();
+        Thread[] ws = new Thread[5];
+        for (int i = 0; i &lt; ws.length; i++) {
+            final int id = i;
+            ws[i] = new Thread(() -&gt; {
+                try { if (gate.await(5, TimeUnit.SECONDS)) passed.add(id); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            ws[i].start();
+        }
+        Thread.sleep(50);
+        check(passed.isEmpty(), "nobody passes early");
+        for (int i = 0; i &lt; 3; i++) new Thread(gate::countDown).start();
+        for (Thread w : ws) { w.join(5_000); check(!w.isAlive(), "waiter stuck"); }
+        check(passed.size() == 5, "everyone passes once open");
+        check(gate.await(0, TimeUnit.SECONDS), "stays open");
+        check(!new Latch(1).await(50, TimeUnit.MILLISECONDS), "times out while closed");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">In production use <code>java.util.concurrent.CountDownLatch</code> and <code>threading.Event</code>/<code>threading.Barrier</code>. Building one by hand once is how you learn the protocol; the full bounded-buffer version is problem 2 on <a href="conc-problems.html">Concurrency problems, solved</a>.</p>
+
+<details class="think">
+  <summary><span class="q">Why is notifyAll the safe default? Construct a case where a single notify causes a hang.</span></summary>
+  <div class="a"><p>Take a buffer of capacity 1 guarded by one lock with one condition that both producers and consumers wait on, and use single <code>notify()</code>. Consumers C1 and C2 are waiting because the buffer is empty. Producer P1 puts an item and notifies: C1 wakes. Before C1 runs, producer P2 arrives, finds the buffer full and waits. C1 takes the item and notifies: the JVM may wake C2 rather than P2. C2 re-checks, finds the buffer empty, and waits again. Now P2 (holding an item) and C2 (wanting one) both wait, and nobody will ever signal. A hang with no lock held and no deadlock cycle, which makes it confusing in a thread dump. With <code>notifyAll</code>, every waiter re-checks and the right one proceeds. Single <code>notify</code> is safe only when all waiters wait for the same predicate and any one of them can use the signal; separate <code>Condition</code> objects for "not full" and "not empty" restore that property.</p></div>
+</details>
+
+<h2 id="coordination">Semaphores, latches and barriers</h2>
+
+<p>Locks and conditions can build anything, but four higher-level tools cover most coordination shapes and are much harder to misuse.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Tool</th><th>What it does</th><th>Java</th><th>Python</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td><b>Semaphore</b></td><td>A counter of permits. <code>acquire</code> takes one, blocking at zero; <code>release</code> returns one. Any thread may release.</td><td><code>Semaphore</code></td><td><code>threading.Semaphore</code>, <code>BoundedSemaphore</code></td><td>Limit concurrency: at most 10 calls to a rate-limited partner API. Also signalling: a semaphore starting at 0 is "wait until someone says go".</td></tr>
+    <tr><td><b>Latch</b></td><td>One-shot gate. Opens after N count-downs, stays open.</td><td><code>CountDownLatch</code></td><td><code>threading.Event</code> (N = 1)</td><td>Wait for initialisation; a starting gun in tests.</td></tr>
+    <tr><td><b>Barrier</b></td><td>N threads each wait until all N have arrived, then all proceed. Reusable.</td><td><code>CyclicBarrier</code>, <code>Phaser</code></td><td><code>threading.Barrier</code></td><td>Phased computations; forcing interleavings in tests (used throughout this page).</td></tr>
+    <tr><td><b>Exchanger / queue</b></td><td>Hand a value from one thread to another with the right happens-before edge.</td><td><code>BlockingQueue</code>, <code>SynchronousQueue</code></td><td><code>queue.Queue</code></td><td>Producer-consumer pipelines.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>A key difference: a semaphore <em>remembers</em> a release that happened before anyone waited (the count goes up). A condition variable does not: a signal with nobody waiting is lost. That is why ordering puzzles such as "print in order" are easiest with semaphores, and why condition variables must always be paired with a state predicate.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Python's BoundedSemaphore</p>
+  <p><code>threading.BoundedSemaphore</code> raises <code>ValueError</code> if released more times than acquired. Use it whenever the semaphore guards a resource pool: a double release is always a bug, and you want it to fail loudly rather than silently allow one extra concurrent caller forever.</p>
+</aside>
+
+<h2 id="deadlock">Deadlock</h2>
+
+<p>A <strong>deadlock</strong> is a set of threads each waiting for something that another thread in the set holds. Nobody can move, nobody will release, and the program does not crash: it just stops. In a service, this looks like requests timing out while CPU sits at zero, which is a distinctive and useful signature.</p>
+
+<h3 id="coffman">The four conditions</h3>
+
+<p>Coffman, Elphick and Shoshani (1971, <em>ACM Computing Surveys</em>) identified four conditions that must <em>all</em> hold for a deadlock to occur:</p>
+
+<ol>
+  <li><b>Mutual exclusion.</b> A resource can be held by only one thread at a time.</li>
+  <li><b>Hold and wait.</b> A thread holds one resource while waiting for another.</li>
+  <li><b>No preemption.</b> A resource cannot be taken away from its holder; it must be released voluntarily.</li>
+  <li><b>Circular wait.</b> There is a cycle: T1 waits for T2, which waits for T3, ..., which waits for T1.</li>
+</ol>
+
+<p>This list is a design tool, not trivia. Break any one condition and deadlock is impossible. Each standard fix breaks exactly one:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Condition broken</th><th>Technique</th><th>Cost</th></tr></thead>
+  <tbody>
+    <tr><td>Mutual exclusion</td><td>Don't share: immutable data, confinement, lock-free structures</td><td>Design effort; not always possible</td></tr>
+    <tr><td>Hold and wait</td><td>Acquire everything at once (one coarse lock), or release what you hold before waiting</td><td>Less parallelism</td></tr>
+    <tr><td>No preemption</td><td><code>tryLock</code> with timeout: give up, release what you hold, back off, retry. Databases abort a victim transaction.</td><td>Retries, possible livelock</td></tr>
+    <tr><td>Circular wait</td><td>Global lock order: always acquire locks in the same ranked order</td><td>Discipline; needs a stable ranking key</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 335" role="img" aria-label="Left: a deadlock cycle. Lock A is held by T1, T1 waits for lock B, lock B is held by T2, T2 waits for lock A. Right: with a global lock order, both threads try lock A first; T1 holds A and takes B next, T2 waits for A while holding nothing, so there is no cycle.">
+      <defs>
+        <marker id="cf-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cf-f3-ahtrap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="cf-f3-ahdrill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Deadlock: a cycle of waits</text>
+      <text x="16" y="50" class="t-small t-muted">T1: transfer(A→B) · T2: transfer(B→A) · lock src first</text>
+      <text x="470" y="30" class="t-title">Fix: one global lock order</text>
+      <text x="470" y="50" class="t-small t-muted">both lock the smaller id first: A, then B</text>
+      <line x1="450" y1="20" x2="450" y2="320" class="grid-line dashed"/>
+
+      <!-- left: cycle -->
+      <rect x="70" y="98" width="120" height="44" rx="8" class="box-trap"/>
+      <text x="130" y="125" text-anchor="middle">T1</text>
+      <rect x="290" y="98" width="120" height="44" rx="8" class="box"/>
+      <text x="350" y="125" text-anchor="middle">lock B</text>
+      <rect x="70" y="228" width="120" height="44" rx="8" class="box"/>
+      <text x="130" y="255" text-anchor="middle">lock A</text>
+      <rect x="290" y="228" width="120" height="44" rx="8" class="box-trap"/>
+      <text x="350" y="255" text-anchor="middle">T2</text>
+
+      <line x1="130" y1="226" x2="130" y2="145" class="edge-strong" marker-end="url(#cf-f3-ah)"/>
+      <text x="122" y="190" text-anchor="end" class="t-small t-muted">held by</text>
+      <line x1="192" y1="120" x2="287" y2="120" class="edge-trap" marker-end="url(#cf-f3-ahtrap)"/>
+      <text x="239" y="110" text-anchor="middle" class="t-small t-trap">waits for</text>
+      <line x1="350" y1="144" x2="350" y2="225" class="edge-strong" marker-end="url(#cf-f3-ah)"/>
+      <text x="358" y="190" class="t-small t-muted">held by</text>
+      <line x1="288" y1="250" x2="193" y2="250" class="edge-trap" marker-end="url(#cf-f3-ahtrap)"/>
+      <text x="240" y="290" text-anchor="middle" class="t-small t-trap">waits for</text>
+      <text x="240" y="315" text-anchor="middle" class="t-small t-trap">each holds one lock and waits for the other</text>
+
+      <!-- right: ordered -->
+      <rect x="530" y="98" width="120" height="44" rx="8" class="box"/>
+      <text x="590" y="125" text-anchor="middle">T1</text>
+      <rect x="750" y="98" width="120" height="44" rx="8" class="box-drill"/>
+      <text x="810" y="125" text-anchor="middle">lock B (free)</text>
+      <rect x="530" y="228" width="120" height="44" rx="8" class="box"/>
+      <text x="590" y="255" text-anchor="middle">lock A</text>
+      <rect x="750" y="228" width="120" height="44" rx="8" class="box"/>
+      <text x="810" y="255" text-anchor="middle">T2</text>
+
+      <line x1="590" y1="226" x2="590" y2="145" class="edge-strong" marker-end="url(#cf-f3-ah)"/>
+      <text x="582" y="190" text-anchor="end" class="t-small t-muted">held by</text>
+      <line x1="652" y1="120" x2="747" y2="120" class="edge-drill" marker-end="url(#cf-f3-ahdrill)"/>
+      <text x="699" y="110" text-anchor="middle" class="t-small t-drill">takes next</text>
+      <line x1="748" y1="250" x2="653" y2="250" class="edge-strong" marker-end="url(#cf-f3-ah)"/>
+      <text x="700" y="290" text-anchor="middle" class="t-small t-muted">waits for A, holds nothing</text>
+      <text x="700" y="315" text-anchor="middle" class="t-small t-drill">T1 finishes and releases both; then T2 runs</text>
+    </svg>
+  </div>
+  <figcaption><b>Deadlock needs a cycle; a global order makes cycles impossible.</b> On the left, each thread locked its own source account first and the wait-for graph closed into a loop. On the right, both threads lock A first. T2 blocks on A while holding nothing, so T1 can always finish. The cycle cannot close because every wait points "upwards" in the order.</figcaption>
+</figure>
+
+<h3 id="order-proof">Why lock ordering works: a two-line proof</h3>
+
+<p>This is the <a href="moves-proof.html">Contradiction</a> move. Rank every lock (account id, object hash with a tie-breaker, table name). Rule: a thread may only request a lock ranked higher than every lock it already holds.</p>
+
+<p>Suppose a deadlock happens anyway. Then there is a cycle T<sub>1</sub> → T<sub>2</sub> → ... → T<sub>k</sub> → T<sub>1</sub>, where T<sub>i</sub> holds lock L<sub>i</sub> and waits for L<sub>i+1</sub>, held by T<sub>i+1</sub>. By the rule, rank(L<sub>i</sub>) &lt; rank(L<sub>i+1</sub>) for every i. Follow the cycle around: rank(L<sub>1</sub>) &lt; rank(L<sub>2</sub>) &lt; ... &lt; rank(L<sub>k</sub>) &lt; rank(L<sub>1</sub>). A number smaller than itself. Contradiction, so no cycle, so no deadlock.</p>
+
+<p><b>How you use it:</b> whenever code takes two or more locks, ask "what is the ranking key, and does every path respect it?". The key must be stable and total. Account ids work. <code>System.identityHashCode</code> mostly works but can collide, so Goetz's version adds a third "tie-breaker" lock taken first when hashes are equal. In SQL, the same rule appears as "update rows in primary-key order", which is a standard way to avoid database deadlocks in batch jobs.</p>
+
+<h3 id="thread-dump">Reading a deadlock in a thread dump</h3>
+
+<p>Java's thread dump (<code>jstack &lt;pid&gt;</code>, <code>jcmd &lt;pid&gt; Thread.print</code>, or <code>kill -3</code>) detects deadlocks among monitors and <code>java.util.concurrent</code> locks and prints them at the end. The excerpt below is <strong>illustrative</strong>: invented for this page, but in the shape a HotSpot JVM prints. Real dumps carry more detail (thread ids, native ids, more stack frames).</p>
+
+<pre data-norun><code class="language-text">Found one Java-level deadlock:
+=============================
+"transfer-worker-1":
+  waiting to lock monitor 0x00007f3a8c004e58 (object 0x000000071a2c4f10, a com.example.Account),
+  which is held by "transfer-worker-2"
+
+"transfer-worker-2":
+  waiting to lock monitor 0x00007f3a8c007a28 (object 0x000000071a2c4ee8, a com.example.Account),
+  which is held by "transfer-worker-1"
+
+Java stack information for the threads listed above:
+===================================================
+"transfer-worker-1":
+        at com.example.Bank.transfer(Bank.java:42)
+        - waiting to lock &lt;0x000000071a2c4f10&gt; (a com.example.Account)
+        - locked &lt;0x000000071a2c4ee8&gt; (a com.example.Account)
+        at com.example.TransferJob.run(TransferJob.java:18)
+"transfer-worker-2":
+        at com.example.Bank.transfer(Bank.java:42)
+        - waiting to lock &lt;0x000000071a2c4ee8&gt; (a com.example.Account)
+        - locked &lt;0x000000071a2c4f10&gt; (a com.example.Account)
+        at com.example.TransferJob.run(TransferJob.java:18)
+
+Found 1 deadlock.
+</code></pre>
+
+<p>How to read it in thirty seconds: find the object addresses. Worker 1 has <em>locked</em> <code>...4ee8</code> and is <em>waiting</em> for <code>...4f10</code>. Worker 2 has the opposite. Same method, same line, opposite argument order: that is the transfer bug. The thread state for each will be <code>BLOCKED (on object monitor)</code> for <code>synchronized</code>, or <code>WAITING (parking)</code> for <code>ReentrantLock</code>. Take two or three dumps a few seconds apart: a deadlock looks identical in every dump, while a slow-but-moving system shows different stacks.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>"Requests are timing out but CPU is flat" is a classic deadlock or pool-exhaustion signature. Say it out loud: "Flat CPU with timeouts usually means threads are waiting, not working. Can we grab two thread dumps ten seconds apart before anyone restarts it?" Restarting first destroys the evidence. If the dumps show the same threads waiting on the same locks, it is a deadlock; if they show every pool thread blocked on a downstream call, it is exhaustion, which is a sizing or timeout problem.</p>
+</aside>
+
+<h3 id="trylock">Breaking "no preemption": tryLock and back off</h3>
+
+<p>When you cannot impose an order (the locks are discovered dynamically, or come from different modules), use <code>tryLock</code> with a timeout. If you cannot get the second lock in time, release the first, wait a <em>random</em> short interval, and retry. The randomness matters, as the next section shows. Databases do the industrial version: they detect cycles in the wait-for graph and abort one transaction (MySQL InnoDB reports "Deadlock found when trying to get lock; try restarting transaction", PostgreSQL "deadlock detected"). Your application code must be ready to retry those.</p>
+
+<h3 id="liveness">Livelock, starvation, priority inversion</h3>
+
+<p>Deadlock is one of several <strong>liveness</strong> failures: the program stays correct (nothing bad happens) but stops making progress (nothing good happens).</p>
+
+<dl class="terms">
+  <dt>Livelock</dt><dd>Threads are active but make no progress, because each keeps reacting to the other. Two people in a corridor who both step aside the same way, repeatedly. In code: two threads using <code>tryLock</code>, both fail, both back off for exactly 10 ms, both retry in lockstep, forever. Fix: <em>randomised</em> backoff, which breaks the symmetry. Classic Ethernet used randomised exponential backoff after collisions for the same reason, and AWS SDK retries use exponential backoff with jitter.</dd>
+  <dt>Starvation</dt><dd>One thread never gets the resource because others keep winning. Unfair locks allow "barging" (a newly arriving thread can grab a just-released lock ahead of a waiting one), which is faster on average but can starve a waiter. Readers-writers locks can starve writers if readers keep arriving. Fixes: fair locks (<code>new ReentrantLock(true)</code>, slower), or bounded waiting by design.</dd>
+  <dt>Priority inversion</dt><dd>A high-priority thread waits for a lock held by a low-priority thread, while medium-priority threads, which need no lock, keep preempting the low-priority one. The high-priority thread is effectively running at the lowest priority.</dd>
+</dl>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know: priority inversion on Mars</p>
+  <p>Mars Pathfinder landed on 4 July 1997. Days later, its computer began resetting itself. JPL engineers reproduced the fault on a ground replica: a low-priority meteorological task held a mutex protecting a shared "information bus"; a high-priority bus management task blocked on that mutex; medium-priority tasks kept the low-priority holder from running. A watchdog noticed the high-priority work had not completed and reset the system. The VxWorks mutex had an option for <strong>priority inheritance</strong> (the lock holder temporarily inherits the priority of the highest waiter, so it can finish and release), but it was off. The team turned it on by uploading a small change, and the resets stopped. Glenn Reeves of JPL described this in a 1997 account that Mike Jones circulated as "What really happened on Mars?". <b>Use it:</b> if a latency-critical thread shares a lock with background work, the background work's priority (or its thread pool's capacity) is now part of your latency budget.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Your service has one database connection pool of size 10. Each request takes a connection, and inside that, calls a helper that takes a second connection from the same pool. Under load, everything hangs. Which Coffman condition holds, and what is the cleanest fix?</span></summary>
+  <div class="a"><p>All four hold, with connections as the resource. Ten requests each hold one connection (hold and wait), each wants a second, the pool is empty, and nobody releases (no preemption). The cycle is through the pool rather than a specific lock, which is why thread dumps show everyone waiting on the pool, not on each other. The cleanest fix breaks hold-and-wait: pass the first connection down to the helper (one connection per request), or make the helper run after the first connection is released. Raising the pool size only moves the threshold. This is a very common production deadlock, and it also happens with nested calls to a bounded thread pool (a task submitted to pool P blocks waiting for a sub-task submitted to the same full pool P).</p></div>
+</details>
+
+<h2 id="atomics">Atomics and compare-and-swap</h2>
+
+<p>Locks are pessimistic: assume conflict, exclude everyone. <strong>Compare-and-swap</strong> (CAS) is optimistic: read the current value, compute the new one, then atomically "set it to the new value <em>only if</em> it still equals what I read". If another thread changed it in between, the CAS fails and you retry. Modern CPUs provide CAS as a single instruction (on x86, <code>LOCK CMPXCHG</code>), and <code>AtomicInteger</code>, <code>AtomicLong</code>, <code>AtomicReference</code> expose it as <code>compareAndSet</code>.</p>
+
+<div class="code-tabs">
+<pre><code class="language-java">import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicStampedReference;
+
+public class CasDemo {
+    static final AtomicInteger max = new AtomicInteger(Integer.MIN_VALUE);
+
+    // Lock-free "record the maximum": read, compute, compareAndSet, retry on conflict.
+    // Fuel gauge: each failed CAS means another thread raised max, and max can only
+    // rise finitely often, so the loop terminates.
+    static void offer(int x) {
+        while (true) {
+            int cur = max.get();
+            if (x &lt;= cur) return;                    // nothing to do
+            if (max.compareAndSet(cur, x)) return;   // nobody changed it since we read
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Thread[] ts = new Thread[4];
+        for (int t = 0; t &lt; ts.length; t++) {
+            final int base = t;
+            ts[t] = new Thread(() -&gt; {
+                for (int i = 0; i &lt; 250_000; i++) offer(i * 4 + base);
+            });
+            ts[t].start();
+        }
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "hung"); }
+        check(max.get() == 999_999, "max should be 999999, got " + max.get());
+
+        // The library does the same loop for you:
+        AtomicInteger m2 = new AtomicInteger(0);
+        m2.accumulateAndGet(42, Math::max);
+        check(m2.get() == 42, "accumulateAndGet");
+
+        // ABA: a plain CAS cannot tell "still A" from "changed to B and back to A".
+        AtomicStampedReference&lt;String&gt; ref = new AtomicStampedReference&lt;&gt;("A", 0);
+        int seenStamp = ref.getStamp();                       // reader sees A, stamp 0
+        ref.compareAndSet("A", "B", 0, 1);                    // someone changes A -&gt; B
+        ref.compareAndSet("B", "A", 1, 2);                    // ... and back to A
+        boolean swapped = ref.compareAndSet("A", "C", seenStamp, seenStamp + 1);
+        check(!swapped, "stamp exposes the A-B-A change");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">The retry loop needs a termination argument, and the comment states it: a <a href="moves-proof.html">fuel gauge</a>. Each failed CAS means someone else made progress, so the system as a whole always advances (that property is called <em>lock-free</em>). An individual thread can in principle keep losing, which is why lock-free is weaker than <em>wait-free</em>. Python has no user-level CAS in the standard library; use a lock.</p>
+
+<h3 id="longadder">LongAdder: when everyone hits the same counter</h3>
+
+<p>Under heavy contention, an <code>AtomicLong</code> becomes a hot spot: every core fights for the same cache line, and CAS failures multiply. <code>LongAdder</code> (Java 8+) spreads the count across several cells, so threads mostly update different cells, and <code>sum()</code> adds them up. Writes scale much better; the cost is that <code>sum()</code> is not an atomic snapshot if writes are still happening. Use <code>LongAdder</code> for metrics and statistics ("requests served"); use <code>AtomicLong</code> when you need the exact current value for a decision ("issue the next sequence number"). It is the same idea as the per-thread counters in the next section, packaged.</p>
+
+<h3 id="aba">The ABA problem</h3>
+
+<p>CAS checks that the value is <em>equal</em> to what you read, not that nothing happened. If the value went A → B → A while you were computing, your CAS succeeds even though the world changed. That matters when the value is a pointer whose meaning depends on history. The textbook case is a lock-free stack: you read top = node A with next = B, someone pops A and B and pushes A back (now with a different next), and your CAS of top from A to B succeeds, installing a node that is no longer in the stack. Fixes: pair the value with a version stamp (<code>AtomicStampedReference</code>, as in the demo), or rely on garbage collection to stop a node's memory being reused while you hold a reference, which removes the classic memory-reuse form of ABA in Java but not the logical form.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">You have already used CAS at scale</p>
+  <p>A version column in SQL (<code>UPDATE ... WHERE id = ? AND version = ?</code>) and a DynamoDB <code>ConditionExpression</code> on a version attribute are compare-and-swap on a database row. Same retry loop, same fuel-gauge argument, same ABA caveat (which is why version numbers only ever increase, rather than comparing the business value itself). See <a href="#distributed">distributed analogues</a>.</p>
+</aside>
+
+<h2 id="strategies">The best lock is no lock: immutability and confinement</h2>
+
+<p>Every technique so far manages shared mutable state. The cheapest strategy removes one of the three words. Rank your options in this order and stop at the first that works:</p>
+
+<ol>
+  <li><b>Don't share.</b> Can each request, task or Lambda invocation have its own copy? Usually yes.</li>
+  <li><b>Don't mutate: immutability.</b> Immutable objects (final fields, defensive copies, records with immutable contents, Python tuples and frozen dataclasses) can be shared freely with no further thought. To "change" one, build a new one and publish it with a single atomic reference swap.</li>
+  <li><b>Confine it.</b> Mutable state that only one thread ever touches is safe. Each worker owns its own buffer, counter or connection; results are handed over at a well-defined point (a <code>join</code>, a queue, a <code>Future</code>) that carries a happens-before edge.</li>
+  <li><b>Delegate to a thread-safe library type</b>: <code>ConcurrentHashMap</code>, <code>BlockingQueue</code>, <code>queue.Queue</code>, atomic variables. Someone else wrote the guard statements and tested them for years.</li>
+  <li><b>Lock</b>, with a written guard statement.</li>
+  <li><b>Lock-free / CAS</b>, only when profiling shows a lock is the bottleneck and the state fits in one atomic variable.</li>
+</ol>
+
+<p>The Python word-count below shows options 3 and 5 side by side. The confined version has no lock in the hot loop and no reasoning to do until the merge, which happens after <code>join()</code>.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+from collections import Counter
+
+
+def count_words_shared(chunks: list[list[str]]) -&gt; Counter:
+    """One shared Counter, guarded by one lock. Correct, but every update contends."""
+    totals: Counter = Counter()
+    lock = threading.Lock()                  # guards totals
+
+    def work(chunk: list[str]) -&gt; None:
+        for w in chunk:
+            with lock:
+                totals[w] += 1               # read-modify-write: must be under the lock
+
+    ts = [threading.Thread(target=work, args=(c,)) for c in chunks]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    return totals
+
+
+def count_words_confined(chunks: list[list[str]]) -&gt; Counter:
+    """Thread confinement: each thread owns a private Counter; merge once at the end.
+    No lock in the hot loop, and nothing to reason about until the merge."""
+    partials: list[Counter] = [Counter() for _ in chunks]
+
+    def work(i: int) -&gt; None:
+        local = partials[i]                  # only thread i touches partials[i]
+        for w in chunks[i]:
+            local[w] += 1
+
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(len(chunks))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)                   # join() is the hand-off point
+        assert not t.is_alive()
+    total: Counter = Counter()
+    for p in partials:
+        total.update(p)
+    return total
+
+
+if __name__ == "__main__":
+    words = ["kinesis", "lambda", "dynamodb", "sqs"] * 25_000
+    chunks = [words[i::4] for i in range(4)]
+    expected = Counter(words)
+    assert count_words_shared(chunks) == expected
+    assert count_words_confined(chunks) == expected
+    assert count_words_confined([[], []]) == Counter()
+    print("all checks passed")
+</code></pre>
+</div>
+<p class="code-note">This is also the third way to build a thread-safe counter (each thread counts privately, then sum), and it is the shape behind Java's parallel streams, MapReduce, and per-shard aggregation in Kinesis consumers. Confinement scales because there is nothing to contend for.</p>
+
+<h2 id="collections">Concurrent collections</h2>
+
+<p>Java gives you two families of thread-safe collections, and they behave very differently.</p>
+
+<ul>
+  <li><b>Synchronised wrappers</b> (<code>Collections.synchronizedMap</code>, <code>synchronizedList</code>, the old <code>Hashtable</code> and <code>Vector</code>): one lock around every method. Each call is safe; sequences of calls are not; iterating requires you to hold the wrapper's lock yourself (the Javadoc says so), or you risk <code>ConcurrentModificationException</code>.</li>
+  <li><b>Concurrent collections</b> (<code>ConcurrentHashMap</code>, <code>ConcurrentLinkedQueue</code>, <code>CopyOnWriteArrayList</code>, the <code>BlockingQueue</code> family): designed for concurrent access, with fine-grained locking or CAS inside, and <strong>atomic compound operations</strong> built in.</li>
+</ul>
+
+<p><code>ConcurrentHashMap</code> is the one you will use most. What it promises:</p>
+<ul>
+  <li><code>putIfAbsent</code>, <code>computeIfAbsent</code>, <code>compute</code>, <code>merge</code>, <code>replace(k, old, new)</code> and <code>remove(k, v)</code> are atomic per key. For <code>compute</code>-style methods the Javadoc says the entire method invocation is performed atomically; for <code>computeIfAbsent</code>, the function is applied at most once per key. Use these instead of get-then-put.</li>
+  <li>The function you pass runs while a part of the map is locked. Keep it short, and never update <em>other</em> keys of the same map from inside it (the Javadoc forbids it; it can throw or deadlock).</li>
+  <li>Iterators and <code>size()</code> are <strong>weakly consistent</strong>: they never throw <code>ConcurrentModificationException</code>, they reflect the map at some point at or after the iterator was created, and they may or may not show updates made during iteration. Fine for metrics and sweeps; wrong for "take an exact snapshot".</li>
+  <li><code>null</code> keys and values are not allowed (so <code>get</code> returning <code>null</code> unambiguously means absent).</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-java">import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+
+public class ConcurrentCounts {
+
+    // Each call to get and put is synchronized. The pair is not.
+    static void unsafeIncrement(Map&lt;String, Integer&gt; m, String k, CyclicBarrier between) throws Exception {
+        Integer old = m.get(k);                        // check ...
+        if (between != null) between.await(5, TimeUnit.SECONDS);
+        m.put(k, old == null ? 1 : old + 1);           // ... then act on a stale answer
+    }
+
+    static void run(int threads, Runnable body) throws InterruptedException {
+        Thread[] ts = new Thread[threads];
+        for (int i = 0; i &lt; threads; i++) { ts[i] = new Thread(body); ts[i].start(); }
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "hung"); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        // 1. The synchronizedMap trap, forced: two threads both read null, both write 1.
+        Map&lt;String, Integer&gt; syncMap = Collections.synchronizedMap(new HashMap&lt;&gt;());
+        CyclicBarrier bothRead = new CyclicBarrier(2);
+        run(2, () -&gt; {
+            try { unsafeIncrement(syncMap, "w", bothRead); }
+            catch (Exception e) { throw new RuntimeException(e); }
+        });
+        check(syncMap.get("w") == 1, "one of two increments lost");
+
+        // 2. Fix A: hold the map's own lock across the compound action.
+        Map&lt;String, Integer&gt; syncMap2 = Collections.synchronizedMap(new HashMap&lt;&gt;());
+        run(4, () -&gt; {
+            for (int i = 0; i &lt; 100_000; i++)
+                synchronized (syncMap2) { syncMap2.merge("w", 1, Integer::sum); }
+        });
+        check(syncMap2.get("w") == 400_000, "synchronizedMap + client lock");
+
+        // 3. Fix B: ConcurrentHashMap.merge is atomic per key.
+        ConcurrentHashMap&lt;String, Integer&gt; chm = new ConcurrentHashMap&lt;&gt;();
+        run(4, () -&gt; {
+            for (int i = 0; i &lt; 100_000; i++) chm.merge("w" + (i % 8), 1, Integer::sum);
+        });
+        int total = 0;
+        for (int v : chm.values()) total += v;          // weakly consistent, but all writers are done
+        check(total == 400_000 &amp;&amp; chm.size() == 8, "ConcurrentHashMap.merge");
+
+        // 4. The CHM trap: get-then-put is still check-then-act, even on a concurrent map.
+        ConcurrentHashMap&lt;String, Integer&gt; chm2 = new ConcurrentHashMap&lt;&gt;();
+        CyclicBarrier bothRead2 = new CyclicBarrier(2);
+        run(2, () -&gt; {
+            try { unsafeIncrement(chm2, "w", bothRead2); }
+            catch (Exception e) { throw new RuntimeException(e); }
+        });
+        check(chm2.get("w") == 1, "a concurrent map does not make your sequence atomic");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Check 4 is the one people do not expect: switching <code>HashMap</code> to <code>ConcurrentHashMap</code> does nothing for code that calls <code>get</code> then <code>put</code>. The collection is thread safe; your sequence is not. <code>CopyOnWriteArrayList</code> copies the whole array on every write; it is excellent for listener lists (read constantly, written rarely) and terrible for anything written often.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: computeIfAbsent as a cache with a slow loader</p>
+  <p><code>cache.computeIfAbsent(key, k -&gt; callDownstream(k))</code> looks like a perfect memoising cache, and it does guarantee one load per key. But the loader runs while that part of the map is locked, so other threads touching nearby keys can block behind a slow network call, and a loader that touches the same map can fail. For slow loaders, store a <code>CompletableFuture</code> in the map (<code>computeIfAbsent(key, k -&gt; CompletableFuture.supplyAsync(...))</code>) so the map operation is instant and callers wait on the future, or use a cache library such as Caffeine that handles this.</p>
+</aside>
+
+<h2 id="pools">Thread pools and how to size them</h2>
+
+<p>Creating a platform thread per task is expensive (each one maps to an OS thread with its own stack), and unbounded thread creation turns a traffic spike into an out-of-memory crash. A <strong>thread pool</strong> keeps N threads and a queue of tasks. In Java that is an <code>ExecutorService</code>; in Python, <code>concurrent.futures.ThreadPoolExecutor</code>.</p>
+
+<p>How big should N be? Goetz et al. give a heuristic in <em>Java Concurrency in Practice</em> (section 8.2), and it is worth deriving rather than memorising, because the derivation tells you when it stops applying.</p>
+
+<p>Follow one thread through one task. It computes for <span class="math">C</span>, then waits for <span class="math">W</span> on a database or an HTTP call, then repeats. During the wait it holds no core at all: it is parked, and the scheduler has given the CPU to somebody else. So across each full cycle of <span class="math">C + W</span>, one thread occupies a core for only <span class="math">C</span> of it, a fraction <span class="math">C / (C + W)</span>.</p>
+
+<p>Turn that round. If one thread keeps a core busy only <span class="math">C / (C + W)</span> of the time, then to keep <em>one</em> core busy all of the time you need the reciprocal:</p>
+
+<p class="math">threads per core = (C + W) / C = 1 + W / C</p>
+
+<p>Multiply by the number of cores, and by a target utilisation if you want to leave headroom rather than peg the CPUs:</p>
+
+<p style="text-align:center"><span class="math">threads ≈ cores × target CPU utilisation × (1 + wait time / compute time)</span></p>
+
+<figure class="fig-wide"><div class="fig-frame"><div class="viz" id="viz-pool">
+  <div class="viz-controls">
+    <label>Cores <input type="range" id="p-cores" min="1" max="16" step="1" value="4"><output id="p-cores-out">4</output></label>
+    <label>Compute C <input type="range" id="p-compute" min="1" max="50" step="1" value="5"><output id="p-compute-out">5 ms</output></label>
+    <label>Wait W <input type="range" id="p-wait" min="0" max="150" step="5" value="45"><output id="p-wait-out">45 ms</output></label>
+    <label>Threads N <input type="range" id="p-threads" min="1" max="120" step="1" value="12"><output id="p-threads-out">12</output></label>
+    <button type="button" id="p-use">Use the formula</button>
+  </div>
+  <svg class="dg" viewBox="0 0 900 500" role="img" aria-label="Thread timelines stacked in rows, each alternating between a solid computing block and a hollow waiting gap, above a chart of how many threads want a core at each instant compared with the number of cores available."></svg>
+  <p class="viz-readout" id="p-readout">With JavaScript on, change the compute and wait times and watch how many threads it takes before the demand curve reaches the core line. Press “Use the formula” to jump straight to the answer.</p>
+</div></div><figcaption><b>The formula is just the reciprocal of a duty cycle.</b> Each row is a thread, alternating between computing (solid, holding a core) and waiting (hollow, holding nothing). The lower chart counts how many threads want a core at each instant. Drag <i>Threads</i> up and the curve rises until it meets the dashed core line, which is exactly where <span class="math">N = cores × (1 + W/C)</span>; push past that and the extra threads have nowhere to run. Set the wait to 0 and the formula collapses to one thread per core, which is the CPU-bound case. The threads here are drawn evenly staggered, the best case a scheduler can manage; real arrivals clump, which is an argument for a little more than the formula says, not less.</figcaption></figure>
+
+<ul>
+  <li><b>CPU-bound tasks</b> (wait ≈ 0): about <span class="math">cores</span>, often cores + 1 so a thread stalled on a page fault does not leave a core idle. More threads only add context switches.</li>
+  <li><b>I/O-bound tasks</b>: each thread spends most of its time waiting. If a task waits 45 ms on a database and computes for 5 ms, wait/compute = 9, so 8 cores × 10 = 80 threads keep the CPUs busy.</li>
+</ul>
+
+<p>The formula answers "how many threads to saturate the CPU". The other constraint is <strong>downstream capacity</strong>: 80 threads hitting a database that allows 20 connections just means 60 threads queueing on the connection pool. This is <a href="sys-napkin.html">Little's Law</a> (in-flight = throughput × latency) in disguise, and it is why pool size, connection pool size and downstream concurrency limits must be chosen together.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+def fetch(order_id: int) -&gt; tuple[int, str]:
+    time.sleep(0.05)                 # stands in for a 50 ms network call (I/O-bound)
+    return order_id, f"order-{order_id}"
+
+
+def pool_size(cores: int, wait_ms: float, compute_ms: float) -&gt; int:
+    """Goetz's heuristic: threads = cores * (1 + wait/compute), for full CPU use."""
+    return max(1, round(cores * (1 + wait_ms / compute_ms)))
+
+
+if __name__ == "__main__":
+    ids = list(range(40))
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=20) as pool:          # shutdown(wait=True) on exit
+        futures = [pool.submit(fetch, i) for i in ids]
+        results = dict(f.result(timeout=5) for f in as_completed(futures))
+    elapsed = time.perf_counter() - t0
+    assert results == {i: f"order-{i}" for i in ids}
+    # Sequential would take 40 * 50 ms = 2 s. Twenty threads need about two rounds.
+    assert elapsed &lt; 1.0, elapsed
+    print(f"40 calls in {elapsed:.2f}s with 20 threads")
+
+    assert pool_size(cores=8, wait_ms=45, compute_ms=5) == 80
+    assert pool_size(cores=8, wait_ms=0, compute_ms=5) == 8
+    print("cores here:", os.cpu_count())
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+public class PoolSizing {
+
+    static int poolSize(int cores, double waitMs, double computeMs) {
+        return (int) Math.max(1, Math.round(cores * (1 + waitMs / computeMs)));
+    }
+
+    public static void main(String[] args) throws Exception {
+        // 1. I/O-bound work on a fixed pool: 40 calls of 50 ms on 20 threads.
+        ExecutorService pool = Executors.newFixedThreadPool(20);
+        List&lt;Callable&lt;String&gt;&gt; calls = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 40; i++) {
+            final int id = i;
+            calls.add(() -&gt; { Thread.sleep(50); return "order-" + id; });
+        }
+        long t0 = System.nanoTime();
+        List&lt;Future&lt;String&gt;&gt; fs = pool.invokeAll(calls, 5, TimeUnit.SECONDS);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        for (int i = 0; i &lt; 40; i++) check(fs.get(i).get().equals("order-" + i), "result " + i);
+        check(ms &lt; 1_000, "took " + ms + " ms");
+        pool.shutdown();                                   // stop accepting, finish queued work
+        check(pool.awaitTermination(5, TimeUnit.SECONDS), "pool did not stop");
+
+        // 2. A bounded queue makes overload visible instead of growing memory forever.
+        ThreadPoolExecutor bounded = new ThreadPoolExecutor(
+                1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue&lt;&gt;(1),
+                new ThreadPoolExecutor.AbortPolicy());
+        Runnable slow = () -&gt; { try { Thread.sleep(200); } catch (InterruptedException e) { } };
+        bounded.execute(slow);                             // runs on the single thread
+        bounded.execute(slow);                             // waits in the queue (capacity 1)
+        boolean rejected = false;
+        try { bounded.execute(slow); } catch (RejectedExecutionException e) { rejected = true; }
+        check(rejected, "third task should be rejected");
+        bounded.shutdown();
+        check(bounded.awaitTermination(5, TimeUnit.SECONDS), "bounded pool did not stop");
+
+        check(poolSize(8, 45, 5) == 80, "I/O-heavy sizing");
+        check(poolSize(8, 0, 5) == 8, "CPU-bound sizing");
+        System.out.println("40 calls in " + ms + " ms; all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note"><code>Executors.newFixedThreadPool</code> uses an <em>unbounded</em> queue: under overload the queue grows until memory runs out, and latency grows with it. The second Java check builds a <code>ThreadPoolExecutor</code> with a bounded queue and <code>AbortPolicy</code>, so overload produces an immediate, visible rejection instead. Rejecting early is a feature: it is back-pressure. Always <code>shutdown()</code> and <code>awaitTermination</code>; a forgotten pool of non-daemon threads keeps the JVM alive.</p>
+
+<h3 id="virtual-threads">Java 21 virtual threads</h3>
+
+<p>Virtual threads (JEP 444, final in JDK 21) are threads managed by the JVM rather than the OS. Millions can exist at once. When a virtual thread blocks on I/O or <code>sleep</code>, the JVM unmounts it from its <em>carrier</em> (a platform thread in a small pool, sized to the cores by default) and runs another virtual thread on that carrier. You write plain blocking code, one thread per request, and get the throughput of asynchronous code.</p>
+
+<div class="code-tabs">
+<pre><code class="language-java">import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+public class VirtualThreads {
+    public static void main(String[] args) throws Exception {
+        int tasks = 10_000;
+        long t0 = System.nanoTime();
+        // One new virtual thread per task. Do not pool them: they are cheap to create.
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            List&lt;Future&lt;Integer&gt;&gt; fs = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; tasks; i++) {
+                final int id = i;
+                fs.add(exec.submit(() -&gt; {
+                    Thread.sleep(Duration.ofMillis(100));   // blocking call: unmounts, frees the carrier
+                    return id;
+                }));
+            }
+            long sum = 0;
+            for (Future&lt;Integer&gt; f : fs) sum += f.get();
+            check(sum == (long) tasks * (tasks - 1) / 2, "all results present");
+        }                                                   // close() waits for all tasks
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        // 10,000 sequential sleeps would take 1,000 s; a 200-thread pool, about 5 s.
+        check(ms &lt; 5_000, "took " + ms + " ms");
+        System.out.println(tasks + " blocking tasks in " + ms + " ms; all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">10,000 tasks that each block for 100 ms finish in a fraction of a second, because blocking a virtual thread costs almost nothing. In Quarkus, <code>@RunOnVirtualThread</code> on a REST endpoint does this for you.</p>
+
+<p>What virtual threads do <em>not</em> change, and the three traps:</p>
+<ul>
+  <li><b>They do not fix races.</b> Every rule on this page applies unchanged. More concurrency usually means races fire more often.</li>
+  <li><b>Pinning.</b> On JDK 21, a virtual thread that blocks while inside a <code>synchronized</code> block or method cannot unmount; it <em>pins</em> its carrier. With few carriers, a handful of pinned threads can stall everything. JDK 21 can report this with the JFR event <code>jdk.VirtualThreadPinned</code>. JEP 491 (delivered in JDK 24) lets virtual threads unmount inside <code>synchronized</code>, which removes most pinning. On JDK 21, prefer <code>ReentrantLock</code> around blocking calls in hot paths. Pinning in native code and some other cases remains.</li>
+  <li><b>ThreadLocal.</b> Virtual threads support <code>ThreadLocal</code>, but code that used thread-locals as a per-thread cache (expensive formatters, buffers) assumed a few hundred long-lived pooled threads. With a million short-lived virtual threads, you build a million caches. And do not pool virtual threads to work around it: create one per task. Scoped values (preview in JDK 21, finalised in JDK 25) are the intended replacement for passing context.</li>
+  <li><b>Limits move downstream.</b> A thread pool used to cap concurrency by accident. With virtual threads, 10,000 concurrent requests can mean 10,000 concurrent database queries. Cap it deliberately with a <code>Semaphore</code> or a connection pool.</li>
+</ul>
+
+<h3 id="asyncio">Python asyncio: one thread, cooperative switching</h3>
+
+<p><code>asyncio</code> runs many coroutines on a <strong>single thread</strong> with an event loop. A coroutine runs until it hits <code>await</code>, then yields to the loop, which runs another coroutine. Two consequences:</p>
+
+<ul>
+  <li><b>Fewer races.</b> Code between two <code>await</code>s runs without interruption by other coroutines, so <code>self.count += 1</code> with no <code>await</code> in the middle is safe. But a read, an <code>await</code>, then a write is the lost-update shape again: <code>v = await cache.get(k); await cache.set(k, v + 1)</code> races with another coroutine doing the same. <code>asyncio.Lock</code> exists for this.</li>
+  <li><b>One blocking call stalls everything.</b> A synchronous call (an old SDK, <code>requests</code>, <code>time.sleep</code>, heavy CPU work) never yields, so every other coroutine, including health checks and heartbeats, freezes until it returns. Push blocking work to a thread with <code>await asyncio.to_thread(fn)</code> or <code>loop.run_in_executor(...)</code>, and CPU-heavy work to a process pool.</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-python">import asyncio
+import time
+
+
+async def heartbeat(ticks: list[float], stop: asyncio.Event) -&gt; None:
+    while not stop.is_set():
+        ticks.append(time.perf_counter())
+        await asyncio.sleep(0.02)            # yields to the loop every 20 ms
+
+
+def legacy_sdk_call() -&gt; str:
+    time.sleep(0.3)                          # a blocking call (old SDK, requests, file I/O)
+    return "done"
+
+
+async def run(blocking: bool) -&gt; int:
+    ticks: list[float] = []
+    stop = asyncio.Event()
+    hb = asyncio.create_task(heartbeat(ticks, stop))
+    await asyncio.sleep(0)                   # let the heartbeat start
+    start = len(ticks)
+    if blocking:
+        legacy_sdk_call()                    # runs ON the loop thread: nothing else can run
+    else:
+        await asyncio.to_thread(legacy_sdk_call)   # runs on a worker thread; loop stays free
+    during = len(ticks) - start
+    stop.set()
+    await hb
+    return during
+
+
+if __name__ == "__main__":
+    stalled = asyncio.run(run(blocking=True))
+    healthy = asyncio.run(run(blocking=False))
+    print(f"heartbeats during a 300 ms call: blocking={stalled}, to_thread={healthy}")
+    assert stalled == 0                      # the loop was frozen for the whole call
+    assert healthy &gt;= 5                      # about 15 expected; generous bound
+    print("all checks passed")
+</code></pre>
+</div>
+<p class="code-note">The heartbeat counts how many times the loop got to run during a 300 ms call. Blocking: zero. Off-loaded to a thread: about fifteen. If an asyncio service has mysterious latency spikes, set <code>PYTHONASYNCIODEBUG=1</code> (or <code>asyncio.run(main(), debug=True)</code>): debug mode logs callbacks that take longer than 100 ms, which points straight at the blocking call.</p>
+
+<h2 id="distributed">The same bugs at distributed scale</h2>
+
+<p>Everything above happens again, unchanged in shape, when the "threads" are Lambda invocations, ECS tasks or microservice replicas, and the "shared memory" is a database. The vocabulary changes; the interleavings do not. This transfer is worth more to you than any single Java API, because distributed versions are harder to see and more expensive when they fire.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>In one process</th><th>Across processes / services</th></tr></thead>
+  <tbody>
+    <tr><td>Lost update: <code>count++</code></td><td>Read item, modify in code, write item back (<code>GetItem</code> then <code>PutItem</code>; <code>SELECT</code> then <code>UPDATE</code>)</td></tr>
+    <tr><td>Check-then-act: <code>if (!seen.contains(id)) charge()</code></td><td>"Does this idempotency key exist?" query, then insert and process</td></tr>
+    <tr><td>Atomic increment (<code>AtomicInteger</code>)</td><td><code>UPDATE t SET n = n + 1</code>; DynamoDB <code>ADD</code> or <code>SET n = n + :one</code></td></tr>
+    <tr><td>CAS (<code>compareAndSet</code>)</td><td>Optimistic locking: version column, DynamoDB <code>ConditionExpression</code></td></tr>
+    <tr><td>Lock (<code>synchronized</code>)</td><td><code>SELECT ... FOR UPDATE</code>; a lease or lock item in DynamoDB with an expiry time checked in the condition</td></tr>
+    <tr><td><code>putIfAbsent</code></td><td>Unique constraint; <code>PutItem</code> with <code>attribute_not_exists(pk)</code></td></tr>
+    <tr><td>Deadlock; lock ordering</td><td>Database deadlock between transactions; update rows in key order</td></tr>
+    <tr><td>Thread confinement</td><td>Partition by key: Kinesis shard, SQS FIFO message group, one consumer per partition</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="isolation">Database isolation anomalies</h3>
+
+<p>Database <strong>isolation levels</strong> decide which interleavings of transactions the database lets you observe. Two anomalies matter most in application code, because the defaults of popular databases allow them.</p>
+
+<p><b>Lost update.</b> Two requests each run "read balance, subtract in Java, write balance" in a transaction. Both read 100, both write 90. In PostgreSQL's default <code>READ COMMITTED</code> this happens. In MySQL InnoDB's default <code>REPEATABLE READ</code> it also happens, because a plain <code>SELECT</code> reads from a snapshot while the <code>UPDATE</code> writes over whatever is current. PostgreSQL at <code>REPEATABLE READ</code> detects it and aborts the second transaction with a serialisation error, which your code must retry. Four fixes, in order of preference:</p>
+
+<pre data-norun><code class="language-sql">-- 1. Make it one atomic statement (the AtomicInteger of SQL).
+UPDATE account SET balance = balance - 10 WHERE id = 42 AND balance &gt;= 10;
+-- rows affected = 0 means insufficient funds (or no such account)
+
+-- 2. Pessimistic: lock the row for the rest of the transaction.
+BEGIN;
+SELECT balance FROM account WHERE id = 42 FOR UPDATE;
+-- ... decide in application code ...
+UPDATE account SET balance = :new_balance WHERE id = 42;
+COMMIT;
+
+-- 3. Optimistic: version column, compare-and-swap, retry on 0 rows.
+UPDATE account
+   SET balance = :new_balance, version = version + 1
+ WHERE id = 42 AND version = :version_i_read;
+
+-- 4. Raise isolation (PostgreSQL REPEATABLE READ / SERIALIZABLE) and retry on
+--    serialisation failures (SQLSTATE 40001).
+</code></pre>
+
+<p><b>Write skew.</b> The subtler one. Invariant: at least one doctor is on call. Alice and Bob are both on call and both feel unwell. Each transaction checks "are at least two doctors on call?" (yes, two), then sets <em>its own</em> row to off call. The two transactions write different rows, so neither overwrites the other and no lost-update detection fires. Both commit. Zero doctors on call. This example comes from Martin Kleppmann's <em>Designing Data-Intensive Applications</em>, chapter 7. Snapshot isolation (PostgreSQL <code>REPEATABLE READ</code>, and what Oracle calls <code>SERIALIZABLE</code>) allows write skew. True serialisability (PostgreSQL <code>SERIALIZABLE</code>, which uses Serializable Snapshot Isolation) prevents it; so does <code>SELECT ... FOR UPDATE</code> on the rows the check reads.</p>
+
+<p>Recognise the shape: write skew is <strong>check-then-act where the invariant spans several rows</strong>, exactly like an in-memory invariant that spans fields guarded by different locks. The fix is the same too: make one guard cover everything the invariant mentions.</p>
+
+<h3 id="dynamodb">DynamoDB: conditional writes are your CAS</h3>
+
+<p>DynamoDB has no multi-statement transactions in the SQL sense and no row locks. Each single-item write is atomic, and a <code>ConditionExpression</code> makes it conditional: the write happens only if the condition holds against the item's current state, checked atomically with the write. If not, the call fails with <code>ConditionalCheckFailedException</code>. That is compare-and-swap.</p>
+
+<pre data-norun><code class="language-python"># Optimistic locking on a DynamoDB item (boto3). Retry loop = CAS loop.
+def debit(table, account_id: str, amount: int, max_attempts: int = 5) -&gt; bool:
+    for _ in range(max_attempts):
+        item = table.get_item(Key={"pk": account_id}, ConsistentRead=True)["Item"]
+        if item["balance"] &lt; amount:
+            return False
+        try:
+            table.update_item(
+                Key={"pk": account_id},
+                UpdateExpression="SET balance = :nb, version = :nv",
+                ConditionExpression="version = :v",          # the compare in compare-and-swap
+                ExpressionAttributeValues={
+                    ":nb": item["balance"] - amount,
+                    ":nv": item["version"] + 1,
+                    ":v": item["version"],
+                },
+            )
+            return True
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            continue                                          # someone else won; re-read and retry
+    raise RuntimeError("too much contention")
+</code></pre>
+
+<p>Three useful variations: <code>attribute_not_exists(pk)</code> on a <code>PutItem</code> is <code>putIfAbsent</code> (use it for idempotency keys); a condition on the business value (<code>balance &gt;= :amt</code> with <code>SET balance = balance - :amt</code>) does the whole debit in one call with no read; and <code>TransactWriteItems</code> makes several conditional writes all-or-nothing, which is how you guard an invariant spanning items. The Java SDK v2 Enhanced Client supports a version attribute (<code>@DynamoDbVersionAttribute</code>) that generates the condition for you. A runnable in-process simulation of this retry loop is problem 12 on <a href="conc-problems.html">Concurrency problems, solved</a>.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: atomic is not idempotent</p>
+  <p><code>UpdateItem</code> with <code>ADD views :one</code> is atomic: concurrent increments never get lost. But if the Lambda times out after DynamoDB applied the write and the event is retried, the increment happens twice. Atomicity protects against <em>concurrent</em> interleavings; idempotency protects against <em>repeated</em> delivery. Kinesis, SQS and DynamoDB Streams all deliver at least once, so you usually need both. See <a href="sys-distributed.html">Distributed invariants</a>.</p>
+</aside>
+
+<h3 id="lambda">Lambda: shared state you did not know you had</h3>
+
+<p>A standard Lambda execution environment processes <strong>one invocation at a time</strong>, and is reused for later invocations while it stays warm. Two consequences follow, and they pull in opposite directions.</p>
+
+<ul>
+  <li><b>Static and global state persists across warm invocations.</b> A Java <code>static</code> field, a Python module-level variable, an SDK client, a cache: all survive from one invocation to the next in the same environment. Good for connection reuse. Bad if invocation 2 sees invocation 1's leftover data (a module-level list that is appended to and never cleared, a "current tenant" global). Treat global state as a cache that may be stale, and never as per-request state.</li>
+  <li><b>It is not shared across concurrent invocations.</b> Ten concurrent invocations run in ten separate environments with ten separate copies of your globals. An in-memory rate limiter or "have I seen this ID?" set in a global is therefore wrong in both directions: per-environment rather than global, and lost on cold start. Shared truth belongs in DynamoDB or ElastiCache, with conditional writes.</li>
+  <li><b><code>/tmp</code> persists too.</b> Ephemeral storage (512 MB by default, configurable up to 10 GB) survives across warm invocations in the same environment. A file name that is not unique per invocation can hand invocation 2 a half-written or stale file from invocation 1.</li>
+  <li><b>Threads you start inside the handler</b> are ordinary threads: the whole of this page applies to them. A background thread still running when the handler returns is frozen with the environment and resumes, surprisingly, during a later invocation.</li>
+</ul>
+
+<p>Two caveats to keep the model honest. Lambda's newer Lambda Managed Instances option can run several invocations concurrently in one execution environment; there, your globals really are shared between concurrent requests, and they need the same locks or confinement as any server. And concurrency also lives in the event sources: a Kinesis shard is processed by one invocation at a time by default, but a <code>ParallelizationFactor</code> above 1 lets several batches from one shard run at once (order is still kept per partition key), and SQS standard queues have no ordering at all. Ordering assumptions in the consumer code must match the event source configuration.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: partitioning is confinement at scale</p>
+  <p>Kinesis guarantees order within a shard and routes a partition key to one shard; SQS FIFO serialises processing within a message group. If you choose the partition key so that every update to a given entity goes through the same key (account id, match id), then all writes to that entity are processed one at a time by one consumer. That is thread confinement for a distributed system: most races on that entity disappear without any locks. <b>Use it:</b> before adding conditional writes everywhere, ask "can I partition by the thing I am protecting?". You will usually still want a condition as a safety net for retries and re-sharding.</p>
+</aside>
+
+<h2 id="testing">Testing concurrent code</h2>
+
+<p>Tests cannot prove thread safety. They can still catch a lot, if you stop waiting for luck. Ranked by how much they find per hour of effort:</p>
+
+<ol>
+  <li><b>Force the interleaving.</b> Put a barrier, latch or test hook between the read and the write, as every demo on this page does. One deterministic test of the exact bad interleaving beats a million random runs. The production code does not need the hook; inject it through a constructor argument or a package-private method.</li>
+  <li><b>Make bugs likelier.</b> In a test build, insert <code>Thread.yield()</code>, <code>time.sleep(0)</code> or a random short sleep inside critical windows. Widening the window from nanoseconds to milliseconds can turn a one-in-a-billion race into a one-in-two race. Use more threads than cores, and a starting gun (a latch all threads wait on) so they really overlap.</li>
+  <li><b>Stress loops with invariant checks.</b> Many threads, many iterations, then assert the invariant (total money, count of items, no duplicates). Always join with a timeout and fail on a live thread, so a deadlock fails the test instead of hanging CI.</li>
+  <li><b>Specialised tools.</b> Below.</li>
+</ol>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: jcstress</p>
+  <p>The Java Concurrency Stress harness (jcstress, part of OpenJDK's Code Tools) runs tiny concurrent test cases millions of times across varied thread placements and reports every outcome observed, classified as acceptable, forbidden or "interesting". It is how JVM engineers test the memory model itself; it will show you a reordering you swore was impossible. <b>Use it:</b> when you write anything lock-free, or rely on <code>volatile</code> or publication subtleties in a library others depend on, write a jcstress test. For ordinary application code, the forced-interleaving tests above are enough.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: ThreadSanitizer and deterministic simulation</p>
+  <p><b>ThreadSanitizer</b> (TSan) is a data-race detector built into Clang and GCC (<code>-fsanitize=thread</code>). It instruments memory accesses and reports pairs of accesses not ordered by happens-before, even when the race did not cause a wrong answer in that run. Go's <code>-race</code> flag is built on it. It does not apply to ordinary Java or pure Python, but if you touch native extensions, Go services or C++ libraries, it finds races tests never trigger. <b>Deterministic simulation testing</b>, made famous by the FoundationDB team, goes further: run the whole system in one thread with a controlled scheduler, a fake clock and a fake network, so every interleaving is reproducible from a random seed. <b>Use it:</b> knowing these exist changes what you ask for when a team says "it's flaky, we can't reproduce it".</p>
+</aside>
+
+<h2 id="worked-review">Worked example: a code review in deep mode</h2>
+
+<p>A teammate's Quarkus service has this bean. It passed all tests and has run in staging for a week. You are reviewing it.</p>
+
+<pre data-norun><code class="language-java">@ApplicationScoped
+public class MatchStatsService {
+    private final Map&lt;String, MatchStats&gt; cache = new HashMap&lt;&gt;();
+    private long hits, misses;
+    private final SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm");
+
+    public MatchStats get(String matchId) {
+        MatchStats s = cache.get(matchId);
+        if (s == null) {
+            misses++;
+            s = repository.load(matchId);          // database call, ~40 ms
+            cache.put(matchId, s);
+        } else {
+            hits++;
+        }
+        return s;
+    }
+
+    public String lastUpdated(MatchStats s) { return fmt.format(s.updatedAt()); }
+}
+</code></pre>
+
+<ol class="trace">
+  <li><span class="tag">S</span> <code>@ApplicationScoped</code> means one instance shared by every request thread (and with virtual threads, possibly thousands at once). So every field is shared mutable state. Invariants: the cache maps each id to its stats; <code>hits + misses</code> equals the number of calls (for a dashboard).</li>
+  <li><span class="tag">O</span> Three shared things: a <code>HashMap</code>, two counters, a <code>SimpleDateFormat</code>. Draw two request threads hitting <code>get("m1")</code> at once.</li>
+  <li><span class="tag">L</span> Two threads, same new id. Both see <code>null</code>, both load, both put: check-then-act, two database calls (wasteful, not fatal). Two threads, different new ids, both <code>put</code> into a <code>HashMap</code> during a resize: <code>HashMap</code> is not thread safe at all; concurrent structural modification can lose entries or corrupt the table. <code>misses++</code>: lost updates (only a metric). <code>SimpleDateFormat</code> keeps parse state in fields; its Javadoc says it is not synchronised, and concurrent use is a well-known source of garbled dates.</li>
+  <li class="wrong"><span class="tag">V</span> First instinct: make <code>get</code> and <code>lastUpdated</code> <code>synchronized</code>. Correct, and it holds a lock across a 40 ms database call, so the service handles at most about 25 cache misses per second in total, and all hits queue behind each miss. (And on JDK 21 with virtual threads, it pins carriers during the database call.)</li>
+  <li class="aha"><span class="tag">V</span> Fix each piece with the cheapest strategy. Cache: <code>ConcurrentHashMap</code> with <code>computeIfAbsent</code> storing a <code>CompletableFuture</code> (one load per id, no lock held during the call), or a Caffeine cache. Counters: two <code>LongAdder</code>s (metrics, high contention, exact snapshot not needed). Formatter: <code>DateTimeFormatter</code>, which is immutable and thread safe, so the field can stay shared.</li>
+  <li><span class="tag">E</span> Guard statements: "the map is thread safe and the load happens at most once per id; counters are independent adders with no invariant between them (we accept that a dashboard may read hits and misses from slightly different moments); the formatter is immutable." Liveness: no lock held across I/O. Remaining risk: unbounded cache growth, which is a memory issue, not a concurrency one, and worth a separate comment.</li>
+  <li><span class="tag">D</span> Review comment, answer first: "This bean is shared by all request threads, and three fields aren't thread safe: the HashMap (can corrupt under concurrent puts), the counters (lose updates), and SimpleDateFormat (garbles output). Suggested fixes inline; none needs a lock. Tests passed because staging traffic rarely overlaps; that is luck, not safety."</li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">The review fix stores CompletableFuture in the map. What happens if the database load fails? Is there a new bug?</span></summary>
+  <div class="a"><p>Yes: a failed future stays in the map, and every later caller for that id gets the same exception forever (a cached failure). Fix: on exceptional completion, remove the entry with <code>cache.remove(id, future)</code>, the two-argument form, so you only remove <em>that</em> failed future and not a newer successful one inserted by another thread. That two-argument remove is itself a compare-and-swap. Caffeine handles this case for you, which is one argument for using a library.</p></div>
+</details>
+
+<h2 id="worked-call">Worked example: the call</h2>
+
+<p>A product owner on a call: "The live match dashboard shows 1,812 points played, but the official feed says 1,840. It's always a bit low, never high. Can you look?"</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A counter that is always low, never high. Low-only is a strong clue: duplicates would push it high. Something is dropping increments.</li>
+  <li><span class="tag">O</span> Events arrive on a Kinesis stream, a Lambda processes each batch and updates a DynamoDB item with the running total. Moving parts: the stream, concurrent Lambda invocations, one item.</li>
+  <li><span class="tag">L</span> Extreme case: two invocations update the same match item at the same moment. If the Lambda does <code>GetItem</code>, adds in code, then <code>PutItem</code>, that is the lost update from the top of this page, with DynamoDB as the shared memory. When could two invocations touch one match at once? If the partition key is not the match id, or if <code>ParallelizationFactor</code> is above 1 and the key is coarse.</li>
+  <li><span class="tag">V</span> Two hypotheses: (a) read-modify-write race on the item; (b) events dropped (failed batches skipped, filter criteria too narrow). The first fits "always low, more under load"; the second fits "low after errors".</li>
+  <li><span class="tag">E</span> Cheapest discriminating test: check the update code for read-then-write, and compare the drift with traffic peaks. Fix if (a): one atomic <code>UpdateItem</code> with <code>ADD points :n</code>, or <code>SET</code> with a version condition. Then, because Kinesis delivers at least once, guard against double-counting on retry (record processed sequence numbers, or recompute from source rather than increment).</li>
+  <li><span class="tag">D</span> Say it with an owner and a next step.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>"Hmm, could be a few things. Maybe some events are being dropped? Or it's a caching thing on the dashboard. I'll dig into the logs and get back to you."</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>"Always low and never high points to lost updates rather than duplicates. The likeliest cause is two Lambda invocations updating the same match total at the same time, each reading the old value and writing back their own sum, so one overwrites the other. I can confirm that from the code in ten minutes. If that's it, the fix is a single atomic update in DynamoDB instead of read-then-write, which is a small change. The other possibility is dropped events after errors; I'll check the failure metrics at the same time. Update by end of day."</p></div>
+</div>
+
+<p>The second answer names the shape (lost update), explains it in one sentence a non-specialist can follow, proposes the cheapest test, and commits to a time. It does not use the words "race condition", "isolation" or "linearisable". You can use those with engineers; with a product owner, describe the mechanism.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: the 60-second concurrency check</p>
+  <p>When a bug report involves "sometimes", "under load", "only in prod" or "numbers slightly off", run these questions out loud: <b>What is shared?</b> (memory, a row, an item, a file, a queue) <b>Who writes it, and can two writers overlap?</b> <b>Is any write based on an earlier read?</b> (lost update, check-then-act) <b>Can the same event be delivered twice?</b> (idempotency, not concurrency, but it looks similar) <b>Does anything wait for anything else?</b> (deadlock, exhaustion). Four questions usually split the space in half.</p>
+</aside>
+
+<h2 id="checklist-review">A review checklist for shared state</h2>
+
+<ul>
+  <li>For each mutable field reachable from more than one thread: which lock guards it, or why is it safe without one (immutable, confined, atomic, concurrent type)?</li>
+  <li>For each invariant: does it span fields under different guards? Then one guard must cover all of them during updates.</li>
+  <li>Any read followed by a write based on it (in memory or in a database)? Is the pair atomic?</li>
+  <li>Any check followed by an act? Is the check repeated under the lock, or replaced by an atomic operation?</li>
+  <li>Any condition wait using <code>if</code> instead of <code>while</code>? Any <code>notify</code> where <code>notifyAll</code> is needed?</li>
+  <li>Two or more locks taken anywhere? What is the global order?</li>
+  <li>Any blocking call, callback or I/O while holding a lock?</li>
+  <li>Is every object handed between threads safely published?</li>
+  <li>Are thread pools bounded, and are they shut down? Is any task waiting on another task in the same bounded pool?</li>
+  <li>In Lambda: any global state assumed to be per-request, or assumed to be shared across invocations?</li>
+</ul>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: guard statements (15 minutes, three times)</p>
+  <p>Open a class in your own codebase that is used by more than one thread: a singleton bean, a cache, a client wrapper, a Lambda handler with globals. For each mutable field, write one line: "guarded by X" or "safe because Y". For each invariant, write which guard covers it. Most engineers find at least one field they cannot justify in their first attempt. That field is your bug, or your next test.</p>
+</aside>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: force it</p>
+  <p>Take any race described on this page (lost update, check-then-act on a map, stolen wakeup) and write a test that forces it deterministically with a barrier or latch, in your weaker language. Then fix the code and watch the forced test fail to reproduce the bug (or, for a lock, watch the forced interleaving become impossible: the barrier times out because the second thread cannot get in).</p>
+</aside>
+
+<ul class="checklist" data-key="conc-foundations-practice">
+  <li data-id="hook">Explain the hook's two answers (where the increments went; why about one million) to someone else in under a minute. <span class="ci-meta">Self-check</span></li>
+  <li data-id="run-demos">Run the counter demo in both languages. Then remove the barrier and see how often the unsafe Python version is wrong without it. <span class="ci-meta">Hands-on</span></li>
+  <li data-id="stopflag">Run the broken stop-flag program on your machine. Does it hang? Try with <code>-Xint</code> (interpreter only) and compare. <span class="ci-meta">Hands-on</span></li>
+  <li data-id="guards">Do the guard-statement drill on one class at work. <span class="ci-meta">Real world</span></li>
+  <li data-id="dump">Take a thread dump of a running Java service (<code>jcmd &lt;pid&gt; Thread.print</code>) and identify which pool each thread belongs to and what it is waiting on. <span class="ci-meta">Real world</span></li>
+  <li data-id="dynamo">Find one read-then-write against DynamoDB or SQL in your codebase. Decide: atomic update, conditional write, or acceptable as is? Write down why. <span class="ci-meta">Real world</span></li>
+  <li data-id="lc1114"><a href="https://leetcode.com/problems/print-in-order/">1114. Print in Order</a> <span class="diff e">Easy</span> <span class="ci-meta">Solved on the next page</span></li>
+  <li data-id="lc1226"><a href="https://leetcode.com/problems/the-dining-philosophers/">1226. The Dining Philosophers</a> <span class="diff m">Medium</span> <span class="ci-meta">Lock ordering</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A field is declared <code>volatile int count</code> and four threads run <code>count++</code>. Which statement is true?</p>
+    <ol class="quiz-options">
+      <li>Updates cannot be lost, because volatile makes writes visible immediately.</li>
+      <li data-correct>Updates can still be lost: volatile gives visibility and ordering, but <code>count++</code> is still a separate read and write.</li>
+      <li>The program will not compile.</li>
+      <li>Updates can be lost only on multi-core machines.</li>
+    </ol>
+    <p class="quiz-explain">Volatile guarantees each read sees the latest write. Two threads can both read the same latest value and both write value + 1. Atomicity of a compound action needs a lock or an atomic variable. (It also fails on one core: a thread can be preempted between the read and the write.)</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Your stress test ran a million iterations with eight threads and found no lost updates. What can you conclude?</p>
+    <ol class="quiz-options">
+      <li>The code is thread safe.</li>
+      <li>The code is thread safe on this JVM version.</li>
+      <li data-correct>Only that this test did not observe the bad interleavings; safety still needs an argument (guard statements), or a test that forces the dangerous interleaving.</li>
+      <li>The code is thread safe if the test also passes in CI.</li>
+    </ol>
+    <p class="quiz-explain">The interleaving space is astronomically larger than any test. On CPython 3.14 the plain unsafe counter passed every run we tried. Tests can show the presence of races, not their absence.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why must a condition-variable wait be inside a <code>while</code> loop?</p>
+    <ol class="quiz-options">
+      <li>To make the code run faster.</li>
+      <li>Because <code>wait</code> does not release the lock.</li>
+      <li data-correct>Because the thread can wake when the condition is false: spurious wakeups, or another thread "stole" the state change before this one re-acquired the lock.</li>
+      <li>Because Java requires it syntactically.</li>
+    </ol>
+    <p class="quiz-explain">Being woken means "the state may have changed", not "your condition is true". Re-checking under the lock is the only safe reading.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Every thread in a system acquires locks in increasing order of account id. Which Coffman condition can no longer hold?</p>
+    <ol class="quiz-options">
+      <li>Mutual exclusion</li>
+      <li>Hold and wait</li>
+      <li>No preemption</li>
+      <li data-correct>Circular wait</li>
+    </ol>
+    <p class="quiz-explain">A cycle would require each lock in it to be ranked lower than the next, all the way round, so some lock would be ranked lower than itself. Threads still hold one lock while waiting for another (hold and wait), but no cycle can form.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which change fixes <code>if (map.get(k) == null) map.put(k, v);</code> on a <code>ConcurrentHashMap</code>?</p>
+    <ol class="quiz-options">
+      <li>Mark the map field <code>volatile</code>.</li>
+      <li>Replace it with <code>Collections.synchronizedMap</code>.</li>
+      <li data-correct>Use <code>map.putIfAbsent(k, v)</code> or <code>computeIfAbsent</code>, which perform the check and the insert atomically.</li>
+      <li>Nothing; ConcurrentHashMap makes it safe already.</li>
+    </ol>
+    <p class="quiz-explain">The map is thread safe; the two-call sequence is a check-then-act race on any map. Use the map's atomic compound operations.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Two doctors are on call. Each transaction checks "at least two on call?" and then sets its own row to off call. Both commit under snapshot isolation. What is this anomaly?</p>
+    <ol class="quiz-options">
+      <li>Lost update</li>
+      <li>Dirty read</li>
+      <li data-correct>Write skew</li>
+      <li>Deadlock</li>
+    </ol>
+    <p class="quiz-explain">The transactions write different rows, so no write overwrites another, but together they break an invariant that spans rows. Fix with true serialisable isolation or by locking the rows the check reads (<code>SELECT ... FOR UPDATE</code>).</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Python Lambda keeps <code>seen_ids = set()</code> at module level to skip duplicate events. What is wrong?</p>
+    <ol class="quiz-options">
+      <li>Python sets are not thread safe.</li>
+      <li data-correct>Each concurrent execution environment has its own copy, and a cold start empties it, so duplicates processed by different environments are not caught.</li>
+      <li>Module-level variables are reset before every invocation.</li>
+      <li>Nothing; this is the recommended pattern.</li>
+    </ol>
+    <p class="quiz-explain">Globals persist across warm invocations in the same environment, so the set "works" in a test, but it is not shared between environments. Use a conditional write (<code>attribute_not_exists</code>) to an idempotency table.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">On JDK 21, many virtual threads call a slow HTTP API from inside a <code>synchronized</code> block. Throughput collapses. Why?</p>
+    <ol class="quiz-options">
+      <li>Virtual threads cannot do network I/O.</li>
+      <li data-correct>Blocking inside <code>synchronized</code> pins the virtual thread to its carrier thread, so the small pool of carriers is exhausted.</li>
+      <li><code>synchronized</code> does not work with virtual threads.</li>
+      <li>The JVM limits virtual threads to the number of cores.</li>
+    </ol>
+    <p class="quiz-explain">On JDK 21 a virtual thread cannot unmount while holding a monitor. JEP 491 (JDK 24) removes this for <code>synchronized</code>. On 21, use <code>ReentrantLock</code> or, better, do not hold any lock across I/O.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Concurrency is a reasoning problem. Interleavings explode combinatorially; tests sample them, arguments cover them.</li>
+    <li>Three race shapes: read-modify-write, check-then-act, publish-before-init. Name the shape and the fix follows.</li>
+    <li>Keep atomicity, visibility and ordering apart. Locks give all three; volatile gives two; atomics give three for one variable.</li>
+    <li>Visibility flows along happens-before edges: lock release to acquire, volatile write to read, start, join, library hand-offs.</li>
+    <li>For every lock, say: "L guards a and b; invariant I holds whenever L is free." If you can't, you don't know it's safe.</li>
+    <li>Wait in a <code>while</code> loop. Prefer <code>notifyAll</code>. Never call out while holding a lock.</li>
+    <li>Deadlock needs four conditions; break one. Global lock order breaks the cycle, provably.</li>
+    <li>Best strategies first: don't share, make it immutable, confine it, delegate to a concurrent library, then lock.</li>
+    <li>The same bugs live in databases: version columns and DynamoDB conditions are CAS; <code>SELECT ... FOR UPDATE</code> is a lock; write skew is check-then-act across rows. Atomic is not idempotent.</li>
+    <li>Test by forcing interleavings, not by waiting for them.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Brian Goetz et al., <em>Java Concurrency in Practice</em> (2006). Still the best book on the subject. Chapters 2, 3, 10 and 16 cover this page; the ideas apply to Python too.</li>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017), chapter 7 (Transactions). The clearest account of lost updates, write skew and isolation levels.</li>
+  <li>Aleksey Shipilëv, "Java Memory Model Pragmatics" (talk and transcript). For when you want to know what the JMM actually allows and why.</li>
+  <li>Maurice Herlihy and Nir Shavit, <em>The Art of Multiprocessor Programming</em>. Deeper on locks, CAS and lock-free structures, if you need it.</li>
+  <li>The <code>threading</code>, <code>queue</code> and <code>asyncio</code> chapters of the Python standard library documentation, and the <code>java.util.concurrent</code> package summary (its "Memory Consistency Properties" section lists every happens-before edge the library gives you).</li>
+  <li>Next: <a href="conc-problems.html">Concurrency problems, solved</a>, twelve classic problems in Python and Java, each with the invariant stated and the failing interleaving shown.</li>
+</ul>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,1601 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Containers, VMs &amp; serverless · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="cs-containers">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">CS foundations</p>
+  <h1>Containers, VMs &amp; serverless</h1>
+  <p class="lede">What actually runs your code when you ship a Docker image to Kubernetes or ECS, or a zip to Lambda. After this page you can size memory and CPU for a JVM or Python service, write a Dockerfile that builds fast and runs safely, design health probes that do not take down the fleet, and read an exit code 137 or a cold start like a log line rather than a mystery.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>4</b> worked traces</span><span>Prerequisite: <a href="cs-os.html">The OS under your code</a> (processes, memory, signals)</span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Your Quarkus service works on your machine. It works in Docker on your laptop. In the cluster, the pod restarts every twenty minutes or so. <code>kubectl describe pod</code> says <code>Last State: Terminated, Reason: OOMKilled, Exit Code: 137</code>. The heap dashboard shows the heap at 60% of <code>-Xmx</code> the whole time. There is no <code>OutOfMemoryError</code> in the logs.</p>
+  <p>Who killed it, why does the heap graph look fine, and what single number would you change first? Write down your guess. We solve it in the first worked trace, and by then you will be able to compute the answer instead of guessing.</p>
+</div>
+
+<h2 id="why">Why this matters to an application engineer</h2>
+
+<p>The container platform makes decisions about your process: it kills it, pauses it, starts it cold, sends it traffic, stops it mid-request. Each decision follows a simple rule. Once you know the rule, the symptom points at the cause.</p>
+
+<p>Four facts carry most of this page:</p>
+<ol>
+  <li>A container is an ordinary Linux process with a restricted view (namespaces) and a budget (cgroups). There is no small computer inside it. It shares the host kernel.</li>
+  <li>The budget is enforced by the kernel, not by your runtime. Go over the memory budget and the kernel kills you with <code>SIGKILL</code>. Go over the CPU budget and the kernel pauses you until the next accounting period.</li>
+  <li>Orchestrators (Kubernetes, ECS) act on what your process tells them through exit codes, probes and signals. Wrong answers to those questions cause outages that look like bugs in your code.</li>
+  <li>Serverless (Lambda) is the same idea pushed further: AWS owns the machine, the kernel, the scaling and the lifecycle, and you rent an isolated slice per request, with rules of its own.</li>
+</ol>
+
+<p>We will use the <a href="method.html">SOLVED loop</a> throughout. Most production container problems are solved at <b>O</b> (organise a model): once you model the process as “a Linux process inside a cgroup that an orchestrator is watching”, the hypotheses write themselves.</p>
+
+<h2 id="spectrum">The spectrum: bare metal to functions</h2>
+
+<p>Start with a question you can answer for any deployment: <em>what is shared between my code and the next tenant’s code?</em> A physical server running two applications shares everything: hardware, kernel, filesystem, network stack. A function on Lambda shares only the physical hardware with strangers, and AWS works hard to make even that safe. Everything in between is a choice about where to draw the isolation boundary.</p>
+
+<dl class="terms">
+  <dt>Bare metal</dt><dd>Your operating system runs directly on the hardware. Two applications on the same host are just two processes; the only isolation is user accounts and file permissions.</dd>
+  <dt>Virtual machine (VM)</dt><dd>A <em>hypervisor</em> (KVM, Xen, Hyper-V, VMware ESXi) uses CPU virtualisation features to present each guest with virtual hardware. Each guest boots its own kernel. An EC2 instance is a VM; since around 2017 most EC2 instance types run on AWS’s Nitro hypervisor, which is based on KVM.</dd>
+  <dt>Container</dt><dd>A process (or group of processes) on a shared host kernel, given its own view of the system with <em>namespaces</em> and its own resource budget with <em>cgroups</em>. No second kernel. Docker, containerd and the ECS agent all set these up the same way underneath.</dd>
+  <dt>MicroVM</dt><dd>A VM stripped down to the minimum devices a server workload needs (no USB, no graphics, no BIOS), so it boots in a fraction of a second with a few MiB of overhead. Firecracker is AWS’s microVM monitor, written in Rust on top of KVM.</dd>
+  <dt>Serverless function</dt><dd>You hand over code; the provider runs it in an isolated environment it creates, scales and destroys on demand. On Lambda, each execution environment runs inside a Firecracker microVM.</dd>
+</dl>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="Five deployment models side by side, each showing two tenants. Bare metal shares the kernel with no boundary. VMs give each tenant its own guest kernel on a hypervisor. Containers give each tenant its own userland on one shared host kernel. MicroVMs give each tenant a minimal guest kernel on KVM and Firecracker. Functions give you only the handler; AWS manages everything below.">
+      <text x="12" y="30" class="t-title">What two tenants share, model by model</text>
+      <text x="12" y="50" class="t-small t-muted">accent = what you build and own · red = the layer both tenants share that matters most for security</text>
+
+      <text x="185" y="82" text-anchor="middle" class="t-body">Bare metal</text>
+      <text x="341" y="82" text-anchor="middle" class="t-body">VM</text>
+      <text x="497" y="82" text-anchor="middle" class="t-body">Container</text>
+      <text x="653" y="82" text-anchor="middle" class="t-body">MicroVM</text>
+      <text x="809" y="82" text-anchor="middle" class="t-body">Function</text>
+
+      <text x="12" y="118" class="t-small t-muted">your code</text>
+      <text x="12" y="162" class="t-small t-muted">per tenant</text>
+      <text x="12" y="206" class="t-small t-muted">shared</text>
+      <text x="12" y="250" class="t-small t-muted">shared</text>
+
+      <!-- row 1: apps (y 96..132) -->
+      <rect x="112" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="146" y="118" text-anchor="middle" class="t-small">app A</text>
+      <rect x="189" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="223" y="118" text-anchor="middle" class="t-small">app B</text>
+      <rect x="268" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="302" y="118" text-anchor="middle" class="t-small">app A</text>
+      <rect x="345" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="379" y="118" text-anchor="middle" class="t-small">app B</text>
+      <rect x="424" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="458" y="118" text-anchor="middle" class="t-small">app A</text>
+      <rect x="501" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="535" y="118" text-anchor="middle" class="t-small">app B</text>
+      <rect x="580" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="614" y="118" text-anchor="middle" class="t-small">app A</text>
+      <rect x="657" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="691" y="118" text-anchor="middle" class="t-small">app B</text>
+      <rect x="736" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="770" y="118" text-anchor="middle" class="t-small">handler</text>
+      <rect x="813" y="96" width="69" height="36" rx="6" class="box-accent"/><text x="847" y="118" text-anchor="middle" class="t-small">handler</text>
+
+      <!-- row 2: per tenant (y 140..176) -->
+      <rect x="112" y="140" width="146" height="36" rx="6" class="box-2 dashed"/><text x="185" y="162" text-anchor="middle" class="t-small t-muted">no boundary</text>
+      <rect x="268" y="140" width="69" height="36" rx="6" class="box"/><text x="302" y="162" text-anchor="middle" class="t-small">guest OS</text>
+      <rect x="345" y="140" width="69" height="36" rx="6" class="box"/><text x="379" y="162" text-anchor="middle" class="t-small">guest OS</text>
+      <rect x="424" y="140" width="69" height="36" rx="6" class="box-accent"/><text x="458" y="162" text-anchor="middle" class="t-small">userland</text>
+      <rect x="501" y="140" width="69" height="36" rx="6" class="box-accent"/><text x="535" y="162" text-anchor="middle" class="t-small">userland</text>
+      <rect x="580" y="140" width="69" height="36" rx="6" class="box"/><text x="614" y="162" text-anchor="middle" class="t-small">kernel</text>
+      <rect x="657" y="140" width="69" height="36" rx="6" class="box"/><text x="691" y="162" text-anchor="middle" class="t-small">kernel</text>
+      <rect x="736" y="140" width="69" height="36" rx="6" class="box"/><text x="770" y="162" text-anchor="middle" class="t-small">microVM</text>
+      <rect x="813" y="140" width="69" height="36" rx="6" class="box"/><text x="847" y="162" text-anchor="middle" class="t-small">microVM</text>
+
+      <!-- row 3: shared (y 184..220) -->
+      <rect x="112" y="184" width="146" height="36" rx="6" class="box-trap"/><text x="185" y="206" text-anchor="middle" class="t-small">OS kernel</text>
+      <rect x="268" y="184" width="146" height="36" rx="6" class="box"/><text x="341" y="206" text-anchor="middle" class="t-small">hypervisor</text>
+      <rect x="424" y="184" width="146" height="36" rx="6" class="box-trap"/><text x="497" y="206" text-anchor="middle" class="t-small">shared host kernel</text>
+      <rect x="580" y="184" width="146" height="36" rx="6" class="box"/><text x="653" y="206" text-anchor="middle" class="t-small">KVM + Firecracker</text>
+      <rect x="736" y="184" width="146" height="36" rx="6" class="box"/><text x="809" y="206" text-anchor="middle" class="t-small">AWS-managed host</text>
+
+      <!-- row 4: hardware (y 228..264) -->
+      <rect x="112" y="228" width="146" height="36" rx="6" class="box-2"/><text x="185" y="250" text-anchor="middle" class="t-small">hardware</text>
+      <rect x="268" y="228" width="146" height="36" rx="6" class="box-2"/><text x="341" y="250" text-anchor="middle" class="t-small">hardware</text>
+      <rect x="424" y="228" width="146" height="36" rx="6" class="box-2"/><text x="497" y="250" text-anchor="middle" class="t-small">hardware</text>
+      <rect x="580" y="228" width="146" height="36" rx="6" class="box-2"/><text x="653" y="250" text-anchor="middle" class="t-small">hardware</text>
+      <rect x="736" y="228" width="146" height="36" rx="6" class="box-2"/><text x="809" y="250" text-anchor="middle" class="t-small">hardware</text>
+
+      <line x1="12" y1="284" x2="888" y2="284" class="grid-line"/>
+
+      <text x="12" y="310" class="t-small t-muted">boundary</text>
+      <text x="185" y="310" text-anchor="middle" class="t-small">users, permissions</text>
+      <text x="341" y="310" text-anchor="middle" class="t-small">hardware virt.</text>
+      <text x="497" y="310" text-anchor="middle" class="t-small t-trap">kernel features</text>
+      <text x="653" y="310" text-anchor="middle" class="t-small">hardware virt.</text>
+      <text x="809" y="310" text-anchor="middle" class="t-small">microVM, managed</text>
+
+      <text x="12" y="346" class="t-small t-muted">start time</text>
+      <text x="185" y="346" text-anchor="middle" class="t-small">minutes (boot)</text>
+      <text x="341" y="346" text-anchor="middle" class="t-small">seconds to minutes</text>
+      <text x="497" y="346" text-anchor="middle" class="t-small">well under 1 s</text>
+      <text x="653" y="346" text-anchor="middle" class="t-small">~125 ms boot</text>
+      <text x="809" y="346" text-anchor="middle" class="t-small">ms warm, s cold</text>
+
+      <text x="12" y="382" class="t-small t-muted">overhead</text>
+      <text x="185" y="382" text-anchor="middle" class="t-small">none</text>
+      <text x="341" y="382" text-anchor="middle" class="t-small">a whole guest OS</text>
+      <text x="497" y="382" text-anchor="middle" class="t-small">a few MiB</text>
+      <text x="653" y="382" text-anchor="middle" class="t-small">under 5 MiB</text>
+      <text x="809" y="382" text-anchor="middle" class="t-small">hidden in price</text>
+
+      <text x="12" y="408" class="t-small t-muted">start times exclude your own runtime start-up (JVM, Python imports), which often dominates</text>
+    </svg>
+  </div>
+  <figcaption><b>Moving right trades control for density and speed, except that microVMs break the trade.</b> Read each column bottom to top. Containers are dense and fast because both tenants share one kernel (red), which is also why their isolation is weaker than a VM’s. Firecracker exists to get VM-grade isolation at container-like cost. Start-time and overhead figures are orders of magnitude; the microVM figures come from the Firecracker paper (Agache et al., NSDI 2020).</figcaption>
+</figure>
+
+<p>Three forces trade off in every column: <b>isolation</b> (how hard it is for one tenant to affect another), <b>density</b> (tenants per host) and <b>start time</b>. VMs win isolation; containers win density and start time, with isolation that depends on a bug-free kernel. You rarely choose directly: you pick a platform (EC2, ECS, Fargate, EKS, Lambda) and inherit its position.</p>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know</p>
+  <p>AWS announced Firecracker in 2018 as the technology behind Lambda and Fargate, and open-sourced it. The NSDI 2020 paper explains why: Lambda originally isolated customers by giving each one its own EC2 VM, which was safe but wasteful. Containers were dense but not trusted as the only wall between strangers’ code. Firecracker gives each function its own minimal kernel, so a kernel bug in one guest does not expose the others, while the paper reports boot times around 125 ms, memory overhead under 5 MiB per microVM, and up to 150 microVMs created per second per host.</p>
+</aside>
+
+<div class="misfit" id="ff-lightweight-vm">
+  <p class="misfit-head"><span>Looks like it fits</span>“A container is a lightweight VM”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It has its own filesystem, hostname, IP address and process list, and <code>docker exec -it … bash</code> feels exactly like SSH into a small machine.</dd>
+    <dt class="fail">Why it fails</dt><dd>There is one kernel. Every system call from every container on the node goes to the same kernel, so a kernel vulnerability, a misconfigured capability or a privileged container can reach the host and the neighbours. Kernel-wide settings (some <code>sysctl</code>s, the clock, loaded modules) are shared. And the process is visible from the host as an ordinary PID.</dd>
+    <dt>Breaking input</dt><dd>Mount the Docker socket into a container (<code>-v /var/run/docker.sock:/var/run/docker.sock</code>) and code inside can start a new container that mounts the host’s root filesystem; run it with <code>--privileged</code> and it can mount the host’s disks directly. No VM would let a guest do that.</dd>
+    <dt class="instead">Use instead</dt><dd>Think “process with a restricted view and a budget”. For untrusted or multi-tenant code, add a real boundary: separate VMs or node pools, a microVM runtime (Firecracker, Kata Containers) or a user-space kernel sandbox (gVisor).</dd>
+    <dt>Tell-tale sign</dt><dd>Anyone saying “it is isolated, it is in a container” about code they did not write.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">Lambda runs each customer’s code in its own microVM. Inside one microVM, Lambda reuses the execution environment for many invocations of the same function. What follows for data you leave in a global variable or in /tmp?</span></summary>
+  <div class="a"><p>The next invocation on that environment can see it. The isolation boundary is between functions (and accounts), not between invocations of your own function. That is a feature (connection reuse, caches) and a trap: per-request data in a global leaks into the next request, and a “unique” temp filename written without cleanup piles up until <code>/tmp</code> is full. Treat module scope as process scope in a long-running server, because that is what it is.</p></div>
+</details>
+
+<h2 id="kernel">What a container really is: namespaces and cgroups</h2>
+
+<p>Run <code>docker run --rm -it python:3.12-slim python</code> and inside it <code>import os; os.getpid()</code>. You get <code>1</code>. On the host, <code>ps -ef | grep python</code> shows the same interpreter with an ordinary PID like 48213. Same process, two views. That is a namespace at work.</p>
+
+<p>Linux gives you two independent tools, and a container runtime (runc, crun, the thing Docker and containerd call) combines them:</p>
+
+<dl class="terms">
+  <dt>Namespaces: what you can see</dt><dd>Each namespace type gives a process its own copy of one kind of global resource.
+    <b>pid</b>: own process tree, so your first process is PID 1.
+    <b>mnt</b>: own mount table, so the image becomes your root filesystem.
+    <b>net</b>: own interfaces, IP, routing table and ports, so two containers can both listen on 8080.
+    <b>uts</b>: own hostname.
+    <b>ipc</b>: own shared memory and semaphores.
+    <b>user</b>: UID mapping, so root inside can be an unprivileged user outside (used by rootless setups; not on by default in Docker or most Kubernetes clusters).
+    <b>cgroup</b>: own view of the cgroup tree, so <code>/sys/fs/cgroup</code> shows your limits as the root.
+    <b>time</b> (Linux 5.6+): own boot and monotonic clock offsets, rarely used.</dd>
+  <dt>Control groups (cgroups): how much you can use</dt><dd>A cgroup is a node in a kernel tree that accounts for and limits the resources its processes use: memory, CPU time, I/O, number of PIDs. Limits are files. In cgroup v2, writing <code>536870912</code> to <code>memory.max</code> caps the group at 512 MiB; writing <code>50000 100000</code> to <code>cpu.max</code> allows 50 ms of CPU time per 100 ms period, which is half a core.</dd>
+  <dt>The rest of the recipe</dt><dd>The runtime also drops most Linux <em>capabilities</em> (fine-grained root powers, such as <code>CAP_SYS_ADMIN</code>), applies a <em>seccomp</em> filter that blocks rarely needed system calls (Docker does this by default; Kubernetes only when the pod or kubelet asks for the <code>RuntimeDefault</code> profile), and switches the root filesystem to the image with <code>pivot_root</code>. Then it <code>exec</code>s your entrypoint. Your process now runs as PID 1 of its namespace.</dd>
+</dl>
+
+<h3 id="cgroup-versions">cgroup v1 and v2: why the version matters to you</h3>
+
+<p>cgroup v1 had a separate tree per controller (<code>/sys/fs/cgroup/memory/…</code>, <code>/sys/fs/cgroup/cpu/…</code>). cgroup v2 has one unified tree with files like <code>memory.max</code>, <code>memory.current</code>, <code>memory.events</code>, <code>cpu.max</code> and <code>cpu.stat</code>. Newer distributions default to v2: Amazon Linux 2023, recent Bottlerocket variants, Ubuntu 21.10+ and RHEL 9 do, while Amazon Linux 2 uses v1. Kubernetes supports v2 as stable from 1.25.</p>
+
+<p>Your code meets this whenever a runtime reads its own limits: the JVM, .NET, Go’s runtime (Go 1.25 made <code>GOMAXPROCS</code> respect the CPU quota), and your own sizing logic. A runtime that only understands v1 sees no limit on a v2 node and sizes itself to the host.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the node OS upgrade that breaks an old JVM</p>
+  <p>JDK 8u191+ and JDK 10+ read cgroup v1 limits. Support for cgroup v2 arrived in JDK 15 and was backported to JDK 11.0.16 and 8u372 (check your vendor’s release notes). A cluster team moves nodes from Amazon Linux 2 to Amazon Linux 2023 or Bottlerocket; nothing in your service changed, yet an older JDK now sees the host’s 64 GiB, sets the default heap to a quarter of that, and the pod is OOMKilled under load. <b>Use it:</b> when a platform team announces a node image change, check every service’s JDK update level, and log the JVM’s detected limits at startup (<code>-Xlog:os+container=trace</code> prints what the JVM detected, or use the code below).</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Two containers on the same node both run as root (UID 0) and no user namespace is configured. One writes a file to a host directory that both mount. Who owns that file on the host?</span></summary>
+  <div class="a"><p>Root, the real host root. Without a user namespace, UID 0 inside is UID 0 outside; capabilities and seccomp limit what that root can <em>do</em>, but file ownership is plain. This is why “run as non-root” in the image matters even though the container “feels” isolated: the moment a host path, a volume or a kernel bug is involved, the UID you run as is the UID the host sees.</p></div>
+</details>
+
+<h2 id="images">Images: layers, caches and reproducibility</h2>
+
+<p>An <b>image</b> is a read-only template: a stack of filesystem layers plus a small JSON config (entrypoint, environment, user, exposed ports). A <b>container</b> is a running instance of an image: the image’s layers, plus one thin writable layer on top, plus the namespaces, cgroups and process. The relation is the same as between a class and an object, or a JAR and a running JVM. Ten containers from one image share its layers on disk and in the page cache; each has its own writable layer, which disappears when the container is removed.</p>
+
+<h3 id="layers">Layers and the union filesystem</h3>
+
+<p>Each filesystem-changing instruction in a Dockerfile (<code>RUN</code>, <code>COPY</code>, <code>ADD</code>) produces one layer: a tarball of the files that changed. Instructions such as <code>ENV</code>, <code>USER</code>, <code>EXPOSE</code> and <code>ENTRYPOINT</code> only change the config. At run time, a union filesystem (on Linux, almost always <em>overlayfs</em>) stacks the layers so the process sees one merged directory tree. Reads fall through to the highest layer that has the file. The first write to a file from a lower layer copies the whole file up into the writable layer (<em>copy-up</em>). Deleting a file writes a <em>whiteout</em> marker that hides it; the bytes stay in the lower layer.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="A Dockerfile's instructions map to stacked read-only layers: base OS and JRE at the bottom, dependencies above, application code on top, with entrypoint and user stored as config, not a layer. Two running containers each add their own writable layer and read through the shared image layers. Changing the application code rebuilds only the top layer.">
+      <defs>
+        <marker id="cnt-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">One image, many containers</text>
+      <text x="16" y="50" class="t-small t-muted">left: Dockerfile instruction · middle: the layer it creates · right: running containers</text>
+
+      <!-- instructions -->
+      <text x="16" y="114" class="t-small">USER 10001 · ENTRYPOINT [...]</text>
+      <text x="16" y="166" class="t-small">COPY quarkus-app/app/ app/</text>
+      <text x="16" y="220" class="t-small">COPY quarkus-app/lib/ lib/</text>
+      <text x="16" y="274" class="t-small">FROM eclipse-temurin:21-jre</text>
+
+      <line x1="258" y1="110" x2="318" y2="110" class="edge dashed" marker-end="url(#cnt-f2-ah)"/>
+      <line x1="258" y1="162" x2="318" y2="162" class="edge" marker-end="url(#cnt-f2-ah)"/>
+      <line x1="258" y1="216" x2="318" y2="216" class="edge" marker-end="url(#cnt-f2-ah)"/>
+      <line x1="258" y1="270" x2="318" y2="270" class="edge" marker-end="url(#cnt-f2-ah)"/>
+
+      <!-- image stack -->
+      <rect x="322" y="90" width="260" height="40" rx="6" class="box-2 dashed"/>
+      <text x="452" y="114" text-anchor="middle" class="t-small t-muted">config only, no layer</text>
+      <rect x="322" y="140" width="260" height="44" rx="6" class="box-accent"/>
+      <text x="452" y="158" text-anchor="middle" class="t-small">your code</text>
+      <text x="452" y="174" text-anchor="middle" class="t-small t-muted">changes every build</text>
+      <rect x="322" y="194" width="260" height="44" rx="6" class="box"/>
+      <text x="452" y="212" text-anchor="middle" class="t-small">dependencies</text>
+      <text x="452" y="228" text-anchor="middle" class="t-small t-muted">changes when the POM changes</text>
+      <rect x="322" y="248" width="260" height="44" rx="6" class="box"/>
+      <text x="452" y="266" text-anchor="middle" class="t-small">base OS + JRE</text>
+      <text x="452" y="282" text-anchor="middle" class="t-small t-muted">changes on base upgrades</text>
+
+      <text x="452" y="318" text-anchor="middle" class="t-small">read-only, content-addressed by sha256</text>
+
+      <!-- containers -->
+      <rect x="660" y="120" width="224" height="44" rx="6" class="box-drill"/>
+      <text x="772" y="138" text-anchor="middle" class="t-small">container A</text>
+      <text x="772" y="154" text-anchor="middle" class="t-small t-muted">own writable layer</text>
+      <rect x="660" y="214" width="224" height="44" rx="6" class="box-drill"/>
+      <text x="772" y="232" text-anchor="middle" class="t-small">container B</text>
+      <text x="772" y="248" text-anchor="middle" class="t-small t-muted">own writable layer</text>
+      <line x1="656" y1="142" x2="586" y2="180" class="edge-strong" marker-end="url(#cnt-f2-ah)"/>
+      <line x1="656" y1="236" x2="586" y2="214" class="edge-strong" marker-end="url(#cnt-f2-ah)"/>
+      <text x="772" y="196" text-anchor="middle" class="t-small t-muted">both read through</text>
+
+      <text x="660" y="290" class="t-small">write: copy-up into own layer</text>
+      <text x="660" y="310" class="t-small">delete: whiteout, bytes remain</text>
+      <text x="660" y="330" class="t-small">docker rm: own layer is gone</text>
+
+      <text x="16" y="362" class="t-small t-accent">cache rule: a change to one layer rebuilds it and every layer above it, never the ones below</text>
+      <text x="16" y="384" class="t-small t-muted">so order instructions from least to most frequently changing</text>
+    </svg>
+  </div>
+  <figcaption><b>Layers are shared, cached and immutable; only the top writable layer belongs to a container.</b> Order the Dockerfile so the layers that change most often sit on top: a code-only change then rebuilds and pushes one small layer, and nodes that already have the lower layers pull only that one.</figcaption>
+</figure>
+
+<p>Three practical consequences fall out of this model:</p>
+<ul>
+  <li><b>Deleting in a later layer does not shrink the image.</b> <code>RUN apt-get install build-essential</code> followed by <code>RUN apt-get purge build-essential</code> ships the compiler bytes plus a whiteout. Clean up in the same <code>RUN</code>, or better, build in one stage and copy only the output into another.</li>
+  <li><b>Secrets baked into any layer are in the image forever</b>, even if a later layer deletes them, and <code>docker history</code> shows <code>ARG</code> and <code>ENV</code> values. Use BuildKit secret mounts (<code>RUN --mount=type=secret,…</code>) for build-time credentials, and inject runtime secrets from the orchestrator.</li>
+  <li><b>Writing to the container filesystem is slow and temporary.</b> Copy-up of a large file costs time, and the data dies with the container. Logs go to stdout, state goes to a database, S3 or a mounted volume.</li>
+</ul>
+
+<h3 id="dockerfile">Dockerfile practices that pay for themselves</h3>
+
+<div class="compare">
+  <div class="bad"><div class="label">Works, but costs you daily</div>
+<pre data-norun><code class="language-text">FROM python:latest
+COPY . /app
+RUN pip install -r /app/requirements.txt
+RUN apt-get update &amp;&amp; apt-get install -y gcc
+CMD python /app/main.py</code></pre>
+  <p><code>latest</code> moves under you; <code>COPY . </code> first means every code edit reinstalls every dependency; the build context includes <code>.git</code> and maybe <code>.env</code>; a compiler ships to production; it runs as root; and shell-form <code>CMD</code> puts <code>/bin/sh</code> in front of Python, which (depending on the shell) may never pass <code>SIGTERM</code> on.</p>
+  </div>
+  <div class="good"><div class="label">Same app, production shape</div>
+<pre data-norun><code class="language-text">FROM python:3.12-slim AS build
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1
+COPY --from=build /install /usr/local
+WORKDIR /app
+COPY app/ ./app/
+USER 10001
+ENTRYPOINT ["python", "-m", "app.main"]</code></pre>
+  <p>Dependencies cached until <code>requirements.txt</code> changes; build tools stay in the first stage; non-root; exec-form entrypoint so Python is PID 1 and receives signals; unbuffered output so logs reach stdout immediately.</p>
+  </div>
+</div>
+
+<p>And the JVM version for a Quarkus service, using the fast-jar layout Quarkus produces in <code>target/quarkus-app/</code>, which already separates dependencies from your code:</p>
+
+<pre data-norun><code class="language-text"># Stage 1: build. Nothing from here ships except what stage 2 copies.
+FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /src
+COPY pom.xml .
+RUN mvn -B -q dependency:go-offline     # cached until pom.xml changes (mostly; some plugins resolve later)
+COPY src ./src
+RUN mvn -B -q package -DskipTests
+
+# Stage 2: runtime. JRE only, no Maven, no JDK, no sources.
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY --from=build /src/target/quarkus-app/lib/ ./lib/
+COPY --from=build /src/target/quarkus-app/quarkus/ ./quarkus/
+COPY --from=build /src/target/quarkus-app/quarkus-run.jar ./
+COPY --from=build /src/target/quarkus-app/app/ ./app/
+USER 10001
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError"
+EXPOSE 8080
+ENTRYPOINT ["java", "-jar", "quarkus-run.jar"]</code></pre>
+
+<p>The checklist behind both files:</p>
+<ol>
+  <li><b>Small, maintained base images.</b> <code>-slim</code>, distroless or UBI minimal: fewer packages, fewer CVEs, faster pulls. Alpine uses musl instead of glibc, which changes wheels, DNS behaviour and some JVM builds; test before switching.</li>
+  <li><b>Multi-stage builds.</b> Compile in a fat stage, copy the artefact into a thin one.</li>
+  <li><b>Order layers by change frequency.</b> Dependency manifest, install, then source. This one habit turns a five-minute CI build into thirty seconds.</li>
+  <li><b>Non-root user.</b> <code>USER 10001</code> (a high numeric UID avoids clashing with host users). Pair it with <code>runAsNonRoot: true</code> in Kubernetes so a regression fails loudly.</li>
+  <li><b>A <code>.dockerignore</code>.</b> Exclude <code>.git</code>, <code>target/</code>, <code>node_modules/</code>, <code>__pycache__/</code>, <code>.env</code> and local credentials. It speeds up builds and keeps secrets out of the context.</li>
+  <li><b>Pin versions.</b> The base by tag at minimum, by digest (<code>FROM python:3.12-slim@sha256:…</code>) for exact reproducibility; dependencies by lock file. Let Dependabot or Renovate move the pins, so upgrades are deliberate commits.</li>
+  <li><b>Exec-form <code>ENTRYPOINT</code>.</b> The JSON array form runs your binary directly as PID 1. More on why in <a href="#pid1">PID 1 and signals</a>.</li>
+</ol>
+
+<h3 id="registries">Tags, digests, registries and scanning</h3>
+
+<p>An image is identified by a <b>digest</b>: the sha256 of its manifest, which in turn lists the digests of its config and layers. Change one byte anywhere and the digest changes. A <b>tag</b> (<code>orders:1.42.0</code>, <code>orders:latest</code>) is a mutable pointer to a digest. Registries such as Amazon ECR store the blobs and the tag-to-digest mapping. ECR adds three settings worth turning on for every repository: <b>tag immutability</b> (pushing an existing tag fails), <b>lifecycle policies</b> (expire untagged and old images) and <b>scanning</b> (basic scanning, or enhanced scanning through Amazon Inspector, which rescans when new CVEs are published).</p>
+
+<p>Reproducibility has two halves. Digests give you the same image: if production runs <code>orders@sha256:ab12…</code>, every node and every rollback gets exactly those bytes. Pinned bases and lock files give you the same build. Bit-for-bit reproducible builds need more (fixed timestamps, deterministic archives) and are rarely worth it for application teams.</p>
+
+<div class="misfit" id="ff-latest-tag">
+  <p class="misfit-head"><span>Looks like it fits</span>“The <code>latest</code> tag is fine, it is always the newest build”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>No version bookkeeping, and the deploy always picks up the most recent push.</dd>
+    <dt class="fail">Why it fails</dt><dd><code>latest</code> is not special; it is whatever was pushed last with that tag, and nodes cache it. Two pods of the “same” deployment can run different code: one on a node that pulled last week, one on a fresh node. A rollback to <code>latest</code> is a no-op. The base image <code>python:latest</code> jumps major versions without your consent.</dd>
+    <dt>Breaking input</dt><dd>Push <code>app:latest</code> (v1), deploy to three nodes, push <code>app:latest</code> (v2), then let one pod crash or the autoscaler add a pod. The default <code>imagePullPolicy</code> for <code>:latest</code> is <code>Always</code>, so every pod created after the push runs v2 while the untouched pods still run v1. The Deployment spec never changed, so Kubernetes saw no rollout, ran no readiness-gated rollout of v2 and recorded no history to roll back to.</dd>
+    <dt class="instead">Use instead</dt><dd>Immutable tags (git SHA or semantic version) with ECR tag immutability on, or deploy by digest. Bump the reference in the manifest to deploy, revert it to roll back.</dd>
+    <dt>Tell-tale sign</dt><dd>“Which version is running?” cannot be answered from the deployment spec.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: exec format error from an Apple Silicon laptop</p>
+  <p>An image has an architecture. Build on an M-series Mac and you get <code>linux/arm64</code> by default; push it and an x86 node fails with <code>exec format error</code>, sometimes only for the one service someone built by hand. A tag can point at a <em>multi-platform index</em> holding one manifest per architecture, and the node picks its own. <b>Use it:</b> build in CI, or pass <code>--platform linux/amd64</code> (or build both with <code>docker buildx build --platform linux/amd64,linux/arm64</code>). The flip side: Graviton (arm64) instances, Fargate and Lambda are often cheaper per unit of work, and a multi-arch image lets you move with a config change.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Your CI build of a Python service takes six minutes even for a one-line change. The Dockerfile starts with <code>COPY . .</code> then <code>RUN pip install -r requirements.txt</code>. Using the cache rule, what is the minimum change, and what will a one-line change cost afterwards?</span></summary>
+  <div class="a"><p>Copy only <code>requirements.txt</code> first, run <code>pip install</code>, then copy the source. A source-only change now invalidates only the final <code>COPY</code> layer: seconds, not minutes. The cache rule is the one from the figure: a changed layer rebuilds itself and everything above it. With <code>COPY . .</code> first, every edit changes that layer’s checksum, so the expensive install above it always reruns. In CI, also make sure the runner can reuse cache between builds (a registry cache or a persistent builder), or none of this helps.</p></div>
+</details>
+
+<h2 id="running">Running containers: limits, signals and logs</h2>
+
+<p>This section is where most production incidents with containers come from. The rules are mechanical, so learn them as rules.</p>
+
+<h3 id="requests-limits">Requests and limits</h3>
+
+<p>Kubernetes asks you for two numbers per resource:</p>
+<dl class="terms">
+  <dt>Request</dt><dd>What the scheduler reserves for you. A pod is placed only on a node with that much unreserved capacity. For CPU, the request also becomes your <em>weight</em> when the node is busy (cgroup <code>cpu.weight</code> in v2, <code>cpu.shares</code> in v1): under contention, a container requesting 1 CPU gets twice the time of one requesting 500m. When the node is idle, you can use more than your request.</dd>
+  <dt>Limit</dt><dd>A hard ceiling enforced by the kernel. For memory: exceed it and a process in the container is killed. For CPU: use your quota within a 100 ms period and you are paused until the next period.</dd>
+</dl>
+
+<p><code>500m</code> means 500 millicores, half of one CPU’s time. Requests and limits together decide the pod’s <b>QoS class</b>: <em>Guaranteed</em> if every container sets limits equal to requests for both CPU and memory, <em>BestEffort</em> if nothing is set, and <em>Burstable</em> otherwise. QoS matters when a node runs short of memory and the kubelet must pick a victim (see <a href="#eviction">eviction</a>).</p>
+
+<h3 id="cpu">CPU limits and CFS throttling</h3>
+
+<p>Linux enforces a CPU limit with the <b>CFS bandwidth controller</b> (CFS is the Completely Fair Scheduler; recent kernels replaced CFS with EEVDF as the scheduler, but bandwidth control works the same way). Every <em>period</em> (100 ms by default) the cgroup gets a <em>quota</em> of CPU time. A limit of 1 CPU is 100 ms of quota per 100 ms; a limit of 500m is 50 ms. The quota is shared by all threads in the container. When it runs out, every thread in the container is paused until the next period starts. This pause is <b>throttling</b>.</p>
+
+<p>The surprise is that quota is CPU time, not wall time. Eight threads running in parallel burn 100 ms of quota in 12.5 ms of wall time. Then the whole container freezes for the remaining 87.5 ms.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 300" role="img" aria-label="A request that needs 8 threads times 25 ms of CPU. With no limit it finishes in 25 ms. With a 1 CPU limit it burns the 100 ms quota in 12.5 ms, is throttled until the 100 ms mark, then finishes at 112.5 ms.">
+      <text x="16" y="30" class="t-title">One request, 8 threads × 25 ms of CPU each</text>
+      <text x="16" y="50" class="t-small t-muted">200 ms of CPU work in total · CFS period 100 ms · enough cores on the node for all 8 threads</text>
+
+      <!-- scale: 0 ms at x=160, 3.5 px per ms; 100 ms at 510, 200 ms at 860 -->
+      <line x1="160" y1="70" x2="160" y2="236" class="grid-line"/>
+      <line x1="510" y1="70" x2="510" y2="236" class="grid-line"/>
+      <line x1="860" y1="70" x2="860" y2="236" class="grid-line"/>
+      <text x="335" y="82" text-anchor="middle" class="t-small t-muted">period 1</text>
+      <text x="685" y="82" text-anchor="middle" class="t-small t-muted">period 2</text>
+
+      <text x="16" y="122" class="t-body">no CPU limit</text>
+      <rect x="160" y="100" width="87.5" height="36" rx="4" class="box-drill"/>
+      <text x="258" y="122" class="t-small">done at 25 ms</text>
+
+      <text x="16" y="186" class="t-body">limit: 1 CPU</text>
+      <rect x="160" y="164" width="43.75" height="36" rx="4" class="box-accent"/>
+      <rect x="205" y="164" width="303" height="36" rx="4" class="box-trap"/>
+      <text x="356" y="186" text-anchor="middle" class="t-small">throttled: quota used up</text>
+      <rect x="510" y="164" width="43.75" height="36" rx="4" class="box-accent"/>
+      <text x="566" y="186" class="t-small">done at 112.5 ms</text>
+
+      <line x1="160" y1="236" x2="860" y2="236" class="edge"/>
+      <text x="160" y="256" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="510" y="256" text-anchor="middle" class="t-small t-muted">100 ms</text>
+      <text x="860" y="256" text-anchor="middle" class="t-small t-muted">200 ms</text>
+      <text x="16" y="286" class="t-small t-muted">blue: 8 threads running (12.5 ms each period) · if this is one request per second, average CPU is 0.2 cores</text>
+    </svg>
+  </div>
+  <figcaption><b>A container can be throttled while its average CPU is far below the limit.</b> The request is 4.5 times slower under the limit, yet a one-minute CPU graph shows 20% of the limit. Throttling hides in short bursts of parallel work: GC threads, parallel streams, thread pools warming up, JIT compilation at startup.</figcaption>
+</figure>
+
+<p>To see it, read the cgroup’s <code>cpu.stat</code> (cgroup v2): <code>nr_periods</code> counts periods in which the cgroup ran, <code>nr_throttled</code> counts periods in which it hit the quota, and <code>throttled_usec</code> is total time paused. In Prometheus, the cAdvisor metrics <code>container_cpu_cfs_throttled_periods_total</code> and <code>container_cpu_cfs_periods_total</code> give the same ratio per container. A throttled-period ratio above a few percent on a latency-sensitive service is worth acting on.</p>
+
+<p>The fixes, in rough order of preference:</p>
+<ul>
+  <li><b>Match parallelism to the limit.</b> A JVM sizes its GC threads, <code>ForkJoinPool.commonPool()</code> and many frameworks’ worker pools from <code>availableProcessors()</code>, which the JVM derives from the CPU quota (rounded up). If the quota says 1 CPU but the code fans out to 16 threads it created itself, you are buying throttling.</li>
+  <li><b>Raise the limit, or drop it and keep the request.</b> Many teams run latency-sensitive services with a CPU request and no CPU limit, relying on requests (weights) for fairness under contention. This is a contested practice: multi-tenant platforms often mandate limits, and Guaranteed QoS requires limits equal to requests. If you must have a limit, size it for your bursts, not your average.</li>
+  <li><b>Scale on the right signal.</b> Average CPU does not show throttling; watch p99 and the throttled ratio.</li>
+</ul>
+
+<div class="misfit" id="ff-cpu-limit">
+  <p class="misfit-head"><span>Looks like it fits</span>“A CPU limit of 1 means I am guaranteed one CPU”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The word “limit” sounds like a reservation, and memory limits feel similar.</dd>
+    <dt class="fail">Why it fails</dt><dd>The limit is a ceiling enforced per 100 ms period in CPU time across all threads. It guarantees nothing; the <em>request</em> is what the scheduler reserves and what weights you under contention. And a ceiling measured in CPU time punishes parallel bursts even when the average is low.</dd>
+    <dt>Breaking input</dt><dd>8 threads × 25 ms of CPU under a 1-CPU limit: finishes at 112.5 ms instead of 25 ms (verified by <code>cfs_wall_ms</code> in the code below), with average CPU at 0.2 cores for one request per second.</dd>
+    <dt class="instead">Use instead</dt><dd>Requests for guarantees; limits (if any) sized for bursts; parallelism sized to the limit; throttled ratio on the dashboard.</dd>
+    <dt>Tell-tale sign</dt><dd>p99 latency spikes in multiples of roughly 100 ms while CPU utilisation looks comfortable.</dd>
+  </dl>
+</div>
+
+<h3 id="memory">Memory limits and exit code 137</h3>
+
+<p>Memory is not compressible. CPU can be paused and resumed; memory that is in use cannot be given back without the process’s help. So when a cgroup’s charged memory hits <code>memory.max</code>, the kernel first tries to reclaim (drop clean page-cache pages, swap if the container is allowed to swap, which Kubernetes nodes usually do not). If that fails, the kernel’s OOM killer kills a process in that cgroup with <code>SIGKILL</code>. <code>SIGKILL</code> cannot be caught: no shutdown hook, no final log line, no heap dump. (How the OOM killer chooses a victim and how <code>oom_score_adj</code> works is covered in <a href="cs-os.html">The OS under your code</a>.)</p>
+
+<p>A process killed by a signal has exit status 128 + the signal number. <code>SIGKILL</code> is 9, so you see <b>137</b>. Kubernetes reports <code>Reason: OOMKilled</code> when the kernel’s OOM killer did it, and the cgroup’s <code>memory.events</code> file counts <code>oom_kill</code> events. Not every 137 is an OOM: the kubelet also sends <code>SIGKILL</code> when a container ignores <code>SIGTERM</code> past its grace period, and that shows as 137 with reason <code>Error</code>.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th class="num">Exit code</th><th>Meaning</th><th>First question to ask</th></tr></thead>
+  <tbody>
+    <tr><td class="num">0</td><td>Exited normally</td><td>Why did a server exit at all? (Missing loop, finished batch, clean shutdown)</td></tr>
+    <tr><td class="num">1</td><td>Application error (uncaught exception, <code>System.exit(1)</code>)</td><td>What do <code>kubectl logs --previous</code> say?</td></tr>
+    <tr><td class="num">126 / 127</td><td>Shell could not execute / command not found</td><td>Wrong entrypoint path, missing binary in a slim image, missing execute bit</td></tr>
+    <tr><td class="num">137</td><td><code>SIGKILL</code>: OOM kill, or killed after the grace period</td><td>Reason <code>OOMKilled</code> or <code>Error</code>? Check <code>memory.events</code> and termination timing</td></tr>
+    <tr><td class="num">139</td><td><code>SIGSEGV</code>: segmentation fault</td><td>Native code: JNI, a C extension, a musl/glibc mismatch</td></tr>
+    <tr><td class="num">143</td><td><code>SIGTERM</code>, the normal stop signal (no handler, or a JVM after its shutdown hooks)</td><td>Usually expected during deploys and scale-in</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>What counts against the limit is broader than “my objects”. The cgroup charges anonymous memory (heap, stacks, malloc), page cache for files the container reads and writes, tmpfs files (including an <code>emptyDir</code> with <code>medium: Memory</code>), and some kernel memory such as socket buffers. Page cache is usually reclaimable, so it rarely causes a kill by itself, but it does make <code>memory.current</code> look alarming. The useful working-set metric (<code>container_memory_working_set_bytes</code>) subtracts inactive file cache; it is close to what the kubelet uses for eviction decisions, and the one to compare against the limit.</p>
+
+<h3 id="jvm">The JVM in a container</h3>
+
+<p>Before JDK 10 (and 8u191 in the JDK 8 line), the JVM read the host’s memory and CPU count from <code>/proc</code>, ignoring cgroups. A 1 GiB container on a 64 GiB node got a default heap of 16 GiB and as many GC threads as the node had cores. Modern JVMs are container-aware by default (<code>-XX:+UseContainerSupport</code>): they read the cgroup memory limit and CPU quota, and size defaults from them.</p>
+
+<p>The flags that matter:</p>
+<dl class="terms">
+  <dt><code>-XX:MaxRAMPercentage</code></dt><dd>Maximum heap as a percentage of the container limit. The default is 25%, which is conservative for a container that runs only one JVM; 50–75% is common. Use this instead of a fixed <code>-Xmx</code>, so changing the container limit resizes the heap with it.</dd>
+  <dt><code>-XX:ActiveProcessorCount</code></dt><dd>Overrides the CPU count the JVM derives. Useful when you removed the CPU limit (the JVM then sees all the node’s cores) and want thread pools sized to your request instead.</dd>
+  <dt><code>-XX:+ExitOnOutOfMemoryError</code></dt><dd>Exit when the <em>heap</em> is exhausted instead of limping on in a half-broken state. The orchestrator restarts you cleanly. Add <code>-XX:+HeapDumpOnOutOfMemoryError</code> with a path on a mounted volume if you want the dump to survive.</dd>
+  <dt><code>-XX:NativeMemoryTracking=summary</code></dt><dd>Turns on accounting for the JVM’s own native memory (a small overhead). Then <code>jcmd 1 VM.native_memory summary</code> inside the container breaks committed memory down by area: Java heap, Class (metaspace), Thread, Code, GC, Internal, Other. This is the tool that solves the hook.</dd>
+</dl>
+
+<p>The trap is that the heap is only part of the JVM’s memory. The container limit must hold all of it:</p>
+<ul>
+  <li><b>Heap</b>: up to <code>-Xmx</code>.</li>
+  <li><b>Metaspace</b>: class metadata. Unbounded by default. Class-heavy stacks (Spring, Hibernate, big SDKs) commonly use 100 MiB or more; Quarkus moves work to build time and usually needs less, but measure.</li>
+  <li><b>Code cache</b>: JIT-compiled code, up to 240 MiB reserved by default with tiered compilation, usually 30–80 MiB used.</li>
+  <li><b>Thread stacks</b>: up to <code>-Xss</code> each (1 MiB default on 64-bit Linux). Only touched pages are charged, so this is an upper bound, but 200 threads in a deep framework stack can use real tens of MiB.</li>
+  <li><b>Direct buffers</b>: off-heap NIO buffers used by Netty and Vert.x (and so Quarkus) and many clients. By default, the cap (<code>-XX:MaxDirectMemorySize</code>) is about the size of the max heap, which is far too generous inside a tight container.</li>
+  <li><b>GC structures</b>: remembered sets, card tables, marking bitmaps. A few percent of the heap for G1; it depends on collector and heap shape.</li>
+  <li><b>Everything else</b>: glibc malloc arenas, JNI libraries, symbol tables, agents (APM agents are not free).</li>
+</ul>
+
+<div class="misfit" id="ff-memory-xmx">
+  <p class="misfit-head"><span>Looks like it fits</span>“Memory limit = <code>-Xmx</code>” (or a heap at 75–90% of the limit)</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The heap is the memory you think about, and the heap dashboard is the one you have.</dd>
+    <dt class="fail">Why it fails</dt><dd>The kernel charges the whole process. Metaspace, code cache, threads, direct buffers, GC structures and native allocations sit on top of the heap. When their sum crosses the limit, the kernel sends <code>SIGKILL</code>, and your heap metrics look healthy right up to the kill.</dd>
+    <dt>Breaking input</dt><dd>1024 MiB limit, <code>MaxRAMPercentage=75</code> (768 MiB heap), 110 MiB metaspace, 48 MiB code cache, 150 threads × 1 MiB, 96 MiB direct buffers, 40 MiB other native, 5% GC overhead: total 1,250 MiB, 226 MiB over the limit (computed by the budget code below).</dd>
+    <dt class="instead">Use instead</dt><dd>Budget the non-heap first, give the heap what is left minus a 10% margin, cap direct memory, and measure with Native Memory Tracking.</dd>
+    <dt>Tell-tale sign</dt><dd>Exit 137 with reason <code>OOMKilled</code>, no <code>OutOfMemoryError</code> in the logs, and heap usage well under max.</dd>
+  </dl>
+</div>
+
+<p>Here is the budget as code. It models each area, totals it, and solves for the largest heap that leaves a margin. The default numbers are illustrative; replace them with what NMT reports for your service.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""JVM-in-a-container memory budget: does heap + everything else fit under the limit?
+
+All sizes in MiB. Thread stacks are counted at full -Xss size, which is an upper
+bound: the kernel only charges stack pages a thread has actually touched.
+"""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class JvmBudget:
+    limit: float                 # container memory limit
+    heap: float                  # -Xmx, or limit * MaxRAMPercentage / 100
+    metaspace: float = 100       # class metadata; unbounded unless MaxMetaspaceSize is set
+    code_cache: float = 50       # JIT-compiled code (reserved up to 240 by default)
+    threads: int = 200
+    stack_kib: int = 1024        # -Xss; 1 MiB is the usual 64-bit Linux default
+    direct: float = 64           # NIO/Netty direct buffers (cap with MaxDirectMemorySize)
+    gc_pct: float = 5            # GC bookkeeping as % of heap (rough; varies by collector)
+    other_native: float = 50     # malloc arenas, JNI, symbol tables, agents
+
+    def non_heap(self) -&gt; float:
+        return (self.metaspace + self.code_cache + self.threads * self.stack_kib / 1024
+                + self.direct + self.other_native)
+
+    def total(self) -&gt; float:
+        return self.heap * (1 + self.gc_pct / 100) + self.non_heap()
+
+    def headroom(self) -&gt; float:
+        return self.limit - self.total()
+
+
+def heap_from_percentage(limit: float, max_ram_percentage: float) -&gt; float:
+    return limit * max_ram_percentage / 100
+
+
+def max_safe_heap(b: JvmBudget, margin_pct: float = 10) -&gt; float:
+    """Largest heap that leaves margin_pct of the limit unused."""
+    usable = b.limit * (1 - margin_pct / 100) - b.non_heap()
+    return max(0.0, usable / (1 + b.gc_pct / 100))
+
+
+def verdict(b: JvmBudget, tight_pct: float = 5) -&gt; str:
+    if b.headroom() &lt; 0:
+        return "OOMKilled likely"
+    if b.headroom() &lt; b.limit * tight_pct / 100:
+        return "tight"
+    return "ok"
+
+
+if __name__ == "__main__":
+    # The hook: 1 GiB limit, MaxRAMPercentage=75, 150 threads, Netty buffers.
+    hook = JvmBudget(limit=1024, heap=heap_from_percentage(1024, 75), metaspace=110,
+                     code_cache=48, threads=150, direct=96, other_native=40)
+    assert hook.heap == 768
+    assert hook.non_heap() == 110 + 48 + 150 + 96 + 40 == 444
+    assert abs(hook.total() - 1250.4) &lt; 1e-9
+    assert verdict(hook) == "OOMKilled likely"
+
+    # Halving the percentage fits, but only just.
+    half = JvmBudget(**{**hook.__dict__, "heap": heap_from_percentage(1024, 50)})
+    assert abs(half.headroom() - 42.4) &lt; 1e-9 and verdict(half) == "tight"
+
+    # Solve for the heap instead of guessing: about 455 MiB, roughly 44% of the limit.
+    safe = max_safe_heap(hook)
+    assert 454 &lt; safe &lt; 456
+    fixed = JvmBudget(**{**hook.__dict__, "heap": safe})
+    assert abs(fixed.headroom() - 102.4) &lt; 1e-6 and verdict(fixed) == "ok"
+
+    # Fewer threads (a reactive stack) buys heap back: 150 -&gt; 40 threads.
+    lean = JvmBudget(**{**hook.__dict__, "threads": 40})
+    assert max_safe_heap(lean) &gt; safe + 100
+
+    # Edge: a tiny limit with large fixed costs leaves no room for any heap.
+    assert max_safe_heap(JvmBudget(limit=256, heap=0, threads=300)) == 0.0
+
+    for name, b in [("hook (75%)", hook), ("50%", half), ("solved", fixed)]:
+        print(f"{name:11} heap={b.heap:6.0f} total={b.total():7.1f} headroom={b.headroom():7.1f} {verdict(b)}")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">public class JvmMemoryBudget {
+    /** All sizes in MiB. Stacks counted at full -Xss: an upper bound, since only touched pages are charged. */
+    record Budget(double limit, double heap, double metaspace, double codeCache, int threads,
+                  int stackKib, double direct, double gcPct, double otherNative) {
+
+        static Budget of(double limit, double heap) {
+            return new Budget(limit, heap, 100, 50, 200, 1024, 64, 5, 50);
+        }
+
+        Budget withHeap(double h) {
+            return new Budget(limit, h, metaspace, codeCache, threads, stackKib, direct, gcPct, otherNative);
+        }
+
+        Budget withThreads(int t) {
+            return new Budget(limit, heap, metaspace, codeCache, t, stackKib, direct, gcPct, otherNative);
+        }
+
+        double nonHeap() {
+            return metaspace + codeCache + threads * stackKib / 1024.0 + direct + otherNative;
+        }
+
+        double total() { return heap * (1 + gcPct / 100) + nonHeap(); }
+
+        double headroom() { return limit - total(); }
+
+        /** Largest heap that leaves marginPct of the limit unused. */
+        double maxSafeHeap(double marginPct) {
+            double usable = limit * (1 - marginPct / 100) - nonHeap();
+            return Math.max(0, usable / (1 + gcPct / 100));
+        }
+
+        String verdict() {
+            if (headroom() &lt; 0) return "OOMKilled likely";
+            return headroom() &lt; limit * 0.05 ? "tight" : "ok";
+        }
+    }
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    static boolean near(double a, double b) { return Math.abs(a - b) &lt; 1e-6; }
+
+    public static void main(String[] args) {
+        // The hook: 1 GiB limit, MaxRAMPercentage=75, 150 threads, Netty buffers.
+        Budget hook = new Budget(1024, 1024 * 0.75, 110, 48, 150, 1024, 96, 5, 40);
+        check(near(hook.nonHeap(), 444), "non-heap");
+        check(near(hook.total(), 1250.4), "total");
+        check(hook.verdict().equals("OOMKilled likely"), "hook verdict");
+
+        Budget half = hook.withHeap(512);
+        check(near(half.headroom(), 42.4) &amp;&amp; half.verdict().equals("tight"), "50% is tight");
+
+        double safe = hook.maxSafeHeap(10);
+        check(safe &gt; 454 &amp;&amp; safe &lt; 456, "solved heap ~455");
+        check(hook.withHeap(safe).verdict().equals("ok"), "solved verdict");
+        check(hook.withThreads(40).maxSafeHeap(10) &gt; safe + 100, "fewer threads buy heap");
+        check(Budget.of(256, 0).withThreads(300).maxSafeHeap(10) == 0, "no room at all");
+
+        for (Budget b : new Budget[] {hook, half, hook.withHeap(safe)}) {
+            System.out.printf("heap=%6.0f total=%7.1f headroom=%7.1f %s%n", b.heap(), b.total(), b.headroom(), b.verdict());
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Arithmetic only, O(1). The 5% GC overhead and the “other native” figure are rough placeholders: measure yours with <code>jcmd &lt;pid&gt; VM.native_memory summary</code> after the service has handled real traffic for a while (metaspace and code cache grow during warm-up). The solved heap of about 455 MiB is 44% of the limit, which is why 75% failed and 50% was tight.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: glibc malloc arenas</p>
+  <p>glibc’s allocator creates multiple memory pools (arenas) so threads do not contend on one lock; on 64-bit systems the cap is 8 × the number of cores. Each arena reserves and fragments memory independently. On a many-core node, a JVM or Python process with many threads can grow native memory by hundreds of MiB with no leak at all. NMT does not see this memory as a named area. <b>Use it:</b> if RSS keeps climbing above what NMT accounts for, try <code>MALLOC_ARENA_MAX=2</code> (or 4) as an environment variable and compare; some teams switch to jemalloc for the same reason.</p>
+</aside>
+
+<h3 id="python">Python in a container</h3>
+
+<p>Python has no heap limit flag, so the container limit is the only ceiling, and the failure is the same exit 137. The specifics:</p>
+<ul>
+  <li><b>CPU count lies.</b> <code>os.cpu_count()</code> and <code>multiprocessing.cpu_count()</code> return the node’s CPUs, not your quota. Python 3.13 added <code>os.process_cpu_count()</code>, which respects CPU affinity but still not the CFS quota. A Gunicorn config with <code>workers = 2 * cpu_count() + 1</code> on a 32-core node starts 65 workers inside a 1-CPU, 1 GiB container: throttling and an OOM kill. Read the quota (code below) or set worker counts explicitly from configuration.</li>
+  <li><b>Memory is rarely returned.</b> CPython’s small-object allocator and glibc both keep freed memory for reuse, so RSS reflects the peak more than the current need. One request that loads a 300 MB CSV raises the baseline for the life of the process. Stream large inputs, and consider recycling workers after N requests (Gunicorn’s <code>max_requests</code>).</li>
+  <li><b>Forked workers share less than you think.</b> CPython updates reference counts as it reads objects, which dirties copy-on-write pages, so each Gunicorn worker gradually gets its own copy of the preloaded app. Budget memory per worker.</li>
+  <li><b>Buffered stdout.</b> When stdout is not a terminal, Python block-buffers it, so logs appear late or are lost on a kill. Set <code>PYTHONUNBUFFERED=1</code> or log through the <code>logging</code> module to a stream handler.</li>
+</ul>
+
+<p>The code below reads the limits your process actually runs under, from cgroup v2 or v1, and falls back to “no limit” on a laptop or a bare host. The parsers take file contents, so the tests run anywhere, including macOS. It also includes the CFS model behind the throttling figure.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Print the CPU and memory limits this process actually runs under.
+
+Reads cgroup v2 first, then cgroup v1, and falls back to "no limit found"
+(for example on macOS, or on a bare Linux host). The parsers take file
+*contents*, so the logic is testable anywhere.
+"""
+import os
+from pathlib import Path
+
+V1_UNLIMITED = 2**62  # v1 reports "no limit" as a huge page-aligned number
+
+
+def parse_v2_memory_max(text: str) -&gt; int | None:
+    """memory.max holds bytes, or the word 'max' for no limit."""
+    v = text.strip()
+    return None if v == "max" else int(v)
+
+
+def parse_v2_cpu_max(text: str) -&gt; float | None:
+    """cpu.max holds '&lt;quota&gt; &lt;period&gt;' in microseconds; quota may be 'max'."""
+    quota, period = text.split()
+    return None if quota == "max" else int(quota) / int(period)
+
+
+def parse_v1_memory_limit(text: str) -&gt; int | None:
+    v = int(text.strip())
+    return None if v &gt;= V1_UNLIMITED else v
+
+
+def parse_v1_cpu(quota_text: str, period_text: str) -&gt; float | None:
+    quota = int(quota_text.strip())
+    return None if quota &lt;= 0 else quota / int(period_text.strip())
+
+
+def parse_cpu_stat(text: str) -&gt; dict[str, int]:
+    """cpu.stat is 'key value' lines; v2 has nr_periods, nr_throttled, throttled_usec."""
+    return {k: int(v) for k, v in (line.split() for line in text.splitlines() if line.strip())}
+
+
+def throttled_ratio(stat: dict[str, int]) -&gt; float:
+    """Share of CFS periods in which the cgroup hit its quota and was paused."""
+    periods = stat.get("nr_periods", 0)
+    return stat.get("nr_throttled", 0) / periods if periods else 0.0
+
+
+def read_limits(root: Path = Path("/sys/fs/cgroup")) -&gt; dict:
+    """Best effort: returns {'version', 'memory_bytes', 'cpus'}; None means no limit found."""
+    def read(name: str) -&gt; str | None:
+        try:
+            return (root / name).read_text()
+        except OSError:  # missing file, no permission, not Linux
+            return None
+
+    if (mem := read("memory.max")) is not None:
+        cpu = read("cpu.max")
+        return {"version": 2, "memory_bytes": parse_v2_memory_max(mem),
+                "cpus": parse_v2_cpu_max(cpu) if cpu else None}
+    if (mem := read("memory/memory.limit_in_bytes")) is not None:
+        q, p = read("cpu/cpu.cfs_quota_us"), read("cpu/cpu.cfs_period_us")
+        return {"version": 1, "memory_bytes": parse_v1_memory_limit(mem),
+                "cpus": parse_v1_cpu(q, p) if q and p else None}
+    return {"version": None, "memory_bytes": None, "cpus": None}
+
+
+def cfs_wall_ms(threads: int, cpu_ms_each: float, quota_ms: float, period_ms: float = 100) -&gt; float:
+    """Wall time for `threads` parallel threads that each need `cpu_ms_each` of CPU,
+    under a CFS quota (assumes enough cores to run every thread at once)."""
+    total, t = threads * cpu_ms_each, 0.0
+    while True:
+        burn_ms = quota_ms / threads          # wall time until this period's quota is gone
+        need_ms = total / threads             # wall time to finish the remaining work
+        if need_ms &lt;= burn_ms:
+            return t + need_ms
+        total -= quota_ms
+        t += period_ms                        # throttled until the next period starts
+
+
+if __name__ == "__main__":
+    import tempfile
+
+    assert parse_v2_memory_max("max\n") is None
+    assert parse_v2_memory_max("1073741824\n") == 1024**3
+    assert parse_v2_cpu_max("max 100000\n") is None
+    assert parse_v2_cpu_max("150000 100000\n") == 1.5
+    assert parse_v1_memory_limit("9223372036854771712\n") is None
+    assert parse_v1_memory_limit("536870912\n") == 512 * 1024**2
+    assert parse_v1_cpu("-1\n", "100000\n") is None
+    assert parse_v1_cpu("50000\n", "100000\n") == 0.5
+    stat = parse_cpu_stat("usage_usec 9000000\nnr_periods 1000\nnr_throttled 250\nthrottled_usec 4000000\n")
+    assert throttled_ratio(stat) == 0.25 and throttled_ratio({}) == 0.0
+
+    # Fake v2 and v1 trees, plus an empty one (what macOS effectively looks like).
+    with tempfile.TemporaryDirectory() as d:
+        v2 = Path(d, "v2"); v2.mkdir()
+        (v2 / "memory.max").write_text("268435456\n"); (v2 / "cpu.max").write_text("200000 100000\n")
+        assert read_limits(v2) == {"version": 2, "memory_bytes": 256 * 1024**2, "cpus": 2.0}
+        v1 = Path(d, "v1"); (v1 / "memory").mkdir(parents=True); (v1 / "cpu").mkdir()
+        (v1 / "memory/memory.limit_in_bytes").write_text("9223372036854771712\n")
+        (v1 / "cpu/cpu.cfs_quota_us").write_text("-1\n"); (v1 / "cpu/cpu.cfs_period_us").write_text("100000\n")
+        assert read_limits(v1) == {"version": 1, "memory_bytes": None, "cpus": None}
+        assert read_limits(Path(d, "nothing")) == {"version": None, "memory_bytes": None, "cpus": None}
+
+    # 8 threads x 25 ms CPU under a 1-CPU limit: 25 ms unthrottled, 112.5 ms throttled.
+    assert cfs_wall_ms(8, 25, quota_ms=800) == 25
+    assert cfs_wall_ms(8, 25, quota_ms=100) == 112.5
+    assert cfs_wall_ms(1, 25, quota_ms=100) == 25  # one thread never notices a 1-CPU limit
+
+    here = read_limits()  # real system: works with or without cgroups
+    mem = here["memory_bytes"]
+    print("cgroup version:", here["version"] or "none found")
+    print("memory limit:", f"{mem / 1024**2:.0f} MiB" if mem else "none (host memory applies)")
+    print("cpu limit:", here["cpus"] or f"none ({os.cpu_count()} host CPUs visible)")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+
+public class CgroupLimits {
+    static final long V1_UNLIMITED = 1L &lt;&lt; 62; // v1 reports "no limit" as a huge number
+
+    record Limits(Integer version, Long memoryBytes, Double cpus) {}
+
+    static Long parseV2MemoryMax(String text) {
+        String v = text.strip();
+        return v.equals("max") ? null : Long.parseLong(v);
+    }
+
+    static Double parseV2CpuMax(String text) {
+        String[] parts = text.strip().split("\\s+"); // "&lt;quota&gt; &lt;period&gt;" in microseconds
+        return parts[0].equals("max") ? null : Long.parseLong(parts[0]) / (double) Long.parseLong(parts[1]);
+    }
+
+    static Long parseV1MemoryLimit(String text) {
+        long v = Long.parseLong(text.strip());
+        return v &gt;= V1_UNLIMITED ? null : v;
+    }
+
+    static Double parseV1Cpu(String quotaText, String periodText) {
+        long quota = Long.parseLong(quotaText.strip());
+        return quota &lt;= 0 ? null : quota / (double) Long.parseLong(periodText.strip());
+    }
+
+    static Map&lt;String, Long&gt; parseCpuStat(String text) {
+        Map&lt;String, Long&gt; m = new HashMap&lt;&gt;();
+        for (String line : text.split("\n")) {
+            String[] kv = line.strip().split("\\s+");
+            if (kv.length == 2) m.put(kv[0], Long.parseLong(kv[1]));
+        }
+        return m;
+    }
+
+    static double throttledRatio(Map&lt;String, Long&gt; stat) {
+        long periods = stat.getOrDefault("nr_periods", 0L);
+        return periods == 0 ? 0.0 : stat.getOrDefault("nr_throttled", 0L) / (double) periods;
+    }
+
+    static String read(Path root, String name) {
+        try {
+            return Files.readString(root.resolve(name));
+        } catch (IOException | SecurityException e) { // missing file, not Linux, no permission
+            return null;
+        }
+    }
+
+    static Limits readLimits(Path root) {
+        String mem = read(root, "memory.max");
+        if (mem != null) {
+            String cpu = read(root, "cpu.max");
+            return new Limits(2, parseV2MemoryMax(mem), cpu == null ? null : parseV2CpuMax(cpu));
+        }
+        mem = read(root, "memory/memory.limit_in_bytes");
+        if (mem != null) {
+            String q = read(root, "cpu/cpu.cfs_quota_us"), p = read(root, "cpu/cpu.cfs_period_us");
+            return new Limits(1, parseV1MemoryLimit(mem), q == null || p == null ? null : parseV1Cpu(q, p));
+        }
+        return new Limits(null, null, null);
+    }
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) throws IOException {
+        check(parseV2MemoryMax("max\n") == null, "v2 max");
+        check(parseV2MemoryMax("1073741824\n") == 1L &lt;&lt; 30, "v2 bytes");
+        check(parseV2CpuMax("max 100000\n") == null, "v2 cpu max");
+        check(parseV2CpuMax("150000 100000\n") == 1.5, "v2 cpu 1.5");
+        check(parseV1MemoryLimit("9223372036854771712\n") == null, "v1 unlimited");
+        check(parseV1Cpu("-1\n", "100000\n") == null, "v1 no quota");
+        check(parseV1Cpu("50000\n", "100000\n") == 0.5, "v1 half cpu");
+        var stat = parseCpuStat("usage_usec 9000000\nnr_periods 1000\nnr_throttled 250\n");
+        check(throttledRatio(stat) == 0.25 &amp;&amp; throttledRatio(Map.of()) == 0.0, "throttle ratio");
+
+        Path tmp = Files.createTempDirectory("cg");
+        Path v2 = Files.createDirectories(tmp.resolve("v2"));
+        Files.writeString(v2.resolve("memory.max"), "268435456\n");
+        Files.writeString(v2.resolve("cpu.max"), "200000 100000\n");
+        check(readLimits(v2).equals(new Limits(2, 256L &lt;&lt; 20, 2.0)), "fake v2 tree");
+        check(readLimits(tmp.resolve("nothing")).equals(new Limits(null, null, null)), "no cgroups");
+
+        // What the JVM itself concluded (container-aware JVMs report the limit here).
+        Limits here = readLimits(Path.of("/sys/fs/cgroup"));
+        System.out.println("cgroup version: " + (here.version() == null ? "none found" : here.version()));
+        System.out.println("cgroup memory limit: " + (here.memoryBytes() == null ? "none" : (here.memoryBytes() &gt;&gt; 20) + " MiB"));
+        System.out.println("JVM max heap: " + (Runtime.getRuntime().maxMemory() &gt;&gt; 20) + " MiB");
+        System.out.println("JVM availableProcessors: " + Runtime.getRuntime().availableProcessors());
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The paths assume the container has its own cgroup namespace, so <code>/sys/fs/cgroup</code> is the container’s own group (the default with cgroup v2 on Docker and containerd). On cgroup v1 without a cgroup namespace, find your group in <code>/proc/self/cgroup</code> first. The Java version also prints what the JVM itself concluded (<code>maxMemory()</code>, <code>availableProcessors()</code>), which is the quickest check that container support works on your JDK and node. Run either one at startup and log the result.</p>
+
+<details class="think">
+  <summary><span class="q">A service has a 2 GiB memory limit and no CPU limit, on a 16-core node. The JVM reports <code>availableProcessors() = 16</code>. Is that a bug?</span></summary>
+  <div class="a"><p>No. With no CPU quota there is nothing to derive a smaller number from (newer JDKs deliberately ignore CPU shares, that is, requests, when counting processors; some older ones used them). But the consequence matters: G1 sizes its parallel GC threads, and frameworks size worker pools, for 16 cores while the scheduler only reserved your request. On a busy node you get a fraction of that. Set <code>-XX:ActiveProcessorCount</code> to roughly your CPU request, or size the pools explicitly.</p></div>
+</details>
+
+<h3 id="pid1">PID 1 and signals</h3>
+
+<p>Whatever your entrypoint starts becomes PID 1 inside the container’s PID namespace, and PID 1 is special in two ways (the general rules for signals are in <a href="cs-os.html">The OS under your code</a>):</p>
+<ol>
+  <li><b>No default signal actions.</b> For most processes, an unhandled <code>SIGTERM</code> terminates them. The kernel does not apply that default to the init process of a namespace: signals PID 1 has no handler for are ignored (except <code>SIGKILL</code> and <code>SIGSTOP</code> sent from the parent namespace). The JVM installs a <code>SIGTERM</code> handler (it runs shutdown hooks), and so does Python if your framework registers one; a bare script or a C binary may not.</li>
+  <li><b>Reaping zombies.</b> When a process exits, it stays a zombie until its parent calls <code>wait()</code>. Orphaned processes are re-parented to PID 1. If PID 1 is your Java app, which never waits on children it did not start, zombies from shell-outs accumulate until the PID limit is hit.</li>
+</ol>
+
+<p>The classic mistake is the <em>shell form</em>: <code>CMD java -jar app.jar</code> is run as <code>/bin/sh -c "java -jar app.jar"</code>. Depending on the shell, <code>sh</code> may stay as PID 1 with Java as its child. Docker or Kubernetes sends <code>SIGTERM</code> to <code>sh</code>, which does not forward it, so Java never hears it. After the grace period, everything is <code>SIGKILL</code>ed: in-flight requests are cut and shutdown hooks never run, on every single deploy. Exit code 137, reason <code>Error</code>.</p>
+
+<p>Fixes, from simplest:</p>
+<ul>
+  <li>Use the exec form: <code>ENTRYPOINT ["java", "-jar", "app.jar"]</code>.</li>
+  <li>If you need a wrapper script (to compute flags, say), end it with <code>exec java …</code> so Java replaces the shell as PID 1.</li>
+  <li>Use a tiny init that forwards signals and reaps zombies: <code>tini</code> as the entrypoint, or <code>docker run --init</code>. On ECS, set <code>initProcessEnabled: true</code> in the task definition’s <code>linuxParameters</code>. Kubernetes has no <code>--init</code> flag; put <code>tini</code> in the image if you spawn child processes.</li>
+</ul>
+
+<h3 id="shutdown">Graceful shutdown</h3>
+
+<p>Every deploy and every scale-in stops containers, so shutdown runs far more often than crashes do. In Kubernetes, when a pod is deleted:</p>
+<ol>
+  <li>The pod is marked terminating. In parallel, the endpoints controller removes it from Services, and that change propagates to kube-proxy, ingress controllers and load balancers over the next moments (often a second or more).</li>
+  <li>The <code>preStop</code> hook runs, if defined.</li>
+  <li>The kubelet sends <code>SIGTERM</code> to PID 1 of each container.</li>
+  <li>If containers are still running when <code>terminationGracePeriodSeconds</code> (default 30 s, counted from the start of termination, preStop included) runs out, the kubelet sends <code>SIGKILL</code>.</li>
+</ol>
+
+<p>Steps 1 and 3 race. If your app stops accepting connections the instant <code>SIGTERM</code> arrives, load balancers that have not yet heard about the removal keep sending requests, which fail. The standard fix is a short <code>preStop</code> sleep (5–15 s) so traffic stops arriving before shutdown begins; newer Kubernetes versions have a built-in <code>sleep</code> action for preStop, older ones need a <code>sleep</code> binary in the image. Then, on <code>SIGTERM</code>: fail readiness, stop taking new work, finish in-flight requests, close pools, flush, exit 0. In Quarkus, <code>quarkus.shutdown.timeout</code> enables a wait for active requests; keep the total under the grace period. For queue consumers, stop polling and let in-flight messages finish or return to the queue (the visibility timeout makes this safe for SQS).</p>
+
+<p>On ECS the sequence is similar: the task is deregistered from the target group (the ALB’s <em>deregistration delay</em>, 300 s by default, keeps existing connections alive while draining), the agent sends <code>SIGTERM</code>, then <code>SIGKILL</code> after the container’s <code>stopTimeout</code> (30 s default). Deployment strategies themselves (rolling, blue/green, canary) are covered in <a href="delivery.html#deploy-strategies">Delivery</a>.</p>
+
+<h3 id="logs">Logs go to stdout</h3>
+
+<p>Write logs to stdout and stderr, one event per line, preferably JSON. The runtime captures both streams and the platform ships them (<code>awslogs</code> or FireLens on ECS, Fluent Bit on EKS, CloudWatch Logs on Lambda). Log files inside the container vanish with it and are invisible to <code>kubectl logs</code>. Include a correlation ID in every line, and log your detected limits once at startup, so “what was this pod configured with?” is a log search.</p>
+
+<h2 id="k8s">Kubernetes for application engineers</h2>
+
+<p>You do not need to run a cluster to deploy to one well. You need about ten objects and the rules that connect them. Kubernetes is a set of controllers, each comparing the state you declared (“3 replicas of this pod template”) with the state that exists and acting to close the gap. That one idea, <em>declared state plus reconciliation loops</em>, explains most of its behaviour, including the surprising parts: delete a pod and it comes back, because the ReplicaSet still wants three.</p>
+
+<dl class="terms">
+  <dt>Pod</dt><dd>The unit of scheduling: one or more containers that share a network namespace (same IP, <code>localhost</code> between them), can share volumes, and are placed on one node together. Pods are disposable; their IPs change when they are replaced.</dd>
+  <dt>Deployment</dt><dd>Declares a pod template and a replica count, and manages rollouts. Changing the template (a new image, a new env var) creates a new ReplicaSet and shifts pods from old to new.</dd>
+  <dt>ReplicaSet</dt><dd>Keeps N pods matching a template running. You rarely touch it directly; old ReplicaSets are the Deployment’s rollback history.</dd>
+  <dt>Service</dt><dd>A stable virtual IP and DNS name (<code>orders.payments.svc.cluster.local</code>) in front of the pods whose labels match its selector, <em>and that are ready</em>. Readiness is how a pod joins and leaves a Service.</dd>
+  <dt>Ingress (or Gateway)</dt><dd>HTTP routing from outside the cluster to Services: hosts, paths, TLS. On EKS this is usually the AWS Load Balancer Controller creating an ALB. The newer Gateway API is the successor to Ingress.</dd>
+  <dt>ConfigMap and Secret</dt><dd>Configuration injected as environment variables or mounted files. Secrets are base64-encoded, not encrypted: encryption at rest in etcd is a cluster setting (managed services such as EKS increasingly turn it on), and anyone allowed to read a Secret sees plaintext. Many teams use AWS Secrets Manager with a CSI driver or an operator instead. Environment variables are read once at container start; mounted files update in place (eventually), so config changes reach env-var consumers only after a restart.</dd>
+</dl>
+
+<p>A Deployment for the Quarkus service, with the settings this page argues for:</p>
+
+<pre data-norun><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: orders}
+  strategy:
+    rollingUpdate: {maxSurge: 25%, maxUnavailable: 0}   # never dip below 3 ready pods
+  template:
+    metadata:
+      labels: {app: orders}
+    spec:
+      terminationGracePeriodSeconds: 45                 # preStop 10 s + drain up to ~30 s
+      containers:
+        - name: app
+          image: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/orders:1.42.0   # immutable tag
+          ports: [{containerPort: 8080}]
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=45 -XX:MaxDirectMemorySize=96m -XX:+ExitOnOutOfMemoryError"
+          envFrom:
+            - configMapRef: {name: orders-config}
+          resources:
+            requests: {cpu: "500m", memory: "1Gi"}
+            limits: {memory: "1Gi"}                     # no CPU limit: see "CPU limits and CFS throttling"
+          startupProbe:
+            httpGet: {path: /q/health/started, port: 8080}
+            periodSeconds: 5
+            failureThreshold: 24                        # up to ~120 s to boot before liveness starts
+          livenessProbe:
+            httpGet: {path: /q/health/live, port: 8080} # this process only
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /q/health/ready, port: 8080}
+            timeoutSeconds: 3
+          lifecycle:
+            preStop:
+              exec: {command: ["sleep", "10"]}          # needs a sleep binary in the image
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false</code></pre>
+
+<h3 id="probes">Probes: liveness, readiness, startup</h3>
+
+<p>Kubernetes asks your container three different questions, on a timer, and does something drastic with each answer. Getting the questions right is more important than any other setting on this page. (The general resilience view of health checks, including load balancer checks, is in <a href="patterns-resilience.html#health-checks">Resilience patterns</a>.)</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Probe</th><th>Question</th><th>On failure</th><th>Should check</th></tr></thead>
+  <tbody>
+    <tr><td>Startup</td><td>Has this container finished booting?</td><td>Keep waiting until <code>failureThreshold × periodSeconds</code>, then kill and restart</td><td>Boot complete: framework started, migrations done, caches loaded</td></tr>
+    <tr><td>Liveness</td><td>Is this process broken in a way only a restart fixes?</td><td><b>Kill and restart the container</b></td><td>Only this process: can it respond at all? Is the event loop or a critical thread stuck?</td></tr>
+    <tr><td>Readiness</td><td>Should this pod receive traffic right now?</td><td>Remove from Service endpoints; keep running</td><td>Warm-up done, not shutting down, not overloaded</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Liveness and readiness do not start until the startup probe has succeeded. The defaults for every probe are <code>periodSeconds: 10</code>, <code>timeoutSeconds: 1</code>, <code>failureThreshold: 3</code>, <code>initialDelaySeconds: 0</code>. A one-second timeout is aggressive for a JVM that can pause for garbage collection or is saturated under load.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="Timeline of a pod. It pulls the image, starts, and the startup probe fails a few times then succeeds. Only then do liveness and readiness probes begin. Readiness fails twice during warm-up then succeeds, and the pod joins the Service and receives traffic. On deletion, the pod leaves the endpoints, the preStop hook runs, SIGTERM is sent, the app drains and exits, and SIGKILL would follow if the grace period ran out.">
+      <defs>
+        <marker id="cnt-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">A pod’s life, as the probes see it</text>
+      <text x="16" y="50" class="t-small t-muted">red dot = probe failed · green dot = probe passed · time runs left to right, not to scale</text>
+
+      <!-- phases -->
+      <rect x="130" y="70" width="66" height="34" rx="6" class="box-2"/><text x="163" y="91" text-anchor="middle" class="t-small">pull</text>
+      <rect x="200" y="70" width="196" height="34" rx="6" class="box"/><text x="298" y="91" text-anchor="middle" class="t-small">starting</text>
+      <rect x="400" y="70" width="296" height="34" rx="6" class="box-accent"/><text x="548" y="91" text-anchor="middle" class="t-small">running</text>
+      <rect x="700" y="70" width="180" height="34" rx="6" class="box-trap"/><text x="790" y="91" text-anchor="middle" class="t-small">terminating</text>
+
+      <!-- lane labels -->
+      <text x="16" y="144" class="t-small">startup probe</text>
+      <text x="16" y="184" class="t-small">liveness probe</text>
+      <text x="16" y="224" class="t-small">readiness probe</text>
+      <text x="16" y="264" class="t-small">gets traffic</text>
+      <line x1="130" y1="160" x2="880" y2="160" class="grid-line"/>
+      <line x1="130" y1="200" x2="880" y2="200" class="grid-line"/>
+      <line x1="130" y1="240" x2="880" y2="240" class="grid-line"/>
+      <line x1="130" y1="280" x2="880" y2="280" class="grid-line"/>
+
+      <!-- startup lane -->
+      <circle cx="222" cy="140" r="6" class="fill-trap"/>
+      <circle cx="254" cy="140" r="6" class="fill-trap"/>
+      <circle cx="286" cy="140" r="6" class="fill-trap"/>
+      <circle cx="318" cy="140" r="6" class="fill-trap"/>
+      <circle cx="350" cy="140" r="6" class="fill-trap"/>
+      <circle cx="382" cy="140" r="6" class="fill-drill"/>
+      <text x="410" y="144" class="t-small t-muted">fails during boot are expected; the others wait for this</text>
+
+      <!-- liveness lane -->
+      <text x="210" y="184" class="t-small t-muted">paused</text>
+      <circle cx="412" cy="180" r="6" class="fill-drill"/>
+      <circle cx="462" cy="180" r="6" class="fill-drill"/>
+      <circle cx="512" cy="180" r="6" class="fill-drill"/>
+      <circle cx="562" cy="180" r="6" class="fill-drill"/>
+      <circle cx="612" cy="180" r="6" class="fill-drill"/>
+      <circle cx="662" cy="180" r="6" class="fill-drill"/>
+
+      <!-- readiness lane -->
+      <text x="210" y="224" class="t-small t-muted">paused</text>
+      <circle cx="412" cy="220" r="6" class="fill-trap"/>
+      <circle cx="437" cy="220" r="6" class="fill-trap"/>
+      <circle cx="462" cy="220" r="6" class="fill-drill"/>
+      <circle cx="512" cy="220" r="6" class="fill-drill"/>
+      <circle cx="562" cy="220" r="6" class="fill-drill"/>
+      <circle cx="612" cy="220" r="6" class="fill-drill"/>
+      <circle cx="662" cy="220" r="6" class="fill-drill"/>
+
+      <!-- traffic lane -->
+      <rect x="462" y="252" width="238" height="20" rx="4" class="box-accent"/>
+      <text x="581" y="266" text-anchor="middle" class="t-small">in Service endpoints</text>
+      <rect x="702" y="252" width="40" height="20" rx="4" class="box-2 dashed"/>
+      <text x="750" y="266" class="t-small t-muted">stragglers</text>
+
+      <!-- termination markers -->
+      <line x1="700" y1="290" x2="700" y2="318" class="edge-strong"/>
+      <line x1="742" y1="290" x2="742" y2="352" class="edge-strong"/>
+      <line x1="800" y1="290" x2="800" y2="318" class="edge-strong"/>
+      <line x1="874" y1="290" x2="874" y2="352" class="edge-trap dashed"/>
+      <text x="694" y="334" text-anchor="end" class="t-small">delete: leave endpoints, preStop starts</text>
+      <text x="736" y="372" text-anchor="end" class="t-small">preStop done: SIGTERM</text>
+      <text x="806" y="334" class="t-small">exit 0</text>
+      <text x="880" y="372" text-anchor="end" class="t-small t-trap">grace over: SIGKILL</text>
+
+      <!-- grace bracket -->
+      <line x1="700" y1="396" x2="872" y2="396" class="edge" marker-end="url(#cnt-f3-ah)"/>
+      <text x="694" y="400" text-anchor="end" class="t-small t-muted">terminationGracePeriodSeconds (default 30 s) counts from delete</text>
+    </svg>
+  </div>
+  <figcaption><b>Startup gates the other two probes; readiness gates traffic; termination races traffic.</b> A pod receives traffic only between its first passing readiness check and its removal from endpoints. The dashed straggler box is the propagation delay that a short preStop sleep covers. If the app has not exited when the grace period ends, it gets <code>SIGKILL</code> and exit code 137.</figcaption>
+</figure>
+
+<p>The dangerous probes, all seen in real clusters:</p>
+<ul>
+  <li><b>Liveness that checks a dependency.</b> The database has a 20-second blip; every pod fails liveness together; Kubernetes restarts the whole fleet; pods come back cold and all reconnect at once while the database is recovering. A dependency outage became a full outage plus a thundering herd.</li>
+  <li><b>Liveness and readiness on the same endpoint.</b> Quarkus’s aggregate <code>/q/health</code> (and Spring’s <code>/actuator/health</code>) includes readiness checks such as the datasource. Point liveness at it and you have the bug above without writing it.</li>
+  <li><b>Liveness without a startup probe on a slow starter.</b> A JVM service that needs 45 s to boot, with liveness acting after 10 + 3 × 10 = 40 s, is killed just before it would have been ready, forever. The pod enters <code>CrashLoopBackOff</code> (restart delays of 10 s, 20 s, 40 s, … capped at 5 minutes).</li>
+  <li><b>Timeouts shorter than your worst pause.</b> A 1 s timeout and a 1.2 s GC pause make a healthy pod look dead. With <code>failureThreshold: 1</code>, one slow response restarts it.</li>
+</ul>
+
+<div class="misfit" id="ff-liveness-db">
+  <p class="misfit-head"><span>Looks like it fits</span>“The liveness probe should check the database, to be thorough”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>If the service cannot reach its database it is not healthy in any useful sense, so a “real” health check should say so.</dd>
+    <dt class="fail">Why it fails</dt><dd>Liveness answers “will a restart fix this?”. A restart does not fix a database outage. Because every pod shares the database, every pod fails at the same moment and is restarted together, which removes all capacity and adds a reconnect storm.</dd>
+    <dt>Breaking input</dt><dd>3 pods, liveness on <code>/q/health</code> including the datasource check, period 10 s, threshold 3; a 30-second failover of the RDS primary restarts all 3 pods within the same ~30 s window. The probe checker below flags this configuration as DANGER.</dd>
+    <dt class="instead">Use instead</dt><dd>Liveness checks only the process (<code>/q/health/live</code>). Handle dependency failures in the request path with timeouts, circuit breakers and fast errors. Put a dependency in readiness only if this pod truly cannot serve <em>anything</em> without it, knowing that all pods will leave the Service together.</dd>
+    <dt>Tell-tale sign</dt><dd>Restart counts across all pods jump at the same time as a dependency alarm.</dd>
+  </dl>
+</div>
+
+<p>A probe review as code, so you can run it against a service’s settings before the incident instead of after:</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Review Kubernetes-style probe settings against the rules on this page."""
+from dataclasses import dataclass
+
+LOCAL = "self"  # the endpoint only inspects this process
+
+
+@dataclass(frozen=True)
+class Probe:
+    kind: str                    # "liveness" | "readiness" | "startup"
+    path: str
+    touches: frozenset[str]      # what the endpoint calls: {"self"}, {"self", "db"}, ...
+    initial_delay: int = 0       # seconds; Kubernetes defaults below
+    period: int = 10
+    timeout: int = 1
+    failure_threshold: int = 3
+
+    def seconds_to_act(self) -&gt; int:
+        """Roughly how long a never-healthy container survives before the probe acts."""
+        return self.initial_delay + self.period * self.failure_threshold
+
+
+def review(probes: list[Probe], startup_p99_s: float, worst_pause_s: float) -&gt; list[tuple[str, str]]:
+    by = {p.kind: p for p in probes}
+    live, ready, start = by.get("liveness"), by.get("readiness"), by.get("startup")
+    out: list[tuple[str, str]] = []
+    if live:
+        if live.touches - {LOCAL}:
+            out.append(("DANGER", f"liveness touches {sorted(live.touches - {LOCAL})}: a dependency blip restarts every pod"))
+        if live.failure_threshold == 1:
+            out.append(("WARN", "liveness failure_threshold=1: one slow response restarts the container"))
+        if ready and ready.path == live.path:
+            out.append(("WARN", f"liveness and readiness share {live.path}: they answer different questions"))
+        # Liveness is held off until a startup probe succeeds; without one it must outlast boot.
+        if not start and live.seconds_to_act() &lt; startup_p99_s:
+            out.append(("DANGER", f"liveness acts after ~{live.seconds_to_act()}s but boot takes {startup_p99_s}s: restart loop"))
+    if start and start.seconds_to_act() &lt; startup_p99_s:
+        out.append(("DANGER", f"startup probe gives up after ~{start.seconds_to_act()}s; boot takes {startup_p99_s}s"))
+    for p in probes:
+        if p.timeout &lt;= worst_pause_s:
+            out.append(("WARN", f"{p.kind} timeout {p.timeout}s &lt;= worst pause {worst_pause_s}s: false failures"))
+    if not ready:
+        out.append(("WARN", "no readiness probe: traffic arrives before warm-up finishes"))
+    elif ready.touches - {LOCAL}:
+        out.append(("WARN", f"readiness touches {sorted(ready.touches - {LOCAL})}: all pods go unready together"))
+    return out
+
+
+if __name__ == "__main__":
+    # Trace 3: liveness pointed at the aggregate /q/health, which includes the datasource check.
+    bad = [Probe("liveness", "/q/health", frozenset({LOCAL, "db"}), initial_delay=10),
+           Probe("readiness", "/q/health", frozenset({LOCAL, "db"}))]
+    found = review(bad, startup_p99_s=45, worst_pause_s=0.3)
+    levels = [lvl for lvl, _ in found]
+    assert levels.count("DANGER") == 2          # touches db + restart loop during a 45 s boot
+    assert any("share /q/health" in msg for _, msg in found)
+    assert any("all pods go unready" in msg for _, msg in found)
+
+    good = [Probe("startup", "/q/health/started", frozenset({LOCAL}), period=5, failure_threshold=24),
+            Probe("liveness", "/q/health/live", frozenset({LOCAL}), timeout=3),
+            Probe("readiness", "/q/health/ready", frozenset({LOCAL}), timeout=3)]
+    assert review(good, startup_p99_s=45, worst_pause_s=0.3) == []
+
+    # Edge cases: a startup probe that is too short, and a long GC pause vs a 1 s timeout.
+    short = [Probe("startup", "/s", frozenset({LOCAL}), period=5, failure_threshold=6), good[1], good[2]]
+    assert review(short, 45, 0.3) == [("DANGER", "startup probe gives up after ~30s; boot takes 45s")]
+    assert any("timeout 1s" in m for _, m in review([Probe("readiness", "/r", frozenset({LOCAL}))], 5, 1.2))
+    assert review([], 5, 0.1) == [("WARN", "no readiness probe: traffic arrives before warm-up finishes")]
+
+    for level, msg in found:
+        print(f"{level:6} {msg}")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class ProbeReview {
+    static final String LOCAL = "self"; // the endpoint only inspects this process
+
+    record Probe(String kind, String path, Set&lt;String&gt; touches, int initialDelay, int period,
+                 int timeout, int failureThreshold) {
+        // Kubernetes defaults: initialDelay 0, period 10 s, timeout 1 s, failureThreshold 3.
+        static Probe of(String kind, String path, Set&lt;String&gt; touches) {
+            return new Probe(kind, path, touches, 0, 10, 1, 3);
+        }
+
+        int secondsToAct() { return initialDelay + period * failureThreshold; }
+
+        Set&lt;String&gt; external() {
+            Set&lt;String&gt; s = new TreeSet&lt;&gt;(touches);
+            s.remove(LOCAL);
+            return s;
+        }
+    }
+
+    record Finding(String level, String msg) {}
+
+    static List&lt;Finding&gt; review(List&lt;Probe&gt; probes, double startupP99, double worstPause) {
+        Map&lt;String, Probe&gt; by = new HashMap&lt;&gt;();
+        for (Probe p : probes) by.put(p.kind(), p);
+        Probe live = by.get("liveness"), ready = by.get("readiness"), start = by.get("startup");
+        List&lt;Finding&gt; out = new ArrayList&lt;&gt;();
+        if (live != null) {
+            if (!live.external().isEmpty())
+                out.add(new Finding("DANGER", "liveness touches " + live.external() + ": a dependency blip restarts every pod"));
+            if (live.failureThreshold() == 1)
+                out.add(new Finding("WARN", "liveness failureThreshold=1: one slow response restarts the container"));
+            if (ready != null &amp;&amp; ready.path().equals(live.path()))
+                out.add(new Finding("WARN", "liveness and readiness share " + live.path()));
+            // Liveness waits for a startup probe; without one it must outlast boot.
+            if (start == null &amp;&amp; live.secondsToAct() &lt; startupP99)
+                out.add(new Finding("DANGER", "liveness acts after ~" + live.secondsToAct() + "s, before boot finishes: restart loop"));
+        }
+        if (start != null &amp;&amp; start.secondsToAct() &lt; startupP99)
+            out.add(new Finding("DANGER", "startup probe gives up after ~" + start.secondsToAct() + "s"));
+        for (Probe p : probes)
+            if (p.timeout() &lt;= worstPause)
+                out.add(new Finding("WARN", p.kind() + " timeout " + p.timeout() + "s &lt;= worst pause: false failures"));
+        if (ready == null)
+            out.add(new Finding("WARN", "no readiness probe: traffic arrives before warm-up finishes"));
+        else if (!ready.external().isEmpty())
+            out.add(new Finding("WARN", "readiness touches " + ready.external() + ": all pods go unready together"));
+        return out;
+    }
+
+    static long count(List&lt;Finding&gt; fs, String level) {
+        return fs.stream().filter(f -&gt; f.level().equals(level)).count();
+    }
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) {
+        Set&lt;String&gt; local = Set.of(LOCAL), withDb = Set.of(LOCAL, "db");
+        var bad = List.of(new Probe("liveness", "/q/health", withDb, 10, 10, 1, 3),
+                          Probe.of("readiness", "/q/health", withDb));
+        var found = review(bad, 45, 0.3);
+        check(count(found, "DANGER") == 2 &amp;&amp; count(found, "WARN") == 2, "bad config: " + found);
+
+        var good = List.of(new Probe("startup", "/q/health/started", local, 0, 5, 1, 24),
+                           new Probe("liveness", "/q/health/live", local, 0, 10, 3, 3),
+                           new Probe("readiness", "/q/health/ready", local, 0, 10, 3, 3));
+        check(review(good, 45, 0.3).isEmpty(), "good config is clean");
+
+        var shortStart = List.of(new Probe("startup", "/s", local, 0, 5, 1, 6), good.get(1), good.get(2));
+        check(review(shortStart, 45, 0.3).equals(List.of(new Finding("DANGER", "startup probe gives up after ~30s"))), "short startup");
+        check(review(List.of(), 5, 0.1).size() == 1, "missing readiness");
+
+        found.forEach(f -&gt; System.out.printf("%-6s %s%n", f.level(), f.msg()));
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The rules are this page’s, not an official linter. <code>seconds_to_act</code> is approximate (Kubernetes adds jitter and the first probe may run at the start of the window). Feed it your real boot time (p99 across recent deploys, not your laptop) and your worst observed GC pause.</p>
+
+<details class="think">
+  <summary><span class="q">Your service calls a payments API that is down. Should <em>readiness</em> fail?</span></summary>
+  <div class="a"><p>Usually not. If every pod depends on the same payments API, failing readiness removes every pod from the Service, so requests that did not need payments (order lookups, health pages, everything else) now fail too, and callers get connection errors instead of a clear 503 with a message. Readiness is for conditions <em>local to this pod</em> (warming, draining, overloaded), where moving traffic to other pods helps. A shared dependency is better handled in code: a circuit breaker that fails payment calls fast while the rest of the API keeps working.</p></div>
+</details>
+
+<h3 id="hpa">Autoscaling with the HPA</h3>
+
+<p>The HPA’s core rule is proportional: <code>desired = ceil(current × currentMetric / target)</code>. With 4 pods at 90% average CPU utilisation and a 60% target, it wants <code>ceil(4 × 90 / 60) = 6</code>. CPU utilisation here means usage divided by the <em>request</em>, so a pod without a CPU request cannot be scaled on CPU at all. By default the HPA scales up quickly and waits for a 5-minute stabilisation window before scaling down, to avoid flapping.</p>
+
+<p>Two traps. CPU is a poor signal for I/O-bound services (a Quarkus service waiting on DynamoDB has low CPU at any load); scale on request rate or queue depth instead (KEDA can scale on SQS depth or Kinesis lag). And new pods arrive only after boot: a JVM that needs 60 s to become ready cannot absorb a 10-second spike, so keep headroom with a higher minimum.</p>
+
+<h3 id="rolling">Rolling updates</h3>
+
+<p>A Deployment rollout creates new pods and removes old ones in steps bounded by <code>maxSurge</code> (extra pods allowed above the replica count, default 25%) and <code>maxUnavailable</code> (pods allowed below it, default 25%). New pods count as available only after their readiness probe passes (plus <code>minReadySeconds</code>, if set). That is why readiness is your rollout safety net: a version that never becomes ready stalls the rollout instead of replacing the fleet. <code>kubectl rollout undo deployment/orders</code> goes back to the previous ReplicaSet. Canary and blue/green strategies are in <a href="delivery.html#deploy-strategies">Delivery</a>.</p>
+
+<h3 id="eviction">Node pressure and eviction</h3>
+
+<p>Your container’s limit is not the only way to lose memory. If the <em>node</em> runs low (the sum of all pods’ usage approaches capacity, which happens when pods use more than they requested), the kubelet evicts pods to protect the node: it stops them and marks them <code>Failed</code> with reason <code>Evicted</code> and a message such as “The node was low on resource: memory”. The default hard threshold on Linux is <code>memory.available &lt; 100Mi</code>. Eviction ranks pods by whether their usage exceeds their requests, then by priority, then by how far over the request they are. BestEffort pods, and Burstable pods well above their requests, go first; Guaranteed pods last. If the kubelet is not fast enough, the kernel’s node-level OOM killer acts instead.</p>
+
+<p>The practical rule: <b>set memory request equal to memory limit</b> for services you care about. Memory requests lower than actual use are a loan the node may call in at the worst moment. Disk can also cause eviction (<code>nodefs</code> and <code>imagefs</code> pressure), usually from logs written inside containers or large images.</p>
+
+<h3 id="ecs">The same ideas on ECS and Fargate</h3>
+
+<p>ECS is AWS’s own orchestrator: simpler than Kubernetes, fewer objects, deeply integrated with ALB, IAM and CloudWatch. Fargate is a launch type (for ECS and EKS) where AWS runs each task in its own isolated environment and you never see a node. The concepts map closely:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Kubernetes</th><th>ECS / Fargate</th><th>Difference worth knowing</th></tr></thead>
+  <tbody>
+    <tr><td>Pod spec</td><td>Task definition</td><td>Versioned as revisions (<code>orders:57</code>); a deploy points the service at a new revision</td></tr>
+    <tr><td>Pod</td><td>Task</td><td>On Fargate, each task gets its own isolated compute and its own ENI</td></tr>
+    <tr><td>Deployment + ReplicaSet</td><td>Service (desired count, deployment configuration)</td><td>Rolling via <code>minimumHealthyPercent</code> / <code>maximumPercent</code>; blue/green via CodeDeploy; deployment circuit breaker can auto-roll back</td></tr>
+    <tr><td>Service (ClusterIP, DNS)</td><td>Service Connect or Cloud Map service discovery</td><td>Or an internal ALB</td></tr>
+    <tr><td>Ingress</td><td>ALB listener rules + target group</td><td>Target type <code>ip</code> for Fargate (awsvpc networking)</td></tr>
+    <tr><td>ConfigMap / Secret</td><td><code>environment</code> / <code>secrets</code> from SSM Parameter Store or Secrets Manager</td><td>Resolved at task start; changes need a new task</td></tr>
+    <tr><td>Requests / limits</td><td>Container <code>cpu</code> (shares), <code>memoryReservation</code> (soft), <code>memory</code> (hard); task-level <code>cpu</code>/<code>memory</code></td><td>On Fargate the task size is a hard cap and is what you pay for</td></tr>
+    <tr><td>Liveness probe</td><td>Container <code>healthCheck</code> (a command run inside the container)</td><td>An unhealthy essential container gets the task replaced</td></tr>
+    <tr><td>Readiness probe</td><td>ALB target group health check</td><td>Failing it also gets the task <em>replaced</em>, not just removed (see below)</td></tr>
+    <tr><td>Startup probe</td><td><code>healthCheckGracePeriodSeconds</code>; container <code>healthCheck.startPeriod</code></td><td>Ignore failing checks for a while after start</td></tr>
+    <tr><td><code>terminationGracePeriodSeconds</code></td><td>Container <code>stopTimeout</code> (default 30 s)</td><td>Fargate caps it at 120 s</td></tr>
+    <tr><td>HPA</td><td>Application Auto Scaling (target tracking, step scaling)</td><td>Target tracking on ALB request count per target is often better than CPU</td></tr>
+    <tr><td>Node</td><td>EC2 container instance, or none on Fargate</td><td>Fargate removes node pressure and eviction from your worries</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: on ECS, the load balancer health check is also a liveness check</p>
+  <p>In Kubernetes, a failing readiness probe only removes a pod from traffic. On ECS, a task that fails its ALB target group health check is marked unhealthy and the service scheduler stops it and starts a replacement. So an ALB health check pointed at an endpoint that touches the database gives you the Kubernetes “liveness checks the database” failure: a dependency blip, then every task replaced. <b>Use it:</b> point the ALB health check at a cheap, process-local endpoint, set <code>healthCheckGracePeriodSeconds</code> above your boot time, and handle dependency failures in code.</p>
+</aside>
+
+<h2 id="serverless">Serverless: the Lambda execution model</h2>
+
+<p>Lambda takes the container idea to its end point: you supply a handler; AWS supplies everything from the hardware to the runtime, starts copies on demand, and bills per millisecond of execution. The operational details you already use (event source mappings, concurrency settings, retries, partial batch failures) are in <a href="sys-aws.html#lambda">Your stack: Lambda</a>. Here is the machine underneath, because it explains the behaviour.</p>
+
+<h3 id="lambda-env">Execution environments, cold and warm</h3>
+
+<p>An <b>execution environment</b> is an isolated sandbox running your runtime and your code with the memory you configured, inside a Firecracker microVM that is never shared with another AWS account. Its lifecycle has three phases:</p>
+<ol>
+  <li><b>Init.</b> Lambda fetches your code (zip or container image), starts the runtime, runs any extensions, then runs your initialisation code: everything at module scope in Python, static initialisers and the handler class constructor in Java. For on-demand functions this phase is limited to about 10 seconds.</li>
+  <li><b>Invoke.</b> Lambda calls your handler with one event. The environment handles one invocation at a time. When the handler returns, the environment is <em>frozen</em>: its processes are paused, not stopped.</li>
+  <li><b>Shutdown.</b> After some idle time (not documented, not guaranteed), or when Lambda rebalances, the environment is destroyed. Your code gets little or no notice.</li>
+</ol>
+
+<p>A <b>cold start</b> is an invocation that had to wait for Init. A <b>warm start</b> reuses a frozen environment: it thaws and calls the handler, with your globals, open connections and <code>/tmp</code> contents intact. Concurrency is the number of environments busy at once: 100 requests per second at 200 ms each need about 20 concurrent environments (Little’s Law: concurrency = arrival rate × duration). A burst of new concurrency means a burst of cold starts.</p>
+
+<p>Consequences you can act on:</p>
+<ul>
+  <li><b>Do expensive setup at init, once</b>: SDK clients, connection pools, config, ML models. Do not do per-request work there.</li>
+  <li><b>Work after return may not run.</b> Background threads and async tasks are frozen with the environment. Flush logs and metrics before returning (or use an extension built for this).</li>
+  <li><b>Clocks jump.</b> A connection idle for an hour of freeze looks fresh to your pool; the server closed it long ago. Validate or refresh connections on use.</li>
+  <li><b><code>/tmp</code> is per environment</b>, 512 MB by default and configurable up to 10,240 MB. It survives warm starts and is not shared between concurrent environments.</li>
+  <li><b>CPU scales with memory.</b> Lambda allocates CPU in proportion to configured memory (1,769 MB gets one full vCPU’s worth, per AWS documentation). A CPU-bound function at 128 MB can be slower <em>and</em> more expensive than the same function at 1 GB. Measure with AWS Lambda Power Tuning.</li>
+</ul>
+
+<h3 id="lambda-packaging">Packages, layers and container images</h3>
+
+<p>Lambda accepts code two ways. A <b>zip package</b> is limited to 50 MB zipped for direct upload and 250 MB unzipped including <b>layers</b> (zip archives of shared libraries or runtimes, up to five per function, extracted into <code>/opt</code>). A <b>container image</b> can be up to 10 GB, must implement the Lambda Runtime API (AWS base images include it; for others add the runtime interface client), and is stored in ECR. Lambda loads image content lazily in chunks and deduplicates and caches common content (Brooker et al., USENIX ATC 2023, describe the design), so a large image does not mean a proportionally slow cold start, but every byte your code actually reads at init still has to arrive. Images are the natural choice if you already have container tooling, or need native dependencies or more than 250 MB; zips are simpler for small functions.</p>
+
+<p>Cold start mitigations, roughly from cheapest:</p>
+<ul>
+  <li>Ship less and import less: drop unused dependencies, import heavy modules lazily, avoid scanning the classpath at startup.</li>
+  <li>Pick a fast-starting runtime path: Quarkus or Micronaut with build-time wiring, or a GraalVM native image, start far faster than a reflection-heavy JVM framework.</li>
+  <li><b>SnapStart</b> (Java, and since 2024 Python and .NET on supported runtimes): Lambda snapshots the initialised environment and resumes new environments from the snapshot. Anything unique captured at init (random seeds, credentials, connections) is now shared by every resumed copy; use the runtime hooks to refresh them.</li>
+  <li><b>Provisioned concurrency</b>: pay to keep N environments initialised. Removes cold starts up to N, at a fixed hourly cost.</li>
+</ul>
+
+<h3 id="when-serverless">When serverless, when containers</h3>
+
+<p>The decision is about workload shape more than technology. Five questions decide most cases:</p>
+
+<dl class="terms">
+  <dt>How steady is the load?</dt><dd>Lambda bills per request and per GB-second of execution; a container bills per hour whether busy or idle. Spiky, low or unpredictable traffic favours Lambda; high, steady traffic favours containers.</dd>
+  <dt>How long does one unit of work run?</dt><dd>Lambda’s maximum timeout is 15 minutes. Long batch jobs, stream processors that hold state, and anything that must run for hours belong in containers (ECS tasks, AWS Batch) or Step Functions orchestrating shorter steps.</dd>
+  <dt>How many connections does it hold?</dt><dd>Each Lambda environment holds its own connections. 500 concurrent environments with a pool of 5 each is 2,500 connections to a database sized for 200. Use RDS Proxy, HTTP-based data APIs, or DynamoDB; or run a container fleet with a shared, bounded pool. WebSockets and long-lived streaming connections fit containers (or API Gateway WebSocket APIs) better than functions.</dd>
+  <dt>What latency do you promise?</dt><dd>Warm Lambda latency is fine for most APIs. Cold starts add from roughly a hundred milliseconds to several seconds depending on runtime and package. If your p99 matters and traffic is bursty, budget for provisioned concurrency or use containers.</dd>
+  <dt>Who operates it?</dt><dd>Lambda removes patching, capacity planning and node management. That saving is real money, often more than the compute difference.</dd>
+</dl>
+
+<p>A worked cost example, with public on-demand list prices at the time of writing (x86, us-east-1; prices vary by region and change, so recompute with current numbers). An API handles requests that take 50 ms at 512 MB on Lambda. Lambda charges about $0.0000166667 per GB-second plus $0.20 per million requests. Per steady request per second over a 30-day month: 2.592 million requests × (0.05 s × 0.5 GB × $0.0000166667 + $0.0000002) ≈ $1.60. So 1 req/s costs about $1.60 a month, 10 req/s about $16, 100 req/s about $160. On Fargate, a 0.5 vCPU / 1 GB task costs about (0.5 × $0.04048 + 1 × $0.004445) × 720 h ≈ $17.80 a month; two tasks for availability, $35.50, and two such tasks can comfortably serve 100 req/s of 50 ms I/O-bound requests. The crossover for compute alone is near 22 req/s sustained. The front door changes the picture: API Gateway charges per request while an ALB charges per hour plus capacity units, so at high request rates the API Gateway bill can exceed the Lambda bill.</p>
+
+<div class="misfit" id="ff-serverless-cheaper">
+  <p class="misfit-head"><span>Looks like it fits</span>“Serverless is always cheaper, you only pay for what you use”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>No idle cost, and the first few services on Lambda really did cost a few dollars a month.</dd>
+    <dt class="fail">Why it fails</dt><dd>“Pay per use” has a higher unit price than “pay per hour”, and the gap grows with steady load. Per-request charges for API Gateway, and for SQS, Kinesis or logs at high volume, add up faster than the compute.</dd>
+    <dt>Breaking input</dt><dd>Steady 100 req/s, 50 ms at 512 MB: about $160 a month of Lambda compute and requests, versus about $36 for two small Fargate tasks (list prices at the time of writing; arithmetic above).</dd>
+    <dt class="instead">Use instead</dt><dd>Model cost at expected <em>and</em> peak load for both options, including the front door and the people cost of operating containers. Lambda for spiky or low traffic and glue; containers for steady high throughput.</dd>
+    <dt>Tell-tale sign</dt><dd>Lambda concurrency graphs that look like a flat line well above zero, 24 hours a day.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the line between Lambda and containers keeps moving</p>
+  <p>AWS keeps adding options in the middle: Lambda functions packaged as container images, Lambda SnapStart, Lambda Managed Instances (announced in late 2025, running functions on EC2 capacity you choose, with multiple concurrent requests per environment), ECS on Fargate with scale-to-zero patterns, ECS Express Mode (App Runner closed to new customers in April 2026). <b>Use it:</b> when someone frames a design as “Lambda or Kubernetes”, ask what property they need (scale to zero, long runs, connection reuse, steady cost) and check the current menu, because a third option may give exactly that.</p>
+</aside>
+
+<h3 id="twelve-factor">Twelve-factor principles that still matter</h3>
+
+<p>The Twelve-Factor App (Adam Wiggins and colleagues at Heroku, 2011) is a short list of rules for apps that run well on platforms that start, stop and move them freely. Four of the twelve do most of the work on containers and Lambda:</p>
+<ul>
+  <li><b>Config in the environment.</b> One image for every environment; differences come from environment variables or injected config. Never build a “prod image”.</li>
+  <li><b>Stateless processes.</b> Anything that must survive a restart lives in a backing service (DynamoDB, S3, RDS, Redis). Your container or Lambda environment can disappear at any moment.</li>
+  <li><b>Disposability.</b> Start fast, shut down gracefully on <code>SIGTERM</code>. Fast start makes scaling and recovery work; graceful stop makes deploys invisible.</li>
+  <li><b>Dev/prod parity.</b> Same image, same dependencies, ideally the same backing service types (LocalStack or Testcontainers rather than mocks for the important paths).</li>
+</ul>
+
+<h2 id="worked">Worked traces</h2>
+
+<p>Four incidents, each solved with the SOLVED loop. Notice where the time goes: the fix is usually one line, and the work is building the right model (step O) and finding the measurement that separates the hypotheses (step E). The <a href="moves-search.html">discovery moves</a> named in the tags are the ones that did the work.</p>
+
+<h3 id="trace-137">Trace 1: exit 137 with a healthy heap (the hook)</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A Quarkus pod with a 1 GiB memory limit and <code>-XX:MaxRAMPercentage=75</code> is OOMKilled roughly every twenty minutes under normal traffic. Heap usage stays near 60% of max. No <code>OutOfMemoryError</code>. Goal: stop the kills without guessing at a bigger limit.</li>
+  <li><span class="tag">O</span> Model: one process in a cgroup with <code>memory.max</code> = 1 GiB. The kernel kills when the <em>whole process’s</em> charged memory crosses it. Heap is one term in that sum. Exit 137 plus reason <code>OOMKilled</code> confirms the kernel did it, not the JVM.</li>
+  <li class="wrong"><span class="tag">V</span> First instinct: “a memory leak”. Take a heap dump before the kill. The dump shows about 250 MiB of live objects and no suspicious growth between dumps. Next instinct: raise <code>MaxRAMPercentage</code> to 85 to give the heap more room. The pod now dies in twelve minutes instead of twenty. Wrong direction, and the speed-up is a clue: more heap means less room for everything else.</li>
+  <li><span class="tag">L</span> Extremes: memory is fine at boot and fatal at twenty minutes. What grows over time besides live heap? Committed heap (G1 expands the heap towards max and does not hurry to give it back, so the kernel is charged for 768 MiB even when only about 250 are live), metaspace and code cache during warm-up, thread count as pools grow, and direct buffers as traffic ramps.</li>
+  <li><span class="tag">E</span> Measure instead of guessing: restart with <code>-XX:NativeMemoryTracking=summary</code>, then <code>jcmd 1 VM.native_memory summary</code> at 5 and 15 minutes. Heap committed: 768 MiB. Class: 110. Thread: about 150 (150 threads). Code: 48. Other (mostly direct buffers): 30 rising to 96. GC: about 40. Add native allocations NMT does not name and the working set crosses 1,024 MiB.</li>
+  <li class="aha"><span class="tag">O</span> The heap graph showed <em>used</em> heap; the kernel charges <em>committed</em> memory for everything. Run the numbers through the budget code: 1,250 MiB needed for a 1,024 MiB limit. The limit never fit this configuration; it only took twenty minutes of traffic to fill the non-heap areas.</li>
+  <li><span class="tag">D</span> Solve for the heap: about 455 MiB leaves a 10% margin, so <code>-XX:MaxRAMPercentage=45</code>, plus <code>-XX:MaxDirectMemorySize=96m</code> to bound Netty’s buffers. Alternative if the heap genuinely needs 768 MiB: raise the limit to 1.5 GiB and keep 50%. No kills in a week. Debrief: “Read heap usage as the JVM’s view; the kernel’s view is NMT plus working set. Step O: model the whole process, not the heap.”</li>
+</ol>
+
+<p>Back to the hook: the kernel’s OOM killer killed it, the heap graph looked fine because it showed used heap rather than everything the process had committed, and the first number to change is <code>MaxRAMPercentage</code>, downward.</p>
+
+<h3 id="trace-throttle">Trace 2: p99 spikes at 35% CPU</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> After moving a reporting API from EC2 to EKS with <code>requests: cpu 1</code> and <code>limits: cpu 1</code>, p50 is unchanged at 40 ms but p99 went from 90 ms to about 420 ms. Average CPU is 35% of the limit. The HPA (target 70% CPU) never scales out.</li>
+  <li><span class="tag">O</span> Model: CFS quota of 100 ms per 100 ms period, shared by every thread in the container. Latency can suffer whenever the container uses its quota inside a period, whatever the average says.</li>
+  <li class="wrong"><span class="tag">V</span> “Not enough pods”: raise <code>minReplicas</code> from 3 to 6. p99 improves a little (fewer requests overlap per pod) but stays above 300 ms, and the cost doubles. The idea assumed the pods were busy; they were not, on average.</li>
+  <li><span class="tag">L</span> Small case: what does one slow request do? The endpoint splits a report into 8 partitions and parses them on a fixed 8-thread executor, a setting carried over from the 8-core EC2 hosts. Each partition takes about 25 ms of CPU. That is exactly the throttling figure: 200 ms of CPU against a 100 ms quota.</li>
+  <li><span class="tag">E</span> Test the hypothesis with the cheapest measurement: <code>cat /sys/fs/cgroup/cpu.stat</code> in the pod, twice, a minute apart. <code>nr_throttled</code> grew by 38% of <code>nr_periods</code>. Slow requests cluster around 112 ms and 212 ms of CPU-bound time, multiples of the period plus a little. <a href="moves-search.html">Bisect</a> confirms it: set the executor to 1 thread in a test pod and throttling drops to near zero (with slower but steady requests).</li>
+  <li class="aha"><span class="tag">O</span> The average is the wrong statistic. The quota is enforced every 100 ms, so the relevant number is CPU demand per period during a burst, and an 8-way parallel burst needs 8 CPUs for 25 ms, not 1 CPU for 200 ms.</li>
+  <li><span class="tag">D</span> Two changes: remove the CPU limit (keep the 1-CPU request; the platform team agreed for this namespace) and size the executor from configuration to 4. Throttled-period ratio under 1%, p99 back to 95 ms, replicas back to 3. Add the throttled ratio to the service dashboard and scale on request rate instead of CPU. Debrief: “Averages hide per-period limits. Step L: replay one request, not the fleet.”</li>
+</ol>
+
+<h3 id="trace-health">Trace 3: a health check that turned a 40-second failover into a 15-minute outage</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> An order service on ECS Fargate behind an ALB. The ALB target group health check (tuned to a 10 s interval, unhealthy threshold 2) points at <code>/q/health/ready</code>, whose datasource check runs a query against Aurora. A planned Aurora failover takes about 40 seconds. The service is down for fifteen minutes, with every task replaced at least twice.</li>
+  <li><span class="tag">O</span> Model each actor’s rule. Aurora: unavailable for ~40 s. ALB: two failed checks in a row mark a target unhealthy, so about 20 s. ECS: a target that fails ELB health checks gets its task stopped and replaced. New tasks: 45 s to boot, then open a full connection pool.</li>
+  <li><span class="tag">L</span> Walk the timeline with those rules. At t = 0 the database goes away. Within one or two check intervals, every target fails. ECS replaces every task. At about t = 40 s the database is back, but no task is serving: the old ones are stopping and the new ones are booting. At t ≈ 90 s, all new tasks open their pools at once against a database still warming its buffer cache; queries are slow, health checks time out, and ECS replaces them again. A feedback loop.</li>
+  <li class="wrong"><span class="tag">V</span> “Make the health check more tolerant”: raise the unhealthy threshold and timeout. This only delays the same loop and also slows detection of genuinely dead tasks. The check is still asking a question whose answer the action cannot fix.</li>
+  <li class="aha"><span class="tag">E</span> <a href="moves-search.html">Invert</a>: how would a health check make an outage worse? By triggering an action that removes capacity in response to a shared cause. The ALB check here was effectively a liveness check on the database. Replacing a task cannot fix Aurora.</li>
+  <li><span class="tag">D</span> Point the ALB check at <code>/q/health/live</code> (process only). Database errors now surface as fast 503s from a circuit breaker on the DB-backed endpoints, while cached reads keep working. Add jitter and backoff to pool start-up so new tasks do not stampede. Rerun a failover in staging: 45 s of degraded writes, no task replacements. On Kubernetes the same bug appears as a liveness probe on <code>/q/health</code>. Debrief: “Every health check triggers an action; check only what that action can fix. Step E: invert.”</li>
+</ol>
+
+<h3 id="trace-coldstart">Trace 4: six-second cold starts from a heavy package</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A Python 3.12 Lambda behind API Gateway serves twelve routes. During the morning ramp, about 5% of requests take 5–7 s. The <code>REPORT</code> log lines for those requests show <code>Init Duration: 4800 ms</code>. The function is a 1.4 GB container image.</li>
+  <li><span class="tag">O</span> Model a cold start as: get the code to the environment, start the runtime, run module-scope code, then run the handler. <code>Init Duration</code> covers the runtime and your init code. The ramp creates new concurrency, so new environments, so cold starts.</li>
+  <li><span class="tag">L</span> Measure the init code alone, locally: <code>python -X importtime -c "import app.handler" 2&gt; imports.txt</code> and sort by cumulative time. pandas and scipy dominate (seconds on a laptop), followed by loading a 300 MB model file at module scope. Only one route of the twelve uses pandas or the model.</li>
+  <li class="wrong"><span class="tag">V</span> Raise memory from 512 MB to 3,008 MB, since more memory means more CPU. Init falls to about 3 s and the bill rises sharply. Faster CPU does not stop the code from doing work it should not do.</li>
+  <li class="aha"><span class="tag">E</span> Every cold start paid for imports that eleven of twelve routes never use. The fix is to stop doing the work, not to do it faster: <a href="moves-search.html">Decompose</a> by cost.</li>
+  <li><span class="tag">D</span> Move the pandas route into its own function; import heavy modules inside the code path that needs them; load the model lazily on first use (or move that route to a container service if its latency matters). Remove scipy, which was an unused transitive choice. The main function’s image drops to about 250 MB and its init to about 600 ms. For the remaining p99 target, enable SnapStart (supported for Python 3.12+) or a small provisioned concurrency during the ramp. Debrief: “Cold start cost is init work times new concurrency. Step L: profile the import, not the handler.”</li>
+</ol>
+
+<p>The numbers in these traces are illustrative; yours will differ. The method transfers: model the whole process and the platform’s rules, measure the one number that separates hypotheses, and fix the cause.</p>
+
+<h2 id="debugging">A debugging kit</h2>
+
+<p>When a containerised service misbehaves, these commands answer the first questions in under a minute. Learn them before you need them.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Question</th><th>Command or place to look</th></tr></thead>
+  <tbody>
+    <tr><td>Why did the last container exit?</td><td><code>kubectl describe pod &lt;pod&gt;</code>: <em>Last State</em>, <em>Reason</em>, <em>Exit Code</em>, and the <em>Events</em> list (probe failures, OOMKilled, Evicted, image pull errors)</td></tr>
+    <tr><td>What did it say before it died?</td><td><code>kubectl logs &lt;pod&gt; --previous</code></td></tr>
+    <tr><td>What happened in the namespace recently?</td><td><code>kubectl get events --sort-by=.lastTimestamp</code></td></tr>
+    <tr><td>Current usage vs limits?</td><td><code>kubectl top pod --containers</code> (needs metrics-server), then the pod spec’s resources</td></tr>
+    <tr><td>Has the kernel OOM-killed or throttled it?</td><td><code>kubectl exec &lt;pod&gt; -- cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/cpu.stat</code></td></tr>
+    <tr><td>Where is the JVM’s memory?</td><td><code>kubectl exec &lt;pod&gt; -- jcmd 1 VM.native_memory summary</code> (needs NMT enabled at start)</td></tr>
+    <tr><td>What limits did the JVM detect?</td><td><code>-Xlog:os+container=trace</code> at startup, or <code>java -XshowSettings:system -version</code> inside the container on recent JDKs</td></tr>
+    <tr><td>Locally, was it an OOM kill?</td><td><code>docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' &lt;container&gt;</code>; <code>docker stats</code> for live usage</td></tr>
+    <tr><td>Why did an ECS task stop?</td><td><code>aws ecs describe-tasks --cluster &lt;c&gt; --tasks &lt;id&gt;</code>: <code>stoppedReason</code> (for example a failed ELB health check), and each container’s <code>exitCode</code> and <code>reason</code></td></tr>
+    <tr><td>Is a Lambda cold, slow or near its memory?</td><td>The <code>REPORT</code> line per invocation: <code>Duration</code>, <code>Max Memory Used</code> vs <code>Memory Size</code>, and <code>Init Duration</code> (present only on cold starts)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="misfit" id="ff-restart-fixes">
+  <p class="misfit-head"><span>Looks like it fits</span>“Restart it, that fixes it”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It often works: the pod comes back, the alarm clears, everyone returns to the meeting. Kubernetes even does it for you.</dd>
+    <dt class="fail">Why it fails</dt><dd>A restart resets state; it does not remove causes. A memory budget that does not fit comes back in twenty minutes. A dependency outage is not fixed by restarting its clients, and the restart adds cold caches and a reconnect storm. Worst of all, a restart destroys the evidence: the heap, the thread state, the open connections and the in-container files are gone.</dd>
+    <dt>Breaking input</dt><dd>Trace 1: each restart buys about twenty minutes, forever. Trace 3: restarts turned a 40-second failover into fifteen minutes.</dd>
+    <dt class="instead">Use instead</dt><dd>Capture first (logs with <code>--previous</code>, <code>describe</code>, a thread dump with <code>jcmd 1 Thread.print</code>, NMT), then restart to restore service, then find the cause. A restart is mitigation, and should be named as such in the incident notes.</dd>
+    <dt>Tell-tale sign</dt><dd>A restart count that keeps climbing, or “it happens again after a while”.</dd>
+  </dl>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: “the pods keep restarting”</p>
+  <p>Ask for one fact before any theory: “What do <em>Reason</em> and <em>Exit Code</em> say in <code>kubectl describe</code>?” Then branch out loud. “137 with OOMKilled: the process outgrew its memory limit; we check non-heap memory before touching the heap. 137 with Error, or 143: the platform stopped it, so we look at probes and termination. Exit 1: the app crashed; logs with <code>--previous</code>. Evicted: the node ran out, so we compare requests to real usage.” Then name the cheapest next measurement and who runs it. That turns a vague alarm into four short paths, in under a minute.</p>
+</aside>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>The page’s false friends in one place. Each row links to its full entry.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-lightweight-vm">Containers are lightweight VMs</a></td><td>One shared kernel; privileged containers and kernel bugs reach the host</td><td>Docker socket mounted: start a container that mounts the host’s root filesystem</td><td>“A process with a view and a budget”; VMs, microVMs or gVisor for untrusted code</td></tr>
+    <tr><td><a href="#ff-latest-tag">The <code>latest</code> tag is fine</a></td><td>Mutable pointer; pods created at different times run different code</td><td>Push v2 as <code>latest</code>; restarted pods run v2, others v1, no rollout recorded</td><td>Immutable tags or digests; ECR tag immutability</td></tr>
+    <tr><td><a href="#ff-cpu-limit">CPU limit = guaranteed CPU</a></td><td>A per-period ceiling on CPU time; requests are the guarantee</td><td>8 threads × 25 ms under 1 CPU: 112.5 ms instead of 25 ms</td><td>Requests for guarantees; limits for bursts or none; watch throttling</td></tr>
+    <tr><td><a href="#ff-memory-xmx">Memory limit = <code>-Xmx</code></a></td><td>The kernel charges heap plus all non-heap memory</td><td>1 GiB limit, 75% heap: 1,250 MiB needed</td><td>Budget non-heap first; NMT; cap direct memory</td></tr>
+    <tr><td><a href="#ff-liveness-db">Liveness should check the database</a></td><td>A restart cannot fix a shared dependency; all pods restart together</td><td>30 s RDS failover restarts all 3 pods</td><td>Process-local liveness; circuit breakers in code</td></tr>
+    <tr><td><a href="#ff-serverless-cheaper">Serverless is always cheaper</a></td><td>Higher unit price; per-request charges grow with steady load</td><td>100 req/s steady: ~$160 Lambda vs ~$36 Fargate (list prices)</td><td>Model both at real load, including the front door and operations</td></tr>
+    <tr><td><a href="#ff-restart-fixes">Restart fixes it</a></td><td>Resets state, keeps the cause, destroys evidence</td><td>Trace 1 recurs every 20 minutes; trace 3 lengthens the outage</td><td>Capture, mitigate, then fix the cause</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<ul class="checklist" data-key="cs-containers-practice">
+  <li data-id="limits-log">Run the limit reader (or <code>-Xlog:os+container=trace</code>) in one of your services in its real environment and log the detected memory and CPU at startup. <span class="ci-meta">Does it match the task definition or pod spec?</span></li>
+  <li data-id="nmt">Enable Native Memory Tracking on a staging JVM service, take a summary after an hour of traffic, and fill in the budget calculator with real numbers. <span class="ci-meta">How much margin do you actually have?</span></li>
+  <li data-id="throttle">Read <code>cpu.stat</code> twice, a minute apart, in a CPU-limited container under load and compute the throttled-period ratio. <span class="ci-meta">Above a few percent? Find the burst.</span></li>
+  <li data-id="probes">Run the probe checker against every service your team owns, including ALB or ECS health check paths. <span class="ci-meta">Any DANGER is a future incident.</span></li>
+  <li data-id="sigterm">Deploy a service and watch one pod or task stop: does the app log a graceful shutdown, and does it exit 0 or 143 rather than 137? <span class="ci-meta">If 137, check the entrypoint form.</span></li>
+  <li data-id="dockerfile">Rewrite one Dockerfile with multi-stage, layer ordering, non-root user and a <code>.dockerignore</code>; compare image size and one-line-change build time before and after.</li>
+  <li data-id="coldstart">For one Lambda, collect <code>Init Duration</code> from a day of <code>REPORT</code> lines with CloudWatch Logs Insights, and profile its imports or class loading. <span class="ci-meta">What fraction of init does the handler’s hot path need?</span></li>
+  <li data-id="cost">Compute the Lambda vs Fargate cost for one of your functions at today’s traffic and at 10×, with current prices. <span class="ci-meta">Where is the crossover?</span></li>
+</ul>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: break it on purpose</p>
+  <p>On your laptop, run a container with <code>docker run --memory=256m --cpus=0.5</code> and a small Java or Python program that (a) allocates direct buffers or a large list until it is killed, and (b) runs 8 busy threads for 50 ms each. Predict the exit code and the wall time before you run it, then check with <code>docker inspect</code> and a timer. Then repeat with shell-form <code>CMD</code> and <code>docker stop</code>, and time how long the stop takes. Ten minutes of this beats an hour of reading.</p>
+</aside>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A pod shows <code>Exit Code: 137</code> with <code>Reason: Error</code> (not OOMKilled) on every deploy. What is the most likely cause?</p>
+    <ol class="quiz-options">
+      <li>The memory limit is too low</li>
+      <li data-correct>The process ignored SIGTERM and was killed after the grace period, for example because a shell-form entrypoint did not forward the signal</li>
+      <li>The liveness probe timed out</li>
+      <li>The image was built for the wrong architecture</li>
+    </ol>
+    <p class="quiz-explain">137 means SIGKILL. Without the OOMKilled reason, and timed to deploys, the kubelet’s SIGKILL after <code>terminationGracePeriodSeconds</code> is the usual source. Check the entrypoint form and whether the app handles SIGTERM. A wrong architecture fails at start with “exec format error”.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What actually isolates two containers on the same node from each other?</p>
+    <ol class="quiz-options">
+      <li>A hypervisor and separate guest kernels</li>
+      <li data-correct>Kernel namespaces (what each can see) and cgroups (what each can use), plus capabilities and seccomp, on one shared kernel</li>
+      <li>The container image’s filesystem</li>
+      <li>Docker’s virtual network bridge</li>
+    </ol>
+    <p class="quiz-explain">There is no second kernel. Namespaces give each container its own view; cgroups give it a budget; dropped capabilities and seccomp reduce what it can ask the kernel to do. That is why a kernel bug or a privileged container can cross the boundary, and why Lambda adds a microVM.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A container has a CPU limit of 500m. In one 100 ms period, its 4 threads each need 20 ms of CPU, and the node has spare cores. Roughly when does the work finish?</p>
+    <ol class="quiz-options">
+      <li>At 20 ms: the threads run in parallel</li>
+      <li>At 40 ms: the limit halves the speed</li>
+      <li data-correct>At about 107.5 ms: 50 ms of quota is used in 12.5 ms, the container is throttled until 100 ms, and the remaining 30 ms of CPU across 4 threads takes 7.5 ms more</li>
+      <li>At 160 ms: total CPU 80 ms divided by 0.5</li>
+    </ol>
+    <p class="quiz-explain">Quota is CPU time per period across all threads. 4 threads burn 50 ms in 12.5 ms of wall time, then wait for the next period at 100 ms; 30 ms of CPU remain, which 4 threads finish in 7.5 ms. You can check it with <code>cfs_wall_ms(4, 20, quota_ms=50)</code>.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A JVM service has a 2 GiB limit. Which setting is the safest starting point?</p>
+    <ol class="quiz-options">
+      <li><code>-Xmx2g</code>, so the heap can use the whole container</li>
+      <li><code>-XX:MaxRAMPercentage=90</code></li>
+      <li data-correct><code>-XX:MaxRAMPercentage</code> around 50–60, a cap on direct memory, then adjust using Native Memory Tracking</li>
+      <li>No flags; the JVM default of 75% of the container is tuned for this</li>
+    </ol>
+    <p class="quiz-explain">Non-heap memory (metaspace, code cache, threads, direct buffers, GC, native) needs hundreds of MiB. The JVM default is 25%, not 75%, which is safe but usually wasteful. Start in the middle, cap direct memory, and let NMT tell you the real non-heap size.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which probe configuration is most dangerous?</p>
+    <ol class="quiz-options">
+      <li>A readiness probe with a 3 s timeout on <code>/q/health/ready</code></li>
+      <li>A startup probe allowing 120 s for a service that boots in 45 s</li>
+      <li data-correct>A liveness probe on an endpoint that queries the shared database</li>
+      <li>A liveness probe on <code>/q/health/live</code> with a 3 s timeout</li>
+    </ol>
+    <p class="quiz-explain">A database blip makes every pod fail liveness at once, and Kubernetes restarts the whole fleet. Restarting cannot fix a shared dependency and adds a reconnect storm. Liveness should check only the process.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">On ECS with an ALB, a task fails its target group health check. What happens?</p>
+    <ol class="quiz-options">
+      <li>It is removed from the target group but keeps running, like a Kubernetes readiness failure</li>
+      <li data-correct>ECS stops the task and starts a replacement</li>
+      <li>Nothing until the container health check also fails</li>
+      <li>The ALB retries the request on the same task</li>
+    </ol>
+    <p class="quiz-explain">ECS services replace tasks that fail ELB health checks, so the ALB check behaves like liveness and readiness combined. Point it at a cheap, process-local endpoint and set a health check grace period longer than boot time.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Lambda function stores a per-request user ID in a module-level variable. What can go wrong?</p>
+    <ol class="quiz-options">
+      <li>Nothing; each invocation gets a fresh process</li>
+      <li>The variable is lost when the function returns, so later code in the same invocation fails</li>
+      <li data-correct>A later invocation on the same warm environment can read the previous request’s value</li>
+      <li>Lambda rejects functions with module-level state</li>
+    </ol>
+    <p class="quiz-explain">Warm starts reuse the environment, including globals and <code>/tmp</code>. Module scope is process scope. Keep per-request data in local variables and use module scope only for things that are safe to share, such as clients and caches.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which workload is the weakest fit for Lambda?</p>
+    <ol class="quiz-options">
+      <li>A webhook receiver with a few hundred calls a day</li>
+      <li>An S3-triggered thumbnail generator with bursty uploads</li>
+      <li data-correct>A service at a steady 500 req/s that holds long-lived connections to a relational database and runs a nightly 2-hour job</li>
+      <li>A Kinesis consumer that enriches records in small batches</li>
+    </ol>
+    <p class="quiz-explain">Steady high load erodes the cost advantage, many concurrent environments multiply database connections, and the 2-hour job exceeds the 15-minute limit. Containers (with a bounded shared pool) and a batch service fit better. The others are classic Lambda shapes.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>A container is a process with a view (namespaces) and a budget (cgroups) on a shared kernel. VMs and microVMs add a kernel per tenant; that is the isolation difference.</li>
+    <li>Images are stacks of immutable, cached layers. Order Dockerfiles by change frequency, build in multi-stage, run as non-root, deploy immutable tags or digests.</li>
+    <li>Requests reserve; limits cap. A CPU limit throttles bursts per 100 ms period even at low average CPU. A memory limit kills with SIGKILL: exit 137.</li>
+    <li>The kernel charges the whole process. For the JVM, budget metaspace, code cache, threads, direct buffers and native memory first, then give the heap what is left minus a margin.</li>
+    <li>Use exec-form entrypoints, handle SIGTERM, cover endpoint propagation with a short preStop, and finish inside the grace period.</li>
+    <li>Liveness checks only the process. Readiness checks local readiness. Startup protects slow boots. Every check triggers an action: check only what that action can fix. On ECS, the ALB check replaces tasks.</li>
+    <li>Lambda reuses frozen environments: init once, keep per-request data local, expect cold starts on new concurrency, and shrink init work before buying memory.</li>
+    <li>Choose serverless or containers by load shape, run length, connections, latency and who operates it. Compute the cost at real load.</li>
+    <li>Capture evidence before restarting. A restart is mitigation, not a fix.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Kubernetes documentation, <em>Concepts</em> section (<a href="https://kubernetes.io/docs/concepts/">kubernetes.io/docs/concepts</a>), especially “Pod Lifecycle”, “Configure Liveness, Readiness and Startup Probes” and “Resource Management for Pods and Containers”. Clear, current and authoritative.</li>
+  <li>Agache et al. (2020), “Firecracker: Lightweight Virtualization for Serverless Applications”, NSDI 2020. Why Lambda needed a new kind of VM, and the trade-offs behind it.</li>
+  <li>Nigel Poulton, <em>Docker Deep Dive</em>. The most readable tour of images, layers, networking and the container runtime stack; updated regularly.</li>
+  <li><em>The Twelve-Factor App</em> (<a href="https://12factor.net/">12factor.net</a>). Twelve short pages; read “Config”, “Processes” and “Disposability” first.</li>
+  <li>In this guide: <a href="cs-os.html">The OS under your code</a> for processes, memory and signals; <a href="sys-aws.html#lambda">Your stack</a> for Lambda concurrency and event sources; <a href="patterns-resilience.html#health-checks">Resilience patterns</a> for health checks and circuit breakers.</li>
+</ul>
+
+</article>
+</body>
+</html>

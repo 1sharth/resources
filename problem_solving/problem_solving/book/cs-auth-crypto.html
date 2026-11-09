@@ -1,0 +1,1792 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Authentication, authorisation &amp; crypto · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="cs-auth-crypto">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">CS foundations</p>
+  <h1>Authentication, authorisation &amp; crypto</h1>
+  <p class="lede">The security you touch every week as a backend engineer: what each crypto primitive guarantees and what it does not, how sessions, JWTs, OAuth and OIDC actually work, how AWS IAM decides allow or deny, and how to spot the flaws reviewers keep missing. Enough to build it, review it, and talk about it precisely.</p>
+  <div class="ch-meta"><span><b>55 min</b> read</span><span><b>4</b> worked examples</span><span><b>5</b> runnable programs</span><span>Prerequisite: <a href="method.html">SOLVED</a>; HTTP basics from <a href="cs-web.html">Networking &amp; web</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">A colleague shares their screen on a review call. They have pasted your service’s access token into a JWT decoder, and there it is in plain JSON: the user’s email, their tenant ID, <code>"role": "admin"</code>. “The token is just base64. Anyone can read it, so anyone can change the role to admin. Our auth is broken, right?”</p>
+  <p>Is it broken? What would you say in the next thirty seconds, and what <em>are</em> the two or three things about that token actually worth worrying about? Write your answer down. We come back to it at the end.</p>
+</div>
+
+<p>Security conversations go wrong in a specific way: people use the right words for the wrong things. “Encrypted” when they mean encoded. “Authenticated” when they mean authorised. “Signed” when they mean hashed. Each confusion hides a real bug. This page gives each word one meaning, shows the mechanism behind it, and then uses those meanings to reason about the systems you run: an API behind API Gateway, a Cognito-style user pool, Lambdas holding IAM roles, secrets in Secrets Manager.</p>
+
+<p>Spelling: British “authorise” in prose; American in proper names (OAuth’s <em>authorization server</em>, the HTTP <code>Authorization</code> header).</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The one question behind every section</p>
+  <p>For any security mechanism, ask: <b>what exactly does it guarantee, against whom, and under what assumption?</b> “TLS protects the data” is not an answer. “TLS stops someone on the network path from reading or changing bytes between the client and the TLS endpoint, assuming the client checks the certificate” is. That is step S of <a href="method.html">SOLVED</a> applied to security: state the threat before you name the fix. The precise vocabulary for saying it lives in <a href="comm-vocabulary.html#g-security">the vocabulary page</a>.</p>
+</aside>
+
+<h2 id="part-a">Part A · Crypto you actually use</h2>
+
+<p>You will never design a cipher. You will choose between a handful of primitives (building blocks) every month, usually by picking a library call or an AWS setting. The skill is knowing which guarantee each one gives.</p>
+
+<h3 id="six-ops">Six operations people confuse</h3>
+
+<p>Take the string <code>db_password=hunter2</code>. Run it through base64 and you get <code>ZGJfcGFzc3dvcmQ9aHVudGVyMg==</code>. It looks scrambled. It is not protected at all: anyone can reverse it without any key. That is the whole difference between <b>encoding</b> and the operations that follow, and it is the confusion behind the hook.</p>
+
+<p>Six operations look alike from the outside: encoding (base64, a format change), hashing (a one-way fingerprint), a MAC (a tag only shared-key holders can make), encryption (reversible only with a key), signing (made with a private key, checked with the public one), and password hashing (deliberately slow, salted hashing for low-entropy secrets). The table and the map below compare them; encoding itself is covered in <a href="cs-encoding.html">Encoding, serialization &amp; compression</a>.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Operation</th><th>Key?</th><th>Reversible?</th><th>Gives you</th><th>Does not give you</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td>Encoding (base64, hex)</td><td>None</td><td>Yes, by anyone</td><td>Safe transport of bytes</td><td>Any secrecy or integrity</td><td>JWT segments, binary in JSON</td></tr>
+    <tr><td>Hash (SHA-256)</td><td>None</td><td>No</td><td>Fingerprint; detects accidental change</td><td>Protection from an attacker who can recompute it</td><td>Content addressing, dedup, checksums next to a signed manifest</td></tr>
+    <tr><td>MAC (HMAC-SHA256)</td><td>Shared secret</td><td>No</td><td>Integrity + authenticity between key holders</td><td>Secrecy; proof to a third party (both sides can make tags)</td><td>Webhooks, HS256 JWTs, signed cookies, AWS SigV4</td></tr>
+    <tr><td>Symmetric encryption (AES-GCM)</td><td>Shared secret</td><td>Yes, with the key</td><td>Confidentiality; GCM also gives integrity</td><td>Key distribution (who gets the key?)</td><td>Data at rest, inside TLS after the handshake</td></tr>
+    <tr><td>Asymmetric encryption (RSA-OAEP)</td><td>Public to encrypt, private to decrypt</td><td>Yes, by private-key holder</td><td>Secrecy to one key owner without a shared secret</td><td>Speed; usually wraps a symmetric key</td><td>Wrapping keys; rarely bulk data</td></tr>
+    <tr><td>Signature (ECDSA, Ed25519, RSA-PSS)</td><td>Private to sign, public to verify</td><td>No</td><td>Integrity + origin, verifiable by anyone</td><td>Secrecy (the signed data is readable)</td><td>RS256/ES256 JWTs, certificates, code signing</td></tr>
+    <tr><td>Password hash (Argon2id, bcrypt)</td><td>None (salt; optional pepper)</td><td>No</td><td>Expensive guessing after a database leak</td><td>Protection for weak passwords against unlimited time</td><td>Storing user passwords</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 580" role="img" aria-label="Six primitives side by side. Encoding and hashing use no key, so anyone can reverse or recompute them. MAC and symmetric encryption use a shared secret key. Asymmetric encryption and signatures use a key pair. What each output lets other people do differs.">
+      <defs>
+        <marker id="cs-auth-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">The primitives map</text>
+      <text x="16" y="50" class="t-small t-muted">same input, six operations · the key column decides who can undo or check the output</text>
+
+      <text x="16" y="80" class="t-small t-muted">operation</text>
+      <text x="215" y="80" text-anchor="middle" class="t-small t-muted">input</text>
+      <text x="390" y="80" text-anchor="middle" class="t-small t-muted">operation and key</text>
+      <text x="605" y="80" text-anchor="middle" class="t-small t-muted">output</text>
+      <text x="694" y="80" class="t-small t-muted">who can reverse or check it</text>
+
+      <!-- row 1: encoding -->
+      <text x="16" y="116" class="t-body">Encoding</text>
+      <text x="16" y="134" class="t-small t-muted">change format</text>
+      <rect x="170" y="94" width="90" height="48" rx="8" class="box"/>
+      <text x="215" y="123" text-anchor="middle">data</text>
+      <line x1="260" y1="118" x2="288" y2="118" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="290" y="94" width="200" height="48" rx="8" class="box"/>
+      <text x="390" y="114" text-anchor="middle">base64(data)</text>
+      <text x="390" y="132" text-anchor="middle" class="t-small t-muted">key: none</text>
+      <line x1="490" y1="118" x2="528" y2="118" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="530" y="94" width="150" height="48" rx="8" class="box"/>
+      <text x="605" y="123" text-anchor="middle">ZGF0YQ</text>
+      <text x="694" y="114" class="t-small t-trap">anyone decodes it</text>
+      <text x="694" y="130" class="t-small t-muted">protects nothing</text>
+
+      <!-- row 2: hash -->
+      <text x="16" y="190" class="t-body">Hash</text>
+      <text x="16" y="208" class="t-small t-muted">fingerprint</text>
+      <rect x="170" y="168" width="90" height="48" rx="8" class="box"/>
+      <text x="215" y="197" text-anchor="middle">data</text>
+      <line x1="260" y1="192" x2="288" y2="192" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="290" y="168" width="200" height="48" rx="8" class="box"/>
+      <text x="390" y="188" text-anchor="middle">SHA-256(data)</text>
+      <text x="390" y="206" text-anchor="middle" class="t-small t-muted">key: none</text>
+      <line x1="490" y1="192" x2="528" y2="192" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="530" y="168" width="150" height="48" rx="8" class="box"/>
+      <text x="605" y="197" text-anchor="middle">32-byte digest</text>
+      <text x="694" y="188" class="t-small">nobody reverses it;</text>
+      <text x="694" y="204" class="t-small t-trap">anyone can recompute it</text>
+
+      <!-- row 3: MAC -->
+      <text x="16" y="264" class="t-body">MAC</text>
+      <text x="16" y="282" class="t-small t-muted">shared-key tag</text>
+      <rect x="170" y="242" width="90" height="48" rx="8" class="box"/>
+      <text x="215" y="271" text-anchor="middle">data</text>
+      <line x1="260" y1="266" x2="288" y2="266" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="290" y="242" width="200" height="48" rx="8" class="box-accent"/>
+      <text x="390" y="262" text-anchor="middle">HMAC-SHA256(K, data)</text>
+      <text x="390" y="280" text-anchor="middle" class="t-small t-accent">key: shared secret K</text>
+      <line x1="490" y1="266" x2="528" y2="266" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="530" y="242" width="150" height="48" rx="8" class="box"/>
+      <text x="605" y="271" text-anchor="middle">32-byte tag</text>
+      <text x="694" y="262" class="t-small">only holders of K can</text>
+      <text x="694" y="278" class="t-small">make or check the tag</text>
+
+      <!-- row 4: symmetric encryption -->
+      <text x="16" y="338" class="t-body">Encryption</text>
+      <text x="16" y="356" class="t-small t-muted">symmetric</text>
+      <rect x="170" y="316" width="90" height="48" rx="8" class="box"/>
+      <text x="215" y="345" text-anchor="middle">data</text>
+      <line x1="260" y1="340" x2="288" y2="340" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="290" y="316" width="200" height="48" rx="8" class="box-accent"/>
+      <text x="390" y="336" text-anchor="middle">AES-GCM(K, data)</text>
+      <text x="390" y="354" text-anchor="middle" class="t-small t-accent">key: shared secret K</text>
+      <line x1="490" y1="340" x2="528" y2="340" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="530" y="316" width="150" height="48" rx="8" class="box"/>
+      <text x="605" y="345" text-anchor="middle" class="t-small">ciphertext + tag</text>
+      <text x="694" y="336" class="t-small">only holders of K read it;</text>
+      <text x="694" y="352" class="t-small">GCM also detects tampering</text>
+
+      <!-- row 5: asymmetric encryption -->
+      <text x="16" y="412" class="t-body">Encryption</text>
+      <text x="16" y="430" class="t-small t-muted">asymmetric</text>
+      <rect x="170" y="390" width="90" height="48" rx="8" class="box"/>
+      <text x="215" y="419" text-anchor="middle">data</text>
+      <line x1="260" y1="414" x2="288" y2="414" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="290" y="390" width="200" height="48" rx="8" class="box-drill"/>
+      <text x="390" y="410" text-anchor="middle">RSA-OAEP(pub, data)</text>
+      <text x="390" y="428" text-anchor="middle" class="t-small t-drill">key: recipient’s public</text>
+      <line x1="490" y1="414" x2="528" y2="414" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="530" y="390" width="150" height="48" rx="8" class="box"/>
+      <text x="605" y="419" text-anchor="middle">ciphertext</text>
+      <text x="694" y="410" class="t-small">only the private-key</text>
+      <text x="694" y="426" class="t-small">holder can read it</text>
+
+      <!-- row 6: signature -->
+      <text x="16" y="486" class="t-body">Signature</text>
+      <text x="16" y="504" class="t-small t-muted">proof of origin</text>
+      <rect x="170" y="464" width="90" height="48" rx="8" class="box"/>
+      <text x="215" y="493" text-anchor="middle">data</text>
+      <line x1="260" y1="488" x2="288" y2="488" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="290" y="464" width="200" height="48" rx="8" class="box-drill"/>
+      <text x="390" y="484" text-anchor="middle">Sign(priv, data)</text>
+      <text x="390" y="502" text-anchor="middle" class="t-small t-drill">key: signer’s private</text>
+      <line x1="490" y1="488" x2="528" y2="488" class="edge-strong" marker-end="url(#cs-auth-f1-ah)"/>
+      <rect x="530" y="464" width="150" height="48" rx="8" class="box"/>
+      <text x="605" y="493" text-anchor="middle">signature</text>
+      <text x="694" y="480" class="t-small">anyone with the public key</text>
+      <text x="694" y="496" class="t-small">verifies; only the private</text>
+      <text x="694" y="512" class="t-small">key could have made it</text>
+
+      <!-- legend -->
+      <rect x="16" y="544" width="14" height="14" rx="3" class="box"/>
+      <text x="38" y="556" class="t-small t-muted">no key</text>
+      <rect x="120" y="544" width="14" height="14" rx="3" class="box-accent"/>
+      <text x="142" y="556" class="t-small t-muted">one shared secret</text>
+      <rect x="290" y="544" width="14" height="14" rx="3" class="box-drill"/>
+      <text x="312" y="556" class="t-small t-muted">key pair: public + private</text>
+    </svg>
+  </div>
+  <figcaption><b>The key column decides everything.</b> With no key, anyone can undo (encoding) or redo (hashing) the operation. With a shared key, every key holder can both create and check. With a key pair, creating and checking split between two parties, which is why signatures let many services verify tokens that only one service can issue.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import base64
+import json
+
+
+def b64url(data: bytes) -&gt; str:
+    # JWTs use base64url (RFC 4648 §5) with the '=' padding stripped.
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def unb64url(s: str) -&gt; bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+if __name__ == "__main__":
+    secret_looking = base64.b64encode(b"db_password=hunter2").decode()
+    print(secret_looking)                      # ZGJfcGFzc3dvcmQ9aHVudGVyMg==
+    # No key needed to reverse it: anyone who sees it can read it.
+    assert base64.b64decode(secret_looking) == b"db_password=hunter2"
+
+    # The payload of any JWT is readable the same way.
+    payload = b64url(json.dumps({"sub": "u-42", "role": "admin"}).encode())
+    assert json.loads(unb64url(payload)) == {"sub": "u-42", "role": "admin"}
+
+    # Edge cases: empty input, every byte value, lengths that need padding.
+    for n in range(0, 40):
+        raw = bytes(range(256))[:n] * 3
+        assert unb64url(b64url(raw)) == raw
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+public class B64Reversible {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        String encoded = Base64.getEncoder()
+                .encodeToString("db_password=hunter2".getBytes(StandardCharsets.UTF_8));
+        System.out.println(encoded);               // ZGJfcGFzc3dvcmQ9aHVudGVyMg==
+        // No key needed to reverse it.
+        String decoded = new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8);
+        check(decoded.equals("db_password=hunter2"), "round trip");
+
+        // base64url without padding, as used in JWTs.
+        Base64.Encoder urlEnc = Base64.getUrlEncoder().withoutPadding();
+        Base64.Decoder urlDec = Base64.getUrlDecoder();   // accepts missing padding
+        for (int n = 0; n &lt; 40; n++) {
+            byte[] raw = new byte[n];
+            for (int i = 0; i &lt; n; i++) raw[i] = (byte) (i * 37);
+            check(java.util.Arrays.equals(urlDec.decode(urlEnc.encodeToString(raw)), raw), "len " + n);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">base64url (the URL-safe alphabet, <code>-</code> and <code>_</code> instead of <code>+</code> and <code>/</code>, padding stripped) is what JWTs use. Java’s URL decoder accepts unpadded input; Python’s needs the padding put back, hence the <code>"=" * (-len(s) % 4)</code>.</p>
+
+<div class="misfit" id="ff-base64-encryption">
+  <p class="misfit-head"><span>Looks like it fits</span>“The secret is base64-encoded in the config, so it is not in plain text”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The output is unreadable to a human glance, and Kubernetes Secrets and many config tools show values in base64.</dd>
+    <dt class="fail">Why it fails</dt><dd>Encoding has no key. Anyone who can read the encoded value can decode it in one command. Kubernetes Secrets are base64 for transport of binary data, not for secrecy.</dd>
+    <dt>Breaking case</dt><dd><code>echo ZGJfcGFzc3dvcmQ9aHVudGVyMg== | base64 -d</code> prints <code>db_password=hunter2</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Keep the secret out of the config: a secrets manager reference, fetched at runtime under an IAM role; encryption at rest with a managed key for the store itself.</dd>
+    <dt>Tell-tale sign</dt><dd>The word “encoded” or “obfuscated” in a sentence that is meant to reassure.</dd>
+  </dl>
+</div>
+
+<h3 id="hashes">Cryptographic hashes: fingerprints, not locks</h3>
+
+<p>A cryptographic hash such as SHA-256 maps any input to a 32-byte digest. Change one bit of input and roughly half the output bits flip. Three properties make it useful, and you should be able to name them:</p>
+
+<ul>
+  <li><b>Preimage resistance.</b> Given a digest, you cannot find an input that produces it (other than by guessing inputs). This is why hashes are “one-way”.</li>
+  <li><b>Second-preimage resistance.</b> Given one input, you cannot find a <em>different</em> input with the same digest.</li>
+  <li><b>Collision resistance.</b> You cannot find <em>any</em> two inputs with the same digest. This is the hardest property to keep, and the first to break: MD5 and SHA-1 lost it.</li>
+</ul>
+
+<p>Uses you meet at work: <b>integrity against accidents</b> (a checksum for a file download or an S3 multipart upload), <b>content addressing</b> (Git object IDs, Docker image digests like <code>sha256:9f8…</code>, where the name of the thing <em>is</em> its hash, so the same content always gets the same ID and any change gets a new one), <b>deduplication</b> and <b>cache keys</b>, and <b>storing high-entropy secrets</b> such as API keys or refresh tokens, where you keep only the hash so a database leak does not leak usable keys.</p>
+
+<p>What a bare hash does <em>not</em> give you is protection from an attacker. If an attacker can change the file, they can change the published hash next to it too. A hash only protects integrity when the hash itself arrives over a channel the attacker cannot touch: a signed release manifest, a pinned digest in your deployment template, a lockfile in a reviewed commit.</p>
+
+<div class="misfit" id="ff-md5-integrity">
+  <p class="misfit-head"><span>Looks like it fits</span>MD5 (or SHA-1) to check that an uploaded artefact has not been tampered with</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is fast, available everywhere, and still fine for spotting a corrupted download.</dd>
+    <dt class="fail">Why it fails</dt><dd>Against an attacker, MD5 collisions are cheap: Wang and colleagues published practical collisions in 2004, and chosen-prefix collisions followed (the Flame malware used one in 2012 to forge a code-signing certificate). SHA-1 fell too (the SHAttered collision, 2017; a chosen-prefix collision in 2020). An attacker can prepare a benign and a malicious file with the same digest.</dd>
+    <dt>Breaking case</dt><dd>You approve <code>build.zip</code> by MD5; the attacker later swaps in a colliding file. Same digest, different contents.</dd>
+    <dt class="instead">Use instead</dt><dd>SHA-256 (or SHA-3, BLAKE2/BLAKE3) for digests; a signature or MAC when you need to know <em>who</em> produced it. MD5 remains acceptable only as a non-security checksum (S3 ETags, cache keys).</dd>
+    <dt>Tell-tale sign</dt><dd>The words “verify”, “tamper” or “trust” next to MD5 or SHA-1.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: length extension</p>
+  <p>SHA-256 (like MD5 and SHA-1) is built so that knowing <code>SHA-256(secret ‖ message)</code> and the length of the secret lets an attacker compute <code>SHA-256(secret ‖ message ‖ padding ‖ extra)</code> without knowing the secret. So the home-made “signature” <code>sha256(key + body)</code> can be extended into a valid tag for a longer body. HMAC was designed to avoid exactly this, and SHA-3 and BLAKE2 are not vulnerable. <b>Use it:</b> in review, any code that hashes a secret concatenated with data to authenticate it should be replaced with HMAC.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Passwords need a slow, salted hash. You store hashed API keys and refresh tokens with plain SHA-256. Is that inconsistent?</span></summary>
+  <div class="a"><p>No. The slow hash exists because passwords have little entropy: an attacker with the digest can try the ten million most common passwords in seconds with a fast hash. A random API key with 128 or more bits of entropy cannot be guessed, fast hash or not; 2<sup>128</sup> guesses is out of reach at any speed. So the defence depends on the input, not on a rule about hashes. A plain SHA-256 of a high-entropy random token is fine, and fast to look up (you can index it). A plain SHA-256 of a human-chosen password is not.</p></div>
+</details>
+
+<h3 id="hmac">HMAC: a hash that needs a key</h3>
+
+<p>HMAC (hash-based message authentication code, RFC 2104) mixes a secret key into a hash in a specific two-pass way: <code>HMAC(K, m) = H((K ⊕ opad) ‖ H((K ⊕ ipad) ‖ m))</code>. You never write that yourself; you call <code>hmac.new</code> in Python or <code>Mac.getInstance("HmacSHA256")</code> in Java. What matters is the guarantee: <b>only someone holding K can produce a tag that verifies</b>, so a valid tag proves the message came from a key holder and was not changed.</p>
+
+<p>You already depend on HMAC in more places than you think:</p>
+<ul>
+  <li><b>Webhooks.</b> Stripe, GitHub and most payment or SaaS providers sign each delivery with an HMAC of the raw body (often with a timestamp), using a secret shared when you registered the endpoint.</li>
+  <li><b>HS256 JWTs.</b> The signature segment is an HMAC-SHA256 of the header and payload.</li>
+  <li><b>AWS Signature Version 4.</b> Every AWS API call your SDK makes is authenticated with a chain of HMAC-SHA256 operations derived from your secret access key, the date, region and service. The secret key itself never crosses the network.</li>
+  <li><b>Signed cookies and pre-signed URLs</b> (S3 pre-signed URLs are SigV4 in the query string).</li>
+</ul>
+
+<p>The limitation: both sides hold the same key, so both can create tags. HMAC proves “a key holder made this”, not “<em>this particular</em> party made this”. If ten services share one HS256 secret to verify tokens, any of the ten can also mint tokens. That is the main reason to prefer asymmetric signatures (RS256, ES256, EdDSA) for tokens verified by many services.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import hmac
+import time
+
+TOLERANCE_SECONDS = 300
+
+
+def sign(secret: bytes, timestamp: int, body: bytes) -&gt; str:
+    # Sign the timestamp together with the raw body, so an old request cannot be replayed later.
+    return hmac.new(secret, str(timestamp).encode() + b"." + body, hashlib.sha256).hexdigest()
+
+
+def verify(secret: bytes, timestamp: int, body: bytes, signature_hex: str, now: float) -&gt; bool:
+    if abs(now - timestamp) &gt; TOLERANCE_SECONDS:
+        return False
+    expected = sign(secret, timestamp, body)
+    # Never `expected == signature_hex`: == can stop at the first differing character.
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str, and the header is attacker input.
+    return hmac.compare_digest(expected.encode(), signature_hex.encode())
+
+
+if __name__ == "__main__":
+    secret = b"whsec_example_only"
+    body = b'{"event":"payment.succeeded","amount":4999}'
+    now = int(time.time())
+    sig = sign(secret, now, body)
+    assert verify(secret, now, body, sig, now)
+    assert not verify(secret, now, body.replace(b"4999", b"1"), sig, now)   # body changed
+    assert not verify(secret, now, body, sig, now + 3600)                    # replayed later
+    assert not verify(b"other", now, body, sig, now)                         # wrong secret
+    assert not verify(secret, now, body, sig[:-1] + "0" if sig[-1] != "0" else sig[:-1] + "1", now)
+    assert not verify(secret, now, body, "", now)                            # empty signature
+    # Re-serialising JSON changes bytes: always verify the raw body you received.
+    assert not verify(secret, now, b'{"event": "payment.succeeded", "amount": 4999}', sig, now)
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+public class WebhookVerify {
+    static final long TOLERANCE_SECONDS = 300;
+
+    static String sign(byte[] secret, long timestamp, byte[] body) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret, "HmacSHA256"));
+        mac.update((timestamp + ".").getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(mac.doFinal(body));
+    }
+
+    static boolean verify(byte[] secret, long timestamp, byte[] body, String sigHex, long now) throws Exception {
+        if (Math.abs(now - timestamp) &gt; TOLERANCE_SECONDS) return false;
+        byte[] expected = sign(secret, timestamp, body).getBytes(StandardCharsets.US_ASCII);
+        // Never String.equals here: it returns at the first differing character.
+        return MessageDigest.isEqual(expected, sigHex.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        byte[] secret = "whsec_example_only".getBytes(StandardCharsets.UTF_8);
+        byte[] body = "{\"event\":\"payment.succeeded\",\"amount\":4999}".getBytes(StandardCharsets.UTF_8);
+        long now = System.currentTimeMillis() / 1000;
+        String sig = sign(secret, now, body);
+        check(verify(secret, now, body, sig, now), "valid");
+        byte[] changed = "{\"event\":\"payment.succeeded\",\"amount\":1}".getBytes(StandardCharsets.UTF_8);
+        check(!verify(secret, now, changed, sig, now), "body changed");
+        check(!verify(secret, now, body, sig, now + 3600), "replayed later");
+        check(!verify("other".getBytes(StandardCharsets.UTF_8), now, body, sig, now), "wrong secret");
+        check(!verify(secret, now, body, "", now), "empty signature");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Verify the <b>raw request body</b> bytes exactly as received. Frameworks that parse JSON and re-serialise it change whitespace or key order, and the signature no longer matches (the last Python assertion shows it). The timestamp is inside the signed data, so a captured request replayed an hour later fails the tolerance check.</p>
+
+<h3 id="worked-timing">Worked example 1: the webhook check that leaked one byte at a time</h3>
+
+<p>A review comment on a payments service says only “timing attack?” next to this line: <code>if (computedSignature.equals(headerSignature))</code>. The author asks what the fuss is about. Run it through SOLVED.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> State the threat: an attacker who does not know the webhook secret wants our endpoint to accept a forged event, such as “payment succeeded” for an order they did not pay for. They can send as many requests as they like and measure response times.</li>
+  <li><span class="tag">O</span> Model: <code>String.equals</code> compares character by character and returns as soon as one differs. A wrong first character returns slightly sooner than a correct first character followed by a wrong second one. The response time therefore leaks how many leading characters of the attacker’s guess are right.</li>
+  <li class="wrong"><span class="tag">V</span> First reaction from the author: “The difference is nanoseconds and the network adds milliseconds of jitter. Nobody can measure that.” Plausible, and partly true for a single request.</li>
+  <li><span class="tag">E</span> Examine it with the Bound &amp; estimate move. Noise averages out: with thousands of samples per guess, small differences become measurable, and remote timing attacks have been demonstrated in research (for example Crosby, Wallach and Riedi, 2009). The attack is also cheap to try: 64 hex characters × 16 candidates each is about a thousand positions to probe, not 16<sup>64</sup>. Whether <em>this</em> endpoint is exploitable depends on noise and rate limits, which we cannot promise.</li>
+  <li class="aha"><span class="tag">L</span> Small case: if the secret were the 2-character string “a7”, the attacker tries “0?”, “1?”, …, notices “a?” is slightly slower, then works on the second character. The guessing cost drops from 16 × 16 to 16 + 16. Early-exit comparison turns an exponential search into a linear one. That is the real danger, and the fix costs nothing.</li>
+  <li><span class="tag">D</span> Deliver: “Use a constant-time comparison: <code>MessageDigest.isEqual</code> on the byte arrays (Java) or <code>hmac.compare_digest</code> (Python). Also include a timestamp in the signed data and reject anything older than five minutes to stop replays. The cost is one line; we do not need to prove exploitability to make it.” Debrief line: <em>any comparison of a secret or a MAC must be constant-time.</em></li>
+</ol>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: the signature check that runs after the side effect</p>
+  <p>A surprisingly common webhook bug: the handler parses the event and writes to the database, then verifies the signature and returns 401 if it fails. The 401 is correct; the write already happened. Verify first, on the raw bytes, before any parsing or side effect. The same rule applies to JWTs: no claim is trusted until the signature has been checked.</p>
+</aside>
+
+<h3 id="symmetric">Symmetric encryption: AES-GCM, and the nonce rule</h3>
+
+<p>Symmetric encryption uses one key for both directions. AES (the Advanced Encryption Standard) is the block cipher everyone uses, with a 128- or 256-bit key. A block cipher on its own only encrypts 16-byte blocks; a <b>mode</b> turns it into something that encrypts messages. The mode is where most real-world mistakes live.</p>
+
+<p>Use <b>AES-GCM</b> (Galois/Counter Mode) unless you have a reason not to. It is an <b>AEAD</b> (authenticated encryption with associated data) mode, which means one operation gives you two guarantees:</p>
+<ul>
+  <li><b>Confidentiality:</b> without the key, the ciphertext reveals nothing about the plaintext except its length.</li>
+  <li><b>Integrity:</b> a 16-byte authentication tag covers the ciphertext and any <em>associated data</em> (AAD: data you want bound to the message but not hidden, such as a tenant ID or record ID). Flip a single bit and decryption fails with an error. It does not hand back altered plaintext.</li>
+</ul>
+
+<p>Older modes give only the first guarantee. CBC without a MAC lets an attacker flip bits in the plaintext predictably and, in many protocols, decrypt messages through a <em>padding oracle</em> (an error message that reveals whether the padding was valid). ECB encrypts identical blocks to identical ciphertext, so patterns show through; the textbook picture is a bitmap of a penguin still recognisable after ECB encryption.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: <code>Cipher.getInstance("AES")</code> means ECB</p>
+  <p>In the default Java provider (SunJCE), asking for just <code>"AES"</code> gives you <code>"AES/ECB/PKCS5Padding"</code>: no nonce, no integrity, and identical blocks leak. Static analysers flag it, but it still turns up in internal libraries copied from old answers online. <b>Use it:</b> grep your codebase for <code>getInstance("AES")</code>; always spell out the full transformation, <code>"AES/GCM/NoPadding"</code>.</p>
+</aside>
+
+<p>GCM has one hard rule. <b>A nonce (number used once, also called the IV) must never repeat under the same key.</b> The nonce is not secret; you store it next to the ciphertext. But if two messages are ever encrypted with the same key and nonce, an attacker who sees both learns the XOR of the two plaintexts, and can recover the internal authentication key and then forge valid ciphertexts. One repeat breaks both guarantees at once.</p>
+
+<p>In practice: generate a fresh random 96-bit nonce per message from a secure random source, and rotate the key long before you approach about 2<sup>32</sup> messages per key, the limit NIST SP 800-38D sets for random nonces. Or let a higher-level library (the AWS Encryption SDK, Google Tink) manage nonces and keys for you. If you cannot guarantee unique nonces (for example, several independent writers with a counter each), AES-GCM-SIV (RFC 8452) is a mode designed to degrade gracefully when a nonce repeats.</p>
+
+<div class="code-tabs">
+<pre data-norun><code class="language-python"># Needs: pip install cryptography   (AES is not in Python's standard library)
+import os
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+key = AESGCM.generate_key(bit_length=256)
+aesgcm = AESGCM(key)
+aad = b"tenant=acme"                       # authenticated, not encrypted
+
+nonce = os.urandom(12)                     # 96-bit nonce: never reuse one with the same key
+blob = nonce + aesgcm.encrypt(nonce, b"card ending 4242", aad)   # ciphertext has the 16-byte tag appended
+
+assert aesgcm.decrypt(blob[:12], blob[12:], aad) == b"card ending 4242"
+
+tampered = bytearray(blob)
+tampered[20] ^= 1
+try:
+    aesgcm.decrypt(bytes(tampered[:12]), bytes(tampered[12:]), aad)
+    raise AssertionError("tampering went unnoticed")
+except InvalidTag:
+    print("tampering detected")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+public class AesGcmDemo {
+    static final SecureRandom RNG = new SecureRandom();
+    static final int NONCE_BYTES = 12, TAG_BITS = 128;
+
+    /** Output = nonce || ciphertext || tag. The nonce is not secret but must never repeat under one key. */
+    static byte[] encrypt(SecretKey key, byte[] plaintext, byte[] aad) throws Exception {
+        byte[] nonce = new byte[NONCE_BYTES];
+        RNG.nextBytes(nonce);
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, nonce));
+        c.updateAAD(aad);                              // authenticated, not encrypted (e.g. tenant id)
+        byte[] ct = c.doFinal(plaintext);              // ciphertext with the 16-byte tag appended
+        byte[] out = Arrays.copyOf(nonce, NONCE_BYTES + ct.length);
+        System.arraycopy(ct, 0, out, NONCE_BYTES, ct.length);
+        return out;
+    }
+
+    static byte[] decrypt(SecretKey key, byte[] blob, byte[] aad) throws Exception {
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, blob, 0, NONCE_BYTES));
+        c.updateAAD(aad);
+        return c.doFinal(blob, NONCE_BYTES, blob.length - NONCE_BYTES);   // throws if tag check fails
+    }
+
+    static boolean tamperDetected(SecretKey key, byte[] blob, byte[] aad) throws Exception {
+        try { decrypt(key, blob, aad); return false; }
+        catch (AEADBadTagException e) { return true; }
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        KeyGenerator kg = KeyGenerator.getInstance("AES");
+        kg.init(256);
+        SecretKey key = kg.generateKey();
+        byte[] aad = "tenant=acme".getBytes(StandardCharsets.UTF_8);
+        byte[] msg = "card ending 4242".getBytes(StandardCharsets.UTF_8);
+
+        byte[] blob = encrypt(key, msg, aad);
+        check(Arrays.equals(decrypt(key, blob, aad), msg), "round trip");
+        check(blob.length == 12 + msg.length + 16, "nonce + ciphertext + tag");
+        check(!Arrays.equals(encrypt(key, msg, aad), blob), "fresh nonce, different ciphertext");
+
+        // Flip one bit anywhere: decryption refuses, it does not return garbage.
+        for (int i = 0; i &lt; blob.length; i++) {
+            byte[] bad = blob.clone();
+            bad[i] ^= 1;
+            check(tamperDetected(key, bad, aad), "bit flip at " + i);
+        }
+        // Same ciphertext presented under another tenant's context: refused.
+        check(tamperDetected(key, blob, "tenant=evil".getBytes(StandardCharsets.UTF_8)), "aad mismatch");
+        // Wrong key: refused.
+        kg.init(256);
+        check(tamperDetected(kg.generateKey(), blob, aad), "wrong key");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Python’s standard library has no AES, so the Python tab uses the <code>cryptography</code> package and is not run by the checker. The Java tab is the JDK only. In both, the stored blob is <code>nonce ‖ ciphertext ‖ tag</code>, and the tenant ID goes in as AAD, so a ciphertext copied into another tenant’s row fails to decrypt instead of quietly leaking across tenants.</p>
+
+<h3 id="asymmetric">Asymmetric crypto: RSA, ECDSA, Ed25519</h3>
+
+<p>Symmetric crypto has a distribution problem: both sides need the same secret. Asymmetric (public-key) crypto splits the key in two. The <b>public key</b> can be published; the <b>private key</b> never leaves its owner. Two separate jobs use the pair, and it pays to keep them apart in your head:</p>
+
+<div class="compare">
+  <div><div class="label">Encrypt (to someone)</div><p>Encrypt with the recipient’s <b>public</b> key; only their <b>private</b> key decrypts. Gives secrecy. RSA-OAEP is the safe padding; RSA with PKCS#1 v1.5 encryption padding is vulnerable to Bleichenbacher-style attacks (1998, and rediscovered repeatedly since). RSA can only encrypt a short message (190 bytes for a 2048-bit key with OAEP-SHA256), so in practice it encrypts a random symmetric key, and AES encrypts the data. That combination is called <b>hybrid encryption</b>.</p></div>
+  <div><div class="label">Sign (as yourself)</div><p>Sign with your <b>private</b> key; anyone with your <b>public</b> key verifies. Gives integrity and origin. Choices: RSA (PSS padding preferred; PKCS#1 v1.5 signatures are still common and acceptable, as in RS256 JWTs), ECDSA over P-256 (ES256), or Ed25519 (EdDSA). Signing does not hide the data.</p></div>
+</div>
+
+<p>Rough sizes for today: RSA keys of at least 2048 bits (3072 for long-lived keys), ECDSA P-256, or Ed25519. Elliptic-curve keys and signatures are much smaller and faster to generate than RSA’s, which is why ES256 and EdDSA tokens are shorter than RS256 tokens. Ed25519 is in the JDK since Java 15.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: ECDSA dies if a nonce repeats</p>
+  <p>ECDSA needs a fresh secret random number <em>k</em> for every signature. Reuse it once, or let it be slightly predictable, and the private key can be computed from two signatures with high-school algebra. Sony’s PlayStation 3 signing key was recovered this way (presented by the fail0verflow group in 2010) because the same <em>k</em> was used every time. Ed25519 and RFC 6979 “deterministic ECDSA” derive <em>k</em> from the key and message, removing the failure mode. <b>Use it:</b> one more reason to use a vetted library or a managed signer (AWS KMS asymmetric keys) and never implement signing yourself.</p>
+</aside>
+
+<p>“High-school algebra” is not a figure of speech, so here is the whole break. An ECDSA signature over a message hash <span class="math">h</span>, with private key <span class="math">d</span> and nonce <span class="math">k</span>, is a pair <span class="math">(r, s)</span>. The first half, <span class="math">r</span>, is derived from <span class="math">k</span> alone (it is the x-coordinate of <span class="math">k × G</span>). The second half is:</p>
+
+<p class="math">s = k⁻¹(h + r·d)  mod n</p>
+
+<p>Everything happens modulo <span class="math">n</span>, the order of the curve’s group, where “divide” means “multiply by the modular inverse”. Now sign two different messages with the same <span class="math">k</span>. Because <span class="math">r</span> depends on nothing but <span class="math">k</span>, both signatures carry <em>the same r</em>. That is the tell, and it needs no secrets to spot: anyone scanning a blockchain or a firmware archive can grep for a repeated <span class="math">r</span>. Write the pair out:</p>
+
+<p class="math">s₁ = k⁻¹(h₁ + r·d)      s₂ = k⁻¹(h₂ + r·d)</p>
+
+<p>Subtract one from the other. The <span class="math">r·d</span> term is identical in both, so it cancels, taking the private key out of the way and leaving one equation in one unknown:</p>
+
+<p class="math">s₁ − s₂ = k⁻¹(h₁ − h₂)   ⟹   k = (h₁ − h₂) / (s₁ − s₂)</p>
+
+<p>The nonce falls out of two public signatures. Put it back into either equation and the key follows:</p>
+
+<p class="math">d = (s₁·k − h₁) / r</p>
+
+<p>Two subtractions and two modular divisions, running in microseconds on any laptop. No lattice, no brute force, not even any curve arithmetic. That is why nonce reuse is filed as a total break rather than a weakness, and why the <span class="math">k</span> in a signing routine deserves the same care as the key itself. A biased or short <span class="math">k</span> is nearly as bad: leak a few bits per signature and lattice methods recover <span class="math">d</span> from a few dozen signatures.</p>
+
+<pre><code class="language-python">"""Nonce reuse in ECDSA: two signatures, one recovered private key.
+
+The curve points are left out because they play no part in the break. All that
+matters is that r is derived from k alone, so reusing k repeats r as well.
+"""
+import secrets
+
+# Order of the P-256 group. Every operation below is modulo this number.
+N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+def sign(h: int, d: int, k: int, r: int) -&gt; int:
+    """s = k^-1 * (h + r*d) mod n."""
+    return pow(k, -1, N) * (h + r * d) % N
+
+
+def recover(h1: int, s1: int, h2: int, s2: int, r: int) -&gt; tuple[int, int]:
+    """Two signatures sharing an r shared a k. Return that k and the private key."""
+    k = (h1 - h2) * pow(s1 - s2, -1, N) % N       # subtract the equations, divide
+    d = (s1 * k - h1) * pow(r, -1, N) % N         # put k back into either one
+    return k, d
+
+
+if __name__ == "__main__":
+    d_secret = secrets.randbelow(N - 1) + 1       # what the attacker is after
+    k = secrets.randbelow(N - 1) + 1              # the nonce, fatally reused
+    r = secrets.randbelow(N - 1) + 1              # x-coordinate of k*G: same twice
+
+    h1 = secrets.randbelow(N)                     # hashes of two different messages
+    h2 = (h1 + 1 + secrets.randbelow(N - 1)) % N
+    assert h1 != h2
+    s1, s2 = sign(h1, d_secret, k, r), sign(h2, d_secret, k, r)
+
+    # Everything from here uses only public values: h1, h2, s1, s2, r.
+    k_found, d_found = recover(h1, s1, h2, s2, r)
+    assert k_found == k, "nonce not recovered"
+    assert d_found == d_secret, "private key not recovered"
+    print("recovered the private key from two signatures that shared one nonce")
+</code></pre>
+
+<p class="code-note">Only <span class="math">h₁, h₂, s₁, s₂</span> and <span class="math">r</span> go into <code>recover</code>, and every one of those travels in the clear. The curve points are left out because they take no part in the break; the arithmetic that matters is all in the exponent group. Run it and the asserts pass on the first try, every time.</p>
+
+<h3 id="tls">Key exchange and TLS on one page</h3>
+
+<p>TLS is these primitives assembled into a protocol, and it answers the question asymmetric crypto raised: how do two parties who have never met agree on a symmetric key over a network someone else controls? The details of handshakes and termination belong to <a href="cs-web.html">Networking &amp; web</a>; here is what you need for security reasoning.</p>
+
+<ol>
+  <li><b>Key exchange.</b> Client and server each generate a fresh ephemeral key pair and run (elliptic-curve) Diffie–Hellman, typically X25519. Each side combines its own private value with the other’s public value and arrives at the same shared secret, which never crossed the wire. TLS 1.3 (RFC 8446, 2018) allows only ephemeral key exchange, which gives <b>forward secrecy</b>: stealing the server’s long-term key later does not decrypt recorded past sessions.</li>
+  <li><b>Authentication.</b> Diffie–Hellman alone does not tell you <em>who</em> you exchanged keys with; a man in the middle could run two exchanges. So the server sends its <b>certificate</b> and signs the handshake transcript with the certificate’s private key. The client verifies the signature and the certificate.</li>
+  <li><b>Bulk encryption.</b> Both sides derive symmetric keys and switch to an AEAD cipher (AES-GCM or ChaCha20-Poly1305) for the actual data.</li>
+</ol>
+
+<p><b>Certificates and the chain of trust.</b> A certificate (X.509) binds a public key to names (the Subject Alternative Name list, such as <code>api.example.com</code>), and is signed by a <b>certificate authority</b> (CA). Your client does not know that CA directly. It knows a few hundred <b>root</b> CAs in its trust store (the OS, the browser, or the JVM’s <code>cacerts</code>). The server sends its leaf certificate plus the <b>intermediate</b> certificates, and the client checks each signature up to a trusted root, then checks the hostname, validity dates and revocation status. A server that forgets to send its intermediate works in browsers that cache intermediates and fails in a Java client, a classic “works on my laptop” TLS bug.</p>
+
+<p><b>SNI.</b> One IP address (a CloudFront edge, an ALB) serves many domains. The client names the host it wants in the Server Name Indication field of its first message so the server can pick the right certificate. That field has traditionally been sent unencrypted. Encrypted Client Hello (ECH) fixes that and is being rolled out, but do not assume it.</p>
+
+<div class="compare">
+  <div class="good"><div class="label">TLS protects</div><ul><li>Bytes on the network path between client and the TLS endpoint, from reading and from modification</li><li>The client’s knowledge of which server it reached (if it validates the certificate)</li><li>Past sessions against later key theft (forward secrecy)</li></ul></div>
+  <div class="bad"><div class="label">TLS does not protect</div><ul><li>Data after the endpoint: behind a load balancer that terminates TLS, in your logs, in the database</li><li>Metadata: IP addresses, usually the hostname (SNI, DNS), message sizes and timing</li><li>Who the <em>client</em> is (unless you use mTLS)</li><li>A client that disables certificate checks (<code>verify=False</code>, trust-all <code>TrustManager</code>)</li></ul></div>
+</div>
+
+<p><b>mTLS</b> (mutual TLS) adds the missing direction: the client also presents a certificate, and the server checks it against its own trust store. Now both sides are authenticated at the connection level. It is common for service-to-service traffic in service meshes, for B2B integrations, and for payment and banking APIs. API Gateway custom domains and ALBs both support it. The cost is operational: you now issue, distribute, rotate and revoke client certificates, which usually means a private CA.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: certificate lifetimes are shrinking fast</p>
+  <p>Under a CA/Browser Forum ballot adopted in 2025, the maximum validity of publicly trusted TLS certificates drops in stages: from 398 days to 200 days (from March 2026), 100 days (from March 2027) and 47 days (from March 2029). Manual renewal stops being viable. <b>Use it:</b> make sure every public certificate you own renews automatically (ACM-managed certificates on ALB, CloudFront and API Gateway do; certificates imported into ACM or baked into containers do not). Expired certificates remain one of the most common self-inflicted outages.</p>
+</aside>
+
+
+<h3 id="passwords">Password storage</h3>
+
+<p>Your user table leaks. Assume it: a backup in the wrong bucket, a SQL injection, an insider. The question is how long the attacker needs to turn those rows into working passwords, which people reuse on other sites. Everything about password storage follows from that one scenario.</p>
+
+<ul>
+  <li><b>Never encrypt passwords.</b> Encryption is reversible by design. The key lives near the data, so whoever steals one often steals both, and you never need the password back: to check a login, you only need to compare.</li>
+  <li><b>Never use a plain fast hash</b> (MD5, SHA-1, SHA-256). Fast is the problem. A single modern GPU computes SHA-256 at billions of guesses per second, so every common password and most eight-character ones fall quickly.</li>
+  <li><b>Salt every password.</b> A salt is a random value (16 bytes is plenty), unique per password, stored next to the hash in plain sight. It makes identical passwords hash differently and makes precomputed tables (rainbow tables) useless, forcing the attacker to attack each user separately. It does not need to be secret.</li>
+  <li><b>Use a slow, purpose-built password hash</b> with a tunable cost: <b>Argon2id</b> first choice, then scrypt, then bcrypt, then PBKDF2 where FIPS compliance requires it. These make each guess cost thousands to millions of times more than a SHA-256, and Argon2id and scrypt are also <em>memory-hard</em>, which blunts GPUs and custom hardware.</li>
+  <li><b>Store the parameters with the hash</b> (algorithm, cost, salt) so you can raise the cost later and rehash each user at their next successful login.</li>
+</ul>
+
+<p>Starting parameters from the OWASP Password Storage Cheat Sheet (check the current version; they are revised as hardware gets faster): Argon2id with at least 19 MiB of memory, 2 iterations, parallelism 1; scrypt with N = 2<sup>17</sup>, r = 8, p = 1; bcrypt with a work factor of at least 10 (bcrypt reads only the first 72 bytes of the password, so a longer passphrase gains nothing past that and some libraries silently truncate it); PBKDF2-HMAC-SHA256 with 600,000 iterations. Tune so one hash takes something like tens to a few hundred milliseconds on your login servers, and remember that login endpoints then become CPU-heavy, so rate-limit them.</p>
+
+<p>A <b>pepper</b> is an extra secret, the same for all users, kept <em>outside</em> the database (in a secrets manager or HSM). You apply it as an HMAC of the password before the slow hash, or by encrypting the stored hash. If only the database leaks, the attacker cannot even start guessing. It is defence in depth, not a substitute for the slow hash, and it makes rotation harder, so add it deliberately.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import base64
+import hashlib
+import hmac
+import secrets
+
+# OWASP's Password Storage Cheat Sheet suggests 600,000 iterations for
+# PBKDF2-HMAC-SHA256. Store the parameters with the hash so you can raise them later.
+ITERATIONS = 600_000
+
+
+def hash_password(password: str, iterations: int = ITERATIONS) -&gt; str:
+    salt = secrets.token_bytes(16)                    # unique per password, not secret
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    b = lambda x: base64.b64encode(x).decode("ascii")
+    return f"pbkdf2_sha256${iterations}${b(salt)}${b(dk)}"
+
+
+def verify_password(password: str, stored: str) -&gt; bool:
+    algo, iters, salt_b64, dk_b64 = stored.split("$")
+    if algo != "pbkdf2_sha256":
+        return False
+    salt, expected = base64.b64decode(salt_b64), base64.b64decode(dk_b64)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iters))
+    return hmac.compare_digest(dk, expected)
+
+
+def needs_rehash(stored: str) -&gt; bool:
+    # On successful login, upgrade old hashes to the current cost.
+    return int(stored.split("$")[1]) &lt; ITERATIONS
+
+
+if __name__ == "__main__":
+    h1 = hash_password("correct horse battery staple")
+    h2 = hash_password("correct horse battery staple")
+    print(h1)
+    assert h1 != h2                                   # same password, different salt
+    assert verify_password("correct horse battery staple", h1)
+    assert verify_password("correct horse battery staple", h2)
+    assert not verify_password("Correct horse battery staple", h1)
+    assert not verify_password("", h1)
+    assert verify_password("", hash_password("", 1_000))   # empty is valid input, not a crash
+    assert verify_password("pässwörd ✓", hash_password("pässwörd ✓", 1_000))
+    old = hash_password("legacy", 1_000)
+    assert needs_rehash(old) and not needs_rehash(h1)
+
+    # secrets for anything security-related; random is predictable (Mersenne Twister).
+    reset_token = secrets.token_urlsafe(32)          # 32 random bytes → 43 base64url chars
+    assert len(reset_token) == 43
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
+public class PasswordHashing {
+    // OWASP suggests 600,000 iterations for PBKDF2-HMAC-SHA256.
+    static final int ITERATIONS = 600_000;
+    static final SecureRandom RNG = new SecureRandom();
+
+    static byte[] pbkdf2(char[] password, byte[] salt, int iterations) throws Exception {
+        PBEKeySpec spec = new PBEKeySpec(password, salt, iterations, 256);
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+        } finally {
+            spec.clearPassword();
+        }
+    }
+
+    static String hash(String password, int iterations) throws Exception {
+        byte[] salt = new byte[16];
+        RNG.nextBytes(salt);                           // unique per password, not secret
+        byte[] dk = pbkdf2(password.toCharArray(), salt, iterations);
+        Base64.Encoder b = Base64.getEncoder();
+        return "pbkdf2_sha256$" + iterations + "$" + b.encodeToString(salt) + "$" + b.encodeToString(dk);
+    }
+
+    static boolean verify(String password, String stored) throws Exception {
+        String[] p = stored.split("\\$");
+        if (p.length != 4 || !p[0].equals("pbkdf2_sha256")) return false;
+        Base64.Decoder d = Base64.getDecoder();
+        byte[] dk = pbkdf2(password.toCharArray(), d.decode(p[2]), Integer.parseInt(p[1]));
+        return MessageDigest.isEqual(dk, d.decode(p[3]));   // constant-time compare
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        String h1 = hash("correct horse battery staple", ITERATIONS);
+        String h2 = hash("correct horse battery staple", ITERATIONS);
+        System.out.println(h1);
+        check(!h1.equals(h2), "salts differ");
+        check(verify("correct horse battery staple", h1), "right password");
+        check(verify("correct horse battery staple", h2), "right password, other salt");
+        check(!verify("Correct horse battery staple", h1), "case matters");
+        check(!verify("x", h1), "wrong password");
+        check(verify("pässwörd ✓", hash("pässwörd ✓", 1_000)), "unicode");
+
+        // Security tokens: SecureRandom, never java.util.Random or Math.random().
+        byte[] token = new byte[32];
+        RNG.nextBytes(token);
+        check(Base64.getUrlEncoder().withoutPadding().encodeToString(token).length() == 43, "token length");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">PBKDF2 is in both standard libraries, so it is what runs here. For Argon2id or bcrypt you need a library: <code>argon2-cffi</code> or <code>bcrypt</code> in Python, Bouncy Castle or Spring Security’s <code>Argon2PasswordEncoder</code>/<code>BCryptPasswordEncoder</code> in Java; Quarkus ships <code>BcryptUtil</code> in its Elytron security module. Python’s <code>hashlib.scrypt</code> is in the standard library when built against OpenSSL 1.1 or later. Note the constant-time comparison in both verify functions, and that the output string carries its own parameters.</p>
+
+<div class="misfit" id="ff-sha256-passwords">
+  <p class="misfit-head"><span>Looks like it fits</span>SHA-256 with a salt for passwords: “it is a secure hash”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>SHA-256 is unbroken, standard, and the salt seems to handle precomputed tables.</dd>
+    <dt class="fail">Why it fails</dt><dd>SHA-256 is secure as a hash, and that includes being <em>fast</em>. The salt stops precomputation and cross-user reuse, but each user is still attacked at billions of guesses per second on a GPU, and human passwords have little entropy.</dd>
+    <dt>Breaking case</dt><dd>A leaked table of salted SHA-256 hashes: a cracking tool with a common-password list recovers a large fraction of real user passwords quickly. The same table with Argon2id at a sensible cost makes each guess thousands of times more expensive.</dd>
+    <dt class="instead">Use instead</dt><dd>Argon2id (or scrypt, bcrypt, PBKDF2 with a high iteration count), parameters stored with the hash, rehash on login when you raise the cost.</dd>
+    <dt>Tell-tale sign</dt><dd><code>MessageDigest.getInstance("SHA-256")</code> or <code>hashlib.sha256</code> anywhere near the word “password”.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-encrypt-password">
+  <p class="misfit-head"><span>Looks like it fits</span>“Encrypt the password so we can email it back when users forget it”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It looks friendlier than a reset flow, and encryption sounds as strong as hashing.</dd>
+    <dt class="fail">Why it fails</dt><dd>If you can decrypt every password, so can anyone who gets the key, which usually sits in the same application. Emailing a password also puts it in mailboxes, logs and backups forever, and since people reuse passwords, you leak their other accounts too.</dd>
+    <dt>Breaking case</dt><dd>An attacker who compromises the app server reads both the encrypted column and the decryption key from its config: every user password, in plain text, in one step.</dd>
+    <dt class="instead">Use instead</dt><dd>Store only a slow password hash. For “forgot password”, email a single-use, short-lived reset link with a high-entropy random token (store only its hash), and invalidate existing sessions when the password changes.</dd>
+    <dt>Tell-tale sign</dt><dd>Any requirement that someone, ever, can see a user’s current password.</dd>
+  </dl>
+</div>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: login responses that confirm which emails exist</p>
+  <p>If unknown users return in 2 ms and known users with a wrong password return in 200 ms (because only they are hashed), the timing tells an attacker which emails have accounts. The same leak appears in messages like “no such user” versus “wrong password”. Return the same message, and run a dummy hash for unknown users so the timing matches.</p>
+</aside>
+
+<h3 id="randomness">Secure randomness</h3>
+
+<p>Session IDs, reset tokens, API keys, salts, nonces, OAuth <code>state</code> and PKCE verifiers all depend on one thing: the attacker cannot predict the value. General-purpose random number generators are designed for statistics and simulations, not unpredictability.</p>
+
+<ul>
+  <li>Python’s <code>random</code> module is a Mersenne Twister: after observing 624 consecutive 32-bit outputs, an attacker can reconstruct its state and predict every future value. Use the <code>secrets</code> module (<code>secrets.token_urlsafe(32)</code>, <code>secrets.token_bytes</code>), which draws from the operating system’s cryptographically secure generator.</li>
+  <li>Java’s <code>java.util.Random</code> is a 48-bit linear congruential generator; a couple of outputs reveal enough to predict the rest. <code>Math.random()</code> and <code>ThreadLocalRandom</code> are not for secrets either. Use <code>java.security.SecureRandom</code>. Plain <code>new SecureRandom()</code> is the right default; <code>SecureRandom.getInstanceStrong()</code> can block on some Linux setups, which you do not want on a request path.</li>
+  <li>Size: 128 bits of randomness (16 bytes) is enough to make guessing impossible; 32 bytes is a common, comfortable choice. <code>UUID.randomUUID()</code> in Java and <code>uuid.uuid4()</code> in Python do use secure sources and carry 122 random bits, which is acceptable for unguessable IDs, but a dedicated token from <code>secrets</code>/<code>SecureRandom</code> states the intent better. Time-ordered UUIDs (v1, v7) are not unguessable.</li>
+</ul>
+
+<h3 id="envelope">Envelope encryption with KMS</h3>
+
+<p>You want to encrypt a 50 MB file with a key nobody can steal. If the key sits in your Lambda’s config, anyone who can read the config has it. AWS KMS keeps the key inside its hardware security modules (FIPS 140-validated) and only ever exposes operations: encrypt, decrypt, generate a data key, sign. Every call is checked against IAM and the key policy, and logged in CloudTrail.</p>
+
+<p>But KMS’s <code>Encrypt</code> takes at most 4 KB, and calling KMS per record would be slow and costly. So you use <b>envelope encryption</b>: KMS encrypts small keys, and those keys encrypt your data.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 340" role="img" aria-label="Envelope encryption. The service asks KMS for a data key and gets it twice: plaintext and encrypted under the KMS key. It encrypts the data locally with the plaintext key, discards it, and stores the ciphertext with the encrypted key. To read, it sends the encrypted key to KMS Decrypt and decrypts locally.">
+      <defs>
+        <marker id="cs-auth-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-auth-f2-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Envelope encryption</text>
+      <text x="16" y="50" class="t-small t-muted">KMS protects small keys · small keys protect big data · only wrapped keys are ever stored</text>
+
+      <rect x="16" y="90" width="160" height="170" rx="10" class="box-accent"/>
+      <text x="96" y="150" text-anchor="middle" class="t-body">AWS KMS</text>
+      <text x="96" y="176" text-anchor="middle" class="t-small">KMS key never</text>
+      <text x="96" y="192" text-anchor="middle" class="t-small">leaves KMS</text>
+      <text x="96" y="216" text-anchor="middle" class="t-small t-muted">policy-checked,</text>
+      <text x="96" y="232" text-anchor="middle" class="t-small t-muted">CloudTrail-logged</text>
+
+      <rect x="380" y="90" width="180" height="170" rx="10" class="box"/>
+      <text x="470" y="150" text-anchor="middle" class="t-body">your service</text>
+      <text x="470" y="176" text-anchor="middle" class="t-small">AES-GCM locally</text>
+      <text x="470" y="198" text-anchor="middle" class="t-small t-muted">plaintext key in</text>
+      <text x="470" y="214" text-anchor="middle" class="t-small t-muted">memory, then dropped</text>
+
+      <rect x="720" y="90" width="164" height="170" rx="10" class="box-2"/>
+      <text x="802" y="150" text-anchor="middle" class="t-body">S3 / DynamoDB</text>
+      <text x="802" y="176" text-anchor="middle" class="t-small">ciphertext</text>
+      <text x="802" y="198" text-anchor="middle" class="t-small">+ encrypted key</text>
+
+      <!-- encrypt path -->
+      <line x1="380" y1="118" x2="178" y2="118" class="edge-accent" marker-end="url(#cs-auth-f2-ah-acc)"/>
+      <text x="278" y="110" text-anchor="middle" class="t-small t-accent">1 GenerateDataKey</text>
+      <line x1="176" y1="152" x2="378" y2="152" class="edge-accent" marker-end="url(#cs-auth-f2-ah-acc)"/>
+      <text x="278" y="144" text-anchor="middle" class="t-small t-accent">2 plaintext + encrypted key</text>
+      <line x1="560" y1="140" x2="718" y2="140" class="edge-strong" marker-end="url(#cs-auth-f2-ah)"/>
+      <text x="640" y="116" text-anchor="middle" class="t-small">3 store ciphertext</text>
+      <text x="640" y="132" text-anchor="middle" class="t-small">+ encrypted key</text>
+
+      <!-- decrypt path -->
+      <line x1="718" y1="214" x2="562" y2="214" class="edge-strong dashed" marker-end="url(#cs-auth-f2-ah)"/>
+      <text x="640" y="206" text-anchor="middle" class="t-small">4 read both</text>
+      <line x1="380" y1="204" x2="178" y2="204" class="edge-strong dashed" marker-end="url(#cs-auth-f2-ah)"/>
+      <text x="278" y="196" text-anchor="middle" class="t-small">5 Decrypt(encrypted key)</text>
+      <line x1="176" y1="240" x2="378" y2="240" class="edge-strong dashed" marker-end="url(#cs-auth-f2-ah)"/>
+      <text x="278" y="232" text-anchor="middle" class="t-small">6 plaintext data key</text>
+
+      <text x="16" y="296" class="t-small t-muted">solid: encrypt path · dashed: decrypt path · step 5 is where IAM, the key policy and the encryption context are enforced</text>
+      <text x="16" y="316" class="t-small t-muted">rotating the KMS key does not re-encrypt stored data: KMS keeps old key material to unwrap old data keys</text>
+    </svg>
+  </div>
+  <figcaption><b>Data never goes to KMS; only small keys do.</b> The stored row is useless without a successful <code>kms:Decrypt</code> call, so the KMS key policy becomes the real access control for the data, and CloudTrail records every unwrap.</figcaption>
+</figure>
+
+<p>Two details make this more than a performance trick. First, the <b>encryption context</b>: non-secret key–value pairs (say <code>tenant=acme</code>) you pass to KMS, bound to the ciphertext as AAD. Decrypt fails unless you pass the same context, and the context appears in CloudTrail, so your audit log says <em>which tenant’s</em> data was unwrapped. Second, the <b>key policy</b>: unlike most AWS resources, a KMS key cannot be used by anyone unless its key policy allows it, either directly or by delegating to IAM policies in the account. This is why “I have <code>kms:*</code> in my role and still get AccessDenied” happens.</p>
+
+<p>You rarely build this by hand. S3 SSE-KMS, DynamoDB, Secrets Manager and EBS all do envelope encryption internally. For application-level encryption (encrypting a field before it reaches the database), the AWS Encryption SDK handles data keys, nonces, the message format and data key caching.</p>
+
+<details class="think">
+  <summary><span class="q">A Lambda decrypts a field on every request with a fresh KMS Decrypt call, and latency and the KMS bill both climb. What are your options, and what do you trade away?</span></summary>
+  <div class="a"><p>Cache the plaintext data key in memory for a bounded time and number of uses (the AWS Encryption SDK has a caching materials manager for exactly this; S3 Bucket Keys do the same server-side for SSE-KMS). You trade a little security for a lot of cost and latency: a cached key lives longer in memory, and revoking access in the key policy takes effect only when the cache expires. Bound the cache by age and by message count, and say the bound out loud in the design review. Calling KMS once per record is the opposite extreme and rarely necessary.</p></div>
+</details>
+
+<h3 id="at-rest">At rest, in transit, end to end</h3>
+
+<p>These three phrases describe <em>where</em> data is protected, and each one leaves someone able to read it.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Protects against</th><th>Who can still read the data</th><th>In your stack</th></tr></thead>
+  <tbody>
+    <tr><td><b>In transit</b></td><td>Network eavesdroppers and tamperers between two TLS endpoints</td><td>Both endpoints, and everything behind a terminating load balancer</td><td>TLS to API Gateway, ALB, between services; SDK calls to AWS</td></tr>
+    <tr><td><b>At rest</b></td><td>Stolen disks, snapshots, backups; with KMS keys, anyone lacking <code>kms:Decrypt</code></td><td>Any caller the service lets in: S3 decrypts transparently for anyone allowed <code>GetObject</code> (and, with SSE-KMS, <code>kms:Decrypt</code>)</td><td>S3 encrypts new objects by default (SSE-S3, since January 2023); DynamoDB is always encrypted at rest; RDS and EBS when enabled</td></tr>
+    <tr><td><b>End to end</b></td><td>Every intermediary, including your own servers and operators</td><td>Only the endpoints that hold the keys (often the users)</td><td>Rare in backends; client-side or field-level encryption is the nearest equivalent</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="misfit" id="ff-https-at-rest">
+  <p class="misfit-head"><span>Looks like it fits</span>“We use HTTPS everywhere, so the data is safe”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The padlock is the most visible security feature there is, and compliance checklists ask about it first.</dd>
+    <dt class="fail">Why it fails</dt><dd>TLS protects bytes in motion between two endpoints and ends there. The data is plaintext in your service’s memory, in the logs it writes, in the queue, in the database and in backups. Encryption at rest protects only against someone reading the raw storage, not against anyone the service lets in.</dd>
+    <dt>Breaking case</dt><dd>Card numbers arrive over TLS, then a debug log line writes the full request body to CloudWatch, where forty engineers can read it.</dd>
+    <dt class="instead">Use instead</dt><dd>Ask the question per hop and per store: who can read it here? Minimise and mask what you log, encrypt sensitive fields at the application level when operators should not see them, and restrict <code>kms:Decrypt</code> to the services that need plaintext.</dd>
+    <dt>Tell-tale sign</dt><dd>“Encrypted” used without saying where, from whom, and with whose key.</dd>
+  </dl>
+</div>
+
+<h3 id="own-crypto">“Don’t roll your own crypto”, concretely</h3>
+
+<p>Everyone repeats it; few can say what it forbids. It does not mean “never call a crypto function”. It means four specific things:</p>
+
+<ol>
+  <li><b>Do not invent primitives or modes.</b> No custom ciphers, XOR schemes or “double hashing” tricks.</li>
+  <li><b>Do not compose primitives into your own protocol</b> when a standard one exists. Encrypt-then-MAC ordering, nonce management, key derivation and replay protection are where homemade designs fail. Use TLS, JWS/JWE through a mature library, the AWS Encryption SDK, Tink, or libsodium’s high-level boxes.</li>
+  <li><b>Do not implement the maths or the comparisons yourself.</b> Constant-time code and side-channel resistance are specialist work.</li>
+  <li><b>Prefer misuse-resistant APIs</b> whose defaults are safe: an API that generates nonces for you beats one that asks for a nonce.</li>
+</ol>
+
+<p>The JWT and webhook code on this page builds a token “by hand” to show you the mechanism. In production you would use a maintained library (for example <code>jjwt</code> or Nimbus JOSE + JWT in Java, <code>PyJWT</code> in Python, SmallRye JWT in Quarkus) with the algorithm pinned, or let API Gateway’s JWT authorizer do it. Understanding the mechanism is what lets you configure those libraries correctly and spot when they are not.</p>
+
+<h2 id="part-b">Part B · Authentication: proving who is calling</h2>
+
+<h3 id="authn-authz">Two questions, always in this order</h3>
+
+<p>A request arrives at <code>GET /tenants/acme/invoices/981</code>. Your service must answer two separate questions:</p>
+<ol>
+  <li><b>Authentication</b> (authN): who is this? A user, a service, an anonymous caller. Answered by a password plus MFA, a session cookie, a token, a client certificate, an AWS signature.</li>
+  <li><b>Authorisation</b> (authZ): is <em>this</em> caller allowed to do <em>this</em> action on <em>this</em> resource? Answered by roles, policies, ownership checks.</li>
+</ol>
+<p>HTTP muddles the words: a <code>401 Unauthorized</code> status actually means <em>unauthenticated</em> (“I don’t know who you are”), and <code>403 Forbidden</code> means unauthorised (“I know who you are; no”). Use the status codes as defined, and the words precisely.</p>
+
+<div class="misfit" id="ff-authn-authz">
+  <p class="misfit-head"><span>Looks like it fits</span>“The endpoint is behind the authorizer, so it is secure”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The API Gateway authorizer, the Spring or Quarkus security filter, or the <code>@Authenticated</code> annotation rejects anonymous calls, and tests confirm that a missing token returns 401.</dd>
+    <dt class="fail">Why it fails</dt><dd>Authentication proves <em>who</em> is calling. It says nothing about whether that caller may touch <em>this</em> record. Every logged-in user passes the authorizer, including the curious one who changes an ID in the URL.</dd>
+    <dt>Breaking case</dt><dd>User of tenant <code>acme</code> calls <code>GET /invoices/982</code>, which belongs to tenant <code>globex</code>. Token valid, authorizer passes, handler loads by ID and returns it. This is BOLA, the top API flaw in OWASP’s list (see <a href="#tenancy">Part C</a>).</dd>
+    <dt class="instead">Use instead</dt><dd>An explicit authorisation decision for every action on every object, ideally in one place (a policy function or a repository that always scopes by tenant).</dd>
+    <dt>Tell-tale sign</dt><dd>A handler that reads an ID from the path and never compares the record’s owner or tenant with the caller’s.</dd>
+  </dl>
+</div>
+
+<h3 id="sessions">Sessions and cookies versus tokens</h3>
+
+<p>After a user logs in, every later request must carry proof of that login. There are two families of design, and most real systems mix them.</p>
+
+<div class="compare">
+  <div><div class="label">Server-side session</div><p>The server creates a random session ID (128+ bits), stores <code>session_id → {user, roles, expiry}</code> in Redis, DynamoDB or memory, and sets it in a cookie. Each request looks up the session.</p><p><b>Good:</b> instant revocation (delete the row), small cookie, nothing sensitive on the client. <b>Costs:</b> a lookup per request and a shared store across instances. <b>Must do:</b> regenerate the ID at login (otherwise an attacker who planted a session ID before login shares the session afterwards: <em>session fixation</em>), and set cookie flags (<code>HttpOnly</code>, <code>Secure</code>, <code>SameSite</code>) as described in <a href="cs-web.html">Networking &amp; web</a>.</p></div>
+  <div><div class="label">Self-contained token (JWT)</div><p>The server signs a token containing the claims (<code>sub</code>, roles, expiry) and hands it to the client, which sends it in <code>Authorization: Bearer …</code>. Any service with the verification key checks it locally, without a lookup.</p><p><b>Good:</b> no shared session store, easy for many services and API Gateway to verify. <b>Costs:</b> you cannot easily take it back before it expires, and the claims go stale (a user demoted at 10:01 still carries <code>admin</code> until expiry). <b>Must do:</b> keep it short-lived and verify it completely.</p></div>
+</div>
+
+<p>Both are <b>bearer</b> credentials: whoever holds it is treated as the user, like cash. That is why where they are stored and how long they live matter so much. An <em>opaque</em> token (a random string the API checks with the issuer, called <em>introspection</em>, RFC 7662) is the session model wearing token clothes: revocable, but with a lookup.</p>
+
+<h3 id="jwt">JWT anatomy: signed, not encrypted</h3>
+
+<p>Back to the token from the hook. A JWT (JSON Web Token, RFC 7519) in its common signed form (JWS, RFC 7515) is three base64url segments joined by dots:</p>
+
+<pre data-norun><code class="language-text">eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9          header   {"alg":"HS256","typ":"JWT"}
+.eyJzdWIiOiJ1LTQyIiwicm9sZSI6InZpZXdlciIs…    payload  {"sub":"u-42","role":"viewer","exp":1793422659}
+.EErP9572MkpIyfR4XLK2sfCTtfQ8mGyBcANKLfx-3CU  signature = HMAC-SHA256(key, header_b64 + "." + payload_b64)</code></pre>
+
+<ul>
+  <li>The <b>header</b> says which algorithm was used and often a <code>kid</code> (key ID) naming which of the issuer’s keys signed it.</li>
+  <li>The <b>payload</b> holds claims. The registered ones you must know: <code>iss</code> (issuer), <code>sub</code> (subject: the stable user or client ID), <code>aud</code> (audience: who the token is for), <code>exp</code> (expiry, seconds since epoch), <code>nbf</code> (not before), <code>iat</code> (issued at), <code>jti</code> (unique token ID).</li>
+  <li>The <b>signature</b> covers the first two segments exactly as encoded. Change a single character of either and verification fails.</li>
+</ul>
+
+<p>So the colleague in the hook is half right. Anyone <em>can</em> read the payload; base64url is encoding. But nobody can <em>change</em> it without the signing key, because the signature would no longer verify. The token is <b>signed, not encrypted</b>: integrity and origin, no confidentiality. Encrypted JWTs exist (JWE, RFC 7516, five segments instead of three) but are rare for access tokens.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import base64
+import hashlib
+import hmac
+import json
+import time
+
+
+def b64url(data: bytes) -&gt; str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def unb64url(s: str) -&gt; bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def sign_hs256(claims: dict, key: bytes) -&gt; str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    signing_input = (b64url(json.dumps(header, separators=(",", ":")).encode()) + "."
+                     + b64url(json.dumps(claims, separators=(",", ":")).encode()))
+    sig = hmac.new(key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    return signing_input + "." + b64url(sig)
+
+
+class InvalidToken(Exception):
+    pass
+
+
+def verify_hs256(token: str, key: bytes, now: float, leeway: int = 30) -&gt; dict:
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise InvalidToken("expected header.payload.signature")
+    try:
+        header = json.loads(unb64url(parts[0]))
+        signature = unb64url(parts[2])
+    except ValueError as e:              # bad base64 or bad JSON
+        raise InvalidToken("malformed") from e
+    # Pin the algorithm on the server. Never let the token choose it.
+    if header.get("alg") != "HS256":
+        raise InvalidToken(f"unexpected alg {header.get('alg')!r}")
+    expected = hmac.new(key, (parts[0] + "." + parts[1]).encode("ascii"), hashlib.sha256).digest()
+    # Constant-time comparison: time taken does not depend on where bytes differ.
+    if not hmac.compare_digest(expected, signature):
+        raise InvalidToken("bad signature")
+    claims = json.loads(unb64url(parts[1]))   # only trust claims after the signature checks
+    if "exp" not in claims or now &gt; claims["exp"] + leeway:
+        raise InvalidToken("expired or no exp")
+    return claims
+
+
+def rejects(token: str, key: bytes, now: float) -&gt; bool:
+    try:
+        verify_hs256(token, key, now)
+        return False
+    except InvalidToken:
+        return True
+
+
+if __name__ == "__main__":
+    key = b"k" * 32                      # in real life: 32 random bytes from a secret store
+    now = time.time()
+    token = sign_hs256({"sub": "u-42", "role": "viewer", "exp": int(now) + 300}, key)
+    print(token)
+    assert verify_hs256(token, key, now)["role"] == "viewer"
+
+    # 1. Anyone can READ the payload without the key.
+    h, p, s = token.split(".")
+    assert json.loads(unb64url(p))["sub"] == "u-42"
+
+    # 2. Tampering: change role to admin, keep the old signature.
+    forged_payload = b64url(json.dumps({"sub": "u-42", "role": "admin",
+                                        "exp": int(now) + 300}).encode())
+    assert rejects(f"{h}.{forged_payload}.{s}", key, now)
+
+    # 3. alg=none with an empty signature.
+    none_header = b64url(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+    assert rejects(f"{none_header}.{forged_payload}.", key, now)
+
+    # 4. Wrong key, expired token, malformed token.
+    assert rejects(token, b"x" * 32, now)
+    assert rejects(token, key, now + 3600)
+    assert rejects("not-a-jwt", key, now)
+    assert rejects("!!.@@.##", key, now)
+
+    # 5. Flipping any single character of the signature is caught.
+    for i in range(len(s)):
+        c = "A" if s[i] != "A" else "B"
+        bad = s[:i] + c + s[i + 1:]
+        if unb64url(bad) != unb64url(s):     # last char can differ only in unused bits
+            assert rejects(f"{h}.{p}.{bad}", key, now)
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Base64;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+public class JwtByHand {
+    static final Base64.Encoder ENC = Base64.getUrlEncoder().withoutPadding();
+    static final Base64.Decoder DEC = Base64.getUrlDecoder();
+
+    static String b64(String s) { return ENC.encodeToString(s.getBytes(StandardCharsets.UTF_8)); }
+    static String unb64(String s) { return new String(DEC.decode(s), StandardCharsets.UTF_8); }
+
+    static byte[] hmacSha256(byte[] key, String data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    static String sign(String claimsJson, byte[] key) throws Exception {
+        String input = b64("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") + "." + b64(claimsJson);
+        return input + "." + ENC.encodeToString(hmacSha256(key, input));
+    }
+
+    static final class InvalidToken extends Exception {
+        InvalidToken(String m) { super(m); }
+    }
+
+    // Toy JSON field reader so the example needs no library. Use Jackson in real code.
+    static String field(String json, String name) {
+        Matcher m = Pattern.compile("\"" + name + "\"\\s*:\\s*\"?([^\",}]*)").matcher(json);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /** Returns the claims JSON if valid; throws otherwise. */
+    static String verify(String token, byte[] key, long nowSeconds) throws Exception {
+        String[] p = token.split("\\.", -1);
+        if (p.length != 3) throw new InvalidToken("expected header.payload.signature");
+        String header;
+        byte[] sig;
+        try {
+            header = unb64(p[0]);
+            sig = DEC.decode(p[2]);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidToken("malformed");
+        }
+        // Pin the algorithm on the server. Never let the token choose it.
+        if (!"HS256".equals(field(header, "alg"))) throw new InvalidToken("unexpected alg");
+        byte[] expected = hmacSha256(key, p[0] + "." + p[1]);
+        // MessageDigest.isEqual is constant-time for equal-length inputs (since Java 6u17).
+        if (!MessageDigest.isEqual(expected, sig)) throw new InvalidToken("bad signature");
+        String claims = unb64(p[1]);
+        String exp = field(claims, "exp");
+        if (exp == null || nowSeconds &gt; Long.parseLong(exp) + 30) throw new InvalidToken("expired or no exp");
+        return claims;
+    }
+
+    static boolean rejects(String token, byte[] key, long now) {
+        try { verify(token, key, now); return false; }
+        catch (InvalidToken e) { return true; }
+        catch (Exception e) { throw new RuntimeException(e); }
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        byte[] key = "k".repeat(32).getBytes(StandardCharsets.US_ASCII);
+        long now = System.currentTimeMillis() / 1000;
+        String token = sign("{\"sub\":\"u-42\",\"role\":\"viewer\",\"exp\":" + (now + 300) + "}", key);
+        System.out.println(token);
+        check(field(verify(token, key, now), "role").equals("viewer"), "valid token");
+
+        String[] p = token.split("\\.");
+        check(unb64(p[1]).contains("u-42"), "payload is readable without the key");
+
+        String forged = b64("{\"sub\":\"u-42\",\"role\":\"admin\",\"exp\":" + (now + 300) + "}");
+        check(rejects(p[0] + "." + forged + "." + p[2], key, now), "tampered payload");
+        check(rejects(b64("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "." + forged + ".", key, now), "alg=none");
+        check(rejects(token, "x".repeat(32).getBytes(StandardCharsets.US_ASCII), now), "wrong key");
+        check(rejects(token, key, now + 3600), "expired");
+        check(rejects("not-a-jwt", key, now), "malformed");
+        check(rejects("!!.@@.##", key, now), "bad base64");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The verifier pins <code>HS256</code> and ignores what the header asks for, checks the signature in constant time <em>before</em> trusting any claim, and requires <code>exp</code>. A real verifier also checks <code>iss</code> and <code>aud</code>. The Java tab uses a toy regex to read JSON fields so it stays dependency-free; use a JSON library in real code. These are teaching programs; in production use a maintained JWT library with the algorithm pinned.</p>
+
+<div class="misfit" id="ff-jwt-encrypted">
+  <p class="misfit-head"><span>Looks like it fits</span>“It’s a JWT, so it’s encrypted; we can put the user’s PAN and phone number in it”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The token looks like random noise, it is called a “secure token”, and adding fields saves a database call.</dd>
+    <dt class="fail">Why it fails</dt><dd>A JWS is base64url-encoded JSON plus a signature. Anyone holding it (the browser, a browser extension, a proxy log, a support engineer pasting it into an online decoder) reads every claim.</dd>
+    <dt>Breaking case</dt><dd>Split on <code>.</code>, base64url-decode the middle segment: the claims appear as JSON. The first program above does it in one line.</dd>
+    <dt class="instead">Use instead</dt><dd>Put only identifiers and authorisation-relevant claims in tokens. Look up personal data server-side. If the client truly must carry confidential data, use JWE or an opaque reference.</dd>
+    <dt>Tell-tale sign</dt><dd>Personal data, internal hostnames or secrets in a claims-building function.</dd>
+  </dl>
+</div>
+
+<h3 id="jwt-pitfalls">How JWT verification goes wrong</h3>
+
+<p>Most JWT vulnerabilities share one root cause: <b>the verifier lets the token decide how it should be verified.</b> The header is attacker-controlled input, because it arrives before any signature has been checked.</p>
+
+<ul>
+  <li><b><code>alg: none</code>.</b> The JWT spec defines an “unsecured” token with algorithm <code>none</code> and an empty signature. In 2015, several popular libraries were found to accept such tokens when asked to verify (Tim McLean’s disclosure). An attacker takes any token, sets <code>alg</code> to <code>none</code>, edits the claims, deletes the signature.</li>
+  <li><b>Algorithm confusion (RS256 → HS256).</b> The server expects RS256 and holds the issuer’s <em>public</em> key. The attacker changes the header to HS256 and computes an HMAC using that public key, which is public, as the HMAC secret. A library that picks the algorithm from the header and passes “the key” into it verifies an HMAC with the public key bytes, and accepts the forgery.</li>
+  <li><b>Key selection headers.</b> <code>kid</code> values used in file paths or SQL queries (injection), and <code>jku</code>/<code>x5u</code> headers that point to an attacker’s key set. Only fetch keys from the issuer’s configured JWKS URL, and treat <code>kid</code> as a lookup key into that set, nothing more.</li>
+  <li><b>Missing claim checks.</b> A valid signature only proves the issuer made the token. Without an <code>aud</code> check, a token your identity provider issued to a <em>different</em> app is accepted by yours. Without <code>iss</code>, a token from another tenant’s user pool may be. Without <code>exp</code>, tokens live forever.</li>
+  <li><b>Wrong token type.</b> An OIDC ID token is a JWT from the same issuer as the access token. If your API accepts either, a token meant for the front end works as an API credential (more in <a href="#oidc">OIDC</a>). Cognito marks this with a <code>token_use</code> claim (<code>id</code> or <code>access</code>); RFC 9068 access tokens use <code>typ: at+jwt</code>.</li>
+</ul>
+
+<p>The verification checklist, in order: parse; look up the key by <code>kid</code> in the trusted issuer’s JWKS; verify the signature with the <b>algorithm you configured</b>; then check <code>iss</code>, <code>aud</code> (or Cognito’s <code>client_id</code>), <code>exp</code>/<code>nbf</code> with a small clock-skew leeway, token type, and required scopes. RFC 8725 (JWT Best Current Practices) is the short reference. API Gateway’s HTTP API JWT authorizer does most of this for you if you configure issuer and audience.</p>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know</p>
+  <p>Java 15 to 18 shipped an ECDSA verifier that accepted a signature of all zeros as valid for any message and any key (CVE-2022-21449, nicknamed “psychic signatures”, found by Neil Madden and fixed in the April 2022 patch release). An ES256 JWT with a blank signature passed. The lesson for review: keep the JDK patched, and include a “garbage signature is rejected” test in your token-verification suite, as the programs above do.</p>
+</aside>
+
+<h3 id="expiry">Expiry, refresh tokens and revocation</h3>
+
+<p>A stolen bearer token works until it expires. So you want short-lived access tokens, but users should not log in every ten minutes. The standard compromise has two tokens:</p>
+<ul>
+  <li>An <b>access token</b>, short-lived (often 5–15 minutes; Cognito’s default is one hour), sent with every API call, verified locally.</li>
+  <li>A <b>refresh token</b>, longer-lived (hours to weeks), sent <em>only</em> to the authorization server’s token endpoint to get a new access token. Because it is presented to the issuer, the issuer can check it against its database and refuse if it was revoked.</li>
+</ul>
+
+<p>Refresh tokens are now the high-value target, so protect them: <b>rotation</b> (each use returns a new refresh token and invalidates the old one) with <b>reuse detection</b> (if an old one is presented again, someone copied it; revoke the whole family), or <b>sender-constraining</b> them so a stolen copy is useless elsewhere (DPoP, RFC 9449, or mTLS-bound tokens, RFC 8705).</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Revocation approach</th><th>How</th><th>Cost</th><th>Takes effect</th></tr></thead>
+  <tbody>
+    <tr><td>Short TTL only</td><td>Revoke the refresh token; wait for the access token to expire</td><td>Nothing per request</td><td>Up to the access-token lifetime</td></tr>
+    <tr><td>Denylist by <code>jti</code></td><td>Store revoked token IDs until their <code>exp</code>; check on each request</td><td>A fast lookup per request; the list stays small because entries expire</td><td>Immediately</td></tr>
+    <tr><td>Per-user cut-off</td><td>Store “tokens issued before T are invalid” (or a session version) per user; compare with <code>iat</code></td><td>A lookup per request (cacheable)</td><td>Immediately; logs the user out everywhere</td></tr>
+    <tr><td>Opaque tokens + introspection</td><td>API asks the issuer about every token (with a short cache)</td><td>A network call per request or per cache miss</td><td>Immediately, minus cache time</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Many teams combine them: short TTL everywhere, plus a denylist or per-user cut-off checked only on sensitive operations (payments, password change, admin actions). Note that any adding of state per request moves you back towards sessions; choose consciously.</p>
+
+<div class="misfit" id="ff-long-expiry">
+  <p class="misfit-head"><span>Looks like it fits</span>“Access token expiry of 24 hours is fine, because we have refresh tokens and logout”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Fewer refresh calls, fewer edge cases in the front end, and logout “works” because the client deletes the token.</dd>
+    <dt class="fail">Why it fails</dt><dd>Refresh tokens make <em>short</em> access tokens practical; they do nothing about a <em>long</em> one. Logging out deletes the client’s copy, not the attacker’s. A stateless JWT stays valid until <code>exp</code> unless every API checks revocation state.</dd>
+    <dt>Breaking case</dt><dd>A token leaked into a log or a browser extension at 09:00 is accepted until 09:00 the next day, after logout, after a password reset, after the user is disabled.</dd>
+    <dt class="instead">Use instead</dt><dd>Access tokens in minutes, rotating refresh tokens, revocation state for sensitive actions, and a tested “disable user” path that ends access within a stated bound.</dd>
+    <dt>Tell-tale sign</dt><dd>Nobody on the team can say how long a disabled user keeps access.</dd>
+  </dl>
+</div>
+
+<h3 id="worked-logout">Worked example 2: the token that outlived its logout</h3>
+
+<p>A QA engineer files a bug: “After logout, I replayed the old access token in Postman and <code>GET /orders</code> still returned 200, for about 50 minutes.” The stack: a SPA, a Cognito-style user pool, API Gateway with a Lambda authorizer that verifies the JWT and caches its decision.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Expected behaviour, stated precisely: after logout, a token captured before logout should stop working within some bound we choose. The bug report implies the bound is about an hour. Nobody wrote down the intended bound, which is the first finding.</li>
+  <li><span class="tag">O</span> Model the moving parts. Logout calls the identity provider’s sign-out (revoking the refresh token) and clears the SPA’s memory. The access token is a JWT with a one-hour lifetime. The authorizer verifies signature and <code>exp</code> locally and caches “allow” per token for 300 seconds. None of these consults any revocation state.</li>
+  <li><span class="tag">L</span> Small case with times: token issued 10:00, logout 10:10, replay 10:15. Signature valid, <code>exp</code> = 11:00, so “allow”. The system is doing exactly what it was built to do. A replay at 11:01 fails. That matches the reported 50 minutes.</li>
+  <li class="wrong"><span class="tag">V</span> First idea from the team: “Cognito’s global sign-out revokes tokens, so the authorizer must be broken; disable its cache.” Disabling the cache changes nothing here: the authorizer itself would still say “allow”. Sign-out revokes the refresh token and the identity provider’s own acceptance of the access token, but a service that verifies JWTs locally never asks the provider.</li>
+  <li class="aha"><span class="tag">E</span> The aha: a stateless token cannot be revoked without adding state somewhere. So the real decision is the bound: how long may a logged-out or disabled user’s token keep working, and for which operations does that matter?</li>
+  <li><span class="tag">V</span> Options, using the table above: cut the access-token lifetime to 10 minutes (bound becomes 10 minutes plus the 5-minute authorizer cache), and for order placement and payment-method changes, check a per-user “not before” timestamp written at logout, password change and account disable.</li>
+  <li><span class="tag">D</span> Deliver: “This is expected with stateless JWTs; logout cannot recall a token already issued. Today a stolen token works for up to an hour. Proposal: 10-minute access tokens with rotating refresh tokens, plus a revocation check on sensitive endpoints, giving at most 15 minutes for reads and zero for payments. Cost: one cached lookup on those endpoints.” Debrief: <em>for any token, write down its revocation bound.</em></li>
+</ol>
+
+<h3 id="browser-storage">Where tokens live in a browser</h3>
+
+<p>Browser storage is a web-platform topic, covered with cookies, CORS and CSRF in <a href="cs-web.html">Networking &amp; web</a>. The security summary you need when reviewing a front end:</p>
+<ul>
+  <li><b><code>localStorage</code>/<code>sessionStorage</code></b>: any JavaScript on the page can read it, so one XSS bug (or one compromised npm dependency) exfiltrates the token.</li>
+  <li><b>In-memory only</b> (a JavaScript variable): harder to steal in bulk, lost on reload, so it needs a refresh mechanism.</li>
+  <li><b><code>HttpOnly</code> cookie</b>: JavaScript cannot read it, but the browser sends it automatically, so you need CSRF defences (<code>SameSite</code>, anti-CSRF tokens).</li>
+  <li><b>Backend for Frontend (BFF)</b>: a small server-side component does the OAuth flow, keeps the tokens, and gives the browser only an <code>HttpOnly</code> session cookie. The IETF OAuth working group’s guidance on browser-based apps favours this for sensitive applications.</li>
+</ul>
+<p>No option survives an attacker who can run script in your page; XSS can always act <em>as</em> the user while the page is open. The choice is about how much an XSS can take away with it.</p>
+
+<h3 id="oauth">OAuth 2.0: delegated authorisation</h3>
+
+<p>OAuth 2.0 (RFC 6749, 2012) answers: how can an application get limited access to an API on a user’s behalf, without ever seeing the user’s password? The classic example is a photo-printing site reading your photos from a cloud drive. Four roles:</p>
+<dl class="terms">
+  <dt>Resource owner</dt><dd>The user who owns the data and grants access.</dd>
+  <dt>Client</dt><dd>The application that wants access: a web backend, a SPA, a mobile app, a CLI, another service. A <em>confidential</em> client can keep a secret (a server); a <em>public</em> client cannot (a SPA or mobile app, whose code users can inspect).</dd>
+  <dt>Authorization server (AS)</dt><dd>Logs the user in, asks for consent, issues tokens. Cognito user pools, Okta, Entra ID, Keycloak, Auth0.</dd>
+  <dt>Resource server</dt><dd>The API that accepts access tokens and serves data. Your service.</dd>
+</dl>
+
+<p>The client asks for <b>scopes</b> (named permissions such as <code>orders:read</code>), the user approves, and the AS issues an access token carrying them. The way the client obtains the token is called a <b>grant</b> or flow. For apps with users, use the <b>authorization code flow with PKCE</b>.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 780" role="img" aria-label="Authorization code flow with PKCE. The app makes a secret verifier and sends only its hash in the browser redirect. The authorization server logs the user in and returns a short code through the browser. The app exchanges the code plus the verifier for tokens directly with the authorization server, which checks the hash. The app then calls the API with the access token, and the API validates it.">
+      <defs>
+        <marker id="cs-auth-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-auth-f3-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Authorization code + PKCE</text>
+      <text x="16" y="50" class="t-small t-muted">front channel (through the browser, observable): solid · back channel (direct, server to server): accent</text>
+
+      <rect x="20" y="70" width="160" height="40" rx="8" class="box"/>
+      <text x="100" y="95" text-anchor="middle" class="t-body">User’s browser</text>
+      <rect x="250" y="70" width="160" height="40" rx="8" class="box-accent"/>
+      <text x="330" y="95" text-anchor="middle" class="t-body">Client app</text>
+      <rect x="500" y="70" width="160" height="40" rx="8" class="box"/>
+      <text x="580" y="95" text-anchor="middle" class="t-body">Authorization srv</text>
+      <rect x="720" y="70" width="160" height="40" rx="8" class="box"/>
+      <text x="800" y="95" text-anchor="middle" class="t-body">API (resource)</text>
+
+      <line x1="100" y1="110" x2="100" y2="730" class="edge dashed"/>
+      <line x1="330" y1="110" x2="330" y2="730" class="edge dashed"/>
+      <line x1="580" y1="110" x2="580" y2="730" class="edge dashed"/>
+      <line x1="800" y1="110" x2="800" y2="730" class="edge dashed"/>
+
+      <!-- 1 verifier -->
+      <rect x="255" y="128" width="290" height="46" rx="6" class="box-2"/>
+      <text x="265" y="147" class="t-small">1  verifier = random, kept by app</text>
+      <text x="265" y="164" class="t-small">challenge = b64url(SHA-256(verifier))</text>
+
+      <!-- 2 redirect -->
+      <line x1="330" y1="210" x2="102" y2="210" class="edge-strong" marker-end="url(#cs-auth-f3-ah)"/>
+      <text x="215" y="202" text-anchor="middle" class="t-small">2  redirect: /authorize</text>
+
+      <!-- 3 browser to AS -->
+      <line x1="100" y1="250" x2="578" y2="250" class="edge-strong" marker-end="url(#cs-auth-f3-ah)"/>
+      <text x="342" y="242" class="t-small">3  /authorize + challenge</text>
+      <text x="342" y="268" class="t-small t-muted">with client_id, scope, state</text>
+
+      <!-- 4 login -->
+      <rect x="505" y="290" width="250" height="34" rx="6" class="box-2"/>
+      <text x="515" y="312" class="t-small">4  user signs in (+MFA), consents</text>
+
+      <!-- 5 AS to browser -->
+      <line x1="580" y1="362" x2="102" y2="362" class="edge-strong" marker-end="url(#cs-auth-f3-ah)"/>
+      <text x="342" y="354" class="t-small">5  302 back: ?code &amp; state</text>
+
+      <!-- 6 browser to client -->
+      <line x1="100" y1="402" x2="328" y2="402" class="edge-strong" marker-end="url(#cs-auth-f3-ah)"/>
+      <text x="112" y="394" class="t-small">6  delivers code + state</text>
+
+      <!-- 7 token request -->
+      <line x1="330" y1="452" x2="578" y2="452" class="edge-accent" marker-end="url(#cs-auth-f3-ah-acc)"/>
+      <text x="342" y="444" class="t-small t-accent">7  POST /token code + verifier</text>
+
+      <!-- 8 AS check -->
+      <rect x="505" y="472" width="270" height="34" rx="6" class="box-2"/>
+      <text x="515" y="494" class="t-small">8  SHA-256(verifier) == challenge?</text>
+
+      <!-- 9 tokens -->
+      <line x1="580" y1="544" x2="332" y2="544" class="edge-accent" marker-end="url(#cs-auth-f3-ah-acc)"/>
+      <text x="342" y="536" class="t-small t-accent">9  tokens: access, refresh, ID</text>
+
+      <!-- 10 API call -->
+      <line x1="330" y1="596" x2="798" y2="596" class="edge-strong" marker-end="url(#cs-auth-f3-ah)"/>
+      <text x="592" y="588" class="t-small">10  Bearer access_token</text>
+
+      <!-- 11 API validates -->
+      <rect x="640" y="614" width="250" height="34" rx="6" class="box-2"/>
+      <text x="650" y="636" class="t-small">11  check sig iss aud exp scope</text>
+
+      <!-- 12 response -->
+      <line x1="800" y1="684" x2="332" y2="684" class="edge-strong" marker-end="url(#cs-auth-f3-ah)"/>
+      <text x="592" y="676" class="t-small">12  200 OK + data</text>
+
+      <text x="16" y="756" class="t-small t-trap">an attacker who intercepts the code in steps 5–6 does not have the verifier, so step 8 fails and no tokens are issued</text>
+    </svg>
+  </div>
+  <figcaption><b>The code travels through the browser; the tokens do not.</b> Everything in the front channel can leak (history, logs, a malicious app registered for the same redirect). PKCE makes a leaked code worthless, because redeeming it needs the verifier, which only ever travels on the direct back channel.</figcaption>
+</figure>
+
+<p>Step by step, the parts reviewers ask about:</p>
+<ul>
+  <li><b>PKCE</b> (Proof Key for Code Exchange, RFC 7636, pronounced “pixy”) was designed for mobile apps, where another app could register the same redirect URI scheme and steal the code. The current OAuth security best practice (RFC 9700, published January 2025) recommends PKCE for all clients, including confidential server-side ones. Use the <code>S256</code> method; <code>plain</code> sends the verifier itself and defeats the point.</li>
+  <li><b><code>state</code></b> is a random value the client generates and checks on return, binding the response to the browser session that started the flow, which stops cross-site request forgery against the login (an attacker logging the victim into the attacker’s account).</li>
+  <li><b>Exact redirect URI matching.</b> The AS must compare registered redirect URIs exactly. Wildcards or prefix matching have repeatedly let attackers steer codes to their own pages.</li>
+  <li>A <b>confidential client</b> also authenticates itself at step 7 (client secret, or better, a signed JWT assertion or mTLS).</li>
+</ul>
+
+<p><b>Client credentials</b> is the flow for service-to-service calls with no user: the service sends its client ID and secret (or a signed assertion) to the token endpoint and receives an access token with the scopes it was granted. Cognito supports this for machine-to-machine clients via resource servers and custom scopes. The token is short-lived and scoped, which beats a long-lived shared key, but the client secret itself must still be stored in a secrets manager and rotated.</p>
+
+<p><b>Why the implicit flow is discouraged.</b> The implicit flow returned the access token directly in the redirect URL fragment, built for browsers in an era before CORS made the back-channel token call possible from JavaScript. The token then sat in browser history and could leak through referrers and logs, could not be sender-constrained, and there was no code to protect with PKCE. RFC 9700 says clients should not use it; the draft OAuth 2.1 drops it, along with the resource owner password grant (the client collects the user’s password itself), which the BCP says must not be used.</p>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know</p>
+  <p>Your own <code>awslogin</code> is an OAuth flow. IAM Identity Center is an OAuth 2.0 / OIDC-style authorization server; recent versions of AWS CLI v2 run an authorization code flow with PKCE for <code>aws sso login</code>, while older ones used the device authorization grant (RFC 8628: the “enter this code in your browser” flow built for TVs and CLIs). The short-lived role credentials you then use come from STS, covered in <a href="#sts">Part C</a>.</p>
+</aside>
+
+<h3 id="oidc">OpenID Connect: the ID token versus the access token</h3>
+
+<p>OAuth on its own is about <em>access</em>, not identity: an access token says “the bearer may read orders”, and a client is not supposed to parse it for who the user is. OpenID Connect (OIDC, 2014) is a thin identity layer on top. Request the <code>openid</code> scope and the AS also returns an <b>ID token</b>: a signed JWT that tells the <em>client</em> who logged in.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>ID token</th><th>Access token</th></tr></thead>
+  <tbody>
+    <tr><td>Audience</td><td>The client app (<code>aud</code> = its client ID)</td><td>The API (resource server)</td></tr>
+    <tr><td>Purpose</td><td>“This user authenticated to you, at this time, this way”</td><td>“The bearer may call these APIs with these scopes”</td></tr>
+    <tr><td>Format</td><td>Always a JWT</td><td>JWT or opaque, at the AS’s discretion</td></tr>
+    <tr><td>Who reads it</td><td>The client, once, at login</td><td>The API, on every call</td></tr>
+    <tr><td>Send to your API?</td><td>No</td><td>Yes</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Key OIDC details: <code>sub</code> is the stable user identifier within an issuer, so key your user records on <code>(iss, sub)</code> and never on <code>email</code>, which can change, be reused, or in some providers be unverified. The <code>nonce</code> parameter binds an ID token to the login request, preventing replay. Every OIDC provider publishes a discovery document at <code>/.well-known/openid-configuration</code> listing its endpoints and the JWKS URL with its public signing keys; a Cognito user pool’s lives under <code>https://cognito-idp.&lt;region&gt;.amazonaws.com/&lt;pool-id&gt;/</code>.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: “Login with X” using an access token as proof of identity</p>
+  <p>If your backend accepts “here is an access token from provider X, look up whose it is”, any other app the user ever logged in to with X can replay that user’s access token to your backend and log in as them, because the access token was never meant for you. Accept ID tokens whose <code>aud</code> is your client ID, or run the code flow yourself.</p>
+</aside>
+
+<h3 id="saml">SAML in one paragraph</h3>
+
+<p>SAML 2.0 (an OASIS standard from 2005) solves the same single sign-on problem as OIDC, with XML instead of JSON, and still dominates enterprise SSO (Okta, Entra ID or ADFS federating into Salesforce, AWS IAM Identity Center, internal tools). The identity provider (IdP) signs an XML <em>assertion</em> about the user, the browser POSTs it to the service provider’s Assertion Consumer Service URL, and the service provider verifies the signature and creates a session. What to know for review: XML signature verification is notoriously easy to get wrong (signature-wrapping attacks, where a signed element is moved and an unsigned one is processed), so use a maintained library, check audience, recipient and validity window, and reject replayed assertion IDs. For new work, OIDC is simpler.</p>
+
+<h3 id="service-auth">Service-to-service: API keys, tokens, mTLS, SigV4</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Mechanism</th><th>What it proves</th><th>Lifetime</th><th>Good for</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>API key</td><td>“Someone holding this string”: identifies a client or project</td><td>Long-lived until rotated</td><td>Metering, throttling, low-risk public APIs</td><td>Bearer secret with no expiry; ends up in code, URLs and logs. API Gateway’s API keys are for usage plans, and AWS documents that they should not be used for authorisation.</td></tr>
+    <tr><td>OAuth access token (client credentials)</td><td>“Client C, with scopes S, as of a few minutes ago”</td><td>Minutes</td><td>Calls across teams or companies; fine-grained scopes</td><td>Client secret storage and rotation; audience checks</td></tr>
+    <tr><td>mTLS</td><td>“Holder of the private key for this certificate” at connection level</td><td>Certificate lifetime</td><td>B2B, service mesh, regulated APIs</td><td>Certificate issuance, rotation, revocation; TLS terminated at a proxy hides the client identity unless forwarded safely</td></tr>
+    <tr><td>AWS SigV4 + IAM role</td><td>“This IAM principal”, signed per request with temporary credentials</td><td>Credentials refresh automatically (temporary, valid for hours at most)</td><td>Anything where both sides are in AWS: API Gateway IAM auth, Lambda function URLs with <code>AWS_IAM</code></td><td>Cross-account role design; overly broad policies</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Rule of thumb: inside AWS, prefer IAM roles and SigV4, which leave no secret for you to store. Across organisations, prefer short-lived OAuth tokens or mTLS over static API keys. If you must issue API keys, generate them with 128+ random bits, show them once, store only their hash, give them a recognisable prefix (so secret scanners can find leaked ones), and support several active keys per client so rotation needs no downtime.</p>
+
+<h3 id="mfa">MFA: not all second factors are equal</h3>
+
+<p>Multi-factor authentication combines things you know (password), have (phone, security key) and are (biometric, usually to open something you have). Ranked by resistance to real attacks:</p>
+<ol>
+  <li><b>WebAuthn / passkeys / FIDO2 security keys.</b> The credential is bound to the website’s origin, so a phishing site on a look-alike domain gets nothing usable. This is what “phishing-resistant MFA” means in NIST SP 800-63B and similar guidance.</li>
+  <li><b>TOTP authenticator apps</b> (RFC 6238 six-digit codes). Good against password reuse, but a real-time phishing proxy can relay the code.</li>
+  <li><b>Push approvals.</b> Vulnerable to <em>MFA fatigue</em>: attackers send prompts until a tired user taps approve. Number matching (type the number shown on screen) reduces it.</li>
+  <li><b>SMS codes.</b> Better than nothing; weakest, because of SIM-swap attacks and message interception.</li>
+</ol>
+<p>The weak spot is usually around MFA, not in it: account recovery (“lost your phone? answer a security question”), help-desk resets, and long-lived sessions that never ask again. For AWS: MFA on the root user and on any remaining IAM users; humans should come in through Identity Center with MFA, not with access keys.</p>
+
+<details class="think">
+  <summary><span class="q">Your webhook endpoint is HTTPS-only. Why does the provider still sign every request with HMAC?</span></summary>
+  <div class="a"><p>TLS authenticates the <em>server</em> to the client. Your endpoint is the server, so TLS tells the provider it reached you; it tells you nothing about who the client is. Anyone on the internet can open a TLS connection to your webhook URL and POST a fake “payment succeeded”. The HMAC proves the request came from someone holding the shared secret. (mTLS would also work, by authenticating the client at the connection level, but it is harder to operate for a public SaaS.)</p></div>
+</details>
+
+<h2 id="part-c">Part C · Authorisation: deciding what a caller may do</h2>
+
+<p>Authentication gives you a <em>principal</em> (a user, a service, an IAM role session). Authorisation is the function <code>allowed(principal, action, resource, context) → yes/no</code>. Broken access control has been the top category in the OWASP Top 10 since 2021, because this function is spread across hundreds of handlers and one missing call is enough.</p>
+
+<h3 id="models">RBAC, ABAC, ReBAC</h3>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Role-based</div><h4>RBAC</h4><p>Permissions attach to roles; users get roles. “Admins can delete invoices.” Easy to audit and explain. Breaks down when rules depend on <em>which</em> invoice (“only their own tenant’s”), which leads to role explosion: <code>acme-admin</code>, <code>globex-admin</code>, and so on.</p></div>
+  <div class="card"><div class="kicker">Attribute-based</div><h4>ABAC</h4><p>Rules over attributes of principal, resource and context. “Allow if <code>user.tenant == invoice.tenant</code> and <code>user.dept == 'finance'</code> and the request is in business hours.” Scales to many tenants with few rules. In AWS: conditions on <code>aws:PrincipalTag</code> and <code>aws:ResourceTag</code>. Harder to answer “who can access X?”.</p></div>
+  <div class="card"><div class="kicker">Relationship-based</div><h4>ReBAC</h4><p>Permissions follow a graph of relationships: “can view a document if member of a team that owns the folder that contains it.” Google described its Zanzibar system in a 2019 paper; OpenFGA and SpiceDB are open-source descendants. Fits sharing-heavy products (docs, drives, project tools).</p></div>
+</div>
+
+<p>Real systems blend them: RBAC for coarse capabilities (“may approve refunds”), ABAC or ownership checks for the object (“refunds in your tenant”). Whichever you choose, put the decision in one place: a policy function, a library, or a policy engine (Amazon Verified Permissions uses the Cedar policy language; Open Policy Agent uses Rego). Scattered <code>if (user.isAdmin())</code> checks are where the gaps hide.</p>
+
+<h3 id="least-privilege">Least privilege, practically</h3>
+
+<p>Least privilege means each principal gets only the permissions its job needs, on only the resources it touches. Its value is in the <em>blast radius</em>: when (not if) one Lambda is compromised through a vulnerable dependency, what can the attacker reach with its role?</p>
+<ul>
+  <li>One role per function or service, never a shared “lambda-execution-role” with the union of everyone’s permissions.</li>
+  <li>Name resources: <code>arn:aws:dynamodb:…:table/orders</code>, not <code>*</code>. Name actions: <code>dynamodb:GetItem</code>, <code>dynamodb:Query</code>, not <code>dynamodb:*</code>.</li>
+  <li>Start from what the code actually calls. IAM Access Analyzer can generate a policy from CloudTrail activity and report unused permissions and roles.</li>
+  <li>Use permissions boundaries and organisation SCPs as guardrails that a developer’s policy cannot exceed.</li>
+</ul>
+
+<h3 id="iam">How AWS IAM decides: explicit deny wins</h3>
+
+<p>Every AWS request is evaluated against all policies that apply: identity-based policies on the role or user, resource-based policies (bucket policies, KMS key policies, SQS queue policies, role trust policies), Organizations SCPs and RCPs, permissions boundaries, and session policies. The default is deny. The rules that matter most:</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 760" role="img" aria-label="Simplified IAM evaluation for a request within one account. An explicit deny anywhere ends in deny. Then organisation guardrails must allow. A resource-based policy can allow within the same account. Otherwise an identity-based policy must allow, and any permissions boundary and session policy must also allow. Anything not allowed is implicitly denied.">
+      <defs>
+        <marker id="cs-auth-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-auth-f4-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="cs-auth-f4-ah-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">IAM policy evaluation (one account, simplified)</text>
+      <text x="16" y="50" class="t-small t-muted">default is deny · a deny anywhere is final · every guardrail that exists must also allow</text>
+
+      <rect x="120" y="70" width="360" height="40" rx="8" class="box-2"/>
+      <text x="300" y="95" text-anchor="middle" class="t-small">request: who, action, resource, context</text>
+      <line x1="300" y1="110" x2="300" y2="138" class="edge-strong" marker-end="url(#cs-auth-f4-ah)"/>
+
+      <!-- D1 explicit deny -->
+      <rect x="120" y="140" width="360" height="50" rx="8" class="box"/>
+      <text x="300" y="170" text-anchor="middle">explicit Deny in any policy that applies?</text>
+      <line x1="480" y1="165" x2="598" y2="165" class="edge-trap" marker-end="url(#cs-auth-f4-ah-trap)"/>
+      <text x="539" y="157" text-anchor="middle" class="t-small t-trap">yes</text>
+      <rect x="600" y="140" width="280" height="50" rx="8" class="box-trap"/>
+      <text x="740" y="161" text-anchor="middle" class="t-trap">DENY: explicit deny wins</text>
+      <text x="740" y="179" text-anchor="middle" class="t-small t-muted">no allow anywhere overrides it</text>
+      <line x1="300" y1="190" x2="300" y2="218" class="edge-strong" marker-end="url(#cs-auth-f4-ah)"/>
+      <text x="310" y="208" class="t-small t-muted">no</text>
+
+      <!-- D2 SCP/RCP -->
+      <rect x="120" y="220" width="360" height="50" rx="8" class="box"/>
+      <text x="300" y="250" text-anchor="middle">SCPs and RCPs (if in an org) allow it?</text>
+      <line x1="480" y1="245" x2="598" y2="245" class="edge-trap" marker-end="url(#cs-auth-f4-ah-trap)"/>
+      <text x="539" y="237" text-anchor="middle" class="t-small t-trap">no</text>
+      <rect x="600" y="220" width="280" height="50" rx="8" class="box-2"/>
+      <text x="740" y="241" text-anchor="middle" class="t-trap">implicit deny</text>
+      <text x="740" y="259" text-anchor="middle" class="t-small t-muted">an org guardrail did not allow it</text>
+      <line x1="300" y1="270" x2="300" y2="298" class="edge-strong" marker-end="url(#cs-auth-f4-ah)"/>
+      <text x="310" y="288" class="t-small t-muted">yes</text>
+
+      <!-- D3 resource policy -->
+      <rect x="120" y="300" width="360" height="50" rx="8" class="box"/>
+      <text x="300" y="330" text-anchor="middle">a resource-based policy allows it?</text>
+      <line x1="480" y1="325" x2="598" y2="325" class="edge-drill" marker-end="url(#cs-auth-f4-ah-drill)"/>
+      <text x="539" y="317" text-anchor="middle" class="t-small t-drill">yes</text>
+      <rect x="600" y="300" width="280" height="50" rx="8" class="box-drill"/>
+      <text x="740" y="321" text-anchor="middle" class="t-drill">ALLOW (usually)</text>
+      <text x="740" y="339" text-anchor="middle" class="t-small t-muted">same-account grant; caveats in text</text>
+      <line x1="300" y1="350" x2="300" y2="378" class="edge-strong" marker-end="url(#cs-auth-f4-ah)"/>
+      <text x="310" y="368" class="t-small t-muted">no</text>
+
+      <!-- D4 identity -->
+      <rect x="120" y="380" width="360" height="50" rx="8" class="box"/>
+      <text x="300" y="410" text-anchor="middle">an identity-based policy allows it?</text>
+      <line x1="300" y1="430" x2="300" y2="458" class="edge-strong" marker-end="url(#cs-auth-f4-ah)"/>
+      <text x="310" y="448" class="t-small t-muted">yes</text>
+
+      <!-- D5 boundary -->
+      <rect x="120" y="460" width="360" height="50" rx="8" class="box"/>
+      <text x="300" y="490" text-anchor="middle">permissions boundary (if set) allows it?</text>
+      <line x1="300" y1="510" x2="300" y2="538" class="edge-strong" marker-end="url(#cs-auth-f4-ah)"/>
+      <text x="310" y="528" class="t-small t-muted">yes</text>
+
+      <!-- D6 session -->
+      <rect x="120" y="540" width="360" height="50" rx="8" class="box"/>
+      <text x="300" y="570" text-anchor="middle">session policy (if passed) allows it?</text>
+      <line x1="300" y1="590" x2="300" y2="618" class="edge-drill" marker-end="url(#cs-auth-f4-ah-drill)"/>
+      <text x="310" y="608" class="t-small t-drill">yes</text>
+
+      <rect x="180" y="620" width="240" height="44" rx="8" class="box-drill"/>
+      <text x="300" y="647" text-anchor="middle" class="t-drill">ALLOW</text>
+
+      <!-- tall implicit deny for D4-D6 -->
+      <rect x="600" y="380" width="280" height="210" rx="8" class="box-2"/>
+      <text x="740" y="478" text-anchor="middle" class="t-trap">implicit deny</text>
+      <text x="740" y="498" text-anchor="middle" class="t-small t-muted">nothing allowed it: the default</text>
+      <line x1="480" y1="405" x2="598" y2="405" class="edge-trap" marker-end="url(#cs-auth-f4-ah-trap)"/>
+      <text x="539" y="397" text-anchor="middle" class="t-small t-trap">no</text>
+      <line x1="480" y1="485" x2="598" y2="485" class="edge-trap" marker-end="url(#cs-auth-f4-ah-trap)"/>
+      <text x="539" y="477" text-anchor="middle" class="t-small t-trap">no</text>
+      <line x1="480" y1="565" x2="598" y2="565" class="edge-trap" marker-end="url(#cs-auth-f4-ah-trap)"/>
+      <text x="539" y="557" text-anchor="middle" class="t-small t-trap">no</text>
+
+      <text x="16" y="708" class="t-small t-muted">cross-account: the caller’s identity policy AND the resource’s policy must both allow (for AssumeRole,</text>
+      <text x="16" y="726" class="t-small t-muted">the role’s trust policy is that resource policy) · KMS keys: the key policy must allow, directly or by delegating to IAM</text>
+    </svg>
+  </div>
+  <figcaption><b>Allows must line up; one deny ends it.</b> Read from the top: an explicit deny anywhere is final, each guardrail (SCP, RCP, boundary, session policy) can only take permissions away, and an identity or resource policy has to grant the action. AWS’s own “policy evaluation logic” page has the full chart, including the cases this one simplifies.</figcaption>
+</figure>
+
+<ul>
+  <li><b>Explicit deny wins.</b> A <code>"Effect": "Deny"</code> in any applicable policy overrides every allow. Guardrails such as “deny any S3 request not over TLS” (<code>aws:SecureTransport = false</code>) and “deny actions outside our regions” are written this way.</li>
+  <li><b>Identity versus resource policies.</b> Identity policies attach to the principal (“this role may read table X”); resource policies attach to the resource and name principals (“this bucket allows role Y”). Within one account, either can grant access; a resource policy that names the principal can allow even if the identity policy is silent. The edge cases (role ARN versus role session ARN, boundaries and session policies limiting resource-policy grants) are in the AWS documentation; check it before relying on them.</li>
+  <li><b>Across accounts, both sides must allow.</b> The caller’s account must grant the action in an identity policy <em>and</em> the resource’s account must grant it in a resource policy. Many “I gave them access in the bucket policy and it still fails” tickets are the missing half.</li>
+  <li><b>KMS is stricter.</b> A KMS key’s policy must allow the access, directly or via the statement that delegates to IAM in the account. An IAM policy alone with <code>kms:Decrypt</code> on <code>*</code> is not enough if the key policy does not permit it.</li>
+</ul>
+
+<p>Debugging tools: <code>aws sts get-caller-identity</code> (who am I, really?), the IAM policy simulator, the “encoded authorization message” in some AccessDenied errors (<code>aws sts decode-authorization-message</code>), and the more detailed AccessDenied messages AWS now returns for many services, which name the policy type that denied you.</p>
+
+<h3 id="sts">Roles, STS and AssumeRole</h3>
+
+<p>An IAM <b>role</b> is an identity with permissions but no long-term credentials. Something <em>assumes</em> it and receives temporary credentials from STS (the Security Token Service): an access key ID, a secret key and a session token, valid from 15 minutes up to the role’s maximum session duration (at most 12 hours; chained role sessions are capped at one hour). Your Lambda’s execution role, an EC2 instance profile, an ECS task role and your SSO profile all work this way.</p>
+
+<p>Two policies govern a role. The <b>trust policy</b> (a resource policy on the role) says <em>who may assume it</em>: <code>lambda.amazonaws.com</code>, a specific account, an OIDC provider such as GitHub Actions. The <b>permissions policies</b> say <em>what the role may do</em> once assumed. Review both: a perfectly scoped role with a trust policy that trusts an entire external account is open to everyone in that account who has <code>sts:AssumeRole</code>.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the access key ID tells you what you are looking at</p>
+  <p>Access key IDs starting <code>AKIA</code> are long-term keys of an IAM user (or the root user); <code>ASIA</code> keys are temporary STS credentials that need a session token and expire. <code>aws sts get-access-key-info --access-key-id …</code> tells you which account a key belongs to without needing permissions in that account. <b>Use it:</b> when a key turns up in a log, a ticket or a repository, the prefix tells you at once whether it expires on its own or will work until someone deletes it.</p>
+</aside>
+
+<h3 id="confused-deputy">The confused deputy and ExternalId</h3>
+
+<p>A SaaS vendor (say, a cost-monitoring tool) asks you to create a role in your account that trusts their AWS account, so their service can read your billing data. They do this for thousands of customers. Now picture another customer of the same vendor who enters <em>your</em> role ARN into their settings page. The vendor’s service, acting with its own legitimate permission to assume roles, assumes your role on that other customer’s behalf. The vendor is the <b>confused deputy</b>: a privileged program tricked into using its authority for the wrong party.</p>
+
+<p>The fix is the <b>ExternalId</b>: the vendor generates a unique ID per customer and shows it to you, you add a condition <code>"StringEquals": {"sts:ExternalId": "&lt;your-id&gt;"}</code> to the trust policy, and the vendor always passes the ID of the customer it is acting for. The other customer cannot make the vendor pass <em>your</em> ExternalId. The ID is not a password: its job is to stop the deputy mixing up its customers, so it must be unique per customer and chosen by the vendor, not by the customer. The same problem exists between AWS services; for a service principal in a resource policy (for example SNS allowed to invoke your Lambda, or S3 allowed to publish to your queue), add <code>aws:SourceArn</code> or <code>aws:SourceAccount</code> conditions.</p>
+
+<h3 id="tenancy">Multi-tenant isolation and BOLA</h3>
+
+<p>The OWASP API Security Top 10 (2023 edition) puts <b>Broken Object Level Authorization</b> (BOLA) at number one. The older name is IDOR, insecure direct object reference. The pattern is always the same: the API takes an object ID from the request and fetches the object without checking that the caller may access <em>that</em> object. Number five on the same list is its sibling, broken function-level authorisation: a normal user calling an admin endpoint that only hides its button in the UI.</p>
+
+<p>Defences, from weakest to strongest:</p>
+<ol>
+  <li><b>Unguessable IDs</b> (UUIDs instead of sequential integers). Reduces enumeration; is not authorisation. IDs leak through URLs, logs, shared links and other APIs.</li>
+  <li><b>An ownership check in each handler.</b> Correct, but relies on every developer remembering it every time.</li>
+  <li><b>Scope every query by tenant at the data-access layer.</b> The repository method takes the tenant from the authenticated context and adds it to every query; there is no <code>findById</code> without a tenant. For DynamoDB, make the tenant ID the leading part of the partition key.</li>
+  <li><b>Enforce isolation below the application.</b> Row-level security in PostgreSQL, or per-tenant IAM credentials whose policies use the <code>dynamodb:LeadingKeys</code> condition so the database itself refuses cross-tenant reads.</li>
+</ol>
+<p>And one rule underneath all of them: <b>the tenant ID comes from the verified token or session, never from the request body, a query parameter or a header the client controls.</b></p>
+
+<h3 id="worked-idor">Worked example 3: the IDOR found in code review</h3>
+
+<p>A pull request adds an endpoint to download invoice PDFs. Tests pass, the authorizer is configured, and the reviewer has ten minutes.</p>
+
+<pre data-norun><code class="language-java">@GET
+@Path("/invoices/{invoiceId}/pdf")
+@RolesAllowed("user")
+public Response download(@PathParam("invoiceId") String invoiceId,
+                         @HeaderParam("X-Tenant-Id") String tenantId) {
+    Invoice inv = invoiceRepo.findById(invoiceId)
+                             .orElseThrow(NotFoundException::new);
+    audit.log(tenantId, "invoice.download", invoiceId);
+    return Response.ok(pdfService.render(inv)).build();
+}</code></pre>
+
+<ol class="trace">
+  <li><span class="tag">S</span> State the property that must hold: a caller can download an invoice only if it belongs to the caller’s tenant. Then ask the Invert move: how would an attacker with a valid account in tenant A read tenant B’s invoice?</li>
+  <li><span class="tag">O</span> Model the trust boundaries. <code>@RolesAllowed</code> checks authentication plus a coarse role. <code>invoiceId</code> comes from the path (attacker-controlled). <code>tenantId</code> comes from a header (also attacker-controlled). The repository call has no tenant at all.</li>
+  <li class="wrong"><span class="tag">V</span> First instinct: “Invoice IDs are UUIDs, so nobody can guess them. Low risk.” But invoice IDs appear in emails, shared PDFs, support tickets and other endpoints’ responses; a former employee of tenant B or a partner integration may hold dozens. Unguessability is a speed bump, not a check.</li>
+  <li class="aha"><span class="tag">E</span> The aha: there are two bugs, and the second is subtler. The missing ownership check is BOLA. The header-supplied tenant means even a fix like <code>findByIdAndTenant(invoiceId, tenantId)</code> would be bypassable: the attacker sends <code>X-Tenant-Id: B</code>. The audit log is poisoned the same way.</li>
+  <li><span class="tag">V</span> Fix: take the tenant from the verified token (<code>securityIdentity</code> or the JWT’s tenant claim), and make the repository require it: <code>invoiceRepo.findByIdForTenant(invoiceId, callerTenant)</code>. Return 404, not 403, when the invoice exists in another tenant, so the API does not confirm its existence.</li>
+  <li><span class="tag">D</span> Review comment: “Blocking: any authenticated user can download any tenant’s invoice by ID (BOLA, OWASP API1). Tenant must come from the token, not the <code>X-Tenant-Id</code> header. Suggest a tenant-scoped repository method and a test that tenant A’s token gets 404 for tenant B’s invoice.” Debrief: <em>for every ID in a request, ask whose it is and who checked.</em></li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">Why return 404 instead of 403 when a user requests another tenant’s invoice? Is that just hiding a bug?</span></summary>
+  <div class="a"><p>It is not hiding a bug if the check is in place; it is avoiding a second, smaller leak. A 403 confirms that the ID exists, which lets an attacker enumerate valid IDs, learn about other tenants’ activity, or confirm a guessed ID before trying something else. From the caller’s point of view, “not yours” and “does not exist” should look the same. GitHub does this for private repositories you cannot see. Log the attempt server-side, where you <em>do</em> want to distinguish them, because repeated cross-tenant 404s from one user are a signal worth alerting on.</p></div>
+</details>
+
+<h2 id="part-d">Part D · Secrets and the OWASP essentials</h2>
+
+<h3 id="secrets">Secrets management</h3>
+
+<p>A secret is any value that grants access: database passwords, API keys, webhook secrets, OAuth client secrets, signing keys, the pepper. The aim is that secrets are <b>never in code, never in logs, rarely in humans’ hands, and replaceable without a deploy</b>. For prompts and AI assistants specifically, see <a href="ai-agents.html#secrets">never paste secrets</a> in the AI chapter; a secret in a chat transcript is a leaked secret.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Secrets Manager</th><th>Parameter Store (SecureString)</th></tr></thead>
+  <tbody>
+    <tr><td>Encryption</td><td>KMS (envelope)</td><td>KMS (direct for standard parameters, envelope for advanced)</td></tr>
+    <tr><td>Rotation</td><td>Built in: a rotation Lambda on a schedule, with managed rotation for several AWS databases; version stages <code>AWSCURRENT</code>/<code>AWSPENDING</code>/<code>AWSPREVIOUS</code></td><td>None built in; you write it</td></tr>
+    <tr><td>Extras</td><td>Resource policies, cross-region replication</td><td>Hierarchies, plain config values too, cheaper (standard parameters have no storage charge)</td></tr>
+    <tr><td>Fits</td><td>Credentials that should rotate: DB passwords, third-party API keys</td><td>Configuration and secrets you rotate rarely</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Practices that matter more than the choice of store:</p>
+<ul>
+  <li><b>Fetch at runtime under the service’s IAM role, and cache.</b> The AWS Parameters and Secrets Lambda Extension caches values across invocations. Each service’s role may read only its own secrets.</li>
+  <li><b>Not in environment variables if you can avoid it.</b> Lambda environment variables are encrypted at rest, but anyone with <code>lambda:GetFunctionConfiguration</code> sees them in plain text in the console or API, and they turn up in crash reports, debug endpoints that dump the environment, <code>printenv</code> steps in CI logs, and infrastructure templates committed to Git.</li>
+  <li><b>Never log them.</b> Redact <code>Authorization</code> headers, cookies, tokens and connection strings in your logging config, and do not log full request bodies on auth endpoints. Logged tokens are bearer credentials for anyone with log access.</li>
+  <li><b>Design for rotation.</b> Support two valid secrets at once (the old and the new) so you can rotate without downtime: publish the new one, move clients over, then retire the old. Webhook providers and JWKS key sets do this with multiple active keys.</li>
+  <li><b>Prevent and detect leaks.</b> Pre-commit secret scanners (gitleaks, trufflehog) and the hosting platform’s push protection catch most accidents before they leave the laptop.</li>
+</ul>
+
+<h3 id="worked-leak">Worked example 4: an access key in a public repository</h3>
+
+<p>At 14:20 a GitHub notification says secret scanning found an AWS access key in a public repository; a developer pushed a test script with <code>aws_access_key_id = AKIA…</code> twenty minutes ago. They message you: “I’ll force-push to remove the commit right now, okay?”</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> State the goal: stop anyone using the key, find out whether anyone already did, and undo any damage. Removing the text from GitHub serves none of these directly.</li>
+  <li class="wrong"><span class="tag">V</span> The developer’s plan: force-push, rewrite history, then “see if anything happened”. It feels like containment, but the key has been public for twenty minutes. Automated scanners watch public pushes and are widely reported to find AWS keys within minutes. Forks, clones and caches already have it. Rewriting history does not un-leak it.</li>
+  <li class="aha"><span class="tag">O</span> The aha: treat the key as compromised; the only containment is making it stop working. <b>Rotate first, clean up second.</b> The <code>AKIA</code> prefix says it is a long-term user key that will not expire on its own.</li>
+  <li><span class="tag">D</span> Contain (minutes): deactivate the key in IAM (deactivation is reversible; delete once you are sure nothing legitimate breaks). If something legitimate used it, issue a replacement and plan to move that workload to a role. If AWS has already attached its compromised-key quarantine policy to the user, leave it until the investigation is done.</li>
+  <li><span class="tag">E</span> Investigate (hours): search CloudTrail for events with that access key ID across all regions since the push. Look for the usual attacker moves: <code>CreateUser</code>, <code>CreateAccessKey</code>, <code>CreateLoginProfile</code>, new roles or trust-policy changes (persistence), <code>RunInstances</code> in regions you never use (crypto mining), and reads of S3 or Secrets Manager. Check billing for spikes. Any persistence found means more keys to revoke.</li>
+  <li><span class="tag">D</span> Then clean up and prevent: remove the secret from history (<code>git filter-repo</code>) to stop further copies, add push protection and a pre-commit scanner, and replace the user key with SSO or a role so there is no long-term key to leak next time. Write a short blameless note. Debrief: <em>a leaked secret is a revocation problem, not a deletion problem.</em></li>
+</ol>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone in an incident says “we deleted the file, so we’re fine”, the precise, non-accusatory reply is: “Good, that stops new copies. Has the credential itself been revoked? Until it is, every copy that already exists still works.” The same sentence covers leaked passwords, tokens in logs and API keys in screenshots.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">A user is demoted from admin to viewer at 10:01. Your API authorises from a <code>role</code> claim in a JWT that lives for an hour. What happens, and what would you change?</span></summary>
+  <div class="a"><p>Until the token expires (or is refreshed), the user keeps <code>admin</code>, because the claim is a snapshot from issue time. Options: keep tokens short and accept the bound; force a refresh (which re-reads roles) on role changes by bumping a per-user version that the API checks; or keep only identity in the token and look up permissions server-side for sensitive operations (cached for seconds). The general point: anything you put in a token is a cached copy, and you have to decide how stale it may be.</p></div>
+</details>
+
+<h3 id="owasp">OWASP Top 10, as a backend engineer reads it</h3>
+
+<p>The OWASP Top 10 is a ranked list of web application risk categories, built from vulnerability data and community surveys. The table uses the 2021 numbering that many tools and audits still cite. A 2025 edition followed; it keeps Broken Access Control at number one, adds categories for software supply chain failures and mishandling of exceptional conditions, and folds SSRF into access control. Check the current list at owasp.org before quoting numbers.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>2021 category</th><th>What it looks like in your services</th><th>First defence</th></tr></thead>
+  <tbody>
+    <tr><td>A01 Broken Access Control</td><td>BOLA/IDOR, admin endpoints without role checks, tenant from a header, CORS misconfigurations</td><td>Central authorisation, tenant-scoped data access, tests per role and tenant</td></tr>
+    <tr><td>A02 Cryptographic Failures</td><td>Plain-hash passwords, ECB, hard-coded keys, sensitive data in logs or tokens, TLS verification disabled</td><td>The primitives table in Part A; KMS; never <code>verify=False</code></td></tr>
+    <tr><td>A03 Injection</td><td>SQL built with string concatenation, shell commands with user input, NoSQL operator injection, log injection</td><td>Parameterised queries, no shell, allow-list validation</td></tr>
+    <tr><td>A04 Insecure Design</td><td>No rate limit on OTP checks, password reset that reveals accounts, business logic abuse</td><td>Threat modelling at design time (Invert: how would this be abused?)</td></tr>
+    <tr><td>A05 Security Misconfiguration</td><td>Public S3 buckets, verbose error pages with stack traces, default credentials, debug endpoints in prod</td><td>Infrastructure as code with policy checks; S3 Block Public Access</td></tr>
+    <tr><td>A06 Vulnerable and Outdated Components</td><td>Old Jackson, Log4j 2 before the Log4Shell fix, unpatched JDK, stale Lambda runtimes</td><td>Dependency scanning, regular upgrades, SBOMs</td></tr>
+    <tr><td>A07 Identification and Authentication Failures</td><td>No MFA, credential stuffing with no rate limit, JWT verification gaps, session fixation</td><td>Part B of this page; rate limits; breached-password checks</td></tr>
+    <tr><td>A08 Software and Data Integrity Failures</td><td>Unsigned artefacts, unpinned CI actions, unsafe deserialisation of untrusted data</td><td>Pinned digests, signed builds, no native Java deserialisation of input</td></tr>
+    <tr><td>A09 Security Logging and Monitoring Failures</td><td>No audit trail for admin actions, no alert on spikes of 401/403, logs that contain secrets but not events</td><td>Structured audit events; alarms on auth failures</td></tr>
+    <tr><td>A10 Server-Side Request Forgery</td><td>An endpoint that fetches a user-supplied URL and reaches <code>169.254.169.254</code> (instance metadata) or internal services</td><td>Allow-list destinations; IMDSv2 on EC2; egress controls</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>One more category deserves a line for anyone building with LLMs: text from users, documents or tool outputs can carry instructions the model follows. That is <a href="ai-agents.html#injection">prompt injection</a>, and the defence is the same mindset as this page: treat model output as untrusted input, and give the agent least privilege.</p>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>The false friends from this page, consolidated. Each one sounds like a security property and is a different, weaker one.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking case</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-base64-encryption">Base64 as protection</a></td><td>Encoding has no key</td><td><code>base64 -d</code> reveals the secret</td><td>Secrets manager; real encryption</td></tr>
+    <tr><td><a href="#ff-md5-integrity">MD5/SHA-1 against tampering</a></td><td>Collisions are practical</td><td>Two files, one MD5</td><td>SHA-256 plus a signature or MAC</td></tr>
+    <tr><td><a href="#ff-sha256-passwords">SHA-256 for passwords</a></td><td>Fast hashes let GPUs guess billions per second</td><td>Leaked salted SHA-256 table cracked from a wordlist</td><td>Argon2id, scrypt, bcrypt, PBKDF2</td></tr>
+    <tr><td><a href="#ff-encrypt-password">Encrypt passwords to email them back</a></td><td>Reversible by whoever gets the key</td><td>App compromise yields every password</td><td>Slow hash; single-use reset link</td></tr>
+    <tr><td><a href="#ff-https-at-rest">HTTPS means the data is safe</a></td><td>TLS ends at the endpoint</td><td>Card number in a debug log</td><td>Per-hop, per-store “who can read it?”</td></tr>
+    <tr><td><a href="#ff-authn-authz">Authenticated means authorised</a></td><td>Identity is not permission</td><td>Any user reads any tenant’s invoice</td><td>Object-level checks, tenant-scoped queries</td></tr>
+    <tr><td><a href="#ff-jwt-encrypted">JWTs are encrypted</a></td><td>JWS is signed, not encrypted</td><td>Decode the middle segment</td><td>Only IDs in tokens; JWE if needed</td></tr>
+    <tr><td><a href="#ff-long-expiry">Long access tokens are fine with refresh</a></td><td>Logout cannot recall a stateless token</td><td>Leaked token valid for 24 hours</td><td>Minutes-long access tokens; revocation state</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="hook-answer">Back to the hook</h2>
+
+<p>The colleague pasted a token into a decoder, read <code>"role": "admin"</code>, and concluded anyone could change it. Here is the reasoning, then the thirty-second version.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> The claim to test: “readable implies forgeable”. Readable is true (encoding). Forgeable depends entirely on whether our verifier checks the signature correctly.</li>
+  <li><span class="tag">E</span> Test, do not argue: change <code>role</code> to <code>admin</code> on a viewer’s token, keep the signature, call the API; then try <code>alg: none</code>, an expired token and a token for another audience. Each must return 401. That is the runnable program above, pointed at your own service.</li>
+  <li class="aha"><span class="tag">O</span> The real concerns are elsewhere: (1) whether verification pins the algorithm and checks <code>iss</code>, <code>aud</code> and <code>exp</code>; (2) what the payload exposes, since emails and tenant IDs are now readable by anything that holds the token; (3) how long the token lives, where the browser keeps it, and the fact that a live token was just pasted into a third-party website.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“Hmm, no, I think it’s fine, because JWTs are, like, secure tokens, it’s encrypted somehow with a secret key, so I don’t think anyone can just change it, but we can double-check.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“Readable, yes; changeable, no. The payload is only base64, but it’s signed, so any edit breaks the signature and we return 401. Let’s prove it now by flipping the role and replaying. The two things I would actually check are that we pin the algorithm and validate audience and expiry, and that we aren’t putting personal data in the payload. And that token is live, so let’s not paste it into external sites.”</p></div>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<ul class="checklist" data-key="cs-auth-crypto-practice">
+  <li data-id="decode-token">Decode an access token from a non-production environment by hand (split, base64url-decode). List every claim and which ones your API actually validates. <span class="ci-meta">Look for missing <code>aud</code> and token-type checks.</span></li>
+  <li data-id="negative-tests">Add four negative tests to one API’s auth suite: tampered payload, <code>alg: none</code>, expired, wrong audience. All must return 401. <span class="ci-meta">Adapt the JWT program on this page.</span></li>
+  <li data-id="grep-crypto">Search a codebase you own for <code>getInstance("AES")</code>, <code>java.util.Random</code> or <code>random.</code> near tokens, <code>sha256</code> near “password”, and <code>.equals</code> on signatures. <span class="ci-meta">Each hit is a small, reviewable fix.</span></li>
+  <li data-id="bola-test">Pick three endpoints that take an object ID. Call each with a token from tenant A and an ID from tenant B. <span class="ci-meta">Expect 404; make it a permanent test.</span></li>
+  <li data-id="iam-review">Open one Lambda execution role. Remove one wildcard action or resource, using IAM Access Analyzer’s unused-access findings or CloudTrail as evidence. <span class="ci-meta">Check its trust policy too.</span></li>
+  <li data-id="env-secrets">List every secret in your Lambda environment variables and CI variables. Move the most sensitive one to Secrets Manager or Parameter Store. <span class="ci-meta">Then check it is not in any log group.</span></li>
+  <li data-id="revocation-bound">Write down, for your main API, how long a disabled user keeps access. <span class="ci-meta">Token lifetime + authorizer cache + any refresh path.</span></li>
+  <li data-id="certs">Find every TLS certificate your team owns and confirm each renews automatically. <span class="ci-meta">Imported ACM certificates do not.</span></li>
+  <li data-id="explain-60">Explain to a colleague in 60 seconds: ID token versus access token, and why PKCE exists. <span class="ci-meta">Answer first, then mechanism.</span></li>
+</ul>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: say it precisely</p>
+  <p>Rewrite each sentence so it names the guarantee, the threat and the key holder. “The data is encrypted.” “The token is secure.” “The webhook is protected by HTTPS.” “Only admins can see it.” Example: “The data is encrypted” becomes “The table is encrypted at rest with a customer-managed KMS key; only the orders service’s role can decrypt it, and every decrypt is in CloudTrail.” Five a day for a week; the habit carries into design reviews.</p>
+</aside>
+
+<h2 id="quiz">Check yourself</h2>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">Twelve services must verify tokens issued by one auth service. None of the twelve should be able to mint tokens. Which signing approach fits?</p>
+    <ol class="quiz-options">
+      <li>HS256 with one shared secret distributed to all services</li>
+      <li data-correct>RS256, ES256 or EdDSA: the auth service signs with its private key, the others verify with the public key</li>
+      <li>SHA-256 of the payload appended to the token</li>
+      <li>Base64url-encoding the payload with a secret alphabet</li>
+    </ol>
+    <p class="quiz-explain">With HMAC, every verifier holds the signing secret and can therefore create tokens. Asymmetric signatures split the abilities: only the private-key holder signs; anyone with the public key (published as a JWKS) verifies. A bare hash can be recomputed by anyone, and encoding is not protection.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which is the best way to store user passwords?</p>
+    <ol class="quiz-options">
+      <li>AES-256-GCM with the key in Secrets Manager</li>
+      <li>SHA-256 with a per-user salt</li>
+      <li data-correct>Argon2id with a per-user random salt and the parameters stored with the hash</li>
+      <li>SHA-512 applied twice, with a global salt</li>
+    </ol>
+    <p class="quiz-explain">Passwords should be checked, never recovered, so no encryption. Fast hashes, salted or repeated a few times, still allow billions of guesses per second. A slow, memory-hard function with a unique salt makes each guess expensive and each user a separate attack; stored parameters let you raise the cost later.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A bug makes your service encrypt two different records with AES-GCM using the same key and the same nonce. What does an attacker who sees both ciphertexts gain?</p>
+    <ol class="quiz-options">
+      <li>Nothing, as long as the key stays secret</li>
+      <li>Only the lengths of the records</li>
+      <li data-correct>The XOR of the two plaintexts, and the ability to forge ciphertexts that pass the integrity check</li>
+      <li>The AES key itself, directly</li>
+    </ol>
+    <p class="quiz-explain">GCM is counter mode plus an authenticator. The same key and nonce produce the same keystream, so XORing the ciphertexts cancels it and leaves plaintext XOR plaintext. Reuse also exposes the authentication subkey, which allows forgeries. The AES key itself is not revealed, but confidentiality and integrity are both lost.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Your API expects RS256 tokens. An attacker sends a token with <code>"alg": "HS256"</code>, signed with HMAC using your issuer’s public key as the secret, and it is accepted. What is the root cause?</p>
+    <ol class="quiz-options">
+      <li>The RSA key is too short</li>
+      <li>The public key was leaked and must be rotated</li>
+      <li data-correct>The verifier chose the algorithm from the token’s header instead of the algorithm configured for that key</li>
+      <li>The token had no <code>exp</code> claim</li>
+    </ol>
+    <p class="quiz-explain">The public key is meant to be public, so rotating it fixes nothing. The flaw is letting attacker-controlled input (the header) select the verification algorithm. Pin the algorithm per key or issuer; a mature library configured with an expected algorithm rejects the mismatch.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">After an OIDC login, the SPA holds an ID token and an access token. Which should it send to your orders API?</p>
+    <ol class="quiz-options">
+      <li>The ID token, because it says who the user is</li>
+      <li data-correct>The access token, whose audience is the API; the API should reject ID tokens</li>
+      <li>Both, concatenated, so the API can cross-check</li>
+      <li>Either; they are signed by the same issuer</li>
+    </ol>
+    <p class="quiz-explain">The ID token is for the client: its <code>aud</code> is the client ID, and it carries identity, not API permissions. The access token is meant for the API and carries scopes. Accepting both means a token issued for one purpose works for another; check token type (<code>token_use</code> in Cognito) and audience.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A role’s identity policy allows <code>s3:*</code> on a bucket. The bucket policy has a <code>Deny</code> for all principals when <code>aws:SecureTransport</code> is false. A script calls <code>GetObject</code> over plain HTTP. What happens?</p>
+    <ol class="quiz-options">
+      <li>Allowed, because the identity policy is more specific</li>
+      <li>Allowed, because <code>s3:*</code> includes <code>GetObject</code></li>
+      <li data-correct>Denied, because an explicit deny in any applicable policy overrides every allow</li>
+      <li>Depends on which policy was attached more recently</li>
+    </ol>
+    <p class="quiz-explain">IAM evaluation has no notion of specificity or order. An explicit deny anywhere ends evaluation with deny. This is exactly how organisation-wide guardrails are written.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An AWS access key was pushed to a public repository twenty minutes ago. What is the first action?</p>
+    <ol class="quiz-options">
+      <li>Force-push to remove the commit from history</li>
+      <li>Make the repository private</li>
+      <li data-correct>Deactivate the key in IAM, then investigate CloudTrail for its use</li>
+      <li>Wait for AWS to quarantine it automatically</li>
+    </ol>
+    <p class="quiz-explain">Public pushes are scanned by automated tools within minutes, and copies already exist. Hiding the text does not stop the key working; only revoking it does. Investigate and clean history after containment.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What does PKCE protect against in the authorization code flow?</p>
+    <ol class="quiz-options">
+      <li>Cross-site scripting stealing tokens from <code>localStorage</code></li>
+      <li data-correct>An intercepted authorization code being exchanged for tokens by someone other than the client that started the flow</li>
+      <li>A compromised authorization server issuing fake tokens</li>
+      <li>Replay of an access token against the API</li>
+    </ol>
+    <p class="quiz-explain">The code passes through the browser and can leak. PKCE ties the code to a secret verifier that only the original client has and that travels only on the direct token request, so a stolen code alone is useless. It does nothing about XSS, a malicious AS, or bearer-token replay (that is what sender-constrained tokens such as DPoP address).</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Encoding hides nothing; hashing fingerprints; a MAC proves a shared-key holder made it; encryption hides; a signature proves who made it. Name the one you mean.</li>
+    <li>For any mechanism, state what it guarantees, against whom, and with whose key.</li>
+    <li>Passwords: slow, salted, memory-hard hash (Argon2id), never encryption, never a plain SHA-256. High-entropy tokens can use a fast hash.</li>
+    <li>AES-GCM gives secrecy and integrity, provided a nonce never repeats under one key. Spell out the full transformation in Java.</li>
+    <li>A JWT is signed, not encrypted. Verify with a pinned algorithm, then check <code>iss</code>, <code>aud</code>, <code>exp</code> and token type, before trusting any claim.</li>
+    <li>Stateless tokens cannot be recalled. Keep access tokens short, rotate refresh tokens, and write down the revocation bound.</li>
+    <li>Use the authorization code flow with PKCE for apps with users, client credentials for services; send access tokens to APIs, keep ID tokens for the client.</li>
+    <li>In IAM, an explicit deny wins, guardrails only subtract, and cross-account access needs both sides to allow.</li>
+    <li>For every object ID in a request, ask whose it is and who checked. Take the tenant from the token, never from the request.</li>
+    <li>A leaked secret is a revocation problem: rotate first, investigate second, clean history last.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li><b>OWASP Cheat Sheet Series</b> (cheatsheetseries.owasp.org): Password Storage, Authentication, Authorization, Session Management, JSON Web Token for Java, Secrets Management, and Key Management. Short, current and practical; the first place to check a parameter.</li>
+  <li><b>OWASP API Security Top 10 (2023)</b>: BOLA and its siblings, with examples close to the APIs you build.</li>
+  <li>Jean-Philippe Aumasson, <em>Serious Cryptography</em> (No Starch Press; second edition 2024). How the primitives work and how they fail, written for engineers rather than mathematicians.</li>
+  <li>The RFCs, which are more readable than their reputation: <b>RFC 6749</b> (OAuth 2.0), <b>RFC 7636</b> (PKCE), <b>RFC 9700</b> (OAuth 2.0 Security Best Current Practice), <b>RFC 7519</b> (JWT) and <b>RFC 8725</b> (JWT Best Current Practices).</li>
+  <li>AWS IAM User Guide, “Policy evaluation logic”, including the cross-account page. Keep the flowchart open the next time you debug AccessDenied.</li>
+</ul>
+
+</article>
+</body>
+</html>

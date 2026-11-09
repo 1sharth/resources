@@ -1,0 +1,1768 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Networking &amp; web for backend engineers · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="cs-web">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">CS foundations</p>
+  <h1>Networking &amp; web for backend engineers</h1>
+  <p class="lede">What actually happens between <code>fetch()</code> and your Quarkus resource method, and what each layer can do to your request on the way. After this page you can read a CORS error, a 502, a stale cache or a duplicated webhook as a mechanism, name the layer at fault, and fix it at that layer instead of guessing.</p>
+  <div class="ch-meta"><span><b>60 min</b> read</span><span><b>4</b> worked traces</span><span><b>3</b> runnable examples (Python + Java)</span><span>Prerequisite: none; <a href="sys-distributed.html">Distributed invariants</a> helps</span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">A frontend developer pings you: “<code>PUT /orders/42</code> works in Postman. In Chrome it fails with <em>blocked by CORS policy: Response to preflight request doesn’t pass access control check</em>.” Someone on the backend team replies within a minute: “Just add <code>Access-Control-Allow-Origin: *</code>.”</p>
+  <p>Three questions. Why does Postman succeed while Chrome fails, if the server is the same? Will <code>*</code> fix it? And is the API any safer while the browser is blocking it? Write down your answers. The <a href="#trace-cors">first worked trace</a> settles them, and the answer to the third one surprises most backend engineers.</p>
+</div>
+
+<p>Most backend engineers learned networking bottom-up in college (seven OSI layers, packet headers) and web development top-down at work (a framework annotation, a gateway console). The gap between the two is where production bugs live: a header a proxy strips, a timeout two layers disagree on, a cache that ignores a cookie. This page fills that gap with the parts you use weekly. It skips what you will never touch (routing protocols, Ethernet framing) and goes deep where incidents come from.</p>
+
+<p>The method is the one from <a href="method.html">SOLVED</a>. Web bugs reward step <b>O</b> (organise a model) more than any other: once you can draw the hops a request crosses, most mysteries become “which hop said that?”, and the Bisect move finds it.</p>
+
+<h2 id="path">One API call, end to end</h2>
+
+<p>Take a browser calling <code>https://api.example.com/orders/42</code>. Before your code sees a byte, six things happen. Each can fail, each costs time, and each has its own settings that someone on your team chose (or did not).</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 486" role="img" aria-label="Top: a request passes from client to CDN edge, load balancer, API gateway and your service, after a DNS lookup; each hop is a separate connection. Bottom: a waterfall for a cold request shows DNS, TCP and TLS each costing about one round trip before the request is even sent, while a reused connection goes straight to the request.">
+      <defs>
+        <marker id="cs-web-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="12" y="28" class="t-title">One HTTPS call, hop by hop</text>
+      <text x="12" y="48" class="t-small t-muted">every arrow is its own TCP connection, with its own keep-alive and timeout settings</text>
+
+      <rect x="12" y="76" width="128" height="64" rx="8" class="box-accent"/>
+      <text x="76" y="103" text-anchor="middle" class="t-body">Client</text>
+      <text x="76" y="124" text-anchor="middle" class="t-small t-muted">browser or SDK</text>
+
+      <rect x="199" y="76" width="128" height="64" rx="8" class="box"/>
+      <text x="263" y="103" text-anchor="middle" class="t-body">CDN edge</text>
+      <text x="263" y="124" text-anchor="middle" class="t-small t-muted">edge cache</text>
+
+      <rect x="386" y="76" width="128" height="64" rx="8" class="box"/>
+      <text x="450" y="103" text-anchor="middle" class="t-body">Load balancer</text>
+      <text x="450" y="124" text-anchor="middle" class="t-small t-muted">L4 or L7</text>
+
+      <rect x="573" y="76" width="128" height="64" rx="8" class="box"/>
+      <text x="637" y="103" text-anchor="middle" class="t-body">API gateway</text>
+      <text x="637" y="124" text-anchor="middle" class="t-small t-muted">auth · routing</text>
+
+      <rect x="760" y="76" width="128" height="64" rx="8" class="box-drill"/>
+      <text x="824" y="103" text-anchor="middle" class="t-body">Your service</text>
+      <text x="824" y="124" text-anchor="middle" class="t-small t-muted">Quarkus/Lambda</text>
+
+      <line x1="141" y1="108" x2="197" y2="108" class="edge-strong" marker-end="url(#cs-web-f1-ah)"/>
+      <text x="169" y="99" text-anchor="middle" class="t-small">HTTPS</text>
+      <line x1="328" y1="108" x2="384" y2="108" class="edge-strong" marker-end="url(#cs-web-f1-ah)"/>
+      <text x="356" y="99" text-anchor="middle" class="t-small">HTTPS</text>
+      <line x1="515" y1="108" x2="571" y2="108" class="edge-strong" marker-end="url(#cs-web-f1-ah)"/>
+      <text x="543" y="99" text-anchor="middle" class="t-small">HTTP(S)</text>
+      <line x1="702" y1="108" x2="758" y2="108" class="edge-strong" marker-end="url(#cs-web-f1-ah)"/>
+      <text x="730" y="99" text-anchor="middle" class="t-small">call</text>
+
+      <rect x="12" y="180" width="128" height="44" rx="8" class="box-2"/>
+      <text x="76" y="207" text-anchor="middle" class="t-body">DNS resolver</text>
+      <line x1="76" y1="141" x2="76" y2="178" class="edge-strong" marker-end="url(#cs-web-f1-ah)"/>
+      <text x="86" y="164" class="t-small">name → IP</text>
+
+      <text x="199" y="188" class="t-small t-muted">TLS usually ends at the first hop you control (CDN or load balancer); the next hop may re-encrypt.</text>
+      <text x="199" y="208" class="t-small t-muted">Each hop can answer for your service: a cached 200, a 403 from a WAF, a 502 or 504 of its own.</text>
+
+      <line x1="12" y1="240" x2="888" y2="240" class="grid-line"/>
+      <text x="12" y="266" class="t-body">Waterfall of a cold request (what DevTools shows)</text>
+
+      <text x="12" y="296" class="t-small">DNS lookup</text>
+      <rect x="200" y="284" width="80" height="16" rx="3" class="box-unknown"/>
+      <text x="290" y="296" class="t-small t-muted">0–1 RTT; usually cached</text>
+
+      <text x="12" y="324" class="t-small">TCP connect</text>
+      <rect x="280" y="312" width="80" height="16" rx="3" class="box-trap"/>
+      <text x="370" y="324" class="t-small t-muted">1 RTT: SYN, SYN-ACK, ACK</text>
+
+      <text x="12" y="352" class="t-small">TLS handshake</text>
+      <rect x="360" y="340" width="80" height="16" rx="3" class="box-trap"/>
+      <text x="450" y="352" class="t-small t-muted">1 RTT with TLS 1.3 (2 with TLS 1.2)</text>
+
+      <text x="12" y="380" class="t-small">Waiting (TTFB)</text>
+      <rect x="440" y="368" width="160" height="16" rx="3" class="box-accent"/>
+      <text x="610" y="380" class="t-small t-muted">1 RTT + server time</text>
+
+      <text x="12" y="408" class="t-small">Content download</text>
+      <rect x="600" y="396" width="40" height="16" rx="3" class="box-drill"/>
+      <text x="650" y="408" class="t-small t-muted">bytes ÷ bandwidth</text>
+
+      <text x="12" y="436" class="t-small t-accent">Next call, reused conn.</text>
+      <rect x="200" y="424" width="160" height="16" rx="3" class="box-accent"/>
+      <rect x="360" y="424" width="40" height="16" rx="3" class="box-drill"/>
+      <text x="410" y="436" class="t-small t-accent">keep-alive skips DNS, TCP and TLS</text>
+
+      <line x1="200" y1="454" x2="680" y2="454" class="edge"/>
+      <line x1="200" y1="450" x2="200" y2="458" class="edge"/>
+      <line x1="280" y1="450" x2="280" y2="458" class="edge"/>
+      <line x1="360" y1="450" x2="360" y2="458" class="edge"/>
+      <line x1="440" y1="450" x2="440" y2="458" class="edge"/>
+      <line x1="520" y1="450" x2="520" y2="458" class="edge"/>
+      <line x1="600" y1="450" x2="600" y2="458" class="edge"/>
+      <line x1="680" y1="450" x2="680" y2="458" class="edge"/>
+      <text x="200" y="476" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="280" y="476" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="360" y="476" text-anchor="middle" class="t-small t-muted">2</text>
+      <text x="440" y="476" text-anchor="middle" class="t-small t-muted">3</text>
+      <text x="520" y="476" text-anchor="middle" class="t-small t-muted">4</text>
+      <text x="600" y="476" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="680" y="476" text-anchor="middle" class="t-small t-muted">6 RTT</text>
+    </svg>
+  </div>
+  <figcaption><b>A cold HTTPS call pays about three round trips before the server starts work; a reused connection pays one.</b> Top: the hops, each a separate connection that can answer on your service’s behalf. Bottom: the waterfall, in units of round-trip time (RTT). Across continents an RTT is around 150–250 ms, so the handshakes alone cost more than most handlers.</figcaption>
+</figure>
+
+<h3 id="dns">1. DNS: name to address, with caches everywhere</h3>
+
+<p>Your client asks a <b>resolver</b> (the OS stub resolver, then usually a recursive resolver run by your ISP, your VPC or a public service) for the A or AAAA record of <code>api.example.com</code>. If nobody has it cached, the recursive resolver walks the tree: root servers, then the <code>.com</code> servers, then the authoritative servers for <code>example.com</code>. Each answer carries a <b>TTL</b> (time to live, in seconds), and every cache along the way may keep it for that long.</p>
+
+<p>That is why DNS changes are not instant. If your record had a 3,600-second TTL and you change it, some clients use the old address for up to an hour. The standard move before a migration is to lower the TTL to 60 seconds <em>at least one old-TTL in advance</em>, migrate, then raise it again. Failed lookups are cached too (negative caching, RFC 2308), so a typo you fixed may keep returning “no such name” for a few minutes.</p>
+
+<p>On AWS you mostly meet DNS as Route 53 records and as the hostnames AWS gives you (<code>xxx.execute-api.ap-south-1.amazonaws.com</code>, an ALB’s DNS name). Load balancers change their IP addresses over time, which is why you point to them with a CNAME or a Route 53 alias record and never with a hard-coded IP.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: your JVM and your connection pool have their own DNS memory</p>
+  <p>The JDK caches successful lookups according to the security property <code>networkaddress.cache.ttl</code>. When no security manager is installed, the default is 30 seconds; with one installed, older setups cached forever. Separately, an HTTP client that keeps a connection alive never re-resolves the name while that connection lives. After a DNS failover, a service with a warm pool can keep talking to the old IP for as long as the connections survive. <b>Use it:</b> when “we switched DNS but traffic still goes to the old place”, check three caches in order: resolver TTL, runtime DNS cache, pooled connections. Set a maximum connection lifetime on long-lived clients so they re-resolve periodically.</p>
+</aside>
+
+<h3 id="tcp">2. TCP: one round trip before anything useful</h3>
+
+<p>TCP gives you an ordered, reliable byte stream over an unreliable network. The price of setting one up is the three-way handshake: the client sends SYN, the server answers SYN-ACK, the client sends ACK and can send its data right behind it. That is one full round trip before the first request byte leaves.</p>
+
+<p>Two TCP behaviours matter for backend work. First, <b>slow start</b>: a new connection does not know the path’s capacity, so it starts by sending a small amount and roughly doubles each round trip. Second, <b>a closed connection is not a free resource</b>: the side that closes first holds the socket in <code>TIME_WAIT</code> for a while, and a service that opens a fresh connection per request can exhaust its ephemeral ports under load. Both point the same way: reuse connections.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the first ~14 KB are cheap, the next byte costs a round trip</p>
+  <p>Most modern stacks use an initial congestion window of 10 segments (RFC 6928), about 14 KB with a typical 1,460-byte segment size. On a brand-new connection, a response that fits in that window arrives in one round trip after the request; a response slightly bigger needs at least one more. <b>Use it:</b> this is why compressing JSON responses and keeping critical payloads small helps cold clients far more than its byte count suggests, and why connection reuse matters more on high-latency links than on fast ones.</p>
+</aside>
+
+<h3 id="tls">3. TLS: encryption, identity, and another round trip</h3>
+
+<p>TLS does three jobs: it encrypts the stream, it proves the server is who the URL says (via a certificate chain the client validates), and it detects tampering. The handshake negotiates a version, a cipher and a shared key. TLS 1.3 needs one round trip for a new session; TLS 1.2 needed two. TLS 1.3 also offers 0-RTT resumption, where a returning client sends data in its first flight, at the cost that this early data can be replayed by an attacker, so servers should accept it only for idempotent requests.</p>
+
+<p>Two fields in the client’s first handshake message matter to you. <b>SNI</b> (Server Name Indication) carries the hostname so one IP can serve many certificates; it is sent unencrypted in most deployments today. <b>ALPN</b> negotiates the application protocol, which is how a client and server agree on HTTP/2 without an extra round trip. Certificates, chains, mutual TLS and how keys work are covered in <a href="cs-auth-crypto.html">Authentication, authorisation &amp; crypto</a>; here, TLS is “one more round trip, and the place where the hostname leaks”.</p>
+
+<div class="misfit" id="ff-https-hides">
+  <p class="misfit-head"><span>Looks like it fits</span>“HTTPS hides which site I am talking to”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The padlock means the traffic is encrypted, and the URL is part of the traffic.</dd>
+    <dt class="fail">Why it fails</dt><dd>HTTPS encrypts the path, query string, headers and body. The hostname usually leaks three ways: the DNS query (unless it uses DNS over HTTPS or TLS), the SNI field in the TLS ClientHello, and the destination IP. Sizes and timing leak too.</dd>
+    <dt>Breaking case</dt><dd>A corporate proxy or a network observer logs <code>api.health-insurer.example</code> for every employee, without breaking TLS, by reading SNI.</dd>
+    <dt class="instead">Use instead</dt><dd>Treat the hostname as visible metadata. Put secrets in the path, query or body only if they are fine to be visible to the endpoints and their logs, which is a separate problem: query strings land in access logs, so tokens belong in headers.</dd>
+    <dt>Tell-tale sign</dt><dd>A design that depends on “nobody can see we call X”. Encrypted Client Hello (ECH) is being deployed by some CDNs and browsers, but you cannot assume it end to end.</dd>
+  </dl>
+</div>
+
+<h3 id="message">4. The HTTP request and response</h3>
+
+<p>With a connection up, the client sends a request. In HTTP/1.1 it is plain text:</p>
+
+<pre data-norun><code class="language-text">PUT /orders/42 HTTP/1.1
+Host: api.example.com
+Content-Type: application/json
+Authorization: Bearer eyJhbGciOi...
+Idempotency-Key: 7f9c1e2a-5b1d-4c8e-9d3f-2a6b8c0e4f11
+Content-Length: 37
+
+{"status":"SHIPPED","carrier":"BLUE"}</code></pre>
+
+<p>A request line (method, target, version), headers, a blank line, an optional body. The response mirrors it: a status line (<code>HTTP/1.1 200 OK</code>), headers, blank line, body. <code>Host</code> is mandatory in HTTP/1.1 because many sites share one IP; that one header is what lets a load balancer route <code>api.</code> and <code>admin.</code> differently. HTTP/2 and HTTP/3 encode the same meaning in binary frames, but the semantics (methods, status codes, headers) are identical, defined once in RFC 9110.</p>
+
+<h3 id="keepalive">5. Keep-alive and connection reuse</h3>
+
+<p>HTTP/1.1 connections are persistent by default: after a response, the connection stays open for the next request, until one side closes it or sends <code>Connection: close</code>. Each side has an <b>idle timeout</b> after which it closes an unused connection. Your HTTP client keeps a pool of these, and reusing a pooled connection is what turns three round trips into one.</p>
+
+<p>Reuse has a sharp edge: both ends must agree on when an idle connection dies. If the server closes first, there is a window in which the client picks a connection it believes is alive and writes into a socket the server has just closed. That race causes a class of intermittent 502s and “connection reset” errors with no trace in your application logs. The <a href="#trace-502">second worked trace</a> follows one to its root.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Lambda-specific: create clients outside the handler</p>
+  <p>In AWS Lambda, objects created during initialisation survive across invocations on the same execution environment. An HTTP client or AWS SDK client built at module level (Python) or in a static field or constructor (Java) keeps its connection pool warm between invocations; one built inside the handler pays DNS, TCP and TLS on every call. The same applies to database connections, with the extra caveat that many concurrent environments multiply the number of open connections.</p>
+</aside>
+
+<h3 id="lb">6. Load balancers, reverse proxies and CDNs</h3>
+
+<p>A <b>load balancer</b> spreads connections or requests across targets and stops sending to unhealthy ones. The word hides two different machines:</p>
+
+<div class="compare">
+  <div><div class="label">Layer 4 (e.g. AWS NLB)</div><p>Works on TCP (or UDP) connections. Picks a target per connection and forwards bytes without reading HTTP. Cannot route by path or header, does not see status codes, does not add <code>X-Forwarded-For</code>. Cheap, very fast, and can preserve the client’s source IP. Good for non-HTTP protocols, static IPs, and extreme connection counts.</p></div>
+  <div><div class="label">Layer 7 (e.g. AWS ALB)</div><p>Terminates the client’s TCP and TLS, parses each HTTP request, and opens <em>separate</em> connections to targets. Can route on host, path, headers or query; adds <code>X-Forwarded-*</code> headers; generates its own 4xx and 5xx responses; does health checks over HTTP. Two connections per request path means two sets of timeouts.</p></div>
+</div>
+
+<p>A <b>reverse proxy</b> sits in front of servers and speaks for them: nginx, Envoy, HAProxy, API Gateway, the ALB itself. Typical jobs: TLS termination, routing, authentication, rate limiting, request size limits, compression, buffering slow clients so your app threads are not held by someone on a weak mobile connection. A <b>forward proxy</b> is the opposite: it sits in front of clients (a corporate egress proxy). When someone says “the proxy”, ask which.</p>
+
+<p>A <b>CDN</b> (CloudFront, Akamai, Cloudflare) is a fleet of reverse proxies placed close to users, called edge locations or points of presence. Its obvious job is caching static content. Its less obvious job helps dynamic APIs too: the user’s TCP and TLS handshakes happen with a nearby edge (short RTT), and the edge keeps warm, long-lived connections back to your origin. A cold call from Chennai to an origin in Virginia then pays three short round trips plus one long one, instead of three long ones.</p>
+
+<h3 id="latency">Where the milliseconds go</h3>
+
+<p>Use round trips as the unit and you can estimate any call. The numbers below are typical orders of magnitude, not guarantees; measure your own with the <code>curl</code> command in the <a href="#practice">practice section</a>. For more latency constants see <a href="sys-napkin.html#numbers">Napkin maths</a>.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Path</th><th class="num">Typical RTT</th><th class="num">Cold HTTPS call (≈3 RTT + server)</th><th class="num">Reused connection (≈1 RTT + server)</th></tr></thead>
+  <tbody>
+    <tr><td>Same availability zone</td><td class="num">&lt; 1 ms</td><td class="num">~1–3 ms</td><td class="num">&lt; 1 ms</td></tr>
+    <tr><td>Across AZs in one region</td><td class="num">~1–2 ms</td><td class="num">~3–6 ms</td><td class="num">~1–2 ms</td></tr>
+    <tr><td>User in India to Mumbai region</td><td class="num">~20–60 ms</td><td class="num">~60–180 ms</td><td class="num">~20–60 ms</td></tr>
+    <tr><td>India to US East</td><td class="num">~180–250 ms</td><td class="num">~550–750 ms</td><td class="num">~180–250 ms</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The pattern to remember: <b>on a long link, handshakes dominate; on a short link, your code dominates.</b> If a cross-region call is slow, check connection reuse before you profile the handler. If a same-region call is slow, the network is almost never the answer; look at the server, the database, or a queue in front of a saturated pool.</p>
+
+<details class="think">
+  <summary><span class="q">You moved <code>api.example.com</code> to a new load balancer and lowered the DNS TTL to 60 seconds a day in advance. Two hours after the switch, one Java service is still sending traffic to the old load balancer. Name the most likely cause.</span></summary>
+  <div class="a"><p>Pooled keep-alive connections. Connections opened before the switch still point at the old load balancer’s IPs, and a busy pool never goes idle long enough to close them. DNS is not consulted again until a new connection is opened. Fixes: set a maximum connection lifetime (time to live) on the pool, or restart the service. The JVM DNS cache (30 s by default without a security manager) is a smaller contributor. This is the Change-the-representation move: stop thinking “name → IP” and start thinking “connection → IP, fixed at connect time”.</p></div>
+</details>
+
+<h2 id="http">HTTP essentials</h2>
+
+<p>HTTP’s semantics are defined in RFC 9110 (2022), which replaced the older RFC 7230–7235 family. You do not need to read it cover to cover, but when two engineers disagree about what a status code or method “means”, it is the referee, and it is more readable than its reputation.</p>
+
+<h3 id="methods">Methods: safe, idempotent, or neither</h3>
+
+<p>Two properties decide what the rest of the internet may do with your request without asking you.</p>
+
+<dl class="terms">
+  <dt>Safe</dt><dd>The client does not request any state change. Crawlers, link previewers, prefetchers and caches assume they can send safe requests freely. Logging or a hit counter is fine; changing business state is not.</dd>
+  <dt>Idempotent</dt><dd>Sending the request twice has the same <em>intended effect on the server</em> as sending it once. The responses may differ: the first <code>DELETE /orders/42</code> returns 204, the second returns 404, and both leave the order deleted. Idempotent requests are the ones clients, proxies and libraries may retry automatically after a network failure.</dd>
+</dl>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Method</th><th>Meaning</th><th>Safe</th><th>Idempotent</th><th>Typical success</th></tr></thead>
+  <tbody>
+    <tr><td><code>GET</code></td><td>Read a representation</td><td>yes</td><td>yes</td><td>200, 304</td></tr>
+    <tr><td><code>HEAD</code></td><td>GET without the body (check existence, size, ETag)</td><td>yes</td><td>yes</td><td>200</td></tr>
+    <tr><td><code>OPTIONS</code></td><td>Ask about capabilities; used by CORS preflights</td><td>yes</td><td>yes</td><td>204, 200</td></tr>
+    <tr><td><code>PUT</code></td><td>Create or <em>replace</em> the resource at this URL with this body</td><td>no</td><td>yes</td><td>200, 201, 204</td></tr>
+    <tr><td><code>DELETE</code></td><td>Remove the resource</td><td>no</td><td>yes</td><td>204, 200, 202</td></tr>
+    <tr><td><code>POST</code></td><td>Process this body (create a child, run an action)</td><td>no</td><td>no</td><td>201 + <code>Location</code>, 200, 202</td></tr>
+    <tr><td><code>PATCH</code></td><td>Apply a partial modification</td><td>no</td><td>not guaranteed</td><td>200, 204</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Idempotency is a promise you make in your implementation, not something the method gives you. A <code>PUT</code> handler that appends to an audit list and also bumps a counter (“times updated”) breaks the promise; a <code>POST</code> handler with an idempotency key keeps one it was not required to make. The deep treatment of why this matters under retries is in <a href="sys-distributed.html#idempotency">Distributed invariants</a>.</p>
+
+<div class="misfit" id="ff-put-post">
+  <p class="misfit-head"><span>Looks like it fits</span>“PUT and POST are interchangeable; pick whichever the framework makes easier”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Both carry a body and both change state. Many APIs use them inconsistently and nothing obvious breaks.</dd>
+    <dt class="fail">Why it fails</dt><dd>Clients, SDKs and proxies treat them differently because of idempotency. A client may retry a timed-out <code>PUT</code>; it should not blindly retry a <code>POST</code>. <code>PUT</code> also means full replacement: fields missing from the body should be cleared, which surprises callers who meant a partial update.</dd>
+    <dt>Breaking case</dt><dd><code>POST /payments</code> times out at the client after the server committed. The SDK’s retry (or a user double-click) creates a second payment. With <code>PUT /payments/{client-generated-id}</code>, or <code>POST</code> plus an <code>Idempotency-Key</code>, the retry is harmless.</dd>
+    <dt class="instead">Use instead</dt><dd><code>POST</code> to a collection when the server picks the id; <code>PUT</code> to a known URL for create-or-replace; <code>PATCH</code> for partial updates; an idempotency key on any <code>POST</code> that moves money or sends messages.</dd>
+    <dt>Tell-tale sign</dt><dd>The words “retry”, “timeout” or “double submit” appear anywhere near the endpoint.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-get-state">
+  <p class="misfit-head"><span>Looks like it fits</span>“A GET that changes state is fine if the link is only in our email”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd><code>GET /unsubscribe?token=…</code> or <code>GET /approve?id=…</code> works from a plain link with no form or JavaScript.</dd>
+    <dt class="fail">Why it fails</dt><dd>GET is declared safe, so machines send it without a human: email security scanners follow links to check them, chat apps fetch previews, browsers prefetch, caches and proxies may replay it, and crawlers index it. Cookies ride along on cross-site GET navigations even with <code>SameSite=Lax</code>, so it is also a CSRF hole.</dd>
+    <dt>Breaking case</dt><dd>A customer forwards an approval email; their mail gateway scans the link and the request is approved before anyone reads it.</dd>
+    <dt class="instead">Use instead</dt><dd>The link opens a page (GET) with a confirm button that sends a <code>POST</code>. For one-click unsubscribe from mail clients, RFC 8058 defines a POST-based mechanism for exactly this reason.</dd>
+    <dt>Tell-tale sign</dt><dd>A verb in a GET path (<code>/approve</code>, <code>/delete</code>, <code>/run</code>) or a count that goes up “by itself”.</dd>
+  </dl>
+</div>
+
+<h3 id="status">Status codes that matter</h3>
+
+<p>Status codes are for machines first: retry logic, caches, monitors, SDKs and load balancers branch on the first digit. 2xx success, 3xx go elsewhere, 4xx the client should change something, 5xx the server (or something in front of it) failed. Get the class right and most tooling behaves; get the exact code right and humans debug faster.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Code</th><th>Means</th><th>Use it when</th><th>Often confused with</th></tr></thead>
+  <tbody>
+    <tr><td>200 / 201 / 202 / 204</td><td>OK / Created / Accepted / No Content</td><td>201 with <code>Location</code> after creating; 202 when work continues asynchronously; 204 for success with no body</td><td>200 for everything</td></tr>
+    <tr><td>301 / 308</td><td>Moved permanently</td><td>308 keeps the method and body; 301 lets clients turn a POST into a GET</td><td>302 / 307 (temporary)</td></tr>
+    <tr><td>304</td><td>Not Modified</td><td>Conditional GET matched; client reuses its cached copy</td><td>An error (it is not)</td></tr>
+    <tr><td>400</td><td>Bad Request</td><td>Malformed syntax: unparseable JSON, wrong types</td><td>422</td></tr>
+    <tr><td>401</td><td>Unauthorized (really: unauthenticated)</td><td>No credentials, or invalid or expired ones. The spec requires a <code>WWW-Authenticate</code> header saying how to authenticate.</td><td>403</td></tr>
+    <tr><td>403</td><td>Forbidden</td><td>We know who you are (or it does not matter); you may not do this</td><td>401, 404</td></tr>
+    <tr><td>404 / 410</td><td>Not Found / Gone</td><td>410 says “existed, removed on purpose, will not return”; 404 makes no claim</td><td>Each other</td></tr>
+    <tr><td>409</td><td>Conflict</td><td>The request conflicts with current state: duplicate unique key, invalid state transition, version clash</td><td>400, 412</td></tr>
+    <tr><td>412</td><td>Precondition Failed</td><td>An <code>If-Match</code> or <code>If-Unmodified-Since</code> check failed (optimistic locking)</td><td>409</td></tr>
+    <tr><td>422</td><td>Unprocessable Content</td><td>Syntax fine, semantics wrong: end date before start date, unknown product id</td><td>400</td></tr>
+    <tr><td>429</td><td>Too Many Requests</td><td>Rate limited. Send <code>Retry-After</code> so clients know when to come back.</td><td>503</td></tr>
+    <tr><td>500</td><td>Internal Server Error</td><td>Your code threw; nobody planned this</td><td>502</td></tr>
+    <tr><td>502</td><td>Bad Gateway</td><td>A proxy got an <em>invalid</em> response from upstream: connection reset or closed, malformed response, Lambda returned a malformed proxy response</td><td>500, 504</td></tr>
+    <tr><td>503</td><td>Service Unavailable</td><td>Temporarily cannot serve: overloaded, in maintenance, no healthy targets. May send <code>Retry-After</code>.</td><td>500, 429</td></tr>
+    <tr><td>504</td><td>Gateway Timeout</td><td>A proxy got <em>no timely</em> response from upstream</td><td>“Our code is slow” (only one possible cause)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The 401 versus 403 rule of thumb: <b>401 means “try again with (better) credentials”; 403 means “do not try again, credentials will not help”.</b> Some APIs return 404 instead of 403 for resources the caller must not even know exist (another tenant’s order), which RFC 9110 explicitly allows. Choose that deliberately and document it.</p>
+
+<p>The 502, 503 and 504 trio are almost always generated by the thing in front of your service, not by your service. The useful question is not “what is wrong with my code?” but “which hop generated this response, and what did it see from the next hop?”. A response body or header that names the generator (<code>Server: awselb/2.0</code>, an API Gateway <code>x-amzn-ErrorType</code>, a CloudFront error page) answers the first half immediately.</p>
+
+<div class="misfit" id="ff-504-slow">
+  <p class="misfit-head"><span>Looks like it fits</span>“A 504 means my code is slow”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Timeout” sounds like “took too long”, and the code is the part you own.</dd>
+    <dt class="fail">Why it fails</dt><dd>A 504 says only that some proxy gave up waiting for the next hop. The next hop may never have received the request: a target that cannot be reached (security group, wrong port), a Lambda in a VPC stuck opening a connection to a host it cannot route to, a connection pool exhausted upstream, a cold start plus a slow dependency. Your handler may also have finished long after the proxy gave up, which means the work happened even though the client saw an error.</dd>
+    <dt>Breaking case</dt><dd>API Gateway returns 504 after 29 seconds. The Lambda logs show the handler waiting 29 s on a <code>connect()</code> to a database endpoint whose security group does not allow the Lambda’s subnet. No line of business code is slow.</dd>
+    <dt class="instead">Use instead</dt><dd>Find the hop that generated the 504, then compare its timeout with the next hop’s timing in logs or traces. Ask “did the upstream ever start the work?” before “why was it slow?”. Set inner timeouts shorter than outer ones so your code fails with a clear error before the proxy does.</dd>
+    <dt>Tell-tale sign</dt><dd>Latency that clusters exactly at a round number (10.0 s, 29.0 s, 60.0 s). Real slowness has a spread; a timeout has a wall.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-200-error">
+  <p class="misfit-head"><span>Looks like it fits</span>“Return 200 with <code>{"success": false}</code>; the client reads the body anyway”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>One response shape, no exception handling on the client, and “the HTTP call itself worked”.</dd>
+    <dt class="fail">Why it fails</dt><dd>Everything outside your client trusts the status: caches store a 200 and serve the error to other users, load balancer and gateway metrics show 0% errors during an outage, retry logic never retries, alarms on 5xx never fire, and SDK generators produce clients that cannot tell failure from success.</dd>
+    <dt>Breaking case</dt><dd>A dependency is down for 40 minutes. Dashboards built on ALB <code>HTTPCode_Target_5XX_Count</code> stay flat because every failure was a 200. A CDN in front caches <code>{"success":false}</code> for <code>/catalog</code> for five minutes.</dd>
+    <dt class="instead">Use instead</dt><dd>Correct status class plus a structured error body in RFC 9457 problem-details format (<a href="#errors">below</a>). Batch endpoints with partial failure are the legitimate exception: return 200 or 207 with per-item results, and say so in the contract.</dd>
+    <dt>Tell-tale sign</dt><dd>A <code>success</code> or <code>errorCode</code> field at the top of every response, and dashboards that never show errors.</dd>
+  </dl>
+</div>
+
+<h3 id="headers">Headers every backend engineer should know</h3>
+
+<p>Header names are case-insensitive (HTTP/2 and HTTP/3 send them in lower case). Values are not. The ones below come up weekly.</p>
+
+<dl class="terms">
+  <dt><code>Content-Type</code></dt><dd>What the body is: <code>application/json</code>, <code>application/problem+json</code>, <code>text/html; charset=utf-8</code>. On requests it tells the server how to parse; on responses it tells the browser how to treat the bytes, which is a security matter (see <code>X-Content-Type-Options</code>). Wrong values cause 415 Unsupported Media Type, and <code>application/json</code> on a cross-origin request is what triggers a CORS preflight.</dd>
+  <dt><code>Accept</code></dt><dd>What the client can handle; content negotiation. A 406 Not Acceptable means none of the offered types could be produced.</dd>
+  <dt><code>Authorization</code></dt><dd>Credentials, usually <code>Bearer &lt;token&gt;</code> or <code>Basic &lt;base64&gt;</code> (Base64 is encoding, not encryption). Never log it. Shared caches will not reuse a response to a request carrying it unless the response explicitly allows it. Token formats live in <a href="cs-auth-crypto.html">the auth page</a>.</dd>
+  <dt><code>Cache-Control</code></dt><dd>The caching contract; <a href="#caching">its own section below</a>.</dd>
+  <dt><code>ETag</code> / <code>If-None-Match</code> / <code>If-Match</code></dt><dd>An <code>ETag</code> is an opaque version identifier for a representation, in quotes: <code>"a1b2c3"</code>, or weak <code>W/"a1b2c3"</code> meaning “semantically equivalent”. A client revalidates with <code>If-None-Match: "a1b2c3"</code> and gets 304 if nothing changed. <code>If-Match</code> on a <code>PUT</code> or <code>PATCH</code> gives you optimistic locking for free: if someone else changed the resource, you get 412 instead of a lost update.</dd>
+  <dt><code>Vary</code></dt><dd>Lists request headers that change the response, so caches key on them: <code>Vary: Accept-Encoding</code>, <code>Vary: Origin</code>. Forgetting it is how one user’s response reaches another (the <a href="#trace-cache">fourth trace</a>).</dd>
+  <dt><code>Content-Encoding</code></dt><dd>Compression applied to the body: <code>gzip</code>, <code>br</code>, <code>zstd</code>, negotiated from the request’s <code>Accept-Encoding</code>. Not the same as <code>Transfer-Encoding: chunked</code>, which is HTTP/1.1 framing for bodies of unknown length.</dd>
+  <dt><code>Location</code></dt><dd>Where to go: the new resource after 201, the redirect target on 3xx, the status-polling URL on 202.</dd>
+  <dt><code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code>, <code>Forwarded</code></dt><dd>Added by proxies so the app knows the original client IP and scheme. <code>X-Forwarded-For: client, proxy1, proxy2</code> is a list each proxy appends to. <code>Forwarded</code> (RFC 7239) is the standard form; the <code>X-</code> versions are what AWS load balancers send.</dd>
+  <dt><code>Idempotency-Key</code></dt><dd>A client-generated unique value (usually a UUID) that lets the server recognise a retried <code>POST</code>. Popularised by payment APIs such as Stripe; an IETF draft is standardising it.</dd>
+  <dt><code>Retry-After</code></dt><dd>Seconds to wait, or an HTTP date, on 429, 503 and some 3xx. Clients should honour it over their own backoff.</dd>
+  <dt><code>User-Agent</code></dt><dd>Client software and version. Useful for “which SDK version is sending this?”; useless for security because anyone can set it.</dd>
+  <dt><code>traceparent</code>, <code>X-Amzn-Trace-Id</code>, <code>X-Request-Id</code></dt><dd>Correlation headers. <code>traceparent</code> is the W3C Trace Context standard (OpenTelemetry uses it); <code>X-Amzn-Trace-Id</code> is added by ALB and used by X-Ray; <code>X-Request-Id</code> / <code>X-Correlation-Id</code> are common conventions. Accept one at the edge, generate it if missing, log it on every line, forward it on every outbound call, and return it in the response so a user’s bug report can quote it.</dd>
+</dl>
+
+<div class="misfit" id="ff-xff">
+  <p class="misfit-head"><span>Looks like it fits</span>“The first entry in <code>X-Forwarded-For</code> is the client’s IP”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The format is documented as <code>client, proxy1, proxy2</code>, and the leftmost value looks right in every test.</dd>
+    <dt class="fail">Why it fails</dt><dd>Proxies <em>append</em>; they do not validate what was already there. A client can send its own <code>X-Forwarded-For: 1.2.3.4</code>, and your load balancer will append the real address after it. The leftmost value is whatever the caller chose.</dd>
+    <dt>Breaking case</dt><dd>A rate limiter keyed on the leftmost value is bypassed by sending a random <code>X-Forwarded-For</code> per request. An IP allowlist for an admin endpoint is bypassed by sending the office IP.</dd>
+    <dt class="instead">Use instead</dt><dd>Count from the right: with N trusted proxies in front of you, the N-th entry from the right is the address your outermost trusted proxy saw; everything to its left was supplied by the client. Most frameworks have a “trusted proxies” setting for this; configure it rather than parsing by hand. On API Gateway, use the source IP in the request context, which the gateway sets itself.</dd>
+    <dt>Tell-tale sign</dt><dd>Security or quota decisions made from a header the client can send.</dd>
+  </dl>
+</div>
+
+<h3 id="caching">The HTTP caching model</h3>
+
+<p>Caching is where HTTP saves the most money and causes the strangest bugs. The model has three ideas.</p>
+
+<p><b>Who may store it.</b> A <em>private</em> cache belongs to one user (the browser cache). A <em>shared</em> cache serves many users (a CDN, a reverse proxy, a corporate proxy). <code>Cache-Control: private</code> means “browsers only”; <code>public</code> or <code>s-maxage</code> invite shared caches.</p>
+
+<p><b>How long it is fresh.</b> A stored response is <em>fresh</em> for <code>max-age</code> seconds (<code>s-maxage</code> overrides it for shared caches). A fresh response is served with no network traffic at all. Once stale, the cache must <em>revalidate</em> before reuse (or may serve stale briefly if you allowed it with <code>stale-while-revalidate</code>).</p>
+
+<p><b>How to check cheaply.</b> Revalidation is a conditional request: <code>If-None-Match</code> with the stored ETag (or <code>If-Modified-Since</code> with the stored <code>Last-Modified</code>). If unchanged, the origin answers 304 with no body and the cache resets the clock. You pay a round trip but not the bytes, and often not the database query either if the ETag is cheap to compute (a version column).</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Directive</th><th>What it really means</th><th>Use for</th></tr></thead>
+  <tbody>
+    <tr><td><code>max-age=N</code></td><td>Fresh for N seconds in any cache</td><td>Public, slowly changing data</td></tr>
+    <tr><td><code>s-maxage=N</code></td><td>Freshness for shared caches only (overrides <code>max-age</code> there)</td><td>Short CDN life, different browser life</td></tr>
+    <tr><td><code>private</code></td><td>Only a private (browser) cache may store it</td><td>Anything personalised</td></tr>
+    <tr><td><code>no-cache</code></td><td>May store, but must revalidate before <em>every</em> use</td><td>Data that must be current but is large (ETag saves bytes)</td></tr>
+    <tr><td><code>no-store</code></td><td>Do not store anywhere</td><td>Secrets, OTPs, account pages, banking data</td></tr>
+    <tr><td><code>must-revalidate</code></td><td>Once stale, never serve without a successful revalidation</td><td>Correctness over availability</td></tr>
+    <tr><td><code>stale-while-revalidate=N</code></td><td>May serve stale for N s while refreshing in the background (RFC 5861)</td><td>Latency-sensitive, slightly stale is fine</td></tr>
+    <tr><td><code>immutable</code></td><td>Will never change while fresh; do not revalidate on reload</td><td>Fingerprinted assets (<code>app.3f9a1c.js</code>)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="misfit" id="ff-no-cache">
+  <p class="misfit-head"><span>Looks like it fits</span>“<code>Cache-Control: no-cache</code> means do not cache”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The name says so.</dd>
+    <dt class="fail">Why it fails</dt><dd><code>no-cache</code> allows storing; it only forbids reuse without revalidation. If the requirement is “this must never be written to disk or kept by a proxy”, <code>no-cache</code> does not meet it.</dd>
+    <dt>Breaking case</dt><dd>A page showing a one-time password is sent with <code>no-cache</code>. It sits in the browser’s disk cache on a shared machine; the back button may show it.</dd>
+    <dt class="instead">Use instead</dt><dd><code>no-store</code> for sensitive data. <code>no-cache</code> plus an ETag for “always current but avoid resending unchanged bytes”.</dd>
+    <dt>Tell-tale sign</dt><dd>A security requirement phrased as “not cached”.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: no Cache-Control does not mean “not cached”</p>
+  <p>If a response has no explicit freshness (no <code>max-age</code>, no <code>Expires</code>), RFC 9111 lets caches assign a <em>heuristic</em> lifetime to responses with heuristically cacheable status codes (200, 301, 404 and a few others). The RFC suggests 10% of the time since <code>Last-Modified</code> as a typical heuristic, and CDNs apply their own default TTL when the origin is silent. <b>Use it:</b> every API response should state its caching intent explicitly. A framework-wide default of <code>Cache-Control: no-store</code> on API routes, overridden per endpoint, removes a whole class of incidents.</p>
+</aside>
+
+<p>The simulation below models a private cache doing exactly this: fresh hits with no network, conditional requests when stale, 304s that cost no body, and the three directives that change behaviour. It also gets one detail right that hand-rolled implementations often miss: <code>If-None-Match</code> uses <em>weak</em> comparison, and an entity tag may legally contain a comma, so you cannot split the header on commas.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""A private (browser-style) cache that revalidates with ETag / If-None-Match."""
+import hashlib
+import re
+from dataclasses import dataclass
+
+ETAG_RE = re.compile(r'(?:W/)?"[^"]*"')  # an entity-tag may legally contain commas
+
+
+def etag_matches(if_none_match: str, etag: str) -&gt; bool:
+    """If-None-Match uses weak comparison: W/"x" matches "x" (RFC 9110)."""
+    if if_none_match.strip() == "*":
+        return True
+    opaque = lambda t: t.removeprefix("W/")
+    return any(opaque(c) == opaque(etag) for c in ETAG_RE.findall(if_none_match))
+
+
+def max_age(cache_control: str) -&gt; int | None:
+    """None = do not store. 0 = store but revalidate before every use.
+    (Real caches may guess a lifetime when no max-age is given; see heuristic freshness.)"""
+    directives = {}
+    for d in cache_control.lower().split(","):
+        name, _, value = d.strip().partition("=")
+        directives[name] = value
+    if "no-store" in directives:
+        return None
+    if "no-cache" in directives:
+        return 0
+    return int(directives.get("max-age", "0"))
+
+
+class Origin:
+    def __init__(self):
+        self.docs: dict[str, tuple[bytes, str]] = {}  # path -&gt; (body, cache-control)
+        self.requests = self.bodies_sent = 0
+
+    def put(self, path: str, body: bytes, cache_control: str = "max-age=60") -&gt; None:
+        self.docs[path] = (body, cache_control)
+
+    def get(self, path: str, if_none_match: str | None = None) -&gt; tuple[int, dict, bytes]:
+        self.requests += 1
+        body, cc = self.docs[path]
+        headers = {"ETag": '"' + hashlib.sha256(body).hexdigest()[:16] + '"', "Cache-Control": cc}
+        if if_none_match is not None and etag_matches(if_none_match, headers["ETag"]):
+            return 304, headers, b""  # "your copy is still good"; no body on the wire
+        self.bodies_sent += 1
+        return 200, headers, body
+
+
+@dataclass
+class Entry:
+    body: bytes
+    etag: str
+    fresh_until: int
+
+
+class ClientCache:
+    def __init__(self, origin: Origin):
+        self.origin, self.store = origin, {}
+
+    def get(self, path: str, now: int) -&gt; bytes:
+        entry = self.store.get(path)
+        if entry and now &lt; entry.fresh_until:
+            return entry.body  # fresh: no network at all
+        status, headers, body = self.origin.get(path, entry.etag if entry else None)
+        age = max_age(headers["Cache-Control"])
+        if status == 304:
+            entry.fresh_until = now + (age or 0)  # stored body is valid again
+            return entry.body
+        if age is None:
+            self.store.pop(path, None)
+        else:
+            self.store[path] = Entry(body, headers["ETag"], now + age)
+        return body
+
+
+if __name__ == "__main__":
+    assert etag_matches('"a"', '"a"') and etag_matches('W/"a"', '"a"')
+    assert etag_matches('"x", "a"', '"a"') and etag_matches("*", '"z"')
+    assert etag_matches('"a,b"', '"a,b"') and not etag_matches('"a,b"', '"a"')
+    assert not etag_matches('"b"', '"a"')
+    assert max_age("public, max-age=300") == 300 and max_age("no-cache") == 0
+    assert max_age("private, no-store") is None and max_age("") == 0
+
+    o = Origin()
+    o.put("/catalog", b"v1" * 1000)
+    c = ClientCache(o)
+    assert c.get("/catalog", now=0) == b"v1" * 1000
+    assert (o.requests, o.bodies_sent) == (1, 1)
+    c.get("/catalog", now=59)                       # fresh: served locally
+    assert (o.requests, o.bodies_sent) == (1, 1)
+    c.get("/catalog", now=60)                       # stale: conditional GET -&gt; 304
+    assert (o.requests, o.bodies_sent) == (2, 1)
+    c.get("/catalog", now=100)                      # fresh again after the 304
+    assert o.requests == 2
+    o.put("/catalog", b"v2")                        # origin changes; client cannot know yet
+    assert c.get("/catalog", now=119) == b"v1" * 1000  # the staleness you accepted with max-age
+    assert c.get("/catalog", now=120) == b"v2" and o.bodies_sent == 2
+
+    o.put("/me", b"alice", "private, no-cache")     # always revalidate, still saves bytes
+    for t in range(5):
+        assert c.get("/me", now=t) == b"alice"
+    assert o.requests == 3 + 5 and o.bodies_sent == 3
+    o.put("/otp", b"123456", "no-store")
+    c.get("/otp", now=0); c.get("/otp", now=1)
+    assert o.bodies_sent == 5 and "/otp" not in c.store
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class EtagCache {
+    static final Pattern ETAG = Pattern.compile("(?:W/)?\"[^\"]*\""); // entity-tags may contain commas
+
+    static boolean etagMatches(String ifNoneMatch, String etag) {
+        if (ifNoneMatch.strip().equals("*")) return true;
+        String want = etag.startsWith("W/") ? etag.substring(2) : etag; // weak comparison
+        Matcher m = ETAG.matcher(ifNoneMatch);
+        while (m.find()) {
+            String c = m.group();
+            if ((c.startsWith("W/") ? c.substring(2) : c).equals(want)) return true;
+        }
+        return false;
+    }
+
+    /** -1 = do not store; 0 = store but revalidate before every use. */
+    static int maxAge(String cacheControl) {
+        Map&lt;String, String&gt; d = new HashMap&lt;&gt;();
+        for (String part : cacheControl.toLowerCase(Locale.ROOT).split(",")) {
+            String[] kv = part.strip().split("=", 2);
+            d.put(kv[0], kv.length &gt; 1 ? kv[1] : "");
+        }
+        if (d.containsKey("no-store")) return -1;
+        if (d.containsKey("no-cache")) return 0;
+        return Integer.parseInt(d.getOrDefault("max-age", "0"));
+    }
+
+    record Response(int status, Map&lt;String, String&gt; headers, byte[] body) {}
+
+    static final class Origin {
+        final Map&lt;String, String[]&gt; docs = new HashMap&lt;&gt;(); // path -&gt; {body, cache-control}
+        int requests, bodiesSent;
+
+        void put(String path, String body, String cc) { docs.put(path, new String[] {body, cc}); }
+
+        Response get(String path, String ifNoneMatch) {
+            requests++;
+            String[] doc = docs.get(path);
+            byte[] body = doc[0].getBytes(StandardCharsets.UTF_8);
+            Map&lt;String, String&gt; h = Map.of("ETag", "\"" + sha256Hex(body).substring(0, 16) + "\"", "Cache-Control", doc[1]);
+            if (ifNoneMatch != null &amp;&amp; etagMatches(ifNoneMatch, h.get("ETag"))) return new Response(304, h, new byte[0]);
+            bodiesSent++;
+            return new Response(200, h, body);
+        }
+    }
+
+    static final class Entry {
+        final byte[] body; final String etag; long freshUntil;
+        Entry(byte[] body, String etag, long freshUntil) { this.body = body; this.etag = etag; this.freshUntil = freshUntil; }
+    }
+
+    static final class ClientCache {
+        final Origin origin; final Map&lt;String, Entry&gt; store = new HashMap&lt;&gt;();
+        ClientCache(Origin origin) { this.origin = origin; }
+
+        String get(String path, long now) {
+            Entry e = store.get(path);
+            if (e != null &amp;&amp; now &lt; e.freshUntil) return new String(e.body, StandardCharsets.UTF_8); // no network
+            Response r = origin.get(path, e == null ? null : e.etag);
+            int age = maxAge(r.headers().get("Cache-Control"));
+            if (r.status() == 304) {
+                e.freshUntil = now + Math.max(age, 0);
+                return new String(e.body, StandardCharsets.UTF_8);
+            }
+            if (age &lt; 0) store.remove(path);
+            else store.put(path, new Entry(r.body(), r.headers().get("ETag"), now + age));
+            return new String(r.body(), StandardCharsets.UTF_8);
+        }
+    }
+
+    static String sha256Hex(byte[] b) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(b));
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    static void check(boolean cond, String what) { if (!cond) throw new AssertionError(what); }
+
+    public static void main(String[] args) {
+        check(etagMatches("\"a\"", "\"a\"") &amp;&amp; etagMatches("W/\"a\"", "\"a\""), "weak compare");
+        check(etagMatches("\"x\", \"a\"", "\"a\"") &amp;&amp; etagMatches("*", "\"z\""), "list and *");
+        check(etagMatches("\"a,b\"", "\"a,b\"") &amp;&amp; !etagMatches("\"a,b\"", "\"a\""), "comma inside tag");
+        check(maxAge("public, max-age=300") == 300 &amp;&amp; maxAge("no-cache") == 0 &amp;&amp; maxAge("private, no-store") == -1, "maxAge");
+
+        Origin o = new Origin();
+        String v1 = "v1".repeat(1000);
+        o.put("/catalog", v1, "max-age=60");
+        ClientCache c = new ClientCache(o);
+        check(c.get("/catalog", 0).equals(v1) &amp;&amp; o.requests == 1, "first fetch");
+        c.get("/catalog", 59);
+        check(o.requests == 1, "fresh hit uses no network");
+        c.get("/catalog", 60);
+        check(o.requests == 2 &amp;&amp; o.bodiesSent == 1, "stale -&gt; 304, no body");
+        o.put("/catalog", "v2", "max-age=60");
+        check(c.get("/catalog", 119).equals(v1), "accepted staleness");
+        check(c.get("/catalog", 120).equals("v2") &amp;&amp; o.bodiesSent == 2, "new version after expiry");
+
+        o.put("/me", "alice", "private, no-cache");
+        for (int t = 0; t &lt; 5; t++) check(c.get("/me", t).equals("alice"), "me");
+        check(o.requests == 8 &amp;&amp; o.bodiesSent == 3, "no-cache revalidates every time but sends the body once");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Revalidation turns “resend everything” into “send a 304 header”, but it still costs a round trip; only freshness (<code>max-age</code>) saves the round trip. The accepted-staleness assertion is the trade you make with <code>max-age</code>: between t=60 and t=120 the client served v1 although the origin had v2. If that window is unacceptable, use <code>no-cache</code> and pay the round trip, or change the URL when content changes (fingerprinting).</p>
+
+<p><b>Shared caches and personal data.</b> RFC 9111 says a shared cache must not reuse a response to a request that carried <code>Authorization</code> unless the response explicitly allows it (<code>public</code>, <code>s-maxage</code> or <code>must-revalidate</code>). There is no such rule for cookies. A personalised response behind cookie-based sessions, with a missing or permissive <code>Cache-Control</code>, can be cached by a CDN and served to the next user. That is the <a href="#trace-cache">fourth trace</a>.</p>
+
+<details class="think">
+  <summary><span class="q">Your API echoes the caller’s <code>Origin</code> in <code>Access-Control-Allow-Origin</code> (correctly, from an allowlist), and CloudFront caches the response for 60 seconds. Users of <code>app.example.com</code> are fine; users of <code>partner.example.com</code> get CORS errors about half the time. Why?</span></summary>
+  <div class="a"><p>The cache key does not include <code>Origin</code>. Whichever origin requested first gets its value baked into the cached response, and the other origin receives a header naming someone else, which the browser rejects. Fix: send <code>Vary: Origin</code> and make the CDN include <code>Origin</code> in its cache key (on CloudFront that is a cache policy setting, since CloudFront decides its key from its own policy rather than only from <code>Vary</code>). This is the Invert move: ask what a cache would have to ignore for this to break.</p></div>
+</details>
+
+<h3 id="versions">HTTP/1.1, HTTP/2, HTTP/3 in practice</h3>
+
+<p>The semantics are the same in all three. What changes is how requests share a connection, and that changes how one slow or lost thing delays everything else, a problem called <b>head-of-line (HOL) blocking</b>: the item at the front of a queue holds up the items behind it.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>HTTP/1.1</th><th>HTTP/2</th><th>HTTP/3</th></tr></thead>
+  <tbody>
+    <tr><td>Transport</td><td>TCP (+TLS)</td><td>TCP + TLS (browsers require TLS)</td><td>QUIC over UDP, TLS 1.3 built in</td></tr>
+    <tr><td>Requests per connection</td><td>One at a time (pipelining exists but is effectively unused)</td><td>Many concurrent streams, interleaved as frames</td><td>Many independent streams</td></tr>
+    <tr><td>HOL blocking</td><td>At the HTTP level: a slow response blocks the connection. Browsers open about six connections per host to compensate.</td><td>Fixed at the HTTP level, but still at the TCP level: one lost packet stalls every stream until it is retransmitted</td><td>A lost packet stalls only its own stream</td></tr>
+    <tr><td>Headers</td><td>Plain text, repeated every request</td><td>Compressed (HPACK)</td><td>Compressed (QPACK)</td></tr>
+    <tr><td>New connection cost</td><td>TCP 1 RTT + TLS 1–2 RTT</td><td>Same as 1.1</td><td>1 RTT for transport and TLS together; 0-RTT on resumption</td></tr>
+    <tr><td>Network change (Wi-Fi to mobile)</td><td>Connection dies</td><td>Connection dies</td><td>Can migrate using connection IDs</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>What this means for you as a backend engineer:</p>
+<ul>
+  <li><b>Browsers to your edge:</b> let the CDN or ALB speak HTTP/2 and HTTP/3 to clients; it is a checkbox, and it helps mobile users most. Your origin can stay on HTTP/1.1 behind it.</li>
+  <li><b>Service to service:</b> HTTP/2 lets one connection carry many concurrent requests, which reduces pool sizing problems. gRPC requires it.</li>
+  <li><b>HTTP/2 concentrates load:</b> one connection carrying everything means an L4 load balancer pins all of a client’s traffic to one target. Long-lived HTTP/2 or gRPC connections need L7 (per-request) balancing or client-side balancing, or one pod gets all the traffic.</li>
+  <li><b>Domain sharding and sprite sheets</b> were HTTP/1.1 workarounds for the six-connection limit. Under HTTP/2 they hurt more than they help. HTTP/2 server push has been removed from Chrome; use preload hints or 103 Early Hints instead.</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">On a lossy mobile network, a page loads more slowly over HTTP/2 than it did over HTTP/1.1. How can that be, given HTTP/2 fixed head-of-line blocking?</span></summary>
+  <div class="a"><p>HTTP/2 fixed HOL blocking between <em>HTTP messages</em> but moved everything onto one TCP connection. TCP delivers bytes in order, so one lost packet stalls all streams until it is retransmitted, and the congestion window of that single connection shrinks for everyone. HTTP/1.1’s six connections each lose packets independently, so a loss stalls only one sixth of the traffic. HTTP/3 fixes this by giving each stream independent delivery in QUIC. Lesson: a fix at one layer can be undone by the layer below. Always ask which layer a guarantee lives at.</p></div>
+</details>
+
+<h2 id="browser">The browser’s rules: cookies, origins, CORS</h2>
+
+<p>Everything so far applies to any HTTP client. This section applies only when the client is a browser, because browsers run code from many sites in one process, hold your users’ cookies, and must stop one site from abusing another. Postman, curl, your Java service and an attacker’s script on their own laptop follow none of these rules. Keep that sentence in mind; it answers half of all CORS confusion.</p>
+
+<h3 id="cookies">Cookies</h3>
+
+<p>A server sets a cookie with a response header; the browser stores it and attaches it to later matching requests automatically:</p>
+
+<pre data-norun><code class="language-text">Set-Cookie: session=8f3k2...; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=3600</code></pre>
+
+<dl class="terms">
+  <dt><code>Secure</code></dt><dd>Only sent over HTTPS. Use it on every cookie.</dd>
+  <dt><code>HttpOnly</code></dt><dd>Invisible to JavaScript (<code>document.cookie</code>). An XSS payload cannot read and exfiltrate the session token. It can still make requests that carry the cookie, so HttpOnly limits XSS damage; it does not prevent it.</dd>
+  <dt><code>SameSite=Strict</code></dt><dd>Sent only on requests initiated by the same site. Even clicking a link to your site from another site (a webmail inbox, a search result) arrives without the cookie, so users look logged out on the first page.</dd>
+  <dt><code>SameSite=Lax</code></dt><dd>Sent on same-site requests and on cross-site <em>top-level navigations with safe methods</em> (clicking a link). Not sent on cross-site subrequests (<code>fetch</code>, images, iframes) or cross-site form POSTs. Chromium-based browsers apply Lax when no <code>SameSite</code> attribute is set; not every browser does, so set it explicitly.</dd>
+  <dt><code>SameSite=None</code></dt><dd>Sent on all cross-site requests (third-party contexts, embedded widgets). Requires <code>Secure</code>. Increasingly restricted by browsers’ third-party cookie policies.</dd>
+  <dt><code>Domain</code></dt><dd>Omit it and the cookie is <em>host-only</em>: sent only to the exact host that set it. Set <code>Domain=example.com</code> and it goes to every subdomain, including the forgotten marketing microsite. Omit unless you need sharing.</dd>
+  <dt><code>Path</code></dt><dd>A URL-prefix filter for sending. It is not a security boundary: pages on the same origin can read each other’s cookies through the DOM.</dd>
+  <dt><code>Max-Age</code> / <code>Expires</code></dt><dd>Lifetime. Without either, it is a session cookie, cleared when the browser session ends (and browsers that restore sessions may keep it).</dd>
+</dl>
+
+<p>Two prefixes let the browser enforce good hygiene for you. A cookie named <code>__Host-session</code> is rejected unless it is <code>Secure</code>, has <code>Path=/</code> and has no <code>Domain</code>, so a subdomain cannot overwrite it. <code>__Secure-</code> only requires <code>Secure</code>. For session cookies, <code>__Host-</code> is the default worth reaching for.</p>
+
+<h3 id="origin">Origin versus site</h3>
+
+<p>Two words that sound alike and decide different rules.</p>
+
+<ul>
+  <li><b>Origin</b> = scheme + host + port. <code>https://app.example.com</code> and <code>https://api.example.com</code> are different origins; so are <code>http://</code> and <code>https://</code> of the same host, and ports 443 and 8443. CORS and the same-origin policy work on origins.</li>
+  <li><b>Site</b> = scheme + registrable domain (the domain one level below a public suffix such as <code>.com</code> or <code>.co.in</code>). <code>app.example.com</code> and <code>api.example.com</code> are the <em>same site</em>. SameSite cookies work on sites.</li>
+</ul>
+
+<p>So a call from <code>app.example.com</code> to <code>api.example.com</code> is cross-origin (CORS applies) but same-site (SameSite cookies are sent). That combination is the most common production setup and the source of most “but SameSite should have…” confusion.</p>
+
+<h3 id="sop">The same-origin policy</h3>
+
+<p>The <b>same-origin policy</b> (SOP) is the browser rule that a page from one origin cannot <em>read</em> responses or DOM from another origin. Script on <code>evil.example</code> can call <code>fetch("https://bank.example/balance")</code>; the browser will even send the request, with cookies if the script asks for them (<code>credentials: "include"</code>) and their SameSite rules allow. What the script cannot do is read the response.</p>
+
+<p>Note what SOP does not stop: <em>sending</em>. Forms, images, script tags and simple fetches have always been able to send cross-origin requests, because the early web was built on them. That is why CSRF exists, and why CORS cannot be a server protection.</p>
+
+<h3 id="cors">CORS: the browser asking the server for an exception</h3>
+
+<p><b>CORS</b> (Cross-Origin Resource Sharing) is how a server tells the browser: “pages from these origins may read my responses”. It relaxes the same-origin policy; it never tightens anything. The browser does all the enforcing. The server only declares.</p>
+
+<p>The browser sorts cross-origin requests into two kinds.</p>
+
+<p><b>Simple requests</b> are the kind a plain HTML form could already send: method <code>GET</code>, <code>HEAD</code> or <code>POST</code>; only CORS-safelisted headers (<code>Accept</code>, <code>Accept-Language</code>, <code>Content-Language</code>, <code>Content-Type</code>, with a few value limits); and if there is a <code>Content-Type</code>, it must be <code>application/x-www-form-urlencoded</code>, <code>multipart/form-data</code> or <code>text/plain</code>. The browser sends these immediately with an <code>Origin</code> header, then checks the response’s <code>Access-Control-Allow-Origin</code> before letting the script read it.</p>
+
+<p><b>Preflighted requests</b> are everything else, which for a modern API means nearly every call: <code>Content-Type: application/json</code>, an <code>Authorization</code> header, any custom header, or <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>. Before sending them, the browser asks permission with an <code>OPTIONS</code> request. If the answer is not a 2xx with matching headers, the real request is never sent.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 520" role="img" aria-label="Sequence diagram. The page's script asks the browser to send a PUT with Authorization and JSON. The browser first sends an OPTIONS preflight with Origin and the requested method and headers, but no credentials. The API answers 204 with allow headers. The browser checks them, then sends the real PUT with credentials, and only lets the script read the response if it carries a matching Access-Control-Allow-Origin.">
+      <defs>
+        <marker id="cs-web-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-web-f2-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+        <marker id="cs-web-f2-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="12" y="28" class="t-title">A preflighted CORS request</text>
+      <text x="12" y="48" class="t-small t-muted">the browser enforces; the server only declares</text>
+
+      <rect x="40" y="66" width="200" height="44" rx="8" class="box"/>
+      <text x="140" y="93" text-anchor="middle" class="t-body">Page script</text>
+      <rect x="340" y="66" width="200" height="44" rx="8" class="box-accent"/>
+      <text x="440" y="93" text-anchor="middle" class="t-body">Browser (enforces)</text>
+      <rect x="660" y="66" width="200" height="44" rx="8" class="box"/>
+      <text x="760" y="93" text-anchor="middle" class="t-body">api.example.com</text>
+
+      <line x1="140" y1="110" x2="140" y2="470" class="edge dashed"/>
+      <line x1="440" y1="110" x2="440" y2="470" class="edge dashed"/>
+      <line x1="760" y1="110" x2="760" y2="470" class="edge dashed"/>
+
+      <text x="290" y="136" text-anchor="middle" class="t-small">fetch(PUT, Authorization, JSON)</text>
+      <line x1="142" y1="146" x2="436" y2="146" class="edge-strong" marker-end="url(#cs-web-f2-ah)"/>
+
+      <text x="600" y="172" text-anchor="middle" class="t-small t-accent">1. OPTIONS /orders/42</text>
+      <text x="600" y="188" text-anchor="middle" class="t-small t-muted">Origin, A-C-Request-Method: PUT,</text>
+      <text x="600" y="204" text-anchor="middle" class="t-small t-muted">A-C-Request-Headers; NO credentials</text>
+      <line x1="442" y1="214" x2="756" y2="214" class="edge-accent" marker-end="url(#cs-web-f2-acc)"/>
+
+      <text x="600" y="240" text-anchor="middle" class="t-small t-accent">2. 204 + A-C-Allow-Origin,</text>
+      <text x="600" y="256" text-anchor="middle" class="t-small t-muted">Allow-Methods, Allow-Headers, Max-Age</text>
+      <line x1="758" y1="266" x2="444" y2="266" class="edge-accent" marker-end="url(#cs-web-f2-acc)"/>
+
+      <rect x="250" y="282" width="180" height="44" rx="6" class="box-2"/>
+      <text x="340" y="300" text-anchor="middle" class="t-small">3. origin, method and</text>
+      <text x="340" y="316" text-anchor="middle" class="t-small">headers allowed?</text>
+
+      <text x="600" y="346" text-anchor="middle" class="t-small t-drill">4. PUT /orders/42</text>
+      <text x="600" y="362" text-anchor="middle" class="t-small t-muted">Authorization, cookies, JSON body</text>
+      <line x1="442" y1="372" x2="756" y2="372" class="edge-drill" marker-end="url(#cs-web-f2-drill)"/>
+
+      <text x="600" y="398" text-anchor="middle" class="t-small t-drill">5. 200 + A-C-Allow-Origin</text>
+      <line x1="758" y1="408" x2="444" y2="408" class="edge-drill" marker-end="url(#cs-web-f2-drill)"/>
+
+      <text x="290" y="434" text-anchor="middle" class="t-small">6. check again, then hand over</text>
+      <line x1="438" y1="444" x2="144" y2="444" class="edge-strong" marker-end="url(#cs-web-f2-ah)"/>
+
+      <text x="12" y="496" class="t-small t-trap">If step 2 is not a 2xx with matching headers, step 4 is never sent and the script sees only “TypeError: Failed to fetch”.</text>
+    </svg>
+  </div>
+  <figcaption><b>The preflight carries no credentials, and the server never learns whether the browser accepted its answer.</b> Steps 1–3 are the permission check, cached for <code>Access-Control-Max-Age</code> seconds. Steps 4–6 are the real request, which needs its own CORS headers. Postman and curl skip steps 1, 3 and 6 entirely.</figcaption>
+</figure>
+
+<p>The response headers, and what each controls:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Header</th><th>On</th><th>Meaning and gotchas</th></tr></thead>
+  <tbody>
+    <tr><td><code>Access-Control-Allow-Origin</code></td><td>preflight + actual</td><td>One origin, or <code>*</code>. Never a list: to allow several, check the request’s <code>Origin</code> against an allowlist and echo it back, with <code>Vary: Origin</code>.</td></tr>
+    <tr><td><code>Access-Control-Allow-Methods</code></td><td>preflight</td><td>Methods allowed for the actual request.</td></tr>
+    <tr><td><code>Access-Control-Allow-Headers</code></td><td>preflight</td><td>Request headers allowed. <code>*</code> works only without credentials, and even then does not cover <code>Authorization</code>, which must be listed by name.</td></tr>
+    <tr><td><code>Access-Control-Allow-Credentials: true</code></td><td>preflight + actual</td><td>Lets the script read responses to requests made with credentials (cookies, HTTP auth, client certificates). With it, <code>*</code> stops being a wildcard: rejected in <code>Allow-Origin</code>, read as a literal name in the other headers.</td></tr>
+    <tr><td><code>Access-Control-Max-Age</code></td><td>preflight</td><td>How long the browser may cache this permission. Browsers cap it (Chromium at two hours at the time of writing); without it the cache lasts seconds, so every call pays a preflight round trip.</td></tr>
+    <tr><td><code>Access-Control-Expose-Headers</code></td><td>actual</td><td>Response headers the script may read beyond a small safelist (<code>Content-Type</code>, <code>Cache-Control</code>, <code>Content-Length</code> and a few others). Your <code>X-Request-Id</code> or <code>Location</code> is invisible to the frontend without it.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><b>Why <code>*</code> is not allowed with credentials.</b> Picture it allowed. Any website a logged-in user visits could <code>fetch</code> your API with the user’s cookies and read the result: their profile, their orders, their CSRF token. <code>*</code> means “anyone may read this”, which is only safe for data anyone could fetch anyway without cookies. So the spec requires that a credentialed response name the exact origin it trusts, which forces you to have made a decision.</p>
+
+<p>Here is a model of both sides: when the browser preflights, how a server should answer one, and the check the browser runs before handing a response to the page. The tests include the origins that break naive implementations (suffix and prefix matches, scheme downgrade, the literal <code>null</code> origin that sandboxed iframes and <code>file://</code> pages send).</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Model both sides of CORS: when the browser preflights, what the server answers,
+and whether the browser then lets the page read the response."""
+from dataclasses import dataclass
+
+SAFELISTED = {"accept", "accept-language", "content-language", "content-type"}
+SIMPLE_TYPES = {"application/x-www-form-urlencoded", "multipart/form-data", "text/plain"}
+
+
+def needs_preflight(method: str, headers: dict[str, str]) -&gt; bool:
+    """Browser side (simplified Fetch rules; ignores Range and header-length limits)."""
+    if method not in ("GET", "HEAD", "POST"):
+        return True
+    for name, value in headers.items():
+        n = name.lower()
+        if n not in SAFELISTED:
+            return True  # Authorization, X-Request-Id, ... all force a preflight
+        if n == "content-type" and value.split(";")[0].strip().lower() not in SIMPLE_TYPES:
+            return True  # application/json is NOT a simple content type
+    return False
+
+
+@dataclass(frozen=True)
+class CorsPolicy:
+    origins: frozenset[str]   # exact strings: scheme://host[:port]
+    methods: frozenset[str]
+    headers: frozenset[str]   # lower-case
+    credentials: bool = False
+    max_age_s: int = 600
+
+
+def answer_preflight(policy: CorsPolicy, req: dict[str, str]) -&gt; tuple[int, dict[str, str]]:
+    """Server side. Never requires authentication: browsers send no credentials on a preflight."""
+    h = {k.lower(): v for k, v in req.items()}
+    origin, method = h.get("origin"), h.get("access-control-request-method")
+    vary = {"Vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"}
+    if origin is None or method is None:
+        return 400, vary  # not a CORS preflight
+    asked = [x.strip().lower() for x in h.get("access-control-request-headers", "").split(",") if x.strip()]
+    if origin not in policy.origins or method not in policy.methods or any(a not in policy.headers for a in asked):
+        return 403, vary  # no Access-Control-* headers: the browser blocks the real request
+    out = vary | {
+        "Access-Control-Allow-Origin": origin,  # echo the one matching origin, never a list
+        "Access-Control-Allow-Methods": ", ".join(sorted(policy.methods)),
+        "Access-Control-Max-Age": str(policy.max_age_s),
+    }
+    if asked:
+        out["Access-Control-Allow-Headers"] = ", ".join(asked)
+    if policy.credentials:
+        out["Access-Control-Allow-Credentials"] = "true"
+    return 204, out
+
+
+def browser_allows_read(resp: dict[str, str], origin: str, with_credentials: bool) -&gt; bool:
+    """The CORS check the browser runs on a response before handing it to JavaScript."""
+    acao = resp.get("Access-Control-Allow-Origin")
+    if with_credentials:  # "*" is not a wildcard here; it must be the exact origin
+        return acao == origin and resp.get("Access-Control-Allow-Credentials") == "true"
+    return acao in ("*", origin)
+
+
+if __name__ == "__main__":
+    app = "https://app.example.com"
+    policy = CorsPolicy(frozenset({app}), frozenset({"GET", "POST", "PUT"}),
+                        frozenset({"authorization", "content-type", "idempotency-key"}), credentials=True)
+
+    assert not needs_preflight("GET", {"Accept": "application/json"})
+    assert not needs_preflight("POST", {"Content-Type": "text/plain;charset=UTF-8"})  # CSRF-relevant
+    assert needs_preflight("POST", {"Content-Type": "application/json"})
+    assert needs_preflight("GET", {"Authorization": "Bearer x"})
+    assert needs_preflight("DELETE", {})
+
+    pre = {"Origin": app, "Access-Control-Request-Method": "PUT",
+           "Access-Control-Request-Headers": "authorization,content-type"}
+    status, out = answer_preflight(policy, pre)
+    assert status == 204 and out["Access-Control-Allow-Origin"] == app
+    assert out["Access-Control-Allow-Credentials"] == "true" and "Origin" in out["Vary"]
+
+    for evil in ["https://app.example.com.evil.io", "https://evilapp.example.com", "http://app.example.com", "null"]:
+        status, out = answer_preflight(policy, pre | {"Origin": evil})
+        assert status == 403 and "Access-Control-Allow-Origin" not in out, evil
+    assert answer_preflight(policy, pre | {"Access-Control-Request-Method": "DELETE"})[0] == 403
+    assert answer_preflight(policy, pre | {"Access-Control-Request-Headers": "x-admin"})[0] == 403
+    assert answer_preflight(policy, {"Origin": app})[0] == 400
+
+    assert browser_allows_read({"Access-Control-Allow-Origin": "*"}, app, with_credentials=False)
+    assert not browser_allows_read({"Access-Control-Allow-Origin": "*",
+                                    "Access-Control-Allow-Credentials": "true"}, app, with_credentials=True)
+    assert browser_allows_read({"Access-Control-Allow-Origin": app,
+                                "Access-Control-Allow-Credentials": "true"}, app, with_credentials=True)
+    assert not browser_allows_read({}, app, with_credentials=False)  # e.g. a 401 from an authorizer
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+import java.util.stream.Collectors;
+
+public class CorsPreflight {
+    static final Set&lt;String&gt; SAFELISTED = Set.of("accept", "accept-language", "content-language", "content-type");
+    static final Set&lt;String&gt; SIMPLE_TYPES = Set.of("application/x-www-form-urlencoded", "multipart/form-data", "text/plain");
+
+    /** Browser side (simplified Fetch rules). */
+    static boolean needsPreflight(String method, Map&lt;String, String&gt; headers) {
+        if (!Set.of("GET", "HEAD", "POST").contains(method)) return true;
+        for (var e : headers.entrySet()) {
+            String n = e.getKey().toLowerCase(Locale.ROOT);
+            if (!SAFELISTED.contains(n)) return true;
+            if (n.equals("content-type")
+                    &amp;&amp; !SIMPLE_TYPES.contains(e.getValue().split(";")[0].strip().toLowerCase(Locale.ROOT))) return true;
+        }
+        return false;
+    }
+
+    record Policy(Set&lt;String&gt; origins, Set&lt;String&gt; methods, Set&lt;String&gt; headers, boolean credentials, int maxAgeS) {}
+
+    record Answer(int status, Map&lt;String, String&gt; headers) {}
+
+    /** Server side. Must not require auth: browsers never attach credentials to a preflight. */
+    static Answer answerPreflight(Policy p, Map&lt;String, String&gt; req) {
+        Map&lt;String, String&gt; h = new HashMap&lt;&gt;();
+        req.forEach((k, v) -&gt; h.put(k.toLowerCase(Locale.ROOT), v));
+        Map&lt;String, String&gt; out = new LinkedHashMap&lt;&gt;();
+        out.put("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+        String origin = h.get("origin"), method = h.get("access-control-request-method");
+        if (origin == null || method == null) return new Answer(400, out);
+        List&lt;String&gt; asked = Arrays.stream(h.getOrDefault("access-control-request-headers", "").split(","))
+                .map(s -&gt; s.strip().toLowerCase(Locale.ROOT)).filter(s -&gt; !s.isEmpty()).toList();
+        if (!p.origins().contains(origin) || !p.methods().contains(method) || !p.headers().containsAll(asked)) {
+            return new Answer(403, out); // no Access-Control-* headers: browser blocks the real request
+        }
+        out.put("Access-Control-Allow-Origin", origin); // echo the single matching origin
+        out.put("Access-Control-Allow-Methods", p.methods().stream().sorted().collect(Collectors.joining(", ")));
+        out.put("Access-Control-Max-Age", String.valueOf(p.maxAgeS()));
+        if (!asked.isEmpty()) out.put("Access-Control-Allow-Headers", String.join(", ", asked));
+        if (p.credentials()) out.put("Access-Control-Allow-Credentials", "true");
+        return new Answer(204, out);
+    }
+
+    /** The check the browser runs before JavaScript may read a cross-origin response. */
+    static boolean browserAllowsRead(Map&lt;String, String&gt; resp, String origin, boolean withCredentials) {
+        String acao = resp.get("Access-Control-Allow-Origin");
+        if (withCredentials) return origin.equals(acao) &amp;&amp; "true".equals(resp.get("Access-Control-Allow-Credentials"));
+        return "*".equals(acao) || origin.equals(acao);
+    }
+
+    static void check(boolean cond, String what) { if (!cond) throw new AssertionError(what); }
+
+    public static void main(String[] args) {
+        String app = "https://app.example.com";
+        Policy policy = new Policy(Set.of(app), Set.of("GET", "POST", "PUT"),
+                Set.of("authorization", "content-type", "idempotency-key"), true, 600);
+
+        check(!needsPreflight("GET", Map.of("Accept", "application/json")), "simple GET");
+        check(!needsPreflight("POST", Map.of("Content-Type", "text/plain;charset=UTF-8")), "text/plain POST is simple");
+        check(needsPreflight("POST", Map.of("Content-Type", "application/json")), "JSON POST preflights");
+        check(needsPreflight("GET", Map.of("Authorization", "Bearer x")), "Authorization preflights");
+        check(needsPreflight("DELETE", Map.of()), "DELETE preflights");
+
+        Map&lt;String, String&gt; pre = new HashMap&lt;&gt;(Map.of("Origin", app, "Access-Control-Request-Method", "PUT",
+                "Access-Control-Request-Headers", "authorization,content-type"));
+        Answer ok = answerPreflight(policy, pre);
+        check(ok.status() == 204 &amp;&amp; app.equals(ok.headers().get("Access-Control-Allow-Origin")), "allowed origin echoed");
+        check("true".equals(ok.headers().get("Access-Control-Allow-Credentials")), "credentials");
+
+        for (String evil : List.of("https://app.example.com.evil.io", "https://evilapp.example.com", "http://app.example.com", "null")) {
+            Map&lt;String, String&gt; r = new HashMap&lt;&gt;(pre);
+            r.put("Origin", evil);
+            Answer a = answerPreflight(policy, r);
+            check(a.status() == 403 &amp;&amp; !a.headers().containsKey("Access-Control-Allow-Origin"), "rejects " + evil);
+        }
+        Map&lt;String, String&gt; badHeader = new HashMap&lt;&gt;(pre);
+        badHeader.put("Access-Control-Request-Headers", "x-admin");
+        check(answerPreflight(policy, badHeader).status() == 403, "unlisted header");
+
+        check(browserAllowsRead(Map.of("Access-Control-Allow-Origin", "*"), app, false), "* without credentials");
+        check(!browserAllowsRead(Map.of("Access-Control-Allow-Origin", "*", "Access-Control-Allow-Credentials", "true"), app, true),
+                "* with credentials is refused");
+        check(!browserAllowsRead(Map.of(), app, false), "no CORS headers on an error response");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Exact string matching on the full origin is the point. Checks like <code>origin.endswith("example.com")</code> accept <code>evilexample.com</code>, and <code>startswith("https://app.example.com")</code> accepts <code>https://app.example.com.evil.io</code>. Never allowlist <code>null</code>. In real services use your framework’s CORS filter (Quarkus has one configured under <code>quarkus.http.cors.*</code>; API Gateway HTTP APIs have a CORS setting); the model is for understanding what that filter must do and for testing its configuration.</p>
+
+<div class="misfit" id="ff-cors-protects">
+  <p class="misfit-head"><span>Looks like it fits</span>“CORS protects my API from other websites”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Requests from unlisted origins fail, the errors mention a policy, and it lives in the security section of every framework.</dd>
+    <dt class="fail">Why it fails</dt><dd>CORS is enforced by the browser, for the browser’s user, against other pages. The server still receives and processes simple cross-origin requests; the browser only hides the response from the calling script. Non-browser clients (curl, Postman, scripts, bots) ignore CORS completely, and can set any <code>Origin</code> header they like.</dd>
+    <dt>Breaking case</dt><dd>An API with a strict CORS allowlist and no authentication on <code>POST /transfer</code>. An attacker uses curl. Or an attacker’s page sends a form POST (a simple request); the transfer executes; only the response is hidden.</dd>
+    <dt class="instead">Use instead</dt><dd>Authentication and authorisation on every endpoint, CSRF defences for cookie-authenticated endpoints, rate limits, and a WAF if needed. Treat CORS as a usability setting that lets <em>your</em> frontends read responses.</dd>
+    <dt>Tell-tale sign</dt><dd>Someone suggests tightening CORS in response to an attack, abuse or a pen-test finding about unauthorised access.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-cors-star">
+  <p class="misfit-head"><span>Looks like it fits</span>“CORS error? Add <code>Access-Control-Allow-Origin: *</code>”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is the top answer on every forum, and for a public, credential-free API it is the right setting.</dd>
+    <dt class="fail">Why it fails</dt><dd>Three ways. With credentials (<code>credentials: "include"</code>, cookies) the browser rejects <code>*</code>. If the preflight itself fails (401 from an authorizer, 404 or 405 because nobody handles <code>OPTIONS</code>), headers on the actual response never matter because the actual request is never sent. And if it does “work”, you may have opened a cookie-authenticated API to every website, if someone later also reflects origins and enables credentials to “fix” the first problem.</dd>
+    <dt>Breaking case</dt><dd>Frontend uses cookies; server sends <code>*</code> plus <code>Allow-Credentials: true</code>. Console: “The value of the ‘Access-Control-Allow-Origin’ header in the response must not be the wildcard ‘*’ when the request’s credentials mode is ‘include’.”</dd>
+    <dt class="instead">Use instead</dt><dd>Read the exact console message; it names which check failed. Then fix that check: answer <code>OPTIONS</code> without auth, echo an allowlisted origin with <code>Vary: Origin</code>, list the headers you need, add CORS headers to error responses too.</dd>
+    <dt>Tell-tale sign</dt><dd>The error message mentions “preflight”, “credentials mode” or a specific header. Each points to a different fix, none of which is <code>*</code>.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: error responses need CORS headers too</p>
+  <p>If your gateway rejects a request with 401, 403, 429 or 5xx and that response lacks <code>Access-Control-Allow-Origin</code>, the browser reports a <em>CORS error</em> and hides the real status from the frontend. Developers then chase CORS for hours while the actual problem is an expired token or a throttle. On API Gateway REST APIs, responses generated by the gateway itself (authorizer failures, throttling, integration timeouts) are configured as <em>gateway responses</em>, and they need CORS headers added there; with Lambda proxy integration, your function must add the headers to its own responses. <b>Use it:</b> when a CORS error appears suddenly on an endpoint that used to work, look at the Network tab’s actual status code before touching CORS settings.</p>
+</aside>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: “just add star”</p>
+  <p>“Before we change CORS, can someone paste the exact console message? If it says <em>preflight</em>, the OPTIONS call is failing and star will not help. If it says <em>credentials mode</em>, star is specifically forbidden. If it says <em>no Access-Control-Allow-Origin header</em>, let’s check the real status in the Network tab; it is often a 401 or 5xx without CORS headers.” Thirty seconds, and you have split the problem into three branches with a test for each.</p>
+</aside>
+
+<h3 id="csrf-xss">CSRF and XSS: the two attacks the browser rules are about</h3>
+
+<div class="compare">
+  <div><div class="label">CSRF: cross-site request forgery</div><p>An attacker’s page makes the victim’s browser <em>send</em> a request to your site, and the browser attaches the victim’s cookies. The attacker cannot read the response (SOP), but does not need to: the transfer, the email change or the password reset already happened. Possible only when authentication rides on something the browser attaches automatically: cookies, HTTP Basic, client certificates.</p></div>
+  <div><div class="label">XSS: cross-site scripting</div><p>An attacker gets <em>their script</em> to run inside <em>your</em> origin: a comment rendered as HTML, a search term reflected into the page unescaped, a URL fragment written into the DOM with <code>innerHTML</code>. That script is your origin as far as the browser knows: it can read the page, call your API with the user’s cookies, read <code>localStorage</code>, and defeat CSRF tokens by reading them.</p></div>
+</div>
+
+<p><b>CSRF defences</b>, roughly in the order to apply them:</p>
+<ol>
+  <li><b>No state changes on GET.</b> Everything else assumes this.</li>
+  <li><b><code>SameSite=Lax</code> or <code>Strict</code> session cookies.</b> Blocks the classic cross-site form POST. It does not help against attacks from a <em>same-site</em> origin (a compromised or user-content subdomain), which is why it is a layer, not the whole defence.</li>
+  <li><b>Check <code>Origin</code> (and <code>Sec-Fetch-Site</code>) on state-changing requests.</b> Browsers send <code>Origin</code> on cross-origin requests and on POSTs; modern browsers also send <code>Sec-Fetch-Site: same-origin | same-site | cross-site | none</code>. Reject <code>cross-site</code> on unsafe methods unless the endpoint is meant to be called that way.</li>
+  <li><b>Anti-CSRF tokens</b> for cookie-authenticated forms: a random value tied to the session, sent in a hidden field or header and checked on the server. Frameworks provide this.</li>
+  <li><b>Require a non-simple request.</b> If every state-changing endpoint demands <code>Content-Type: application/json</code> or a custom header, a cross-site form cannot produce it, and a <code>fetch</code> that tries will be preflighted and refused. Useful defence in depth; do not rely on it alone, because content-type checks are easy to get subtly wrong (the CORS model above shows <code>text/plain</code> POSTs are simple).</li>
+</ol>
+
+<p>APIs authenticated with a bearer token in the <code>Authorization</code> header are not exposed to CSRF, because the browser never attaches that header on its own. The trade-off is where the frontend keeps the token: in JavaScript-readable storage it is stealable by any XSS. Cookies with HttpOnly resist theft but need CSRF defences. There is no option without a trade; the <a href="cs-auth-crypto.html">auth page</a> covers the patterns.</p>
+
+<div class="misfit" id="ff-samesite">
+  <p class="misfit-head"><span>Looks like it fits</span>“We set <code>SameSite=Lax</code>, so CSRF is solved”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Lax blocks cookies on cross-site POSTs and subrequests, which covers the textbook attack.</dd>
+    <dt class="fail">Why it fails</dt><dd>“Site” is the registrable domain. Requests from any subdomain of yours are same-site, so a takeover of <code>old-campaign.example.com</code> or an XSS on <code>wiki.example.com</code> can forge requests with cookies attached. Lax also sends cookies on top-level GET navigations, so any state-changing GET is still forgeable. And browser defaults differ when the attribute is missing.</dd>
+    <dt>Breaking case</dt><dd>A dangling CNAME on <code>promo.example.com</code> is taken over; its page auto-submits a form to <code>https://app.example.com/email/change</code>. Same site, cookie sent.</dd>
+    <dt class="instead">Use instead</dt><dd>SameSite as one layer, plus <code>Origin</code>/<code>Sec-Fetch-Site</code> checks or CSRF tokens on unsafe methods, plus host-only <code>__Host-</code> cookies.</dd>
+    <dt>Tell-tale sign</dt><dd>Many subdomains, some run by other teams or vendors, under the same registrable domain as your app.</dd>
+  </dl>
+</div>
+
+<p><b>XSS defences</b>: encode output for its context (HTML body, attribute, JavaScript, URL), which template engines and React do by default until someone uses <code>innerHTML</code>, <code>dangerouslySetInnerHTML</code> or <code>v-html</code>; sanitise any HTML you must render with a maintained library such as DOMPurify; return JSON with <code>Content-Type: application/json</code> and <code>nosniff</code> so a browser never renders it as HTML; and add a Content-Security-Policy as the second wall.</p>
+
+<h3 id="csp">Content-Security-Policy and the other security headers</h3>
+
+<p>A <b>Content-Security-Policy</b> (CSP) tells the browser which sources of script, style, images, frames and connections a page may use. If an attacker injects <code>&lt;script&gt;</code> into a page whose policy allows only scripts carrying a per-response random nonce, the injected script does not run. CSP does not fix XSS; it makes most XSS unexploitable.</p>
+
+<pre data-norun><code class="language-text">Content-Security-Policy: default-src 'self'; script-src 'nonce-r4nd0m' 'strict-dynamic';
+  object-src 'none'; base-uri 'none'; frame-ancestors 'none'; connect-src 'self' https://api.example.com</code></pre>
+
+<p>Roll it out with <code>Content-Security-Policy-Report-Only</code> first: the browser reports violations without blocking, so you find the inline scripts and third-party widgets before you break them. <code>'unsafe-inline'</code> in <code>script-src</code> removes most of CSP’s value; a nonce or hash-based policy is the goal.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Header</th><th>Example</th><th>What it stops</th></tr></thead>
+  <tbody>
+    <tr><td><code>Strict-Transport-Security</code> (HSTS)</td><td><code>max-age=31536000; includeSubDomains</code></td><td>Downgrade to HTTP: the browser refuses plain HTTP for this host for the max-age. Only honoured when received over HTTPS. Adding <code>preload</code> and submitting to the browser preload list protects even the first visit, but is slow to undo.</td></tr>
+    <tr><td><code>X-Content-Type-Options</code></td><td><code>nosniff</code></td><td>MIME sniffing: the browser must trust <code>Content-Type</code> instead of guessing, so an uploaded “image” that contains HTML is not executed as a page or script.</td></tr>
+    <tr><td>CSP <code>frame-ancestors</code></td><td><code>frame-ancestors 'none'</code></td><td>Clickjacking: your page loaded invisibly in an attacker’s iframe. Supersedes the older <code>X-Frame-Options: DENY</code>, which you can still send for old browsers.</td></tr>
+    <tr><td><code>Referrer-Policy</code></td><td><code>strict-origin-when-cross-origin</code></td><td>Leaking full URLs (with ids or tokens in the path or query) to third parties. This value is the modern browser default; set it explicitly anyway.</td></tr>
+    <tr><td><code>Permissions-Policy</code></td><td><code>camera=(), geolocation=()</code></td><td>Embedded content using powerful browser features you never need.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>For a pure JSON API, most of CSP is moot because nothing renders. A cheap, sensible default for API responses is <code>Content-Type</code> set correctly, <code>X-Content-Type-Options: nosniff</code>, <code>Cache-Control: no-store</code> unless an endpoint opts in to caching, and <code>Content-Security-Policy: default-src 'none'; frame-ancestors 'none'</code> in case a response is ever opened directly in a browser tab. HSTS belongs on every HTTPS host.</p>
+
+<details class="think">
+  <summary><span class="q">An internal HR API has no authentication because it is “only reachable from the office network”. It sends <code>Access-Control-Allow-Origin: *</code>. Can an external website read salary data from it?</span></summary>
+  <div class="a"><p>Yes. The attacker’s page runs in an employee’s browser, which is on the office network. A simple <code>fetch</code> from that page reaches the internal API, and <code>*</code> tells the browser the page may read the response. No credentials are needed because the API trusts network position. The browser is acting as a proxy into your network. Fixes: authenticate the API; do not send permissive CORS from internal services; Chrome now asks the user before a public site may reach private addresses (Local Network Access, since Chrome 142), but other browsers differ and users click Allow, so you should not depend on it. This is the Invert move: ask “who else can make this request from where it is trusted?”.</p></div>
+</details>
+
+<h2 id="rest">REST API design pragmatics</h2>
+
+<p>“REST” in practice means: resources named by URLs, standard methods acting on them, status codes that mean what they say, and representations (usually JSON) that clients can evolve against. You do not need hypermedia purity. You do need the handful of decisions below to be made once, written down, and applied consistently, because every inconsistency becomes a special case in every client.</p>
+
+<h3 id="resources">Resources and actions</h3>
+
+<p>Name collections with plural nouns and items by id: <code>/orders</code>, <code>/orders/42</code>, <code>/orders/42/items</code>. Nest only where the child cannot exist without the parent; two levels is usually enough. When an operation is not naturally create, read, replace, update or delete (cancel, refund, approve), you have two clean options: model the action as a resource (<code>POST /orders/42/cancellation</code>, which you can later <code>GET</code> to see who cancelled and when), or use a custom method suffix (<code>POST /orders/42:cancel</code>, the style in Google’s API guidelines). Either is fine. What hurts is <code>POST /cancelOrder?id=42</code> next to <code>DELETE /orders/42</code> in the same API.</p>
+
+<h3 id="pagination">Pagination</h3>
+
+<div class="compare">
+  <div class="bad"><div class="label">Offset pagination: <code>?offset=4000&amp;limit=50</code></div><p>Easy, supports “jump to page 80”. But the database still walks and discards 4,000 rows, so deep pages get slower; and if rows are inserted or deleted between requests, items shift between pages, so clients see duplicates or miss records. Fine for small admin tables.</p></div>
+  <div class="good"><div class="label">Cursor (keyset) pagination: <code>?after=eyJ0Ijo…&amp;limit=50</code></div><p>The cursor encodes the sort key of the last item returned (for example <code>(created_at, id)</code>), and the next query is <code>WHERE (created_at, id) &gt; (:t, :id) ORDER BY created_at, id LIMIT 50</code>. Stable under inserts, constant cost per page with the right index. Make the cursor opaque (Base64 of JSON) so you can change its contents later. This is how DynamoDB’s <code>LastEvaluatedKey</code> works.</p></div>
+</div>
+
+<p>Return the next cursor in the body (<code>"next": "…"</code>, absent on the last page) or in a <code>Link</code> header (RFC 8288). Cap <code>limit</code> on the server. Avoid returning a total count by default: on large tables it costs a full count query per page, and with concurrent writes it is approximate anyway.</p>
+
+<h3 id="versioning">Versioning and compatible change</h3>
+
+<p>Most teams version in the path (<code>/v1/orders</code>) because it is visible in logs, trivial to route at a gateway, and easy to explain. Header or media-type versioning is cleaner in theory and harder to operate. The more important decision is what you promise <em>within</em> a version.</p>
+
+<ul>
+  <li><b>Usually compatible:</b> adding an optional request field, adding a response field, adding a new endpoint, relaxing a validation.</li>
+  <li><b>Breaking:</b> removing or renaming a field, changing a type (<code>"42"</code> to <code>42</code>), making an optional field required, changing a default, changing error codes clients branch on, tightening validation.</li>
+  <li><b>Breaking in disguise:</b> adding a value to an enum. A client that maps the enum exhaustively (a Java <code>switch</code> that throws on unknown values, a strict deserialiser) fails on the first new value. Say in your contract that clients must tolerate unknown enum values and unknown fields, and configure your own clients that way (for Jackson, <code>FAIL_ON_UNKNOWN_PROPERTIES</code> disabled, which Quarkus already does by default).</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: JavaScript cannot hold your Java <code>long</code></p>
+  <p>JSON numbers have no size limit in the spec, but JavaScript parses them into 64-bit floating point, which represents integers exactly only up to 2<sup>53</sup> − 1 = 9,007,199,254,740,991. A Java <code>long</code> id such as 1,234,567,890,123,456,789 (Snowflake-style ids are this size) arrives in the browser silently rounded to a different number, and the frontend then requests the wrong record. <b>Use it:</b> serialise 64-bit ids and money amounts as strings in JSON APIs that browsers consume. Represent money as a decimal string or integer minor units (paise, cents), never as a float.</p>
+</aside>
+
+<h3 id="errors">Error format: RFC 9457 problem details</h3>
+
+<p>Pick one error shape for all endpoints. RFC 9457 (2023, replacing RFC 7807) defines one, with media type <code>application/problem+json</code>:</p>
+
+<pre data-norun><code class="language-json">{
+  "type": "https://api.example.com/problems/insufficient-stock",
+  "title": "Insufficient stock",
+  "status": 409,
+  "detail": "Only 2 units of SKU A-113 are available; 5 were requested.",
+  "instance": "/orders/42",
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "errors": [{ "pointer": "/items/0/quantity", "detail": "must be at most 2" }]
+}</code></pre>
+
+<p><code>type</code> is a stable identifier clients can branch on (it may be a URL to documentation); <code>title</code> is a short human summary that does not change per occurrence; <code>detail</code> explains this occurrence; <code>instance</code> identifies it. You may add extension members such as <code>traceId</code> or a list of field errors. Clients branch on <code>type</code> and <code>status</code>, never on the text. Do not put stack traces, SQL or internal hostnames in <code>detail</code>.</p>
+
+<h3 id="idempotency-keys">Idempotency keys and other contract details</h3>
+
+<p>For non-idempotent operations that clients will retry (payments, orders, sending messages), accept an <code>Idempotency-Key</code> header. The server stores the key with a fingerprint of the request and the response, for a bounded time (24 hours is common). A retry with the same key and same body gets the stored response; the same key with a different body is a client bug, and the IETF draft suggests 422; a retry arriving while the first is still running gets 409. Storage and race details are in <a href="sys-distributed.html#idem-keys">Distributed invariants</a> and <a href="patterns-resilience.html#idempotency">Resilience patterns</a>; the HTTP part is just the header and those status codes.</p>
+
+<p>A few more decisions worth fixing once:</p>
+<ul>
+  <li><b>Long-running work:</b> return <code>202 Accepted</code> with <code>Location: /operations/abc</code>; the client polls that resource (or you send a webhook when done). Never hold a request open for minutes behind a gateway with a 30-second limit.</li>
+  <li><b>Concurrent updates:</b> return an <code>ETag</code> (a version number is enough) and accept <code>If-Match</code> on <code>PUT</code>/<code>PATCH</code>; mismatches get 412. This is optimistic locking over HTTP, and it prevents lost updates between two browser tabs.</li>
+  <li><b>Partial updates:</b> JSON Merge Patch (RFC 7396, <code>application/merge-patch+json</code>) is the simple choice: send only the fields to change, <code>null</code> means remove. JSON Patch (RFC 6902) is a list of operations, more powerful and more awkward.</li>
+  <li><b>Time:</b> RFC 3339 timestamps in UTC with an explicit offset (<code>2026-10-31T09:30:00Z</code>). Never local time without an offset.</li>
+</ul>
+
+<h2 id="webhooks">Webhooks: HTTP pointed the other way</h2>
+
+<p>A <b>webhook</b> is an HTTP request a provider sends to <em>your</em> endpoint when something happens: a payment succeeded, a build finished, a message bounced. You become the server for someone else’s client, and every property from earlier in this page flips. You must authenticate them (anyone can POST to a public URL), you must tolerate their retries (they will deliver at least once, so sometimes twice), and their timeout becomes your latency budget.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 380" role="img" aria-label="Webhook receiver. The provider posts a signed event. The receiver verifies the signature and timestamp, records the event id (stopping early if it was seen before), enqueues the event, and returns 200 quickly. A worker processes from the queue idempotently. If the provider sees a timeout or 5xx, it retries the same event id later.">
+      <defs>
+        <marker id="cs-web-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-web-f3-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="cs-web-f3-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="12" y="28" class="t-title">A webhook receiver that survives retries</text>
+      <text x="12" y="48" class="t-small t-muted">verify, dedupe, enqueue, acknowledge; do the real work later</text>
+
+      <rect x="12" y="110" width="130" height="70" rx="8" class="box"/>
+      <text x="77" y="140" text-anchor="middle" class="t-body">Provider</text>
+      <text x="77" y="162" text-anchor="middle" class="t-small t-muted">at-least-once</text>
+
+      <rect x="186" y="80" width="520" height="130" rx="10" class="box-2"/>
+      <text x="200" y="100" class="t-small t-muted">your endpoint: target well under 1 s</text>
+
+      <rect x="202" y="118" width="148" height="70" rx="8" class="box-accent"/>
+      <text x="276" y="146" text-anchor="middle" class="t-body">1. Verify</text>
+      <text x="276" y="168" text-anchor="middle" class="t-small t-muted">HMAC + timestamp</text>
+
+      <rect x="372" y="118" width="148" height="70" rx="8" class="box-accent"/>
+      <text x="446" y="146" text-anchor="middle" class="t-body">2. Dedupe</text>
+      <text x="446" y="168" text-anchor="middle" class="t-small t-muted">insert event id</text>
+
+      <rect x="542" y="118" width="148" height="70" rx="8" class="box-accent"/>
+      <text x="616" y="146" text-anchor="middle" class="t-body">3. Enqueue</text>
+      <text x="616" y="168" text-anchor="middle" class="t-small t-muted">SQS, outbox</text>
+
+      <rect x="750" y="118" width="138" height="70" rx="8" class="box-drill"/>
+      <text x="819" y="146" text-anchor="middle" class="t-body">Worker</text>
+      <text x="819" y="168" text-anchor="middle" class="t-small t-muted">idempotent</text>
+
+      <line x1="143" y1="140" x2="200" y2="140" class="edge-strong" marker-end="url(#cs-web-f3-ah)"/>
+      <text x="171" y="130" text-anchor="middle" class="t-small">POST</text>
+      <line x1="351" y1="153" x2="370" y2="153" class="edge-strong" marker-end="url(#cs-web-f3-ah)"/>
+      <line x1="521" y1="153" x2="540" y2="153" class="edge-strong" marker-end="url(#cs-web-f3-ah)"/>
+      <line x1="691" y1="153" x2="748" y2="153" class="edge-drill" marker-end="url(#cs-web-f3-drill)"/>
+
+      <line x1="276" y1="189" x2="276" y2="252" class="edge-trap" marker-end="url(#cs-web-f3-trap)"/>
+      <text x="276" y="270" text-anchor="middle" class="t-small t-trap">bad: 400 or 401</text>
+      <line x1="446" y1="189" x2="446" y2="252" class="edge-strong" marker-end="url(#cs-web-f3-ah)"/>
+      <text x="446" y="270" text-anchor="middle" class="t-small">seen: 200, stop</text>
+
+      <path d="M 616 189 L 616 296 L 77 296 L 77 183" fill="none" class="edge-drill" marker-end="url(#cs-web-f3-drill)"/>
+      <text x="350" y="314" text-anchor="middle" class="t-small t-drill">4. 200 OK, within milliseconds</text>
+
+      <path d="M 50 109 C 50 80, 104 80, 104 107" class="edge-trap dashed" marker-end="url(#cs-web-f3-trap)"/>
+      <text x="77" y="78" text-anchor="middle" class="t-small t-trap">retry</text>
+      <text x="12" y="352" class="t-small t-trap">Timeout or 5xx at the provider → it retries the same event id later, with backoff, for hours or days.</text>
+      <text x="12" y="370" class="t-small t-muted">The worker should fetch current state from the provider’s API when ordering matters; deliveries can arrive out of order.</text>
+    </svg>
+  </div>
+  <figcaption><b>The endpoint’s only jobs are to prove the sender, remember the event id, and hand the work off.</b> Anything slow inside the request risks the provider’s timeout, which causes a retry, which causes a duplicate. The dedupe step makes duplicates harmless; the queue makes them rare.</figcaption>
+</figure>
+
+<h3 id="webhook-signing">Signing: HMAC plus a timestamp</h3>
+
+<p>Most providers sign deliveries with an <b>HMAC</b> (a keyed hash: only someone with the shared secret can produce the right value for a given message) over the raw body, usually SHA-256. The good schemes also include a timestamp <em>inside</em> the signed message and send it alongside, for example a header like <code>t=1700000000,v1=5257a8…</code>. The receiver:</p>
+
+<ol>
+  <li>Reads the <b>raw request bytes</b>, before any JSON parsing. Re-serialising changes whitespace or key order and the MAC no longer matches.</li>
+  <li>Parses the timestamp and rejects it if it is more than a few minutes from the local clock. Because the timestamp is inside the MAC, an attacker who captured a valid delivery cannot re-date it; replays stop working after the window.</li>
+  <li>Computes the expected HMAC and compares it with the received one in <b>constant time</b>. An ordinary string comparison returns at the first mismatching character, and that timing difference can, in principle, let an attacker guess a valid signature one byte at a time.</li>
+  <li>Accepts any of several signatures if the provider sends more than one, which is how secret rotation works without downtime.</li>
+</ol>
+
+<p>The timestamp window stops old replays; it does not stop a replay within the window. The event-id dedupe does that, and it also handles honest retries. Two different mechanisms, two different threats.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Verify a signed webhook: HMAC-SHA256 over "timestamp.body", with a replay window."""
+import hashlib
+import hmac
+import json
+
+TOLERANCE_S = 300  # reject deliveries signed more than 5 minutes from our clock
+
+
+def sign(secret: bytes, timestamp: int, body: bytes) -&gt; str:
+    # The timestamp is inside the MAC, so an attacker cannot re-date an old delivery.
+    message = str(timestamp).encode() + b"." + body
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def parse_header(header: str) -&gt; tuple[int, list[str]]:
+    """'t=1700000000,v1=abc,v1=def' -&gt; (1700000000, ['abc', 'def'])."""
+    timestamp, signatures = None, []
+    for part in header.split(","):
+        key, sep, value = part.strip().partition("=")
+        if not sep:
+            raise ValueError(f"malformed part {part!r}")
+        if key == "t":
+            timestamp = int(value)  # ValueError on junk
+        elif key == "v1":
+            signatures.append(value)
+    if timestamp is None or not signatures:
+        raise ValueError("missing t or v1")
+    return timestamp, signatures
+
+
+def verify(secret: bytes, header: str, raw_body: bytes, now: int) -&gt; bool:
+    try:
+        timestamp, candidates = parse_header(header)
+    except ValueError:
+        return False
+    if abs(now - timestamp) &gt; TOLERANCE_S:
+        return False  # too old (replay) or too far in the future
+    expected = sign(secret, timestamp, raw_body).encode()
+    # compare_digest takes time independent of where the first mismatch is.
+    # Encode to bytes: compare_digest raises TypeError on non-ASCII str.
+    return any(hmac.compare_digest(expected, c.encode()) for c in candidates)
+
+
+class Receiver:
+    """Ack fast, dedupe by event id, hand work to a queue."""
+
+    def __init__(self, secret: bytes):
+        self.secret = secret
+        self.seen: set[str] = set()  # production: a table with a unique key + TTL
+        self.queue: list[dict] = []
+
+    def handle(self, header: str, raw_body: bytes, now: int) -&gt; int:
+        if not verify(self.secret, header, raw_body, now):
+            return 400
+        event = json.loads(raw_body)
+        if event["id"] in self.seen:
+            return 200  # duplicate delivery: acknowledge, do not process again
+        self.seen.add(event["id"])
+        self.queue.append(event)  # a worker processes it later
+        return 200
+
+
+if __name__ == "__main__":
+    secret, old_secret = b"whsec_test_123", b"whsec_old_999"
+    body = b'{"id":"evt_1","type":"payment.succeeded","amount":4999}'
+    now = 1_700_000_000
+    good = f"t={now},v1={sign(secret, now, body)}"
+
+    assert verify(secret, good, body, now)
+    assert verify(secret, good, body, now + 299)              # inside the window
+    assert not verify(secret, good, body, now + 301)          # replayed too late
+    assert not verify(secret, good, body, now - 301)          # signed "in the future"
+    assert not verify(secret, good, body.replace(b"4999", b"9999"), now)  # tampered
+    assert not verify(b"wrong", good, body, now)
+    for bad in ["", "t=abc,v1=00", f"v1={sign(secret, now, body)}", f"t={now}", "garbage", f"t={now},v1=é"]:
+        assert not verify(secret, bad, body, now), bad
+    # Secret rotation: sender signs with both secrets during the overlap.
+    rotating = f"t={now},v1={sign(old_secret, now, body)},v1={sign(secret, now, body)}"
+    assert verify(secret, rotating, body, now) and verify(old_secret, rotating, body, now)
+    # Re-serialising the JSON changes the bytes, so the MAC no longer matches.
+    reserialised = json.dumps(json.loads(body)).encode()
+    assert reserialised != body and not verify(secret, good, reserialised, now)
+
+    r = Receiver(secret)
+    assert r.handle(good, body, now) == 200
+    assert r.handle(good, body, now + 10) == 200  # provider retry: acked again
+    assert len(r.queue) == 1                       # but processed once
+    assert r.handle(good, body.replace(b"4999", b"1"), now) == 400
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+public class WebhookVerifier {
+    static final long TOLERANCE_S = 300;
+
+    static String sign(byte[] secret, long timestamp, byte[] body) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret, "HmacSHA256"));
+            mac.update((timestamp + ".").getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(mac.doFinal(body));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    record Parsed(long timestamp, List&lt;String&gt; signatures) {}
+
+    static Parsed parse(String header) {
+        Long ts = null;
+        List&lt;String&gt; sigs = new ArrayList&lt;&gt;();
+        for (String part : header.split(",")) {
+            int eq = part.indexOf('=');
+            if (eq &lt; 0) throw new IllegalArgumentException("malformed: " + part);
+            String key = part.substring(0, eq).trim(), value = part.substring(eq + 1).trim();
+            if (key.equals("t")) ts = Long.parseLong(value); // NumberFormatException is an IllegalArgumentException
+            else if (key.equals("v1")) sigs.add(value);
+        }
+        if (ts == null || sigs.isEmpty()) throw new IllegalArgumentException("missing t or v1");
+        return new Parsed(ts, sigs);
+    }
+
+    static boolean verify(byte[] secret, String header, byte[] rawBody, long now) {
+        Parsed p;
+        try {
+            p = parse(header);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (Math.abs(now - p.timestamp()) &gt; TOLERANCE_S) return false;
+        byte[] expected = sign(secret, p.timestamp(), rawBody).getBytes(StandardCharsets.UTF_8);
+        boolean ok = false;
+        for (String candidate : p.signatures()) {
+            // isEqual examines every byte of expected; String.equals stops at the first mismatch.
+            ok |= MessageDigest.isEqual(expected, candidate.getBytes(StandardCharsets.UTF_8));
+        }
+        return ok;
+    }
+
+    static void check(boolean cond, String what) {
+        if (!cond) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) {
+        byte[] secret = "whsec_test_123".getBytes(StandardCharsets.UTF_8);
+        byte[] oldSecret = "whsec_old_999".getBytes(StandardCharsets.UTF_8);
+        String bodyText = "{\"id\":\"evt_1\",\"type\":\"payment.succeeded\",\"amount\":4999}";
+        byte[] body = bodyText.getBytes(StandardCharsets.UTF_8);
+        long now = 1_700_000_000L;
+        String good = "t=" + now + ",v1=" + sign(secret, now, body);
+
+        check(verify(secret, good, body, now), "valid");
+        check(verify(secret, good, body, now + 299), "inside window");
+        check(!verify(secret, good, body, now + 301), "replayed too late");
+        check(!verify(secret, good, body, now - 301), "future-dated");
+        check(!verify(secret, good, bodyText.replace("4999", "9999").getBytes(StandardCharsets.UTF_8), now), "tampered");
+        check(!verify("wrong".getBytes(StandardCharsets.UTF_8), good, body, now), "wrong secret");
+        for (String bad : List.of("", "t=abc,v1=00", "v1=" + sign(secret, now, body), "t=" + now, "garbage", "t=" + now + ",v1=é")) {
+            check(!verify(secret, bad, body, now), "malformed: " + bad);
+        }
+        String rotating = "t=" + now + ",v1=" + sign(oldSecret, now, body) + ",v1=" + sign(secret, now, body);
+        check(verify(secret, rotating, body, now) &amp;&amp; verify(oldSecret, rotating, body, now), "rotation");
+
+        // Dedupe by event id: a retried delivery is acknowledged but processed once.
+        Set&lt;String&gt; seen = new HashSet&lt;&gt;();
+        List&lt;String&gt; queue = new ArrayList&lt;&gt;();
+        for (int delivery = 0; delivery &lt; 2; delivery++) {
+            check(verify(secret, good, body, now + delivery * 10), "retry still valid");
+            if (seen.add("evt_1")) queue.add("evt_1");
+        }
+        check(queue.size() == 1, "processed once");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Python’s <code>hmac.compare_digest</code> raises <code>TypeError</code> for non-ASCII <code>str</code> inputs, so the code compares bytes (an attacker controls the header). Java’s <code>MessageDigest.isEqual</code> examines every byte of its first argument regardless of where they differ. The exact header format (<code>t=…,v1=…</code>) is modelled on common providers, but each provider documents its own; follow theirs, and use their SDK’s verification helper when one exists. Frameworks that parse JSON before your code runs need configuring to give you the raw body (on API Gateway with Lambda, the body arrives as a string, Base64-encoded when <code>isBase64Encoded</code> is true).</p>
+
+<h3 id="webhook-delivery">Retries, at-least-once delivery, and idempotent receivers</h3>
+
+<p>Providers retry when they see a timeout, a connection error or a non-2xx response, usually with exponential backoff over hours or days. Since a provider cannot distinguish “your server never got it” from “your server processed it but the 200 got lost”, the only safe design for them is <b>at-least-once delivery</b>, and the only safe design for you is an <b>idempotent receiver</b>: processing the same event twice must have the same effect as processing it once. Concretely:</p>
+
+<ul>
+  <li><b>Dedupe on the provider’s event id</b> with a unique constraint (a DynamoDB conditional put with <code>attribute_not_exists</code>, or a unique index), not a check-then-insert that races.</li>
+  <li><b>Respond fast, process async.</b> Verify, dedupe, enqueue, return 200. Providers’ timeouts are often in the 5–30 second range and vary by provider. A handler that calls three internal services before responding will eventually exceed it.</li>
+  <li><b>Return 2xx for duplicates and for events you choose to ignore.</b> A 4xx for “unknown event type” makes many providers retry, and some disable your endpoint after repeated failures.</li>
+  <li><b>Do not trust ordering.</b> <code>payment.refunded</code> can arrive before <code>payment.succeeded</code>. Either make handlers commutative or treat the webhook as a hint and fetch the current state from the provider’s API.</li>
+  <li><b>Reconcile.</b> Webhooks can be lost after the provider gives up. A periodic job that lists recent events from the provider’s API and fills gaps turns “usually right” into “eventually right”.</li>
+</ul>
+
+<p>When you are the <em>sender</em>, invert all of it: sign with a timestamp, include a unique event id, retry with backoff and jitter, cap retries and expose a replay button, and document that delivery is at least once and unordered.</p>
+
+<h2 id="realtime">Pushing data to clients: polling, SSE, WebSockets</h2>
+
+<p>HTTP is request-response: the server cannot speak first. Three techniques work around that, in increasing order of power and operational cost.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Long polling</th><th>Server-Sent Events (SSE)</th><th>WebSockets</th></tr></thead>
+  <tbody>
+    <tr><td>How</td><td>Client sends a request; server holds it until there is news or a timeout; client immediately asks again</td><td>One long HTTP response with <code>Content-Type: text/event-stream</code>; server writes events as lines</td><td>HTTP/1.1 <code>Upgrade</code> handshake (101 Switching Protocols), then a framed, two-way protocol on the same TCP connection</td></tr>
+    <tr><td>Direction</td><td>Server to client (one message per cycle)</td><td>Server to client</td><td>Both ways</td></tr>
+    <tr><td>Reconnect</td><td>Your code</td><td>Built into the browser’s <code>EventSource</code>, resuming with <code>Last-Event-ID</code></td><td>Your code</td></tr>
+    <tr><td>Infrastructure</td><td>Plain HTTP; works everywhere; watch proxy idle timeouts</td><td>Plain HTTP; proxies must not buffer the response; under HTTP/1.1 each stream uses one of the browser’s ~6 connections per host</td><td>Needs load balancers and proxies that support upgrades and long-lived connections; stateful connections complicate deploys and scaling</td></tr>
+    <tr><td>Good for</td><td>Low message rates, maximum compatibility</td><td>Live scores, notifications, progress, LLM token streaming</td><td>Chat, collaborative editing, games: anything where the client also sends frequently</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Default to SSE when data flows one way, which covers most dashboards and feeds; it is just HTTP, so auth, logging and gateways keep working. Reach for WebSockets when the client sends often too. On AWS, API Gateway WebSocket APIs manage the connections for you and invoke Lambda per message, with connection limits (idle and maximum duration) that you should look up for your configuration rather than assume; your backend pushes to a client by calling the gateway’s connection management API with a stored connection id. For any long-lived connection, plan for it to drop: send heartbeats inside the idle timeout, and make the client reconnect with backoff and resume from the last event it saw.</p>
+
+<h3 id="grpc">gRPC, briefly</h3>
+
+<p><b>gRPC</b> is a remote procedure call framework: you define services and messages in a <code>.proto</code> file, generate client and server code in Java, Python or most other languages, and calls travel as Protobuf over HTTP/2. You get compact binary payloads, strict contracts, streaming in either or both directions, and <b>deadlines</b> that propagate from caller to callee, so a downstream service knows how much time the original caller has left.</p>
+
+<p>The costs: browsers cannot speak native gRPC (you need gRPC-Web and a translating proxy), payloads are not human-readable with curl, errors use gRPC status codes inside a usually-200 HTTP response (so L7 metrics based on HTTP status need gRPC awareness), and the long-lived HTTP/2 connections need request-level load balancing, as discussed above. It shines for internal service-to-service calls with high volume or streaming. For public APIs and anything browsers call, JSON over HTTP remains the default.</p>
+
+<h2 id="timeouts">Timeouts at every layer</h2>
+
+<p>Every hop in the first diagram has timeouts, and most incidents in this area come from two hops disagreeing. There are more kinds than people expect:</p>
+
+<dl class="terms">
+  <dt>Connect timeout</dt><dd>How long to wait for the TCP handshake (and often TLS). Should be short (hundreds of milliseconds to a few seconds inside a region): if the other side has not answered SYN quickly, it is not going to.</dd>
+  <dt>Read (socket) timeout</dt><dd>The longest <em>gap between bytes</em> while waiting for a response. Not a cap on total time.</dd>
+  <dt>Request timeout or deadline</dt><dd>A cap on the whole exchange. The one that matches what users experience.</dd>
+  <dt>Idle (keep-alive) timeout</dt><dd>How long an unused connection stays open. Set separately on every client, proxy and server.</dd>
+  <dt>Pool acquisition timeout</dt><dd>How long to wait for a free connection from your client’s pool. Under load this is often where the time actually goes, and it does not appear in the server’s latency at all.</dd>
+</dl>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: a 10-second read timeout does not mean 10 seconds</p>
+  <p>Read timeouts reset every time a byte arrives. A server (or a struggling proxy) that dribbles a few bytes every 9 seconds keeps a call with a 10-second read timeout alive for minutes. Python’s <code>requests</code> has no timeout at all unless you pass one (<code>timeout=(3.05, 10)</code> is connect and read), and neither the browser’s <code>fetch</code> nor Java’s <code>java.net.http.HttpClient</code> sets one for you. <b>Use it:</b> set a connect timeout and an overall deadline on every outbound call, and treat “no timeout configured” as a bug in code review.</p>
+</aside>
+
+<p>Two rules keep layers from fighting:</p>
+
+<ol>
+  <li><b>Request timeouts shrink inward.</b> The client’s deadline is longer than the gateway’s, which is longer than the service’s, which is longer than each dependency call’s (and retries must fit inside). Then the innermost layer fails first with a specific error (“inventory DB timed out after 2 s”) instead of the outermost failing with a generic 504 while the work continues underneath. The budget arithmetic is in <a href="patterns-resilience.html#timeout">Resilience patterns</a> and <a href="sys-distributed.html#budgets">Distributed invariants</a>.</li>
+  <li><b>Idle timeouts grow inward.</b> Every server should keep idle connections open <em>longer</em> than the client or proxy in front of it. Then the side that reuses connections is always the side that closes them, and it never writes into a socket the other end already closed.</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="Timeline with three lanes: client, load balancer with a 60 second idle timeout, backend with a 5 second keep-alive. Request A completes and the connection goes idle. At 5 seconds the backend closes it with FIN. At the same moment request B arrives and the load balancer sends it on the pooled connection; the backend answers with RST and the load balancer returns 502 to the client.">
+      <defs>
+        <marker id="cs-web-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-web-f4-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="12" y="28" class="t-title">The keep-alive race behind intermittent 502s</text>
+      <text x="12" y="48" class="t-small t-muted">time runs left to right · the backend gives up on idle connections long before the load balancer does</text>
+
+      <text x="12" y="104" class="t-body">Client</text>
+      <text x="12" y="186" class="t-body">Load balancer</text>
+      <text x="12" y="204" class="t-small t-muted">idle timeout 60 s</text>
+      <text x="12" y="276" class="t-body">Backend</text>
+      <text x="12" y="294" class="t-small t-muted">keep-alive 5 s</text>
+      <line x1="180" y1="100" x2="888" y2="100" class="edge"/>
+      <line x1="180" y1="190" x2="888" y2="190" class="edge"/>
+      <line x1="180" y1="280" x2="888" y2="280" class="edge"/>
+
+      <text x="256" y="84" text-anchor="middle" class="t-small">A: 200 OK</text>
+      <line x1="200" y1="102" x2="219" y2="186" class="edge-strong" marker-end="url(#cs-web-f4-ah)"/>
+      <line x1="230" y1="192" x2="249" y2="276" class="edge-strong" marker-end="url(#cs-web-f4-ah)"/>
+      <line x1="262" y1="278" x2="281" y2="194" class="edge-strong" marker-end="url(#cs-web-f4-ah)"/>
+      <line x1="292" y1="188" x2="311" y2="104" class="edge-strong" marker-end="url(#cs-web-f4-ah)"/>
+
+      <line x1="320" y1="235" x2="545" y2="235" class="edge dashed"/>
+      <text x="432" y="226" text-anchor="middle" class="t-small t-muted">connection idle in both pools</text>
+
+      <line x1="560" y1="278" x2="608" y2="194" class="edge-strong dashed" marker-end="url(#cs-web-f4-ah)"/>
+      <text x="560" y="312" text-anchor="middle" class="t-small">FIN at t = 5 s: backend closes it</text>
+
+      <text x="520" y="84" text-anchor="middle" class="t-small">B arrives; LB reuses the pooled conn</text>
+      <line x1="540" y1="102" x2="555" y2="186" class="edge-strong" marker-end="url(#cs-web-f4-ah)"/>
+      <line x1="566" y1="192" x2="614" y2="276" class="edge-strong" marker-end="url(#cs-web-f4-ah)"/>
+
+      <line x1="628" y1="278" x2="666" y2="194" class="edge-trap" marker-end="url(#cs-web-f4-trap)"/>
+      <text x="640" y="334" text-anchor="middle" class="t-small t-trap">RST: that socket is already closed</text>
+
+      <line x1="680" y1="188" x2="699" y2="104" class="edge-trap" marker-end="url(#cs-web-f4-trap)"/>
+      <text x="745" y="84" text-anchor="middle" class="t-small t-trap">502 Bad Gateway</text>
+
+      <line x1="860" y1="182" x2="860" y2="198" class="edge-strong"/>
+      <text x="880" y="216" text-anchor="end" class="t-small t-muted">60 s: LB would close</text>
+
+      <text x="12" y="366" class="t-small t-drill">Fix: backend keep-alive (e.g. 65 s) longer than the LB idle timeout (60 s). The LB then always closes first,</text>
+      <text x="12" y="384" class="t-small t-drill">and never reuses a connection the backend closed. Mirror rule for your own clients: pool idle &lt; server idle.</text>
+    </svg>
+  </div>
+  <figcaption><b>Nothing failed except the agreement about when an idle connection dies.</b> The window is milliseconds wide, so the error rate is tiny and looks random. It is worse at low traffic, when more connections sit idle long enough to reach the backend’s limit. Application logs show nothing, because the request never reached the application.</figcaption>
+</figure>
+
+<p>Defaults to know, all of which change over time and some of which are configurable: check current documentation before relying on any of them.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Layer</th><th>Setting</th><th>Typical default (verify)</th><th>Failure when exceeded</th></tr></thead>
+  <tbody>
+    <tr><td>Browser <code>fetch</code>, Python <code>requests</code>, Java <code>HttpClient</code></td><td>Request timeout</td><td>None set by the library</td><td>Hangs; threads and sockets pile up</td></tr>
+    <tr><td>CloudFront</td><td>Origin response timeout</td><td>30 s</td><td>504 from CloudFront</td></tr>
+    <tr><td>API Gateway REST API</td><td>Integration timeout</td><td>29 s; since 2024 raisable for Regional and private APIs (with throttling trade-offs)</td><td>504 “Endpoint request timed out”</td></tr>
+    <tr><td>API Gateway HTTP API</td><td>Integration timeout</td><td>Up to 30 s</td><td>503 or 504 (check the docs for your integration type)</td></tr>
+    <tr><td>ALB</td><td>Connection idle timeout</td><td>60 s</td><td>504 if the target is silent that long; 502 races if targets close idle connections sooner</td></tr>
+    <tr><td>NLB (TCP)</td><td>Idle timeout</td><td>350 s</td><td>Connection reset on next use</td></tr>
+    <tr><td>NAT gateway</td><td>Idle connection timeout</td><td>350 s</td><td>Silent drop; next packet gets a reset</td></tr>
+    <tr><td>Lambda</td><td>Function timeout</td><td>3 s default, 900 s max</td><td>Invocation killed; API Gateway returns 502 or 504</td></tr>
+    <tr><td>Node.js HTTP server</td><td><code>keepAliveTimeout</code></td><td>5 s</td><td>Classic source of ALB 502 races</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: triaging 502 / 503 / 504 in thirty seconds</p>
+  <p>“First, which hop generated it: CDN, gateway or load balancer? The <code>Server</code> header or the error page will say. Then: 504 means that hop waited and gave up, so compare its timeout to the next hop’s latency. 502 means it got a broken answer, so look for connection resets, crashes, or a malformed Lambda response. 503 means it had nowhere healthy to send it, so check target health and throttles. Does the latency of the failures cluster at a round number?” Every branch has a concrete next check, which is what makes this sound calm rather than speculative.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">A Java service calls a partner API through a NAT gateway. Every morning the first few calls fail with “Connection reset”, then everything works. What is happening, and what are two fixes?</span></summary>
+  <div class="a"><p>Overnight, the pooled connections sit idle longer than the NAT gateway’s idle timeout (350 s at the time of writing). The NAT gateway forgets them without telling either end. In the morning the client reuses a pooled connection it believes is alive; the first packet gets a reset. Fixes: set the pool’s idle eviction below the shortest idle timeout on the path (for example 60 s), or enable TCP keepalive probes at an interval below it; and allow one automatic retry of idempotent requests on a stale-connection error. This is the same agreement problem as the 502 race, with the NAT gateway as the silent party.</p></div>
+</details>
+
+<h2 id="traces">Worked traces</h2>
+
+<p>Four incidents, each traced with the <a href="method.html">SOLVED</a> loop. Notice how often step O (draw the hops) does most of the work, and how each wrong turn comes from fixing the layer that showed the symptom instead of the layer that caused it.</p>
+
+<h3 id="trace-cors">Trace 1: “works in Postman, fails in Chrome”</h3>
+
+<p>The hook. A React app on <code>https://app.example.com</code> calls an API Gateway REST API on <code>https://api.example.com</code>, protected by a Lambda authorizer, with a Lambda proxy integration behind it. The call is <code>PUT /orders/42</code> with <code>Authorization: Bearer …</code> and a JSON body.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Same URL, same token, same body. Postman gets 200; Chrome reports a preflight failure. The real question: what does Chrome send that Postman does not?</li>
+  <li><span class="tag">O</span> Draw the browser’s side. <code>PUT</code>, <code>Authorization</code> and <code>application/json</code> each make this a preflighted request, so Chrome sends <code>OPTIONS /orders/42</code> first, with no <code>Authorization</code> header. Postman is not a browser and sends only the <code>PUT</code>.</li>
+  <li><span class="tag">L</span> Open the Network tab and find the <code>OPTIONS</code> request (Chrome lists preflights as their own entries). The <code>OPTIONS</code> request returned <b>401</b> with body <code>{"message":"Unauthorized"}</code>. The <code>PUT</code> never appears.</li>
+  <li class="wrong"><span class="tag">V</span> Follow the team’s advice: add <code>Access-Control-Allow-Origin: *</code> to the Lambda’s responses and redeploy. Same error. Of course: the Lambda never ran. The authorizer rejected the preflight because preflights never carry credentials, and the gateway’s 401 had no CORS headers.</li>
+  <li><span class="tag">V</span> Add an <code>OPTIONS</code> method without authorization (the console’s “Enable CORS” creates a mock integration for this). Preflight now returns 200, and a new error appears: <em>Request header field authorization is not allowed by Access-Control-Allow-Headers in preflight response.</em></li>
+  <li class="wrong"><span class="tag">E</span> The OPTIONS response says <code>Access-Control-Allow-Headers: *</code>. It looks like it should cover everything. It does not: the wildcard never covers <code>Authorization</code>, which must be listed by name.</li>
+  <li><span class="tag">V</span> List them: <code>Authorization, Content-Type, Idempotency-Key</code>. Preflight passes, the <code>PUT</code> is sent and returns 200, and the console now says <em>No ‘Access-Control-Allow-Origin’ header is present on the requested resource.</em> With proxy integration, the actual response’s headers come from the Lambda, which is not adding them.</li>
+  <li class="aha"><span class="tag">E</span> Three separate checks, three separate fixes, and none of them is “star”. The browser checks the preflight’s status, the preflight’s allow-lists, and the actual response’s origin header. Each console message names exactly which one failed.</li>
+  <li><span class="tag">D</span> Final setup: <code>OPTIONS</code> unauthenticated; allowlisted origin echoed with <code>Vary: Origin</code> on preflight and actual responses; explicit allowed headers; CORS headers added to the gateway’s <code>DEFAULT_4XX</code> and <code>DEFAULT_5XX</code> gateway responses so real errors are visible to the frontend; an integration test that sends a preflight and asserts the headers. Debrief line: “Skipped O: fixed the layer that showed the error, not the layer that produced it.”</li>
+</ol>
+
+<p>Now the hook’s three questions. Postman succeeds because it is not a browser: it does not preflight and does not enforce CORS. Star would not have fixed it: the preflight was failing on authentication, star does not cover <code>Authorization</code>, and it would be forbidden outright if the app also sent cookies. And the API was <em>not</em> safer while the browser blocked it: anyone with a token could call it from curl the whole time. The authorizer protects the API; CORS only decides which web pages may read its responses.</p>
+
+<h3 id="trace-502">Trace 2: intermittent 502s that the application never saw</h3>
+
+<p>A Node.js backend-for-frontend runs on ECS behind an ALB, calling your Quarkus services. Around 0.2% of requests fail with 502. Nobody can reproduce it.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Pin down the facts before theories. 502s at roughly 0.2%; proportionally <em>higher</em> at night and on weekends; no errors in the Node logs; the failing requests do not appear in the Node access log at all.</li>
+  <li><span class="tag">O</span> Who generates the 502? The responses carry <code>Server: awselb/2.0</code>. CloudWatch shows <code>HTTPCode_ELB_502_Count</code> rising while <code>HTTPCode_Target_5XX_Count</code> stays flat. So the ALB made these responses itself; the target never returned an error. ALB access logs for the failures show no target status code: the target produced no response.</li>
+  <li class="wrong"><span class="tag">V</span> “The containers must be crashing under load.” Scale from 4 to 8 tasks. The 502 rate goes <em>up</em> slightly. Load was never the issue, and more tasks means each connection sits idle longer between requests.</li>
+  <li><span class="tag">L</span> Extreme case: what is different at night? Fewer requests, so pooled connections between ALB and targets sit idle longer between uses. An error that grows with idleness points at idle timeouts.</li>
+  <li class="aha"><span class="tag">E</span> Compare the two idle settings. ALB idle timeout: 60 s. Node’s <code>server.keepAliveTimeout</code>: 5 s (its default). Every connection idle for 5 s is closed by Node while the ALB still considers it reusable for 55 more seconds. A request that lands in the millisecond window as Node closes is written into a dead socket, gets a reset, and becomes a 502. That is the figure above, exactly.</li>
+  <li><span class="tag">V</span> Set Node’s <code>keepAliveTimeout</code> to 65 s, and <code>headersTimeout</code> slightly above it (on some Node versions a smaller <code>headersTimeout</code> reintroduces the problem). Deploy to one task first.</li>
+  <li><span class="tag">E</span> That task’s share of ELB 502s drops to zero over 24 hours while the others keep their rate. Roll out to all.</li>
+  <li><span class="tag">D</span> “The 502s were caused by the backend closing idle connections before the load balancer did. Raised the backend keep-alive above the ALB idle timeout. No application change needed.” Debrief: “Bisect by hop first; the generator of a 5xx is in its headers.”</li>
+</ol>
+
+<p>The same bug exists on your outbound side. If your Quarkus or Python service pools connections to an API whose server closes idle connections after 30 s, your client must evict idle connections before 30 s, or its first request after a lull fails with a reset. Check what your HTTP client library does by default, and give it an idle eviction setting below the server’s timeout.</p>
+
+<h3 id="trace-webhook">Trace 3: a payment webhook processed twice</h3>
+
+<p>A payment provider sends <code>payment.succeeded</code> webhooks to API Gateway and a Lambda. The Lambda verifies the signature, marks the order paid, calls the fulfilment service, sends a confirmation email, and returns 200. Finance reports about one in 500 orders shipped twice.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Duplicate fulfilment. Is it two events or one event processed twice? Logs show the <em>same</em> provider event id handled twice, roughly 10 to 15 seconds apart, and both invocations succeeded.</li>
+  <li><span class="tag">O</span> Draw the exchange as the provider sees it: POST, wait up to its timeout, expect a 2xx. The provider’s documentation says it waits a limited time and retries on timeout or non-2xx, delivering at least once.</li>
+  <li><span class="tag">L</span> Look at the duplicated cases only. Every first invocation took more than 10 seconds, all of it in the fulfilment call. Fast invocations were never duplicated.</li>
+  <li class="wrong"><span class="tag">V</span> Add a check: “if the order is already PAID, skip”. Duplicates drop by half but do not stop. The retry often arrives <em>while the first invocation is still running</em>, before the status changes; both read PENDING and both proceed. A check-then-act race.</li>
+  <li class="aha"><span class="tag">E</span> Two bugs, not one. The receiver treats at-least-once delivery as exactly-once (no atomic dedupe), and it holds the provider’s request open for slow work, which <em>causes</em> the retries. Fix both.</li>
+  <li><span class="tag">V</span> Verify the signature; do a DynamoDB conditional put of the event id (<code>attribute_not_exists(eventId)</code>); on conflict, return 200 and stop; otherwise send the event to SQS and return 200. Response time drops to around 100 ms. A worker consumes the queue and calls fulfilment with an idempotency key derived from the order id, because SQS standard queues are also at-least-once.</li>
+  <li><span class="tag">E</span> Replay a captured delivery five times in staging, including two concurrently: one fulfilment, five 200s. Kill the worker mid-processing: the message reappears after the visibility timeout and fulfilment dedupes it.</li>
+  <li><span class="tag">D</span> “The provider retried because we answered too slowly, and our receiver was not idempotent. We now acknowledge in about 100 ms and dedupe atomically on event id; processing is idempotent end to end.” Debrief: “At-least-once is the contract of every webhook and queue; design the receiver first.”</li>
+</ol>
+
+<h3 id="trace-cache">Trace 4: users seeing someone else’s name</h3>
+
+<p>The team put CloudFront in front of the whole domain to speed up static assets. Two days later, support tickets: after logging in, some users briefly see another person’s name and email in the header bar.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Treat it as a data exposure first: open a security incident and stop the bleeding while debugging. Facts: production only, started with the CDN rollout, lasts a minute or so, not reproducible locally.</li>
+  <li><span class="tag">O</span> Hops: browser → CloudFront → ALB → service. Sessions are cookies. Which hop could return user A’s data to user B? The service looks up the session per request; only a <em>shared cache</em> could mix users.</li>
+  <li><span class="tag">L</span> Smallest test: two curl calls to <code>/api/me</code> with two different session cookies. The second response has user A’s name, plus <code>X-Cache: Hit from cloudfront</code> and <code>Age: 41</code>.</li>
+  <li class="wrong"><span class="tag">V</span> Add <code>Vary: Cookie</code> to the response. Nothing changes: CloudFront builds its cache key from the distribution’s cache policy, not from <code>Vary</code>. (Elsewhere, <code>Vary: Cookie</code> makes a cache store a copy per cookie value, which for sessions means no useful caching anyway.)</li>
+  <li class="aha"><span class="tag">E</span> The origin never said “do not share this”. <code>/api/me</code> had no <code>Cache-Control</code> header, so CloudFront applied the default TTL of the policy attached to the catch-all behaviour. Cookies were forwarded to the origin (so the first request was authenticated) but not part of the cache key (so the next user got the cached copy). And unlike <code>Authorization</code>, a <code>Cookie</code> header gives no protection from shared caching.</li>
+  <li><span class="tag">V</span> Two fixes at two layers. Origin: every API response gets <code>Cache-Control: private, no-store</code> by default via a response filter, with endpoints opting in to caching explicitly. CDN: a separate <code>/api/*</code> behaviour with caching disabled. Then invalidate <code>/api/*</code> to purge what was cached.</li>
+  <li><span class="tag">E</span> Repeat the two-cookie test: <code>X-Cache: Miss from cloudfront</code> on every call. Add a contract test that fails the build if any <code>/api</code> response lacks <code>private</code> or <code>no-store</code> unless the endpoint is on an allowlist.</li>
+  <li><span class="tag">D</span> “Personalised API responses were cached by the CDN because the origin did not mark them private and the CDN’s default behaviour cached everything. Fixed at both layers; exposure window two days; affected sessions identified from CloudFront logs.” Debrief: “State caching intent explicitly on every response; never rely on defaults of a layer you do not own.”</li>
+</ol>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>The false friends from this page in one table. Most share a shape: a rule that holds at one layer, applied at another.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking case</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-https-hides">HTTPS hides which site I call</a></td><td>DNS, SNI and IP reveal the hostname</td><td>Proxy logs every hostname from SNI without breaking TLS</td><td>Treat hostnames as visible metadata</td></tr>
+    <tr><td><a href="#ff-put-post">PUT and POST are interchangeable</a></td><td>Retry behaviour depends on idempotency</td><td>Retried <code>POST /payments</code> charges twice</td><td>PUT to a known URL, or POST + <code>Idempotency-Key</code></td></tr>
+    <tr><td><a href="#ff-get-state">A state-changing GET is fine</a></td><td>Scanners, previews and prefetchers send GETs freely</td><td>Mail scanner “clicks” an approval link</td><td>GET shows a page; POST confirms</td></tr>
+    <tr><td><a href="#ff-504-slow">504 means my code is slow</a></td><td>The upstream may never have started</td><td>Lambda waits 29 s on a blocked DB connect</td><td>Find the generating hop; inner timeouts shorter</td></tr>
+    <tr><td><a href="#ff-200-error">200 with an error body is fine</a></td><td>Caches, metrics and retries trust the status</td><td>Outage invisible on 5xx dashboards</td><td>Correct status + RFC 9457 body</td></tr>
+    <tr><td><a href="#ff-xff">First <code>X-Forwarded-For</code> entry is the client</a></td><td>Clients can prepend anything</td><td>Rate limiter bypassed with a random header</td><td>Count from the right past trusted proxies</td></tr>
+    <tr><td><a href="#ff-no-cache"><code>no-cache</code> means do not cache</a></td><td>It stores, then revalidates</td><td>OTP page kept in the disk cache</td><td><code>no-store</code></td></tr>
+    <tr><td><a href="#ff-cors-protects">CORS protects my API</a></td><td>Browser-only; hides responses, does not block sending</td><td>curl, or a cross-site form POST, still executes</td><td>Authentication, authorisation, CSRF defences</td></tr>
+    <tr><td><a href="#ff-cors-star">Add <code>*</code> to fix CORS</a></td><td>Preflight, <code>Authorization</code> and credentials rules</td><td>“must not be the wildcard ‘*’ when … credentials mode is ‘include’”</td><td>Read the message; fix the failing check</td></tr>
+    <tr><td><a href="#ff-samesite"><code>SameSite=Lax</code> solves CSRF</a></td><td>Subdomains are same-site; GET navigations carry cookies</td><td>Taken-over subdomain forges a POST</td><td>Add <code>Origin</code>/<code>Sec-Fetch-Site</code> checks or tokens</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<p>Do these against systems you own. Each takes 15–45 minutes and leaves you with a fact about your production setup that most of your team does not know.</p>
+
+<ul class="checklist" data-key="cs-web-practice">
+  <li data-id="curl-timing">Time a cold call to one of your APIs with the <code>curl -w</code> command below, from your laptop and from inside the VPC. Label each phase (DNS, TCP, TLS, server). <span class="ci-meta">Which phase dominates from India to your region?</span></li>
+  <li data-id="dns-ttl">Look up the TTL of your API hostname (<code>dig</code>) and find the JVM DNS cache setting in one Java service. <span class="ci-meta">Write down how long a DNS failover would take to reach that service.</span></li>
+  <li data-id="idle-audit">For one ALB, write down its idle timeout and the keep-alive or idle timeout of every target type behind it. <span class="ci-meta">Is every target’s value larger?</span></li>
+  <li data-id="client-timeouts">Find every outbound HTTP client in one service. Confirm each has a connect timeout, an overall deadline, and idle eviction. <span class="ci-meta">“None configured” counts as a finding.</span></li>
+  <li data-id="cors-probe">Send preflights to your API with curl from an allowed origin, a lookalike origin (<code>https://app.example.com.evil.io</code>) and <code>null</code>. <span class="ci-meta">Only the first should be echoed back.</span></li>
+  <li data-id="cors-errors">Trigger a 401 and a 429 from a browser against your API. <span class="ci-meta">Does the frontend see the real status, or a CORS error?</span></li>
+  <li data-id="cache-audit">List the <code>Cache-Control</code> header of every endpoint returning user-specific data. Call one through the CDN twice with different users and check <code>X-Cache</code>. <span class="ci-meta">Anything without <code>private</code> or <code>no-store</code> is an incident waiting.</span></li>
+  <li data-id="webhook-verify">Implement verification for a webhook provider you use (signature, timestamp tolerance, constant-time compare, event-id dedupe). Replay one delivery five times, two concurrently. <span class="ci-meta">One effect, five 200s.</span></li>
+  <li data-id="problem-details">Convert one endpoint’s error responses to <code>application/problem+json</code>, with a stable <code>type</code> and a trace id. <span class="ci-meta">Check that no stack trace leaks into <code>detail</code>.</span></li>
+  <li data-id="sec-headers">Inspect the response headers of your public site and API in DevTools. <span class="ci-meta">HSTS, nosniff, CSP or frame-ancestors, Referrer-Policy: which are missing?</span></li>
+  <li data-id="long-ids">Search one browser-facing API for 64-bit integer ids or amounts serialised as JSON numbers. <span class="ci-meta">Anything above 2<sup>53</sup> − 1 is a silent corruption bug.</span></li>
+</ul>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: read a request like a waterfall</p>
+  <p>Run these against your own API. The <code>-w</code> times are cumulative from the start, so subtract neighbours to get each phase. Then run the first command twice in one curl invocation (two URLs) and notice the second has near-zero connect and TLS times: that is connection reuse.</p>
+</aside>
+
+<pre data-norun><code class="language-bash"># phase timings (cumulative seconds)
+curl -o /dev/null -s -w 'dns %{time_namelookup}\ntcp %{time_connect}\ntls %{time_appconnect}\nttfb %{time_starttransfer}\ntotal %{time_total}\n' https://api.example.com/health
+
+# a preflight, exactly as a browser would send it
+curl -i -X OPTIONS https://api.example.com/orders/42 \
+  -H 'Origin: https://app.example.com' \
+  -H 'Access-Control-Request-Method: PUT' \
+  -H 'Access-Control-Request-Headers: authorization,content-type'
+
+# is this response cached at the edge, and for how long?
+curl -s -o /dev/null -D - https://www.example.com/api/me -H 'Cookie: session=...' | grep -iE 'cache-control|x-cache|age|vary'</code></pre>
+
+<p>When you explain these findings to people outside the team, the vocabulary in <a href="comm-vocabulary.html">Engineering vocabulary</a> (idempotency, TTL, tail latency, blast radius) helps you say it in one sentence.</p>
+
+<h2 id="quiz">Check yourself</h2>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A browser call with an <code>Authorization</code> header fails with a preflight error; the same call in Postman succeeds. The Network tab shows the <code>OPTIONS</code> request got 401. What is the most likely cause?</p>
+    <ol class="quiz-options">
+      <li>The bearer token expired between the Postman test and the browser test</li>
+      <li data-correct>The authorizer or auth filter runs on <code>OPTIONS</code>, and preflights never carry credentials</li>
+      <li>The server needs <code>Access-Control-Allow-Origin: *</code> on the <code>PUT</code> response</li>
+      <li>Postman uses HTTP/2 and Chrome uses HTTP/1.1</li>
+    </ol>
+    <p class="quiz-explain">Preflights are sent without cookies or <code>Authorization</code> by design, so any authentication on <code>OPTIONS</code> rejects them. Headers on the <code>PUT</code> cannot help because the <code>PUT</code> is never sent. Let preflights through unauthenticated and answer them from your CORS configuration.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which response makes the browser refuse a <code>fetch(url, {credentials: "include"})</code> from <code>https://app.example.com</code>?</p>
+    <ol class="quiz-options">
+      <li><code>Access-Control-Allow-Origin: https://app.example.com</code> + <code>Access-Control-Allow-Credentials: true</code></li>
+      <li data-correct><code>Access-Control-Allow-Origin: *</code> + <code>Access-Control-Allow-Credentials: true</code></li>
+      <li><code>Access-Control-Allow-Origin: https://app.example.com</code> + <code>Access-Control-Allow-Credentials: true</code> + <code>Vary: Origin</code></li>
+      <li>None; all three are accepted</li>
+    </ol>
+    <p class="quiz-explain">With credentials, the wildcard is forbidden: the server must name the exact origin it trusts. Otherwise any website could read a logged-in user’s data. <code>Vary: Origin</code> does not affect the browser’s check; it keeps caches from serving one origin’s answer to another.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An ALB returns 502 for about 0.1% of requests, more at night, with nothing in the application logs. What do you check first?</p>
+    <ol class="quiz-options">
+      <li>CPU and memory of the targets, then scale out</li>
+      <li>The application’s exception handler</li>
+      <li data-correct>Whether the targets’ keep-alive idle timeout is shorter than the ALB’s idle timeout</li>
+      <li>The DNS TTL of the load balancer</li>
+    </ol>
+    <p class="quiz-explain">ALB-generated 502s with no application trace, worse when traffic is low, are the signature of the keep-alive race: the target closes an idle connection while the ALB still reuses it. Raise the target’s keep-alive above the ALB idle timeout. Scaling out often makes it slightly worse.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A <code>GET /api/me</code> response contains the logged-in user’s profile and goes through a CDN. Which <code>Cache-Control</code> is right?</p>
+    <ol class="quiz-options">
+      <li>None; the CDN will not cache because the request has a cookie</li>
+      <li><code>public, max-age=60</code>, because profiles change rarely</li>
+      <li><code>no-cache</code>, because it means “do not cache”</li>
+      <li data-correct><code>private, no-store</code> (or <code>private</code> with revalidation if browser caching is wanted)</li>
+    </ol>
+    <p class="quiz-explain">Cookies do not stop shared caching, and a missing header lets caches apply defaults. <code>private</code> forbids shared caches; <code>no-store</code> forbids storing at all. <code>no-cache</code> still allows storing, including in shared caches, as long as each use is revalidated.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A caller presents a valid, unexpired token, but it lacks the <code>orders:write</code> scope needed for this endpoint. Which status?</p>
+    <ol class="quiz-options">
+      <li>401 Unauthorized</li>
+      <li data-correct>403 Forbidden</li>
+      <li>400 Bad Request</li>
+      <li>409 Conflict</li>
+    </ol>
+    <p class="quiz-explain">401 means the credentials are missing or invalid, so authenticating again could help. Here the caller is authenticated but not allowed, so retrying with the same identity will not help: 403. (Returning 404 to hide existence is allowed when the resource’s existence itself is sensitive.)</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An attacker captured a valid signed webhook delivery yesterday and sends it again today. What stops it?</p>
+    <ol class="quiz-options">
+      <li>HTTPS, because the attacker cannot decrypt it</li>
+      <li>The HMAC, because the attacker does not know the secret</li>
+      <li data-correct>The timestamp inside the signed message, checked against a tolerance window</li>
+      <li>Constant-time comparison of the signature</li>
+    </ol>
+    <p class="quiz-explain">The HMAC is still valid for the captured message; the attacker does not need the secret to resend it. Because the timestamp is part of the signed message, it cannot be changed without breaking the HMAC, so an old delivery fails the window check. Replays <em>inside</em> the window are stopped by event-id dedupe. Constant-time comparison defends against forging signatures, a different attack.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What does HTTP/3 fix that HTTP/2 did not?</p>
+    <ol class="quiz-options">
+      <li>Multiplexing several requests over one connection</li>
+      <li>Header compression</li>
+      <li data-correct>Head-of-line blocking caused by packet loss at the transport layer</li>
+      <li>The need for TLS</li>
+    </ol>
+    <p class="quiz-explain">HTTP/2 already multiplexes and compresses headers, but all its streams share one TCP byte stream, so a lost packet stalls every stream. QUIC gives each stream independent delivery, so a loss stalls only its own stream. HTTP/3 still requires TLS (1.3, built into QUIC).</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Your service sits behind a single ALB and receives <code>X-Forwarded-For: 203.0.113.9, 198.51.100.7</code>. Which address should a rate limiter use?</p>
+    <ol class="quiz-options">
+      <li><code>203.0.113.9</code>, the first entry</li>
+      <li data-correct><code>198.51.100.7</code>, the entry the ALB appended</li>
+      <li>The ALB’s own private IP</li>
+      <li>Neither; <code>X-Forwarded-For</code> cannot be used at all</li>
+    </ol>
+    <p class="quiz-explain">Proxies append the address they saw. With one trusted proxy, the rightmost entry is what your ALB observed; anything to its left was supplied by the client (here, probably spoofed). With N trusted proxies, use the N-th entry from the right.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Draw the hops first. Every hop is its own connection with its own timeouts, caches and error pages; most web mysteries end at “which hop said that?”.</li>
+    <li>A cold HTTPS call costs about three round trips before your code runs; a reused connection costs one. Reuse connections, and create clients outside Lambda handlers.</li>
+    <li>Method semantics are promises: safe methods change nothing, idempotent methods may be retried. Use status codes that tooling can trust, and RFC 9457 bodies for details.</li>
+    <li>State caching intent on every response. Personalised data is <code>private, no-store</code>; shared caches ignore cookies; vary on anything that changes the response.</li>
+    <li>CORS is a browser letting pages read your responses. It never protects the API. Preflights carry no credentials; <code>*</code> does not mix with credentials or cover <code>Authorization</code>; error responses need CORS headers too.</li>
+    <li>CSRF abuses automatically attached credentials; XSS runs code as you. SameSite, Origin checks and tokens for the first; output encoding and CSP for the second.</li>
+    <li>Webhooks are at-least-once: verify HMAC over raw bytes with a timestamp, compare in constant time, dedupe atomically on event id, acknowledge fast, process async.</li>
+    <li>Request timeouts shrink inward; idle timeouts grow inward. Most 502s and 504s are two layers disagreeing about time.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP">MDN Web Docs: HTTP</a>. The most readable reference for headers, status codes, caching, cookies, CORS and CSP, with browser compatibility tables. When this page and a framework’s docs disagree, MDN is the tie-breaker you can read in five minutes.</li>
+  <li>Ilya Grigorik, <em>High Performance Browser Networking</em> (O’Reilly, 2013), free online at <a href="https://hpbn.co/">hpbn.co</a>. TCP, TLS, HTTP/2, WebSockets and SSE from a latency point of view. It predates HTTP/3 and TLS 1.3, but its model of where time goes is still the best there is.</li>
+  <li>RFC 9110 (<em>HTTP Semantics</em>) and RFC 9111 (<em>HTTP Caching</em>), at <a href="https://www.rfc-editor.org/rfc/rfc9110">rfc-editor.org</a>. Read the sections on methods, status codes and conditional requests once; return when a design argument needs a referee.</li>
+  <li>The <a href="https://cheatsheetseries.owasp.org/">OWASP Cheat Sheet Series</a>: <em>Cross-Site Request Forgery Prevention</em>, <em>Cross Site Scripting Prevention</em>, <em>REST Security</em> and <em>HTTP Headers</em>. Short, practical and maintained.</li>
+  <li>In this guide: <a href="cs-auth-crypto.html">Authentication, authorisation &amp; crypto</a> for sessions, JWT, OAuth and certificates; <a href="sys-distributed.html">Distributed invariants</a> for retries and idempotency; <a href="patterns-resilience.html">Resilience patterns</a> for timeouts, retries and circuit breakers; <a href="sys-napkin.html">Napkin maths</a> for latency estimates.</li>
+</ul>
+
+</article>
+</body>
+</html>

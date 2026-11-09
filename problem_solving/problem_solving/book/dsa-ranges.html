@@ -1,0 +1,1389 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Range queries, merge-sort tricks &amp; streams · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="dsa-ranges">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 2 · DSA through the method</p>
+  <h1>Range queries, merge-sort tricks &amp; streams</h1>
+  <p class="lede">Many problems are the same problem underneath: an array, and a flood of questions about its slices. After this page you will pick the right structure for “many queries over ranges” in under a minute (prefix sums, sparse table, segment tree, square-root blocks, Mo’s ordering), count pairs inside a merge sort, slide a window for operations that cannot be undone, and know which structure answers each common stream question.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>10</b> worked problems</span><span>Prerequisites: <a href="dsa-arrays.html">Arrays, hashing &amp; two pointers</a>, <a href="dsa-trees.html">Trees</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">An interviewer gives you an array of up to 10<sup>5</sup> positive integers and asks for the length of the shortest contiguous subarray whose greatest common divisor is 1. You know two window tools by heart. Prefix sums need an operation you can subtract, and gcd has no subtraction. The monotonic deque handles min and max, and gcd is neither.</p>
+  <p>Brute force is O(n<sup>2</sup>) gcd calls, about 5 × 10<sup>9</sup> at this size. Is there a linear-ish answer, and what is the general tool behind it? Write down a guess. The answer is in <a href="#two-stack-window">the two-stack window section</a>, and the same tool slides a window over bitwise AND, matrix products, or anything else that merely groups.</p>
+</div>
+
+<h2 id="recognise">Recognising range-query problems</h2>
+
+<p>The cue is a sentence of the shape “answer q questions about a[l..r]”, often with “and sometimes change a value” attached. Before choosing a structure, answer four questions. They are the <a href="method.html">SOLVED</a> step O (organise a model) applied to ranges, and each one is a <a href="moves-search.html">Constraints as hints</a> move.</p>
+
+<ol>
+  <li><strong>Static or dynamic?</strong> Does the array change between queries? If not, you can precompute almost anything.</li>
+  <li><strong>What kind of operation?</strong> An operation is <em>invertible</em> if you can undo it: sum has subtraction, xor undoes itself. It is <em>idempotent</em> if applying it twice to the same element changes nothing: min(x, x) = x, gcd(x, x) = x, x AND x = x. Sum is invertible but not idempotent. Min is idempotent but not invertible. “Number of distinct values” is neither, and is not even a simple merge of two halves.</li>
+  <li><strong>Point or range updates?</strong> “Set a[i] = v” is a point update. “Add 5 to every element in a[l..r]” is a range update, and it is what forces lazy propagation.</li>
+  <li><strong>Online or offline?</strong> If you are given all queries up front (a batch file, a test case with every query listed), you may answer them in any order you like. Reordering is a weapon. If each answer must be returned before the next query arrives (an API, a stream), you are online.</li>
+</ol>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Array changes?</th><th>Operation</th><th>Updates</th><th>Reach for</th><th>Build / query / update</th></tr></thead>
+  <tbody>
+    <tr><td>No</td><td>Invertible (sum, xor, count)</td><td>none</td><td><a href="#prefix">Prefix sums</a></td><td class="num">O(n) / O(1) / –</td></tr>
+    <tr><td>No</td><td>Idempotent (min, max, gcd, AND, OR)</td><td>none</td><td><a href="#sparse">Sparse table</a></td><td class="num">O(n log n) / O(1) / –</td></tr>
+    <tr><td>No, many range adds then one read</td><td>Sum</td><td>range, offline</td><td><a href="#prefix">Difference array</a></td><td class="num">O(n) / – / O(1)</td></tr>
+    <tr><td>Yes</td><td>Invertible</td><td>point</td><td><a href="dsa-trees.html#range-trees">Fenwick tree</a></td><td class="num">O(n) / O(log n) / O(log n)</td></tr>
+    <tr><td>Yes</td><td>Any associative (min, gcd, matrix product)</td><td>point</td><td><a href="#segtree">Segment tree</a></td><td class="num">O(n) / O(log n) / O(log n)</td></tr>
+    <tr><td>Yes</td><td>Sum, min, max</td><td>range add or assign</td><td><a href="#lazy">Segment tree with lazy propagation</a></td><td class="num">O(n) / O(log n) / O(log n)</td></tr>
+    <tr><td>No, queries known up front</td><td>Neither (distinct count, mode)</td><td>none</td><td><a href="#mo">Mo’s algorithm</a> or an offline sweep</td><td class="num">O((n + q)√n) total</td></tr>
+    <tr><td>No</td><td>Order statistics (count ≤ x, k-th smallest)</td><td>none</td><td><a href="#merge-sort-tree">Merge sort tree</a></td><td class="num">O(n log n) / O(log² n) / –</td></tr>
+    <tr><td>Window only slides forward</td><td>Any associative</td><td>push / pop</td><td><a href="#two-stack-window">Two-stack queue</a> (or <a href="dsa-stacks.html#monotonic-deque">monotonic deque</a> for min/max)</td><td class="num">O(1) amortised</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 450" role="img" aria-label="Decision tree for range queries. First question: do values change between queries? If no, ask what the operation is: invertible like sum or xor leads to prefix sums with O(1) queries; idempotent like min, max or gcd leads to a sparse table with O(1) queries; neither, like distinct count or mode, leads to Mo's algorithm offline or a merge sort tree. If yes, ask what changes: point updates with sums lead to a Fenwick tree; point updates with any associative operation lead to a segment tree; range updates lead to a lazy segment tree. A separate strip: if queries only slide forward as a window, use a monotonic deque for min or max, or a two-stack queue for any associative operation.">
+      <defs>
+        <marker id="dsa-ranges-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Which range structure?</text>
+      <rect x="300" y="50" width="300" height="44" rx="6" class="box-accent"/>
+      <text x="450" y="77" text-anchor="middle">Do values change between queries?</text>
+      <path d="M 450 94 L 450 120 M 210 120 L 690 120" fill="none" class="edge-strong"/>
+      <path d="M 210 120 L 210 148" fill="none" class="edge-strong" marker-end="url(#dsa-ranges-f1-ah)"/>
+      <path d="M 690 120 L 690 148" fill="none" class="edge-strong" marker-end="url(#dsa-ranges-f1-ah)"/>
+      <text x="300" y="112" text-anchor="middle" class="t-small t-muted">no: static</text>
+      <text x="600" y="112" text-anchor="middle" class="t-small t-muted">yes: updates</text>
+      <rect x="60" y="150" width="300" height="44" rx="6" class="box"/>
+      <text x="210" y="177" text-anchor="middle">What is the operation?</text>
+      <rect x="540" y="150" width="300" height="44" rx="6" class="box"/>
+      <text x="690" y="177" text-anchor="middle">What gets updated?</text>
+      <path d="M 210 194 L 210 222 M 84 222 L 356 222" fill="none" class="edge"/>
+      <path d="M 84 222 L 84 248 M 220 222 L 220 248 M 356 222 L 356 248" fill="none" class="edge" marker-end="url(#dsa-ranges-f1-ah)"/>
+      <path d="M 690 194 L 690 222 M 544 222 L 816 222" fill="none" class="edge"/>
+      <path d="M 544 222 L 544 248 M 680 222 L 680 248 M 816 222 L 816 248" fill="none" class="edge" marker-end="url(#dsa-ranges-f1-ah)"/>
+      <rect x="20" y="250" width="128" height="86" rx="6" class="box"/>
+      <text x="84" y="272" text-anchor="middle">sum, xor</text>
+      <text x="84" y="290" text-anchor="middle" class="t-small t-muted">invertible</text>
+      <text x="84" y="308" text-anchor="middle" class="t-small t-accent">prefix sums</text>
+      <text x="84" y="324" text-anchor="middle" class="t-small t-muted">O(1) query</text>
+      <rect x="156" y="250" width="128" height="86" rx="6" class="box"/>
+      <text x="220" y="272" text-anchor="middle">min, max, gcd</text>
+      <text x="220" y="290" text-anchor="middle" class="t-small t-muted">idempotent</text>
+      <text x="220" y="308" text-anchor="middle" class="t-small t-accent">sparse table</text>
+      <text x="220" y="324" text-anchor="middle" class="t-small t-muted">O(1) query</text>
+      <rect x="292" y="250" width="128" height="86" rx="6" class="box"/>
+      <text x="356" y="272" text-anchor="middle">distinct</text>
+      <text x="356" y="290" text-anchor="middle" class="t-small t-muted">neither</text>
+      <text x="356" y="308" text-anchor="middle" class="t-small t-accent">Mo’s (offline)</text>
+      <text x="356" y="324" text-anchor="middle" class="t-small t-muted">or sweep + BIT</text>
+      <rect x="480" y="250" width="128" height="86" rx="6" class="box"/>
+      <text x="544" y="272" text-anchor="middle">point update</text>
+      <text x="544" y="290" text-anchor="middle" class="t-small t-muted">sum only</text>
+      <text x="544" y="308" text-anchor="middle" class="t-small t-accent">Fenwick tree</text>
+      <text x="544" y="324" text-anchor="middle" class="t-small t-muted">O(log n)</text>
+      <rect x="616" y="250" width="128" height="86" rx="6" class="box"/>
+      <text x="680" y="272" text-anchor="middle">point update</text>
+      <text x="680" y="290" text-anchor="middle" class="t-small t-muted">any assoc. op</text>
+      <text x="680" y="308" text-anchor="middle" class="t-small t-accent">segment tree</text>
+      <text x="680" y="324" text-anchor="middle" class="t-small t-muted">O(log n)</text>
+      <rect x="752" y="250" width="128" height="86" rx="6" class="box"/>
+      <text x="816" y="272" text-anchor="middle">range update</text>
+      <text x="816" y="290" text-anchor="middle" class="t-small t-muted">add / assign</text>
+      <text x="816" y="308" text-anchor="middle" class="t-small t-accent">lazy seg tree</text>
+      <text x="816" y="324" text-anchor="middle" class="t-small t-muted">O(log n)</text>
+      <rect x="20" y="370" width="860" height="60" rx="6" class="box-2"/>
+      <text x="36" y="394">Queries only slide forward, like a window?</text>
+      <text x="36" y="416" class="t-small t-muted">min / max → monotonic deque · any associative op (gcd, AND, matrix product) → two-stack queue</text>
+    </svg>
+  </div>
+  <figcaption><b>Two questions pick the structure for most range problems: does the array change, and what kind of operation is it?</b> Read top to bottom. The bottom strip is a separate shortcut: when queries arrive as a sliding window, you need neither a tree nor precomputation.</figcaption>
+</figure>
+
+<aside class="callout insight"><p class="callout-title" data-icon="i">The one property that decides everything</p><p>Every structure on this page needs the operation to be <em>associative</em>: (a ∘ b) ∘ c = a ∘ (b ∘ c). Associativity is what lets you answer a range by combining answers for pieces of it, in any grouping. The extra properties buy shortcuts. Invertible means you can compute a range as “big prefix minus small prefix”. Idempotent means pieces may overlap. Commutative means the order of pieces does not matter. When you meet a new operation, check these four properties before anything else. It takes ten seconds and rules out half the options.</p></aside>
+
+<details class="think">
+  <summary><span class="q">Which of these properties does “mean of the range” have? What do you store instead?</span></summary>
+  <div class="a"><p>Mean is not associative: mean(mean(1, 2), 3) = 2.25 while mean(1, 2, 3) = 2. It is not a combine of two halves. Store the pair (sum, count) instead. That pair combines associatively, (s₁, c₁) ∘ (s₂, c₂) = (s₁ + s₂, c₁ + c₂), and is even invertible, so prefix sums of both components answer mean queries in O(1). The general move is <a href="moves-search.html">Change the representation</a>: find a summary that combines, then derive the answer from the summary at the end.</p></div>
+</details>
+
+<h2 id="prefix">Prefix sums and difference arrays: the recap</h2>
+
+<p>You met both on the <a href="dsa-arrays.html#prefix-sums">arrays page</a>. A prefix-sum array P with P[0] = 0 and P[i + 1] = P[i] + a[i] turns every range sum into one subtraction: sum(a[l..r]) = P[r + 1] − P[l]. It works for any invertible operation (xor, counts of a property, sums of (value, count) pairs) and fails the moment the array changes, because one update shifts up to n prefixes. A <a href="dsa-arrays.html#difference-arrays">difference array</a> is the mirror image: D[l] += v and D[r + 1] −= v records “add v to a[l..r]” in O(1), and one prefix pass at the end materialises all updates at once. Use it when there are many range updates and you read the array once afterwards (LeetCode 1094, Car Pooling; LeetCode 1109, Corporate Flight Bookings). If reads interleave with updates, both tricks stop working, and you need the trees below.</p>
+
+<h2 id="sparse">Sparse table: O(1) range minimum on a static array</h2>
+
+<p>Example first. Take a = [5, 2, 8, 6, 3, 7, 9, 4, 1, 6] and ask for the minimum of a[1..7]. The range has length 7. Seven is not a power of two, but two blocks of length 4 cover it: a[1..4] and a[4..7]. They overlap at a[4], and for a minimum that does not matter. The smallest of everything is the smaller of the two block minimums: min(2, 3) = 2.</p>
+
+<p>A sparse table precomputes exactly those blocks. Row k holds t[k][i] = min of a[i .. i + 2<sup>k</sup> − 1], the minimum of the block of length 2<sup>k</sup> starting at i. Row 0 is the array. Each later row comes from the previous one in O(n): a block of length 2<sup>k</sup> is two blocks of length 2<sup>k−1</sup> side by side, so t[k][i] = min(t[k−1][i], t[k−1][i + 2<sup>k−1</sup>]). There are about log₂ n rows, so building costs O(n log n) time and memory.</p>
+
+<p>A query for a[l..r] picks k = ⌊log₂(r − l + 1)⌋, the largest power of two that fits, and returns min(t[k][l], t[k][r − 2<sup>k</sup> + 1]). The first block starts at l, the second ends at r, and since each has length at least half the range, together they cover it. Two lookups and one comparison: O(1).</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 300" role="img" aria-label="Array 5, 2, 8, 6, 3, 7, 9, 4, 1, 6 with the query range indices 1 to 7 highlighted. Two blocks of length 4 cover it: indices 1 to 4 with minimum 2 and sum 19, and indices 4 to 7 with minimum 3 and sum 23. They overlap at index 4, value 3. The minimum min(2, 3) = 2 is correct; the sum 19 + 23 = 42 is wrong because the true sum is 39 and index 4 is counted twice.">
+      <text x="16" y="30" class="t-title">Two overlapping blocks answer any range</text>
+      <text x="16" y="50" class="t-small t-muted">query a[1..7]: length 7, k = ⌊log₂ 7⌋ = 2, so two blocks of length 4</text>
+      <text x="16" y="108">a[i]</text>
+      <text x="172" y="72" text-anchor="middle" class="t-small t-muted">0</text><rect x="150" y="80" width="44" height="44" rx="5" class="box"/><text x="172" y="108" text-anchor="middle">5</text>
+      <text x="220" y="72" text-anchor="middle" class="t-small t-muted">1</text><rect x="198" y="80" width="44" height="44" rx="5" class="box-accent"/><text x="220" y="108" text-anchor="middle">2</text>
+      <text x="268" y="72" text-anchor="middle" class="t-small t-muted">2</text><rect x="246" y="80" width="44" height="44" rx="5" class="box-accent"/><text x="268" y="108" text-anchor="middle">8</text>
+      <text x="316" y="72" text-anchor="middle" class="t-small t-muted">3</text><rect x="294" y="80" width="44" height="44" rx="5" class="box-accent"/><text x="316" y="108" text-anchor="middle">6</text>
+      <text x="364" y="72" text-anchor="middle" class="t-small t-muted">4</text><rect x="342" y="80" width="44" height="44" rx="5" class="box-trap"/><text x="364" y="108" text-anchor="middle">3</text>
+      <text x="412" y="72" text-anchor="middle" class="t-small t-muted">5</text><rect x="390" y="80" width="44" height="44" rx="5" class="box-accent"/><text x="412" y="108" text-anchor="middle">7</text>
+      <text x="460" y="72" text-anchor="middle" class="t-small t-muted">6</text><rect x="438" y="80" width="44" height="44" rx="5" class="box-accent"/><text x="460" y="108" text-anchor="middle">9</text>
+      <text x="508" y="72" text-anchor="middle" class="t-small t-muted">7</text><rect x="486" y="80" width="44" height="44" rx="5" class="box-accent"/><text x="508" y="108" text-anchor="middle">4</text>
+      <text x="556" y="72" text-anchor="middle" class="t-small t-muted">8</text><rect x="534" y="80" width="44" height="44" rx="5" class="box"/><text x="556" y="108" text-anchor="middle">1</text>
+      <text x="604" y="72" text-anchor="middle" class="t-small t-muted">9</text><rect x="582" y="80" width="44" height="44" rx="5" class="box"/><text x="604" y="108" text-anchor="middle">6</text>
+      <rect x="198" y="138" width="188" height="24" rx="4" class="box-drill"/>
+      <text x="292" y="155" text-anchor="middle" class="t-small">t[2][1]: min 2 · sum 19</text>
+      <rect x="342" y="172" width="188" height="24" rx="4" class="box-drill"/>
+      <text x="436" y="189" text-anchor="middle" class="t-small">t[2][4]: min 3 · sum 23</text>
+      <path d="M 342 126 L 342 136 M 386 126 L 386 136 M 342 198 L 342 206 M 386 198 L 386 206" fill="none" class="edge-trap dashed"/>
+      <text x="364" y="222" text-anchor="middle" class="t-small t-trap">overlap: a[4] = 3</text>
+      <text x="16" y="256" class="t-body">min(2, 3) = 2. Correct: seeing a[4] twice cannot change a minimum.</text>
+      <text x="16" y="280" class="t-body t-trap">19 + 23 = 42. Wrong: the true sum is 39, because a[4] was counted twice.</text>
+    </svg>
+  </div>
+  <figcaption><b>A sparse table answers a range with two precomputed blocks that may overlap, which is safe only for idempotent operations.</b> The highlighted cells are the query range. The two bars below are the table entries used; the cell they share is counted twice.</figcaption>
+</figure>
+
+<p>That figure is the whole reason the sparse table needs idempotence. Min, max, gcd, bitwise AND and OR all satisfy x ∘ x = x, so double-counting the overlap is harmless. Sum, product and xor do not. You can still use a sparse table for sums by splitting the range into <em>disjoint</em> power-of-two blocks (at most log n of them), but then a query costs O(log n) and a prefix-sum array does better in O(1) with less memory.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from math import gcd
+
+
+class SparseTable:
+    """O(1) range queries for an idempotent op (min, max, gcd) on a static array."""
+
+    def __init__(self, a: list[int], op=min):
+        self.op = op
+        self.t = [a[:]]  # t[k][i] = op over a[i .. i + 2^k - 1]
+        j = 1
+        while 2 * j &lt;= len(a):
+            prev = self.t[-1]
+            self.t.append([op(prev[i], prev[i + j]) for i in range(len(a) - 2 * j + 1)])
+            j *= 2
+
+    def query(self, l: int, r: int) -&gt; int:
+        """op over a[l..r] inclusive, from two blocks of length 2^k that may overlap."""
+        k = (r - l + 1).bit_length() - 1
+        return self.op(self.t[k][l], self.t[k][r - (1 &lt;&lt; k) + 1])
+
+
+if __name__ == "__main__":
+    for _ in range(300):
+        a = [random.randint(1, 60) for _ in range(random.randint(1, 40))]
+        st_min, st_gcd = SparseTable(a, min), SparseTable(a, gcd)
+        for _ in range(30):
+            l = random.randrange(len(a))
+            r = random.randrange(l, len(a))
+            assert st_min.query(l, r) == min(a[l:r + 1])
+            g = 0
+            for x in a[l:r + 1]:
+                g = gcd(g, x)
+            assert st_gcd.query(l, r) == g
+    # The false friend: sums are not idempotent, so the overlap is counted twice.
+    assert SparseTable([1, 2, 3], lambda x, y: x + y).query(0, 2) == 8  # true sum is 6
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.IntBinaryOperator;
+
+public class SparseTableDemo {
+    static final class SparseTable {
+        final int[][] t; // t[k][i] = op over a[i .. i + 2^k - 1]
+        final IntBinaryOperator op;
+
+        SparseTable(int[] a, IntBinaryOperator op) {
+            this.op = op;
+            int levels = 32 - Integer.numberOfLeadingZeros(a.length); // floor(log2 n) + 1
+            t = new int[levels][];
+            t[0] = a.clone();
+            for (int k = 1; k &lt; levels; k++) {
+                int half = 1 &lt;&lt; (k - 1), len = a.length - (1 &lt;&lt; k) + 1;
+                t[k] = new int[len];
+                for (int i = 0; i &lt; len; i++) t[k][i] = op.applyAsInt(t[k - 1][i], t[k - 1][i + half]);
+            }
+        }
+
+        int query(int l, int r) { // inclusive; two possibly overlapping blocks
+            int k = 31 - Integer.numberOfLeadingZeros(r - l + 1);
+            return op.applyAsInt(t[k][l], t[k][r - (1 &lt;&lt; k) + 1]);
+        }
+    }
+
+    static int gcd(int a, int b) { return b == 0 ? a : gcd(b, a % b); }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        Random rnd = new Random(7);
+        for (int trial = 0; trial &lt; 300; trial++) {
+            int n = 1 + rnd.nextInt(40);
+            int[] a = new int[n];
+            for (int i = 0; i &lt; n; i++) a[i] = 1 + rnd.nextInt(60);
+            SparseTable mn = new SparseTable(a, Math::min), g = new SparseTable(a, SparseTableDemo::gcd);
+            for (int q = 0; q &lt; 30; q++) {
+                int l = rnd.nextInt(n), r = l + rnd.nextInt(n - l);
+                int bm = Integer.MAX_VALUE, bg = 0;
+                for (int i = l; i &lt;= r; i++) { bm = Math.min(bm, a[i]); bg = gcd(bg, a[i]); }
+                check(mn.query(l, r) == bm, "min");
+                check(g.query(l, r) == bg, "gcd");
+            }
+        }
+        check(new SparseTable(new int[]{1, 2, 3}, Integer::sum).query(0, 2) == 8, "sum overlap");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Build O(n log n) time and memory, query O(1). <code>bit_length() − 1</code> in Python and <code>31 − numberOfLeadingZeros</code> in Java both compute ⌊log₂ x⌋ without floating point; <code>math.log2</code> can round wrongly for large values. For n = 10<sup>6</sup> the Java table is about 20 rows of up to 10<sup>6</sup> ints, around 80 MB; for that size, a segment tree (2n entries) or a block-based sparse table is kinder to memory.</p>
+
+<p><strong>Recognition cue.</strong> Static array, many queries (often 10<sup>5</sup> or more), operation is min, max, gcd, AND or OR. Range minimum queries (RMQ) also show up inside other algorithms: the lowest common ancestor of two tree nodes reduces to an RMQ over an Euler tour of the tree, and suffix-array LCP queries are RMQs too.</p>
+
+<div class="misfit" id="ff-rng-sparse-sum">
+  <p class="misfit-head"><span>Looks like it fits</span>A sparse table for range sums</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Static array, many range queries, and “O(1) per query” is in the sparse table’s description.</dd>
+    <dt class="fail">Why it fails</dt><dd>The O(1) query relies on two blocks that overlap. Sum is not idempotent, so the overlap is counted twice.</dd>
+    <dt>Breaking input</dt><dd><code>[1, 2, 3]</code>, query [0, 2]: blocks [0, 1] and [1, 2] give 3 + 5 = 8; the true sum is 6 (checked in the code above).</dd>
+    <dt class="instead">Use instead</dt><dd>Prefix sums: O(n) build, O(1) query, one array.</dd>
+    <dt>Tell-tale sign</dt><dd>The operation has an inverse (sum, xor, count). If you can subtract, you never need overlap.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-rng-sparse-updates">
+  <p class="misfit-head"><span>Looks like it fits</span>A sparse table when values change</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>You already have range min working in O(1) and the problem adds “occasionally set a[i] = v”.</dd>
+    <dt class="fail">Why it fails</dt><dd>a[i] sits inside about 2<sup>k</sup> blocks in row k, so one update touches about n entries in total. q updates cost O(nq).</dd>
+    <dt>Breaking input</dt><dd>n = q = 10<sup>5</sup> with alternating updates and queries: around 10<sup>10</sup> table writes.</dd>
+    <dt class="instead">Use instead</dt><dd>Segment tree: O(log n) for both.</dd>
+    <dt>Tell-tale sign</dt><dd>The words “update”, “set” or “change” anywhere in the operations list.</dd>
+  </dl>
+</div>
+
+<h2 id="segtree">Segment tree: updates and queries in O(log n)</h2>
+
+<p>Example first. Array [1, 2, 3, 4, 5, 6, 7, 8]. Build a binary tree whose leaves are the elements and whose every internal node stores the sum of its range: the root holds 36 for [0, 7], its children hold 10 for [0, 3] and 26 for [4, 7], and so on down. Any query range is the union of at most about 2 log₂ n of these nodes, at most two per level. Sum of a[2..7] is node [2, 3] plus node [4, 7]: 7 + 26 = 33. An update to a[5] changes the leaf and its log₂ n ancestors, nothing else.</p>
+
+<p>That is the whole idea: a tree of precomputed answers for halves, quarters, eighths. The invariant (see <a href="moves-proof.html">Invariant</a>) is <em>every node stores op over exactly its range</em>. Queries split at nodes that straddle the boundary and stop at nodes fully inside or fully outside. The only requirement on the operation is associativity, so the same code works for sum, min, gcd, “max subarray sum within the range” (store four numbers per node), or 2 × 2 matrix products for linear recurrences.</p>
+
+<h3 id="segtree-iterative">The iterative version: short and fast for point updates</h3>
+
+<p>Store the tree in an array of size 2n: leaves at positions n to 2n − 1, node i’s children at 2i and 2i + 1, root at 1. To update a[i], set the leaf and walk up to the root. To query [l, r], start with half-open bounds at the leaves and climb: whenever the left bound is a right child, its node is wholly inside the range, so take it and step right; symmetrically for the right bound. It is ten lines, has no recursion, and runs noticeably faster than the recursive form. It is the version to write when you have point updates only.</p>
+
+<pre><code class="language-python">import random
+
+
+class MinSegTree:
+    """Iterative (bottom-up) segment tree: point assign, range min, no recursion."""
+
+    def __init__(self, a: list[int]):
+        self.n = len(a)
+        self.t = [0] * self.n + a[:]  # leaves live at n .. 2n-1; node i covers 2i and 2i+1
+        for i in range(self.n - 1, 0, -1):
+            self.t[i] = min(self.t[2 * i], self.t[2 * i + 1])
+
+    def assign(self, i: int, v: int) -&gt; None:
+        i += self.n
+        self.t[i] = v
+        while i &gt; 1:
+            i //= 2
+            self.t[i] = min(self.t[2 * i], self.t[2 * i + 1])
+
+    def query(self, l: int, r: int) -&gt; int:
+        """min over a[l..r] inclusive: climb from both ends, taking boundary nodes."""
+        res = float("inf")
+        l += self.n
+        r += self.n + 1  # half-open [l, r)
+        while l &lt; r:
+            if l &amp; 1:
+                res = min(res, self.t[l]); l += 1
+            if r &amp; 1:
+                r -= 1; res = min(res, self.t[r])
+            l //= 2; r //= 2
+        return res
+
+
+if __name__ == "__main__":
+    for _ in range(200):
+        a = [random.randint(0, 99) for _ in range(random.randint(1, 33))]
+        st = MinSegTree(a)
+        for _ in range(50):
+            i = random.randrange(len(a))
+            if random.random() &lt; 0.4:
+                a[i] = random.randint(0, 99); st.assign(i, a[i])
+            else:
+                j = random.randrange(i, len(a))
+                assert st.query(i, j) == min(a[i:j + 1])
+    print("all checks passed")</code></pre>
+<p class="code-note">Works for any n, not only powers of two (the boundary walk never combines nodes that straddle the range). The combine order is not preserved left-to-right in this form; for a non-commutative operation, keep separate left and right accumulators and combine them in order at the end.</p>
+
+<h3 id="lazy">Lazy propagation: range updates without touching every element</h3>
+
+<p>Now add “add v to every element in a[l..r]”. Applying it leaf by leaf costs O(n). The fix is to be lazy, in the same way a manager says “I’ll tell the team later”. When an update fully covers a node, update that node’s stored answer directly (its sum grows by v × length, its min by v) and write an IOU on it, a <em>lazy tag</em>, saying “my children still owe +v”. Stop there. Only when a later operation needs to go below that node do you <em>push</em> the tag down one level: apply it to both children and clear it.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 430" role="img" aria-label="Segment tree over 1, 2, 3, 4, 5, 6, 7, 8 after adding 5 to indices 2 through 7. Nodes [2,3] and [4,7] are fully covered, so their sums become 17 and 46 and each carries a lazy tag of plus 5; the update stops there. Their ancestors [0,3] and the root are recomputed to 20 and 66. Everything below the tagged nodes is stale: [4,5] still says 11, [6,7] still says 15, and leaves 3 through 8 are unchanged until a later operation pushes the tag down.">
+      <text x="16" y="30" class="t-title">add +5 to a[2..7]: tag two nodes, stop</text>
+      <text x="16" y="50" class="t-small t-muted">outlined nodes carry a lazy tag; grey values below them are stale until a push</text>
+      <path d="M 450 116 L 242 150 M 450 116 L 658 150" fill="none" class="edge"/>
+      <path d="M 242 208 L 138 240 M 242 208 L 346 240" fill="none" class="edge"/>
+      <path d="M 658 208 L 554 240 M 658 208 L 762 240" fill="none" class="edge dashed"/>
+      <path d="M 138 286 L 86 330 M 138 286 L 190 330" fill="none" class="edge"/>
+      <path d="M 346 298 L 294 330 M 346 298 L 398 330 M 554 286 L 502 330 M 554 286 L 606 330 M 762 286 L 710 330 M 762 286 L 814 330" fill="none" class="edge dashed"/>
+      <rect x="390" y="70" width="120" height="46" rx="6" class="box"/>
+      <text x="450" y="88" text-anchor="middle" class="t-small t-muted">[0,7]</text>
+      <text x="450" y="107" text-anchor="middle">sum 66</text>
+      <rect x="182" y="150" width="120" height="46" rx="6" class="box"/>
+      <text x="242" y="168" text-anchor="middle" class="t-small t-muted">[0,3]</text>
+      <text x="242" y="187" text-anchor="middle">sum 20</text>
+      <rect x="598" y="150" width="120" height="58" rx="6" class="box-drill"/>
+      <text x="658" y="168" text-anchor="middle" class="t-small t-muted">[4,7]</text>
+      <text x="658" y="186" text-anchor="middle">sum 46</text>
+      <text x="658" y="201" text-anchor="middle" class="t-small t-drill">lazy +5</text>
+      <rect x="78" y="240" width="120" height="46" rx="6" class="box"/>
+      <text x="138" y="258" text-anchor="middle" class="t-small t-muted">[0,1]</text>
+      <text x="138" y="277" text-anchor="middle">sum 3</text>
+      <rect x="286" y="240" width="120" height="58" rx="6" class="box-drill"/>
+      <text x="346" y="258" text-anchor="middle" class="t-small t-muted">[2,3]</text>
+      <text x="346" y="276" text-anchor="middle">sum 17</text>
+      <text x="346" y="291" text-anchor="middle" class="t-small t-drill">lazy +5</text>
+      <rect x="494" y="240" width="120" height="46" rx="6" class="box"/>
+      <text x="554" y="258" text-anchor="middle" class="t-small t-muted">[4,5]</text>
+      <text x="554" y="277" text-anchor="middle" class="t-muted">sum 11</text>
+      <rect x="702" y="240" width="120" height="46" rx="6" class="box"/>
+      <text x="762" y="258" text-anchor="middle" class="t-small t-muted">[6,7]</text>
+      <text x="762" y="277" text-anchor="middle" class="t-muted">sum 15</text>
+      <rect x="46" y="330" width="80" height="40" rx="5" class="box"/><text x="86" y="355" text-anchor="middle">1</text>
+      <rect x="150" y="330" width="80" height="40" rx="5" class="box"/><text x="190" y="355" text-anchor="middle">2</text>
+      <rect x="254" y="330" width="80" height="40" rx="5" class="box"/><text x="294" y="355" text-anchor="middle" class="t-muted">3</text>
+      <rect x="358" y="330" width="80" height="40" rx="5" class="box"/><text x="398" y="355" text-anchor="middle" class="t-muted">4</text>
+      <rect x="462" y="330" width="80" height="40" rx="5" class="box"/><text x="502" y="355" text-anchor="middle" class="t-muted">5</text>
+      <rect x="566" y="330" width="80" height="40" rx="5" class="box"/><text x="606" y="355" text-anchor="middle" class="t-muted">6</text>
+      <rect x="670" y="330" width="80" height="40" rx="5" class="box"/><text x="710" y="355" text-anchor="middle" class="t-muted">7</text>
+      <rect x="774" y="330" width="80" height="40" rx="5" class="box"/><text x="814" y="355" text-anchor="middle" class="t-muted">8</text>
+      <text x="16" y="402" class="t-small">touched: [2,3] and [4,7] (tagged), then [0,3] and the root (recomputed on the way back up)</text>
+      <text x="16" y="420" class="t-small t-muted">dashed edges lead to stale nodes; a later query that goes below a tag pushes it one level first</text>
+    </svg>
+  </div>
+  <figcaption><b>Lazy propagation touches O(log n) nodes per range update by stopping at fully covered nodes and leaving an IOU.</b> Six elements changed, but only four nodes were written. The new invariant: a node’s own stored answer is always correct; its descendants may be stale by exactly the sum of tags on the path above them.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+class LazySegTree:
+    """Range add; range sum and range min. Every operation is O(log n)."""
+
+    def __init__(self, a: list[int]):
+        self.n = len(a)
+        self.sum = [0] * (4 * self.n)
+        self.mn = [0] * (4 * self.n)
+        self.lz = [0] * (4 * self.n)  # pending add owed to both children
+        self._build(1, 0, self.n - 1, a)
+
+    def _build(self, x: int, lo: int, hi: int, a: list[int]) -&gt; None:
+        if lo == hi:
+            self.sum[x] = self.mn[x] = a[lo]
+            return
+        mid = (lo + hi) // 2
+        self._build(2 * x, lo, mid, a)
+        self._build(2 * x + 1, mid + 1, hi, a)
+        self._pull(x)
+
+    def _pull(self, x: int) -&gt; None:
+        self.sum[x] = self.sum[2 * x] + self.sum[2 * x + 1]
+        self.mn[x] = min(self.mn[2 * x], self.mn[2 * x + 1])
+
+    def _apply(self, x: int, length: int, v: int) -&gt; None:
+        # Invariant: sum[x] and mn[x] are correct for x's range; only descendants may be stale.
+        self.sum[x] += v * length
+        self.mn[x] += v
+        self.lz[x] += v
+
+    def _push(self, x: int, lo: int, mid: int, hi: int) -&gt; None:
+        if self.lz[x]:
+            self._apply(2 * x, mid - lo + 1, self.lz[x])
+            self._apply(2 * x + 1, hi - mid, self.lz[x])
+            self.lz[x] = 0
+
+    def add(self, l: int, r: int, v: int, x: int = 1, lo: int = 0, hi: int | None = None) -&gt; None:
+        hi = self.n - 1 if hi is None else hi
+        if r &lt; lo or hi &lt; l:
+            return
+        if l &lt;= lo and hi &lt;= r:  # fully covered: tag and stop
+            self._apply(x, hi - lo + 1, v)
+            return
+        mid = (lo + hi) // 2
+        self._push(x, lo, mid, hi)
+        self.add(l, r, v, 2 * x, lo, mid)
+        self.add(l, r, v, 2 * x + 1, mid + 1, hi)
+        self._pull(x)
+
+    def query(self, l: int, r: int, x: int = 1, lo: int = 0, hi: int | None = None) -&gt; tuple[int, float]:
+        hi = self.n - 1 if hi is None else hi
+        if r &lt; lo or hi &lt; l:
+            return 0, float("inf")
+        if l &lt;= lo and hi &lt;= r:
+            return self.sum[x], self.mn[x]
+        mid = (lo + hi) // 2
+        self._push(x, lo, mid, hi)
+        s1, m1 = self.query(l, r, 2 * x, lo, mid)
+        s2, m2 = self.query(l, r, 2 * x + 1, mid + 1, hi)
+        return s1 + s2, min(m1, m2)
+
+
+if __name__ == "__main__":
+    for _ in range(200):
+        a = [random.randint(-20, 20) for _ in range(random.randint(1, 30))]
+        st = LazySegTree(a)
+        for _ in range(60):
+            l = random.randrange(len(a))
+            r = random.randrange(l, len(a))
+            if random.random() &lt; 0.5:
+                v = random.randint(-10, 10)
+                st.add(l, r, v)
+                for i in range(l, r + 1):
+                    a[i] += v
+            else:
+                assert st.query(l, r) == (sum(a[l:r + 1]), min(a[l:r + 1]))
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class LazySegTreeDemo {
+    /** Range add; range sum and range min, each O(log n). */
+    static final class LazySegTree {
+        final int n;
+        final long[] sum, mn, lz; // lz[x] = add still owed to x's children
+
+        LazySegTree(long[] a) {
+            n = a.length;
+            sum = new long[4 * n]; mn = new long[4 * n]; lz = new long[4 * n];
+            build(1, 0, n - 1, a);
+        }
+
+        void build(int x, int lo, int hi, long[] a) {
+            if (lo == hi) { sum[x] = mn[x] = a[lo]; return; }
+            int mid = (lo + hi) &gt;&gt;&gt; 1;
+            build(2 * x, lo, mid, a); build(2 * x + 1, mid + 1, hi, a);
+            pull(x);
+        }
+
+        void pull(int x) { sum[x] = sum[2 * x] + sum[2 * x + 1]; mn[x] = Math.min(mn[2 * x], mn[2 * x + 1]); }
+
+        void apply(int x, int len, long v) { sum[x] += v * len; mn[x] += v; lz[x] += v; }
+
+        void push(int x, int lo, int mid, int hi) {
+            if (lz[x] != 0) { apply(2 * x, mid - lo + 1, lz[x]); apply(2 * x + 1, hi - mid, lz[x]); lz[x] = 0; }
+        }
+
+        void add(int l, int r, long v) { add(l, r, v, 1, 0, n - 1); }
+
+        void add(int l, int r, long v, int x, int lo, int hi) {
+            if (r &lt; lo || hi &lt; l) return;
+            if (l &lt;= lo &amp;&amp; hi &lt;= r) { apply(x, hi - lo + 1, v); return; }
+            int mid = (lo + hi) &gt;&gt;&gt; 1;
+            push(x, lo, mid, hi);
+            add(l, r, v, 2 * x, lo, mid); add(l, r, v, 2 * x + 1, mid + 1, hi);
+            pull(x);
+        }
+
+        long[] query(int l, int r) { return query(l, r, 1, 0, n - 1); } // {sum, min}
+
+        long[] query(int l, int r, int x, int lo, int hi) {
+            if (r &lt; lo || hi &lt; l) return new long[]{0, Long.MAX_VALUE};
+            if (l &lt;= lo &amp;&amp; hi &lt;= r) return new long[]{sum[x], mn[x]};
+            int mid = (lo + hi) &gt;&gt;&gt; 1;
+            push(x, lo, mid, hi);
+            long[] p = query(l, r, 2 * x, lo, mid), q = query(l, r, 2 * x + 1, mid + 1, hi);
+            return new long[]{p[0] + q[0], Math.min(p[1], q[1])};
+        }
+    }
+
+    public static void main(String[] args) {
+        Random rnd = new Random(11);
+        for (int trial = 0; trial &lt; 200; trial++) {
+            int n = 1 + rnd.nextInt(30);
+            long[] a = new long[n];
+            for (int i = 0; i &lt; n; i++) a[i] = rnd.nextInt(41) - 20;
+            LazySegTree st = new LazySegTree(a);
+            for (int op = 0; op &lt; 60; op++) {
+                int l = rnd.nextInt(n), r = l + rnd.nextInt(n - l);
+                if (rnd.nextBoolean()) {
+                    long v = rnd.nextInt(21) - 10;
+                    st.add(l, r, v);
+                    for (int i = l; i &lt;= r; i++) a[i] += v;
+                } else {
+                    long s = 0, m = Long.MAX_VALUE;
+                    for (int i = l; i &lt;= r; i++) { s += a[i]; m = Math.min(m, a[i]); }
+                    long[] got = st.query(l, r);
+                    if (got[0] != s || got[1] != m) throw new AssertionError("mismatch at trial " + trial);
+                }
+            }
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Every operation is O(log n): at each level at most two nodes straddle the range boundary, and only those recurse. Arrays of size 4n are a safe bound for the recursive layout. Java uses <code>long</code> because a range add of 10<sup>9</sup> over 10<sup>5</sup> elements overflows <code>int</code> immediately. In Python, 10<sup>5</sup> operations take on the order of a second; if that is too slow, switching to the iterative layout helps more than micro-optimising the recursive one.</p>
+
+<aside class="callout trap"><p class="callout-title" data-icon="!">The trap: two kinds of tag on one node</p><p>Support both “assign v to a range” and “add v to a range” and the tags must <em>compose</em>. An assign wipes any pending add beneath it; an add on top of a pending assign just increases the assigned value. Smallest counterexample: assign a[0..3] = 5, then add 1 to a[0..3], then query a[0]. If your push applies the pending add first and the pending assign second, you get 5 instead of 6. The fix is to store the tag as a function “x ↦ m·x + c” (assign is m = 0, add is m = 1) and compose functions in the right order. Write the composition rule down before you code it.</p></aside>
+
+<h3 id="fenwick-enough">When a Fenwick tree is enough</h3>
+
+<p>The <a href="dsa-trees.html#range-trees">trees page</a> builds a Fenwick tree (binary indexed tree) in about ten lines. It answers prefix queries for an invertible operation with point updates, and a range is two prefixes subtracted. That covers LeetCode 307 (Range Sum Query, Mutable), counting inversions, and “how many values seen so far are below x” over compressed coordinates. With two Fenwick trees you can even do range add plus range sum. It cannot do range min with arbitrary updates, because min has no subtraction (the trees page has that <a href="dsa-trees.html#ff-tree-fenwick-min">false friend</a>). Rule of thumb: sums and counts with point updates, use Fenwick; anything else, or range assign, use a segment tree.</p>
+
+<div class="misfit" id="ff-rng-segtree-static">
+  <p class="misfit-head"><span>Looks like it fits</span>A segment tree when prefix sums would do</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Range queries” triggers the most powerful tool you know, and you have a template ready.</dd>
+    <dt class="fail">Why it fails</dt><dd>It is correct, just costly: 40 lines instead of 3, O(log n) per query instead of O(1), more chances for an off-by-one, and in an interview it signals that you did not check whether the array changes.</dd>
+    <dt>Breaking input</dt><dd>LeetCode 303 (Range Sum Query, Immutable): no updates at all, so a prefix array answers every query with one subtraction.</dd>
+    <dt class="instead">Use instead</dt><dd>Prefix sums for static invertible queries; sparse table for static idempotent ones.</dd>
+    <dt>Tell-tale sign</dt><dd>The operations list has only queries, or all updates come before all queries.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">LeetCode 732 (My Calendar III) asks, after each booking [start, end), for the maximum number of overlapping bookings so far. Coordinates go up to 10<sup>9</sup>. Which structure, and what is the catch with the coordinates?</span></summary>
+  <div class="a"><p>Each booking is a range add of +1, and the answer is the global maximum: a lazy segment tree with range add and max. The catch is that 10<sup>9</sup> positions cannot be allocated. Two fixes: a dynamic segment tree that creates nodes only when an update reaches them (O(log C) nodes per booking), or, since LeetCode allows only a few hundred bookings, a sorted map of +1/−1 events swept on each call, which is O(n) per booking and fine at that size. Reading the constraints first (the <a href="moves-search.html">Constraints as hints</a> move) tells you which one the problem setter expected.</p></div>
+</details>
+
+<h2 id="sqrt">Square-root decomposition and Mo’s algorithm</h2>
+
+<p>Example first. Split an array of 10,000 elements into 100 blocks of 100 and store each block’s sum. A range query takes the partial blocks at the two ends element by element (at most 2 × 100 steps) and the full blocks in between by their stored sums (at most 100 steps). A point update changes one element and one block sum. Every operation is O(√n), about 300 steps here, against about 30 for a segment tree.</p>
+
+<p>Square-root decomposition is the structure you can write correctly at 2 a.m. It is also more flexible than it looks: a block can store anything (a sorted copy of itself, a frequency table, a lazy “add v to the whole block” tag), and “rebuild the block” is always a valid fallback. Use it when a segment tree node would be awkward to merge, or when the per-block summary is a whole data structure. The cost is speed: √n grows much faster than log n.</p>
+
+<div class="misfit" id="ff-rng-sqrt-big">
+  <p class="misfit-head"><span>Looks like it fits</span>Square-root decomposition at n = 10<sup>6</sup> with a tight time limit</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is simpler than a segment tree and “√n is small”.</dd>
+    <dt class="fail">Why it fails</dt><dd>At n = q = 10<sup>6</sup>, √n = 1,000 and each query touches up to about 3,000 cells: around 3 × 10<sup>9</sup> steps in total. A segment tree needs about 2 × 20 = 40 node visits per query, around 4 × 10<sup>7</sup> in total.</dd>
+    <dt>Breaking input</dt><dd>10<sup>6</sup> queries each spanning almost the whole array with ragged ends, so both partial blocks are nearly full.</dd>
+    <dt class="instead">Use instead</dt><dd>Segment tree or Fenwick tree, O(log n) per operation.</dd>
+    <dt>Tell-tale sign</dt><dd>n and q both near 10<sup>6</sup>, or a time limit of one or two seconds with n · q large. Do the <a href="sys-napkin.html">napkin arithmetic</a> before choosing.</dd>
+  </dl>
+</div>
+
+<h3 id="mo">Mo’s algorithm: reorder offline queries so the window barely moves</h3>
+
+<p>Some range questions do not combine at all. “How many distinct values are in a[l..r]?” cannot be computed from the answers for the two halves, because a value may appear in both. But it is easy to maintain for a <em>window</em> that grows and shrinks by one element at a time: keep a frequency map, and count a value as new when its frequency goes from 0 to 1. So if you answer the queries in an order where consecutive windows are close, the total pointer movement stays small.</p>
+
+<p>Mo’s algorithm (named after Mo Tao, who popularised it in Chinese competitive programming) is that order. Cut the index range into blocks of size about √n. Sort the queries by the block of their left end, and within a block by their right end. Within one block of left ends, the right pointer only moves forward: at most n steps per block, n√n in total. The left pointer moves at most √n per query because it stays inside one block: q√n in total. Overall about (n + q)√n window moves, each O(1). For n = q = 10<sup>5</sup> that is around 6 × 10<sup>7</sup>, comfortable in Java and slow but often workable in Python.</p>
+
+<pre><code class="language-python">import random
+from math import isqrt
+
+
+def distinct_in_ranges(a: list[int], queries: list[tuple[int, int]]) -&gt; list[int]:
+    """Mo's algorithm: answer offline [l, r] distinct-count queries in O((n + q) sqrt n)."""
+    block = max(1, isqrt(len(a)))
+    order = sorted(range(len(queries)), key=lambda i: (queries[i][0] // block, queries[i][1]))
+    freq: dict[int, int] = {}
+    distinct, cur_l, cur_r = 0, 0, -1  # current window a[cur_l..cur_r], empty to start
+    ans = [0] * len(queries)
+
+    def add(v: int) -&gt; None:
+        nonlocal distinct
+        freq[v] = freq.get(v, 0) + 1
+        distinct += freq[v] == 1
+
+    def remove(v: int) -&gt; None:
+        nonlocal distinct
+        freq[v] -= 1
+        distinct -= freq[v] == 0
+
+    for qi in order:
+        l, r = queries[qi]
+        while cur_r &lt; r:
+            cur_r += 1; add(a[cur_r])
+        while cur_l &gt; l:
+            cur_l -= 1; add(a[cur_l])
+        while cur_r &gt; r:
+            remove(a[cur_r]); cur_r -= 1
+        while cur_l &lt; l:
+            remove(a[cur_l]); cur_l += 1
+        ans[qi] = distinct
+    return ans
+
+
+if __name__ == "__main__":
+    for _ in range(200):
+        a = [random.randint(0, 8) for _ in range(random.randint(1, 40))]
+        qs = []
+        for _ in range(25):
+            l = random.randrange(len(a)); qs.append((l, random.randrange(l, len(a))))
+        assert distinct_in_ranges(a, qs) == [len(set(a[l:r + 1])) for l, r in qs]
+    print("all checks passed")</code></pre>
+<p class="code-note">Python only; the Java version is a direct translation with an <code>int[]</code> frequency array after coordinate compression. The add and remove functions are the only problem-specific part, so the same skeleton counts pairs of equal elements, the sum of value × frequency², and so on. Requires every query up front.</p>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: the offline sweep often beats Mo’s</p><p>For distinct counts there is an O((n + q) log n) alternative. Sort queries by right end. Sweep r from left to right, and keep a Fenwick tree where position i holds 1 if a[i] is the <em>latest</em> occurrence of its value so far. When a[r] arrives, clear the mark at its previous occurrence and set the mark at r. Then the answer for every query ending at r is the Fenwick sum over [l, r]. The pattern “sort queries by one endpoint, sweep, keep a structure that is correct for the current endpoint” solves a large family of offline problems. <b>Use it:</b> whenever queries are known up front, ask “if I processed them sorted by right end, what would I need to remember?” before reaching for anything heavier.</p></aside>
+
+<h2 id="merge-sort-tree">Merge sort tree: order statistics on a range</h2>
+
+<p>Question: how many elements of a[l..r] are at most x? Prefix sums cannot do it for arbitrary x, and a sparse table cannot either. Take the segment tree shape, but let each node store its whole range <em>sorted</em>. The root holds the sorted array, its children hold the sorted halves, and the leaves hold single elements. Building it is merge sort with every intermediate result kept: O(n log n) memory and time.</p>
+
+<p>A query splits [l, r] into O(log n) nodes exactly like a segment tree, then binary-searches x in each node’s sorted list: O(log<sup>2</sup> n). For the k-th smallest element of a[l..r], <a href="dsa-binary-search.html">bisect on the answer</a>: find the smallest v with count(≤ v) ≥ k. That costs another log factor, O(log V · log<sup>2</sup> n) for values in a range of size V.</p>
+
+<pre><code class="language-python">import random
+from bisect import bisect_right
+from heapq import merge
+
+
+class MergeSortTree:
+    """Segment tree whose node stores its range sorted. Count of values &lt;= x in a[l..r]: O(log^2 n)."""
+
+    def __init__(self, a: list[int]):
+        self.n = len(a)
+        self.t = [[] for _ in range(2 * self.n)]
+        for i, v in enumerate(a):
+            self.t[self.n + i] = [v]
+        for i in range(self.n - 1, 0, -1):
+            self.t[i] = list(merge(self.t[2 * i], self.t[2 * i + 1]))
+
+    def count_leq(self, l: int, r: int, x: int) -&gt; int:
+        res, l, r = 0, l + self.n, r + self.n + 1
+        while l &lt; r:  # same boundary walk as the iterative segment tree
+            if l &amp; 1:
+                res += bisect_right(self.t[l], x); l += 1
+            if r &amp; 1:
+                r -= 1; res += bisect_right(self.t[r], x)
+            l //= 2; r //= 2
+        return res
+
+    def kth_smallest(self, l: int, r: int, k: int, lo: int, hi: int) -&gt; int:
+        """Bisect on the answer: smallest v in [lo, hi] with count_leq(l, r, v) &gt;= k."""
+        while lo &lt; hi:
+            mid = (lo + hi) // 2
+            if self.count_leq(l, r, mid) &gt;= k:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+
+if __name__ == "__main__":
+    for _ in range(200):
+        a = [random.randint(0, 30) for _ in range(random.randint(1, 25))]
+        mt = MergeSortTree(a)
+        for _ in range(30):
+            l = random.randrange(len(a)); r = random.randrange(l, len(a)); x = random.randint(-1, 31)
+            assert mt.count_leq(l, r, x) == sum(v &lt;= x for v in a[l:r + 1])
+            k = random.randint(1, r - l + 1)
+            assert mt.kth_smallest(l, r, k, 0, 30) == sorted(a[l:r + 1])[k - 1]
+    print("all checks passed")</code></pre>
+<p class="code-note">Python only. Memory is n·(log₂ n + 1) values, about 1.8 million for n = 10<sup>5</sup>. The structure is static; an update would have to rewrite a sorted list at every level.</p>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: wavelet trees and persistent segment trees</p><p>The k-th smallest in a range is a classic problem with faster, fancier answers: a <em>persistent segment tree</em> (keep every version of a count tree after inserting each prefix, then subtract version l − 1 from version r) or a <em>wavelet tree</em> (split by value bits instead of by position) both answer it in O(log n). You will rarely write them, but knowing they exist stops you from forcing an O(n) per query solution when someone asks for “median of any range” at scale. <b>Use it:</b> if a design needs arbitrary range quantiles over a static log, search for these names before inventing something.</p></aside>
+
+<h2 id="merge-count">Counting during merge sort</h2>
+
+<p>The <a href="dsa-heaps.html#inversions">heaps and sorting page</a> counts inversions (pairs i &lt; j with a[i] &gt; a[j]) by merge sort in O(n log n). That trick generalises to a whole family of “count pairs (i, j) with i &lt; j and some condition on a[i], a[j]” problems, and the generalisation rests on one observation.</p>
+
+<aside class="callout insight"><p class="callout-title" data-icon="i">The key insight</p><p>At every merge step, every pair (i, j) with i in the left half and j in the right half automatically satisfies i &lt; j, because the left half came from earlier positions. And both halves are already sorted. So for a monotone condition such as “a[i] &gt; 2·a[j]”, as you move through the left half in increasing order, the set of right-half elements that satisfy the condition grows by a prefix. A single pointer that only moves forward counts all cross pairs in linear time. Each pair is counted at exactly one level (the level where i and j are first split apart), so the total is O(n log n).</p></aside>
+
+<p>This is <a href="moves-search.html">Decompose</a> plus <a href="moves-search.html">Brute force minus repeated work</a>: the brute force checks n²/2 pairs; the recursion groups them into blocks where sortedness lets you count a whole block with one pointer sweep.</p>
+
+<h3 id="lc315">Worked example: Count of Smaller Numbers After Self (LeetCode 315)</h3>
+
+<p>For each i, count j &gt; i with nums[j] &lt; nums[i]. Example: [5, 2, 6, 1] → [2, 1, 1, 0].</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Output an array, not one number. For each element, count smaller elements to its right. n up to 10<sup>5</sup>, values may be negative and repeat.</li>
+  <li><span class="tag">O</span> It is the inversion count, broken down per left element. The inversion count is a sum; here I need the summands.</li>
+  <li><span class="tag">L</span> Small cases: [1] → [0]. [2, 1] → [1, 0]. [1, 1] → [0, 0], so equal values do not count: the comparison is strict.</li>
+  <li class="wrong"><span class="tag">V</span> Sort a copy and binary-search each element’s rank. Wrong: rank counts smaller elements on both sides, and I only want the right side.</li>
+  <li><span class="tag">V</span> Merge sort. When I merge, every right-half element that is emitted before left element x is smaller than x and was to its right. Count them for x.</li>
+  <li class="aha"><span class="tag">O</span> The values move during sorting, so the counts must follow original positions. Sort <em>indices</em> by value, and add to counts[idx] when an index is emitted from the left half. The number of right-half elements emitted so far is j − mid.</li>
+  <li><span class="tag">E</span> Ties: emit a right-half element first only if it is strictly smaller, so equal values are not counted. The randomised check against an O(n²) brute force with many duplicates confirms it.</li>
+  <li><span class="tag">D</span> O(n log n) time, O(n) extra space. Journal line: “count pairs with i &lt; j and a condition: merge sort over indices, count at each merge.”</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def count_smaller(nums: list[int]) -&gt; list[int]:
+    """LC 315: counts[i] = number of j &gt; i with nums[j] &lt; nums[i]. O(n log n)."""
+    n = len(nums)
+    counts = [0] * n
+    idx = list(range(n))  # sort indices, so counts follow the original positions
+
+    def sort(lo: int, hi: int) -&gt; None:  # sorts idx[lo:hi] by value
+        if hi - lo &lt;= 1:
+            return
+        mid = (lo + hi) // 2
+        sort(lo, mid)
+        sort(mid, hi)
+        merged, j = [], mid
+        for i in range(lo, mid):
+            # Every right-half item placed before left item i is smaller and was to its right.
+            while j &lt; hi and nums[idx[j]] &lt; nums[idx[i]]:
+                merged.append(idx[j])
+                j += 1
+            counts[idx[i]] += j - mid
+            merged.append(idx[i])
+        merged.extend(idx[j:hi])
+        idx[lo:hi] = merged
+
+    sort(0, n)
+    return counts
+
+
+if __name__ == "__main__":
+    assert count_smaller([5, 2, 6, 1]) == [2, 1, 1, 0]
+    assert count_smaller([-1, -1]) == [0, 0]
+    assert count_smaller([]) == []
+    for _ in range(500):
+        a = [random.randint(-5, 5) for _ in range(random.randint(0, 25))]
+        brute = [sum(a[j] &lt; a[i] for j in range(i + 1, len(a))) for i in range(len(a))]
+        assert count_smaller(a) == brute
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class CountSmallerDemo {
+    /** LC 315 by merge sort over indices; counts[i] = #{j &gt; i : nums[j] &lt; nums[i]}. */
+    static int[] countSmaller(int[] nums) {
+        int n = nums.length;
+        int[] counts = new int[n], idx = new int[n], tmp = new int[n];
+        for (int i = 0; i &lt; n; i++) idx[i] = i;
+        sort(nums, idx, tmp, counts, 0, n);
+        return counts;
+    }
+
+    static void sort(int[] nums, int[] idx, int[] tmp, int[] counts, int lo, int hi) {
+        if (hi - lo &lt;= 1) return;
+        int mid = (lo + hi) &gt;&gt;&gt; 1;
+        sort(nums, idx, tmp, counts, lo, mid);
+        sort(nums, idx, tmp, counts, mid, hi);
+        int j = mid, k = lo;
+        for (int i = lo; i &lt; mid; i++) {
+            // right-half items already emitted are smaller and came from the right
+            while (j &lt; hi &amp;&amp; nums[idx[j]] &lt; nums[idx[i]]) tmp[k++] = idx[j++];
+            counts[idx[i]] += j - mid;
+            tmp[k++] = idx[i];
+        }
+        while (j &lt; hi) tmp[k++] = idx[j++];
+        System.arraycopy(tmp, lo, idx, lo, hi - lo);
+    }
+
+    public static void main(String[] args) {
+        if (!Arrays.equals(countSmaller(new int[]{5, 2, 6, 1}), new int[]{2, 1, 1, 0})) throw new AssertionError("example");
+        Random rnd = new Random(3);
+        for (int t = 0; t &lt; 500; t++) {
+            int n = rnd.nextInt(26);
+            int[] a = new int[n], brute = new int[n];
+            for (int i = 0; i &lt; n; i++) a[i] = rnd.nextInt(11) - 5;
+            for (int i = 0; i &lt; n; i++) for (int j = i + 1; j &lt; n; j++) if (a[j] &lt; a[i]) brute[i]++;
+            if (!Arrays.equals(countSmaller(a), brute)) throw new AssertionError("random " + t);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The alternative is a Fenwick tree over compressed values, scanning from the right: before inserting nums[i], query how many inserted values are below it. Same O(n log n), and it works online as values arrive from the right. Pick whichever you can write without bugs; know both.</p>
+
+<h3 id="lc493-327">Reverse Pairs (LeetCode 493) and Count of Range Sum (LeetCode 327)</h3>
+
+<p><strong>Reverse Pairs</strong> counts i &lt; j with nums[i] &gt; 2·nums[j]. The condition is not the merge order itself, so separate the two jobs: first count with a pointer over both sorted halves, then merge. For each x in the sorted left half, advance j while x &gt; 2·right[j]; since x only grows, j never moves back, and j is the count for x.</p>
+
+<p><strong>Count of Range Sum</strong> counts subarrays whose sum lies in [lower, upper]. A subarray sum is P[j] − P[i] for prefix sums with i &lt; j, so this is “count pairs i &lt; j in the prefix array with lower ≤ P[j] − P[i] ≤ upper”. That is the same family. For each p in the sorted left half, the valid right-half values form a window [p + lower, p + upper], and both window edges only move right as p grows. Two pointers, linear per merge. It is a nice example of <a href="moves-search.html">Reduce to a known problem</a>: subarray sums become pairs of prefixes, and pairs of prefixes become a merge-sort count.</p>
+
+<pre><code class="language-python">import random
+from heapq import merge
+from itertools import accumulate
+
+
+def count_cross(a: list[int], pairs_between) -&gt; int:
+    """Merge sort that adds pairs_between(left_sorted, right_sorted) at every level."""
+    def go(xs: list[int]) -&gt; tuple[list[int], int]:
+        if len(xs) &lt;= 1:
+            return xs, 0
+        mid = len(xs) // 2
+        left, c1 = go(xs[:mid])
+        right, c2 = go(xs[mid:])
+        return list(merge(left, right)), c1 + c2 + pairs_between(left, right)
+    return go(a)[1]
+
+
+def reverse_pairs(nums: list[int]) -&gt; int:
+    """LC 493: pairs i &lt; j with nums[i] &gt; 2 * nums[j]."""
+    def between(left, right):
+        c = j = 0
+        for x in left:  # left is sorted, so the boundary j only moves right
+            while j &lt; len(right) and x &gt; 2 * right[j]:
+                j += 1
+            c += j
+        return c
+    return count_cross(nums, between)
+
+
+def count_range_sum(nums: list[int], lower: int, upper: int) -&gt; int:
+    """LC 327: subarrays with lower &lt;= sum &lt;= upper, as pairs of prefix sums P[i] &lt; P[j] in index."""
+    prefix = [0, *accumulate(nums)]
+
+    def between(left, right):
+        c = lo = hi = 0
+        for p in left:  # count right values q with lower &lt;= q - p &lt;= upper
+            while lo &lt; len(right) and right[lo] - p &lt; lower:
+                lo += 1
+            while hi &lt; len(right) and right[hi] - p &lt;= upper:
+                hi += 1
+            c += hi - lo
+        return c
+    return count_cross(prefix, between)
+
+
+if __name__ == "__main__":
+    assert reverse_pairs([1, 3, 2, 3, 1]) == 2
+    assert reverse_pairs([2, 4, 3, 5, 1]) == 3
+    assert count_range_sum([-2, 5, -1], -2, 2) == 3
+    for _ in range(400):
+        a = [random.randint(-8, 8) for _ in range(random.randint(0, 20))]
+        n = len(a)
+        assert reverse_pairs(a) == sum(a[i] &gt; 2 * a[j] for i in range(n) for j in range(i + 1, n))
+        lo = random.randint(-6, 3)
+        hi = lo + random.randint(0, 6)
+        assert count_range_sum(a, lo, hi) == sum(lo &lt;= sum(a[i:j]) &lt;= hi for i in range(n) for j in range(i + 1, n + 1))
+    print("all checks passed")</code></pre>
+<p class="code-note">Python only (the Java versions follow <code>CountSmallerDemo</code>). The helper takes the counting rule as a function, so the merge-sort skeleton is written once. In Java, compute <code>2L * nums[j]</code> and keep prefix sums in <code>long</code>: with values up to 2<sup>31</sup> − 1, both overflow <code>int</code>, and LeetCode 493 includes such tests.</p>
+
+<details class="think">
+  <summary><span class="q">Why does the counting pass in Reverse Pairs have to be separate from the merge, while in LeetCode 315 it can happen during the merge?</span></summary>
+  <div class="a"><p>In 315 the condition (“right element smaller than left element”) is exactly the merge’s own comparison, so the order in which the merge emits elements already answers it. In 493 the condition compares x with 2·y, which is a different order: y may need to be emitted after x by value and still satisfy x &gt; 2·y if both are negative, or not satisfy it when y is slightly smaller than x. One pointer per condition, run before the merge, keeps both correct.</p></div>
+</details>
+
+<div class="misfit" id="ff-rng-merge-online">
+  <p class="misfit-head"><span>Looks like it fits</span>Merge-sort counting when answers are needed as data arrives</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“For each element, count earlier elements greater than it” is the inversion pattern, and you just learned to count those during a merge.</dd>
+    <dt class="fail">Why it fails</dt><dd>Merge sort needs the whole array before the first merge finishes. If each answer must be returned when its element arrives, or if values are updated between queries, there is no array to sort.</dd>
+    <dt>Breaking input</dt><dd>A stream 5, 2, 6, 1 where the service must reply after each arrival with “how many earlier values exceed this one”: 0, 1, 0, 3. Merge sort emits nothing until it has seen all four.</dd>
+    <dt class="instead">Use instead</dt><dd>A Fenwick tree over compressed (or bounded) values, or an order-statistics tree: O(log n) per arrival.</dd>
+    <dt>Tell-tale sign</dt><dd>“After each insertion”, “online”, “stream”, or update operations between queries.</dd>
+  </dl>
+</div>
+
+<h2 id="two-stack-window">The two-stack queue: sliding windows for operations you cannot undo</h2>
+
+<p>Back to the hook: the shortest subarray with gcd 1. Two observations organise the problem. First, gcd only shrinks or stays the same as a window grows, so once a window has gcd 1, every window containing it does too. That monotonicity is exactly what makes two pointers valid: for each right end, shrink the left end while the gcd is still 1, and record the length before each shrink. Second, the window needs an aggregate that supports “add on the right” and “remove on the left”. Adding is easy: g = gcd(g, x). Removing is the problem. gcd(12, 18, 10) = 2, and after removing 12 you need gcd(18, 10) = 2 again, but from g = 2 alone there is no way to know whether 12 was the element holding it down.</p>
+
+<p>The <a href="dsa-stacks.html#two-stacks">stacks page</a> builds a FIFO queue from two stacks and mentions that each stack can carry a running aggregate. Here is why that matters. A stack never has the removal problem: you only ever pop the most recent push, so if every entry stores “aggregate of me and everything below me”, popping just reveals the previous answer, already computed. That is the min-stack trick, and it works for any associative operation because you never undo anything; you only forget the top.</p>
+
+<p>So build the window as a queue from two such stacks:</p>
+<ul>
+  <li>The <strong>inbox</strong> receives new elements. Each entry stores op(everything below it in the inbox, itself).</li>
+  <li>The <strong>outbox</strong> holds older elements with the oldest on top. Each entry stores op(itself, everything below it in the outbox).</li>
+  <li>The window aggregate is op(outbox top’s aggregate, inbox top’s aggregate): older elements on the left, newer on the right.</li>
+  <li>To pop the oldest element, pop the outbox. If the outbox is empty, first pour the entire inbox into it, recomputing aggregates as you go. Each element is poured at most once in its life, so every operation is O(1) amortised.</li>
+</ul>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="A sliding window 12, 18, 30, 10, 15 stored as two stacks. The outbox holds the older items 12, 18, 30 with 12 on top; each entry stores the gcd of itself and everything below it: 30 stores 30, 18 stores 6, 12 stores 6. The inbox holds the newer items 10 and 15 with 15 on top; 10 stores 10 and 15 stores gcd 5. Pops take 12 from the outbox top; pushes go onto the inbox top. When the outbox is empty, the inbox is poured into it, reversing its order. The window gcd is gcd of the two top aggregates, gcd(6, 5) = 1.">
+      <defs>
+        <marker id="dsa-ranges-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="dsa-ranges-f4-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">A window as two stacks, each carrying its aggregate</text>
+      <text x="16" y="50" class="t-small t-muted">window, oldest first: 12, 18, 30, 10, 15 · each entry shows value · gcd of itself and all below it</text>
+      <text x="275" y="122" text-anchor="middle" class="t-small t-muted">outbox (older, oldest on top)</text>
+      <text x="625" y="122" text-anchor="middle" class="t-small t-muted">inbox (newer, newest on top)</text>
+      <path d="M 194 136 L 194 256 L 356 256 L 356 136" fill="none" class="edge-strong"/>
+      <path d="M 544 136 L 544 256 L 706 256 L 706 136" fill="none" class="edge-strong"/>
+      <rect x="200" y="144" width="150" height="32" rx="5" class="box-accent"/><text x="275" y="165" text-anchor="middle">12 · agg 6</text>
+      <rect x="200" y="182" width="150" height="32" rx="5" class="box"/><text x="275" y="203" text-anchor="middle">18 · agg 6</text>
+      <rect x="200" y="220" width="150" height="32" rx="5" class="box"/><text x="275" y="241" text-anchor="middle">30 · agg 30</text>
+      <rect x="550" y="182" width="150" height="32" rx="5" class="box-accent"/><text x="625" y="203" text-anchor="middle">15 · agg 5</text>
+      <rect x="550" y="220" width="150" height="32" rx="5" class="box"/><text x="625" y="241" text-anchor="middle">10 · agg 10</text>
+      <path d="M 194 160 L 70 160" fill="none" class="edge-strong" marker-end="url(#dsa-ranges-f4-ah)"/>
+      <text x="132" y="150" text-anchor="middle" class="t-small">pop → 12</text>
+      <path d="M 830 198 L 712 198" fill="none" class="edge-strong" marker-end="url(#dsa-ranges-f4-ah)"/>
+      <text x="771" y="188" text-anchor="middle" class="t-small">push</text>
+      <path d="M 625 262 C 625 304, 275 304, 275 266" fill="none" class="edge-accent dashed" marker-end="url(#dsa-ranges-f4-ah-acc)"/>
+      <text x="450" y="314" text-anchor="middle" class="t-small t-accent">pour the whole inbox only when the outbox is empty (order reverses)</text>
+      <rect x="230" y="334" width="440" height="44" rx="6" class="box-drill"/>
+      <text x="450" y="361" text-anchor="middle">window gcd = gcd(6, 5) = 1</text>
+    </svg>
+  </div>
+  <figcaption><b>Two stacks that each store “aggregate of me and everything below me” give a queue whose total aggregate costs one operation.</b> Nothing is ever undone: a pop only forgets the top of the outbox, revealing an aggregate that was already computed. The highlighted tops are the only two values the window aggregate needs.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from math import gcd
+from typing import Callable, Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class AggQueue(Generic[T]):
+    """FIFO queue whose aggregate op(oldest, ..., newest) is O(1).
+
+    op only has to be associative: no inverse, no idempotence, not even commutativity.
+    """
+
+    def __init__(self, op: Callable[[T, T], T], identity: T):
+        self.op, self.identity = op, identity
+        self.inbox: list[tuple[T, T]] = []   # (value, op of inbox from its bottom up to here)
+        self.outbox: list[tuple[T, T]] = []  # (value, op from here down to outbox bottom)
+
+    def __len__(self) -&gt; int:
+        return len(self.inbox) + len(self.outbox)
+
+    def push(self, x: T) -&gt; None:
+        agg = self.op(self.inbox[-1][1], x) if self.inbox else x
+        self.inbox.append((x, agg))
+
+    def pop(self) -&gt; T:
+        if not self.outbox:  # pour: each item moves at most once, so O(1) amortised
+            while self.inbox:
+                x, _ = self.inbox.pop()
+                agg = self.op(x, self.outbox[-1][1]) if self.outbox else x
+                self.outbox.append((x, agg))
+        return self.outbox.pop()[0]
+
+    def aggregate(self) -&gt; T:
+        front = self.outbox[-1][1] if self.outbox else self.identity
+        back = self.inbox[-1][1] if self.inbox else self.identity
+        return self.op(front, back)  # outbox holds the older items
+
+
+def shortest_gcd_one(a: list[int]) -&gt; int:
+    """Length of the shortest subarray with gcd 1, or -1. O(n log V)."""
+    q, best = AggQueue(gcd, 0), len(a) + 1
+    for x in a:
+        q.push(x)
+        while q and q.aggregate() == 1:  # gcd 1 survives extension, so shrinking is safe
+            best = min(best, len(q))
+            q.pop()
+    return best if best &lt;= len(a) else -1
+
+
+def brute(a: list[int]) -&gt; int:
+    best = len(a) + 1
+    for i in range(len(a)):
+        g = 0
+        for j in range(i, len(a)):
+            g = gcd(g, a[j])
+            if g == 1:
+                best = min(best, j - i + 1)
+                break
+    return best if best &lt;= len(a) else -1
+
+
+if __name__ == "__main__":
+    assert shortest_gcd_one([6, 10, 15]) == 3
+    assert shortest_gcd_one([4, 6, 8]) == -1
+    assert shortest_gcd_one([2, 3]) == 2
+    for _ in range(500):
+        a = [random.choice([2, 3, 4, 6, 9, 10, 12, 15, 30]) for _ in range(random.randint(0, 25))]
+        assert shortest_gcd_one(a) == brute(a)
+    # Non-commutative op: string concatenation must come out in FIFO order.
+    q, window = AggQueue(lambda x, y: x + y, ""), []
+    for _ in range(300):
+        if window and random.random() &lt; 0.45:
+            assert q.pop() == window.pop(0)
+        else:
+            c = random.choice("abc"); q.push(c); window.append(c)
+        assert q.aggregate() == "".join(window)
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.BinaryOperator;
+
+public class AggQueueDemo {
+    /** FIFO queue with O(1) aggregate for any associative op. */
+    static final class AggQueue&lt;T&gt; {
+        record Entry&lt;T&gt;(T value, T agg) {}
+        final ArrayDeque&lt;Entry&lt;T&gt;&gt; inbox = new ArrayDeque&lt;&gt;(), outbox = new ArrayDeque&lt;&gt;();
+        final BinaryOperator&lt;T&gt; op;
+        final T identity;
+
+        AggQueue(BinaryOperator&lt;T&gt; op, T identity) { this.op = op; this.identity = identity; }
+
+        int size() { return inbox.size() + outbox.size(); }
+
+        void push(T x) { inbox.push(new Entry&lt;&gt;(x, inbox.isEmpty() ? x : op.apply(inbox.peek().agg(), x))); }
+
+        T pop() {
+            if (outbox.isEmpty()) // pour; each item moves once, so O(1) amortised
+                while (!inbox.isEmpty()) {
+                    T x = inbox.pop().value();
+                    outbox.push(new Entry&lt;&gt;(x, outbox.isEmpty() ? x : op.apply(x, outbox.peek().agg())));
+                }
+            return outbox.pop().value();
+        }
+
+        T aggregate() { // outbox holds the older items, so it goes on the left
+            T front = outbox.isEmpty() ? identity : outbox.peek().agg();
+            T back = inbox.isEmpty() ? identity : inbox.peek().agg();
+            return op.apply(front, back);
+        }
+    }
+
+    static int gcd(int a, int b) { return b == 0 ? a : gcd(b, a % b); }
+
+    static int shortestGcdOne(int[] a) {
+        AggQueue&lt;Integer&gt; q = new AggQueue&lt;&gt;(AggQueueDemo::gcd, 0);
+        int best = a.length + 1;
+        for (int x : a) {
+            q.push(x);
+            while (q.size() &gt; 0 &amp;&amp; q.aggregate() == 1) { best = Math.min(best, q.size()); q.pop(); }
+        }
+        return best &lt;= a.length ? best : -1;
+    }
+
+    static int brute(int[] a) {
+        int best = a.length + 1;
+        for (int i = 0; i &lt; a.length; i++) {
+            int g = 0;
+            for (int j = i; j &lt; a.length; j++) if ((g = gcd(g, a[j])) == 1) { best = Math.min(best, j - i + 1); break; }
+        }
+        return best &lt;= a.length ? best : -1;
+    }
+
+    public static void main(String[] args) {
+        if (shortestGcdOne(new int[]{6, 10, 15}) != 3) throw new AssertionError("example");
+        int[] pool = {2, 3, 4, 6, 9, 10, 12, 15, 30};
+        Random rnd = new Random(5);
+        for (int t = 0; t &lt; 500; t++) {
+            int[] a = new int[rnd.nextInt(26)];
+            for (int i = 0; i &lt; a.length; i++) a[i] = pool[rnd.nextInt(pool.length)];
+            if (shortestGcdOne(a) != brute(a)) throw new AssertionError(Arrays.toString(a));
+        }
+        AggQueue&lt;String&gt; q = new AggQueue&lt;&gt;(String::concat, ""); // non-commutative check
+        ArrayDeque&lt;String&gt; window = new ArrayDeque&lt;&gt;();
+        for (int t = 0; t &lt; 300; t++) {
+            if (!window.isEmpty() &amp;&amp; rnd.nextInt(100) &lt; 45) {
+                if (!q.pop().equals(window.pollFirst())) throw new AssertionError("pop order");
+            } else { String c = "" + "abc".charAt(rnd.nextInt(3)); q.push(c); window.addLast(c); }
+            if (!q.aggregate().equals(String.join("", window))) throw new AssertionError("aggregate order");
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Each element is pushed once, poured once and popped once, and each of those does one gcd, so the gcd window runs in O(n log V) for values up to V (Euclid’s algorithm takes O(log V) steps). The brute force is O(n²) gcd calls. The tests also run the queue with string concatenation, which is associative but not commutative, to prove the aggregate keeps FIFO order; that is what lets the same class slide a window of matrix products.</p>
+
+<p><strong>Why not the monotonic deque?</strong> The <a href="dsa-stacks.html#monotonic-deque">monotonic deque</a> works for max because of <em>dominance</em>: once a newer, larger element arrives, every older smaller element can never be the window maximum again, so you throw it away. That is what keeps the deque short. gcd has no dominance. In the window [6, 10, 15], every pair has gcd above 1 (2, 3 and 5) and only all three together reach 1. No element can be discarded as “never the answer”, so a deque would have to keep all of them, and then it is just the window. Ask the dominance question first: “can a newer element make an older one irrelevant?” Yes for min and max; no for gcd, AND, OR, sum and products.</p>
+
+<div class="misfit" id="ff-rng-deque-gcd">
+  <p class="misfit-head"><span>Looks like it fits</span>A monotonic deque, or a running value, for a gcd window</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Sliding window” plus “aggregate of the window” is the deque’s home ground, and gcd feels min-like because it only shrinks.</dd>
+    <dt class="fail">Why it fails</dt><dd>No dominance (no element is ever provably useless) and no inverse (a running gcd cannot forget an element that leaves).</dd>
+    <dt>Breaking input</dt><dd>Window [6, 10, 15], then drop 6. The running gcd stays 1; the true gcd of [10, 15] is 5 (checked by script).</dd>
+    <dt class="instead">Use instead</dt><dd>Two-stack queue with aggregates: O(1) amortised per step for any associative operation.</dd>
+    <dt>Tell-tale sign</dt><dd>The operation is idempotent or associative but not “pick one element”: gcd, AND, OR, lcm, products, matrix multiplication.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">“Shortest subarray with bitwise OR at least k” (LeetCode 3097). OR has no inverse either. Is there a way to make it invertible instead of using two stacks?</span></summary>
+  <div class="a"><p>Yes: change the representation. Keep, for each of the ~30 bit positions, a count of window elements that have that bit set. Adding and removing an element updates the counts, and the window OR is “bits whose count is positive”. Counts are invertible, so the window becomes an ordinary sliding window with O(30) work per step. The two-stack queue also works, unchanged. The general lesson: when an operation lacks an inverse, either find a richer summary that has one, or use a structure that never needs one.</p></div>
+</details>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: only O(log V) distinct gcds end at any position</p><p>Fix a right end r and look at gcd(a[l..r]) as l moves left. Each time the value changes, it drops to a proper divisor, so it at least halves. Hence there are at most about log₂ V + 1 distinct values. Keep the list of (gcd value, leftmost start) pairs for subarrays ending at r; extending to r + 1 maps each value through gcd with a[r + 1] and merges duplicates. That answers “count subarrays with gcd equal to g”, “longest subarray with gcd above 1” and many more in O(n log² V). The same holds for AND and OR (each change flips at least one bit, so at most about 30 distinct values for 32-bit ints). <b>Use it:</b> whenever a problem asks about all subarrays under gcd, AND or OR, assume the number of distinct values per endpoint is tiny and enumerate them.</p></aside>
+
+<aside class="callout didyouknow"><p class="callout-title" data-icon="?">Did you know</p><p>Stream processing systems face this exact problem when they compute windowed aggregates over events, and the research literature on sliding-window aggregation (for example, work by Kanat Tangwongsan, Martin Hirzel and Scott Schneider) uses the two-stack idea as a baseline and builds de-amortised variants that guarantee O(1) per event in the worst case, not just on average. If you ever write a windowed metric in a Lambda or a Kinesis consumer that computes “max over the last 5 minutes” or a non-invertible aggregate, this is the structure to reach for before re-scanning the window on every event.</p></aside>
+
+<h2 id="streams">Stream problems: the data never stops</h2>
+
+<p>A stream problem gives you elements one at a time and asks questions in between, with less memory than the whole stream. The question tells you what you must remember. Everything else can be dropped. The table maps the common questions to their structures; most are covered elsewhere in this guide and linked.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Stream question</th><th>Structure</th><th>Cost per element</th><th>Where</th></tr></thead>
+  <tbody>
+    <tr><td>k-th largest so far (LeetCode 703)</td><td>Min-heap of size k; its root is the answer</td><td class="num">O(log k)</td><td>Below</td></tr>
+    <tr><td>Running median of everything so far</td><td>Two heaps facing each other</td><td class="num">O(log n)</td><td><a href="dsa-heaps.html#median">Heaps</a></td></tr>
+    <tr><td>Median of the last k (LeetCode 480)</td><td>Two heaps + lazy deletion, or a sorted window</td><td class="num">O(log n) or O(k)</td><td>Below</td></tr>
+    <tr><td>Moving average of the last k</td><td>Queue + running sum (sum is invertible)</td><td class="num">O(1)</td><td>Below</td></tr>
+    <tr><td>Max or min of the last k</td><td>Monotonic deque</td><td class="num">O(1) amortised</td><td><a href="dsa-stacks.html#monotonic-deque">Stacks</a></td></tr>
+    <tr><td>gcd, AND, OR, product of the last k</td><td>Two-stack queue with aggregates</td><td class="num">O(1) amortised</td><td><a href="#two-stack-window">Above</a></td></tr>
+    <tr><td>Events in the last T seconds (LeetCode 933)</td><td>Queue of timestamps, pop expired</td><td class="num">O(1) amortised</td><td>–</td></tr>
+    <tr><td>Disjoint intervals covered so far (LeetCode 352)</td><td>Sorted map of interval starts</td><td class="num">O(log n) search</td><td>Below</td></tr>
+    <tr><td>Rank of the new value among all seen</td><td>Fenwick tree over compressed values, or order-statistics tree</td><td class="num">O(log n)</td><td><a href="dsa-trees.html#range-trees">Trees</a></td></tr>
+    <tr><td>Items occurring more than n/k times</td><td>Misra–Gries (k − 1 counters)</td><td class="num">O(1) amortised</td><td><a href="dsa-heaps.html#heavy-hitters">Heaps</a></td></tr>
+    <tr><td>Approximate frequency of any item</td><td>Count-min sketch</td><td class="num">O(d) hashes</td><td><a href="sys-structures.html#cms">Structures</a></td></tr>
+    <tr><td>Approximate distinct count</td><td>HyperLogLog</td><td class="num">O(1)</td><td><a href="sys-structures.html#hll">Structures</a></td></tr>
+    <tr><td>Uniform random sample of k items</td><td>Reservoir sampling</td><td class="num">O(1)</td><td><a href="dsa-backtracking.html#reservoir">Backtracking</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="kth-stream">Kth largest in a stream and the moving average</h3>
+
+<p>LeetCode 703 keeps a <em>min</em>-heap of the k largest values seen. A new value enters; if the heap now has k + 1 values, the smallest leaves. The root is the k-th largest. The direction confuses people: you want large values, so you keep a min-heap, because the thing you need to evict quickly is the smallest of the kept ones. A moving average of the last k values needs only a queue and a running sum: add the new value, subtract the one that falls out. Sum is invertible, so no clever structure is needed.</p>
+
+<h3 id="window-median">Sliding Window Median (LeetCode 480)</h3>
+
+<p>The running median uses two heaps: a max-heap for the lower half and a min-heap for the upper half. A window adds deletions, and heaps cannot delete an arbitrary element efficiently. Two standard answers:</p>
+<ul>
+  <li><strong>Lazy deletion.</strong> Do not remove the leaving element. Record it in a “to delete” count map, adjust a balance counter as if it were gone, and discard it only when it surfaces at a heap’s root. Heaps may grow with dead entries, so the bound is O(n log n) overall. Correct but fiddly; the <a href="dsa-heaps.html#ff-heap-window-median">heaps page’s false friend</a> shows why the plain running-median code fails here.</li>
+  <li><strong>A sorted window.</strong> Keep the k current values sorted, remove the leaving value by binary search, insert the new one. In Python, <code>bisect</code> on a list makes each step O(k) because of element shifts, which is fast in practice for k up to tens of thousands. In Java, two <code>TreeSet</code>s of indices ordered by (value, index) give O(log k) per step. In production Python, the third-party <code>sortedcontainers.SortedList</code> gives O(log n)-ish operations.</li>
+</ul>
+
+<h3 id="disjoint-intervals">Data Stream as Disjoint Intervals (LeetCode 352)</h3>
+
+<p>Numbers arrive; after each, report the covered values as sorted disjoint intervals. A new value v can only interact with the interval just before it and the interval just after it: it is already inside one, extends one, bridges both, or stands alone. A sorted map keyed by interval start finds both neighbours in O(log n) (<code>TreeMap.floorKey</code> and <code>ceilingKey</code> in Java). The Python version below uses parallel sorted lists, which is O(n) per insert because of list shifts but short and clear.</p>
+
+<pre><code class="language-python">import heapq
+import random
+from bisect import bisect_left, insort
+
+
+class KthLargest:
+    """LC 703: a min-heap of the k largest so far; its root is the answer."""
+
+    def __init__(self, k: int, nums: list[int]):
+        self.k, self.h = k, []
+        for x in nums:
+            self.add(x)
+
+    def add(self, x: int) -&gt; int:
+        heapq.heappush(self.h, x)
+        if len(self.h) &gt; self.k:
+            heapq.heappop(self.h)
+        return self.h[0]
+
+
+def window_medians(nums: list[int], k: int) -&gt; list[float]:
+    """LC 480 with a sorted window: O(k) per step from list shifts, fine for k up to ~10^4."""
+    win = sorted(nums[:k])
+    out = []
+    for i in range(k, len(nums) + 1):
+        out.append((win[(k - 1) // 2] + win[k // 2]) / 2)
+        if i == len(nums):
+            break
+        win.pop(bisect_left(win, nums[i - k]))
+        insort(win, nums[i])
+    return out
+
+
+class SummaryRanges:
+    """LC 352: disjoint intervals kept sorted by start; merge with neighbours on insert."""
+
+    def __init__(self):
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+
+    def add_num(self, v: int) -&gt; None:
+        i = bisect_left(self.starts, v)  # first interval starting at or after v
+        if i &gt; 0 and self.ends[i - 1] &gt;= v:
+            return  # already covered
+        left = i &gt; 0 and self.ends[i - 1] == v - 1
+        right = i &lt; len(self.starts) and self.starts[i] == v + 1
+        if left and right:
+            self.ends[i - 1] = self.ends[i]
+            del self.starts[i], self.ends[i]
+        elif left:
+            self.ends[i - 1] = v
+        elif right:
+            self.starts[i] = v
+        elif i &lt; len(self.starts) and self.starts[i] == v:
+            return
+        else:
+            self.starts.insert(i, v); self.ends.insert(i, v)
+
+    def get_intervals(self) -&gt; list[list[int]]:
+        return [[s, e] for s, e in zip(self.starts, self.ends)]
+
+
+if __name__ == "__main__":
+    kl = KthLargest(3, [4, 5, 8, 2])
+    assert [kl.add(x) for x in (3, 5, 10, 9, 4)] == [4, 5, 5, 8, 8]
+    assert window_medians([1, 3, -1, -3, 5, 3, 6, 7], 3) == [1, -1, -1, 3, 5, 6]
+    for _ in range(300):
+        a = [random.randint(-9, 9) for _ in range(random.randint(1, 20))]
+        k = random.randint(1, len(a))
+        want = [(sorted(a[i:i + k])[(k - 1) // 2] + sorted(a[i:i + k])[k // 2]) / 2 for i in range(len(a) - k + 1)]
+        assert window_medians(a, k) == want
+        sr, seen = SummaryRanges(), set()
+        for v in (random.randint(0, 15) for _ in range(20)):
+            sr.add_num(v); seen.add(v)
+            ivs, s = [], sorted(seen)
+            for x in s:
+                if ivs and ivs[-1][1] == x - 1:
+                    ivs[-1][1] = x
+                else:
+                    ivs.append([x, x])
+            assert sr.get_intervals() == ivs
+    print("all checks passed")</code></pre>
+<p class="code-note">Python only. The interval class is the part interviews probe: write the four cases (covered, extend left, extend right, bridge) explicitly, and test against a brute force that rebuilds the intervals from a set, as the checks do.</p>
+
+<aside class="callout call"><p class="callout-title" data-icon="☎">On a call</p><p>Someone asks for “the p99 latency over the last five minutes, updated every second” on a dashboard. Before anyone proposes storing every request, ask two questions out loud: does it have to be exact, and is the window sliding or tumbling (fixed buckets)? Exact sliding quantiles need a sorted window, which costs memory proportional to the window. Approximate quantiles fit in kilobytes with a sketch (a t-digest, or the percentile statistics CloudWatch already offers for each metric period). Tumbling one-minute buckets let you merge small summaries instead of sliding at all. Naming the trade-off in one sentence is usually the whole contribution the call needs.</p></aside>
+
+<details class="think">
+  <summary><span class="q">A metrics pipeline wants “maximum request size in the last 10,000 requests” per customer, for 50,000 customers, in one process. Which structure, and what is the memory worry?</span></summary>
+  <div class="a"><p>A monotonic deque per customer gives O(1) amortised per request. But the deque can hold up to 10,000 entries per customer in the worst case (a decreasing sequence), and the window itself is defined by count, so you also need to know when an element leaves: storing (sequence number, size) in the deque handles that without storing the whole window. Worst case is 50,000 × 10,000 entries, too much for one process if traffic is adversarial; typical traffic keeps deques short. If the worst case matters, switch to time buckets (max per second, then a max over buckets) and accept a coarser window edge.</p></div>
+</details>
+
+<h2 id="transfer">Transfer: the same ideas outside interview problems</h2>
+
+<ul>
+  <li><strong>Pre-aggregation is a sparse table in disguise.</strong> Time-series databases and dashboards store rollups at several resolutions (per minute, per hour, per day) so a query over a long range reads a few coarse buckets plus a few fine ones at the edges. That is square-root decomposition, or a segment tree with a fixed fan-out, implemented in storage.</li>
+  <li><strong>Max/min rollups can overlap; sum rollups must not.</strong> The sparse table lesson carries straight over: if two buckets overlap, a max is still right and a sum double-counts. When a CloudWatch-style dashboard shows a suspiciously high total for a period, check whether the periods overlap.</li>
+  <li><strong>Offline reordering is batching.</strong> Mo’s algorithm says “if you may answer in any order, sort the work so consecutive items share state”. Sorting S3 keys before reading, grouping DynamoDB writes by partition, or ordering a migration by table are the same move.</li>
+  <li><strong>Counting during merge is counting during compaction.</strong> An LSM-tree compaction merges sorted runs; any statistic about pairs across runs (overlapping key ranges, tombstones shadowing older values) can be computed with pointers during the merge rather than with a second pass.</li>
+</ul>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+<p>Each row links to its full entry above. When a structure “obviously” fits, check the tell-tale sign first.</p>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-rng-sparse-sum">Sparse table for range sums</a></td><td>Overlapping blocks double-count</td><td><code>[1, 2, 3]</code>, [0, 2] → 8, not 6</td><td>Prefix sums</td></tr>
+    <tr><td><a href="#ff-rng-sparse-updates">Sparse table with updates</a></td><td>One update touches ~n entries</td><td>n = q = 10<sup>5</sup>, alternating: ~10<sup>10</sup> writes</td><td>Segment tree</td></tr>
+    <tr><td><a href="#ff-rng-segtree-static">Segment tree on a static array</a></td><td>Correct, but slower and longer than needed</td><td>LeetCode 303: no updates at all</td><td>Prefix sums or sparse table</td></tr>
+    <tr><td><a href="#ff-rng-sqrt-big">√n blocks at n = 10<sup>6</sup></a></td><td>~3 × 10<sup>9</sup> steps for 10<sup>6</sup> queries</td><td>Near-full ranges with ragged ends</td><td>Segment or Fenwick tree</td></tr>
+    <tr><td><a href="#ff-rng-merge-online">Merge-sort counting online</a></td><td>Needs the whole array before answering</td><td>Stream 5, 2, 6, 1 with a reply per arrival</td><td>Fenwick tree over values</td></tr>
+    <tr><td><a href="#ff-rng-deque-gcd">Deque or running value for a gcd window</a></td><td>No dominance, no inverse</td><td>Drop 6 from [6, 10, 15]: says 1, truth 5</td><td>Two-stack queue</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+<p>Do them roughly in order. For each, write the four recognition answers (static?, operation type?, update type?, offline?) before coding.</p>
+<ul class="checklist" data-key="dsa-ranges-practice">
+  <li data-id="lc303"><a href="https://leetcode.com/problems/range-sum-query-immutable/">303. Range Sum Query – Immutable</a> <span class="diff e">Easy</span> <span class="ci-meta">The baseline: prefix sums, no trees.</span></li>
+  <li data-id="lc703"><a href="https://leetcode.com/problems/kth-largest-element-in-a-stream/">703. Kth Largest Element in a Stream</a> <span class="diff e">Easy</span> <span class="ci-meta">Min-heap of size k.</span></li>
+  <li data-id="lc933"><a href="https://leetcode.com/problems/number-of-recent-calls/">933. Number of Recent Calls</a> <span class="diff e">Easy</span> <span class="ci-meta">Queue of timestamps.</span></li>
+  <li data-id="lc307"><a href="https://leetcode.com/problems/range-sum-query-mutable/">307. Range Sum Query – Mutable</a> <span class="diff m">Medium</span> <span class="ci-meta">Write it twice: Fenwick, then iterative segment tree.</span></li>
+  <li data-id="lc1109"><a href="https://leetcode.com/problems/corporate-flight-bookings/">1109. Corporate Flight Bookings</a> <span class="diff m">Medium</span> <span class="ci-meta">Difference array.</span></li>
+  <li data-id="lc239"><a href="https://leetcode.com/problems/sliding-window-maximum/">239. Sliding Window Maximum</a> <span class="diff h">Hard</span> <span class="ci-meta">Deque; then redo it with the two-stack queue and compare.</span></li>
+  <li data-id="lc2654"><a href="https://leetcode.com/problems/minimum-number-of-operations-to-make-all-array-elements-equal-to-1/">2654. Minimum Number of Operations to Make All Array Elements Equal to 1</a> <span class="diff m">Medium</span> <span class="ci-meta">The hook problem inside: shortest subarray with gcd 1.</span></li>
+  <li data-id="lc315"><a href="https://leetcode.com/problems/count-of-smaller-numbers-after-self/">315. Count of Smaller Numbers After Self</a> <span class="diff h">Hard</span> <span class="ci-meta">Merge sort over indices; then Fenwick.</span></li>
+  <li data-id="lc493"><a href="https://leetcode.com/problems/reverse-pairs/">493. Reverse Pairs</a> <span class="diff h">Hard</span> <span class="ci-meta">Count before merging; use long for 2·x.</span></li>
+  <li data-id="lc327"><a href="https://leetcode.com/problems/count-of-range-sum/">327. Count of Range Sum</a> <span class="diff h">Hard</span> <span class="ci-meta">Prefix sums, then a two-pointer window per merge.</span></li>
+  <li data-id="lc480"><a href="https://leetcode.com/problems/sliding-window-median/">480. Sliding Window Median</a> <span class="diff h">Hard</span> <span class="ci-meta">Sorted window first, then lazy deletion.</span></li>
+  <li data-id="lc352"><a href="https://leetcode.com/problems/data-stream-as-disjoint-intervals/">352. Data Stream as Disjoint Intervals</a> <span class="diff h">Hard</span> <span class="ci-meta">TreeMap neighbours; four cases.</span></li>
+  <li data-id="lc732"><a href="https://leetcode.com/problems/my-calendar-iii/">732. My Calendar III</a> <span class="diff h">Hard</span> <span class="ci-meta">Sweep first; then a dynamic lazy segment tree.</span></li>
+  <li data-id="lc699"><a href="https://leetcode.com/problems/falling-squares/">699. Falling Squares</a> <span class="diff h">Hard</span> <span class="ci-meta">Coordinate compression + range assign, range max.</span></li>
+  <li data-id="lc1649"><a href="https://leetcode.com/problems/create-sorted-array-through-instructions/">1649. Create Sorted Array through Instructions</a> <span class="diff h">Hard</span> <span class="ci-meta">Online counting: Fenwick over values.</span></li>
+</ul>
+
+<aside class="callout drill"><p class="callout-title" data-icon="✓">Drill: four questions, one minute</p><p>Open five random range problems on LeetCode. For each, give yourself one minute to answer: static or dynamic, invertible or idempotent or neither, point or range updates, online or offline. Then name the structure. Do not code. Check against the editorial. After two sessions the decision diagram at the top of this page should be automatic.</p></aside>
+
+<h2 id="quiz">Check yourself</h2>
+<div class="quiz" data-title="Range queries, merge-sort tricks &amp; streams">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A static array of 10<sup>6</sup> integers and 10<sup>6</sup> queries for the bitwise AND of a[l..r]. Best fit?</p>
+    <ol class="quiz-options">
+      <li>Prefix AND array</li>
+      <li data-correct>Sparse table</li>
+      <li>Mo’s algorithm</li>
+      <li>Lazy segment tree</li>
+    </ol>
+    <p class="quiz-explain">AND is idempotent (x AND x = x), so overlapping blocks are safe and each query is O(1). A prefix array fails because AND has no inverse. A segment tree works at O(log n) per query but the sparse table is faster for a static array (watch its memory at this size).</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why does a sparse table give wrong range sums?</p>
+    <ol class="quiz-options">
+      <li>Sums overflow faster than minimums</li>
+      <li>Power-of-two blocks cannot cover odd lengths</li>
+      <li data-correct>The two blocks overlap, and sum counts the overlap twice</li>
+      <li>Sum is not associative</li>
+    </ol>
+    <p class="quiz-explain">The O(1) query uses two blocks that overlap whenever the length is not a power of two. That is harmless only for idempotent operations. Sum is associative, so disjoint blocks in O(log n) would work, but prefix sums are better still.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In a lazy segment tree, what does a tag of +5 on node [4, 7] guarantee?</p>
+    <ol class="quiz-options">
+      <li>All leaves 4 to 7 have already been increased by 5</li>
+      <li data-correct>Node [4, 7]’s stored answer is correct; its descendants still owe +5</li>
+      <li>The node must be rebuilt from its children on the next query</li>
+      <li>Node [4, 7] itself has not been updated yet</li>
+    </ol>
+    <p class="quiz-explain">The invariant is that a node is always correct for its own range, and the tag records what its children have not yet received. A push applies the tag to both children and clears it, one level at a time, only when an operation needs to go deeper.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the merge-sort solution to LeetCode 315, why do we sort indices rather than values?</p>
+    <ol class="quiz-options">
+      <li>Indices are smaller, so sorting is faster</li>
+      <li>Values may be negative</li>
+      <li data-correct>Counts must be credited to original positions, which values lose as they move</li>
+      <li>To make the sort stable</li>
+    </ol>
+    <p class="quiz-explain">Each element’s count accumulates across log n merge levels while the element moves around. Carrying its original index lets you add to counts[original position] at every level.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which property must an operation have for the two-stack queue to report the window aggregate?</p>
+    <ol class="quiz-options">
+      <li>Invertible</li>
+      <li>Idempotent</li>
+      <li>Commutative</li>
+      <li data-correct>Associative</li>
+    </ol>
+    <p class="quiz-explain">The queue never undoes anything and keeps elements in FIFO order, so it needs only associativity. That is why it handles gcd and AND (no inverse) and matrix products (not commutative).</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Mo’s algorithm needs which condition?</p>
+    <ol class="quiz-options">
+      <li>The operation is idempotent</li>
+      <li data-correct>All queries are known before answering, and the window can add or remove one element cheaply</li>
+      <li>The array is sorted</li>
+      <li>There are point updates</li>
+    </ol>
+    <p class="quiz-explain">Mo’s algorithm reorders queries to keep total pointer movement near (n + q)√n. That is only allowed offline, and only useful if one-element window moves are O(1) or close.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">For “k-th largest element so far” in a stream, which heap do you keep?</p>
+    <ol class="quiz-options">
+      <li>A max-heap of all elements</li>
+      <li data-correct>A min-heap of the k largest elements</li>
+      <li>A max-heap of the k smallest elements</li>
+      <li>Two heaps split at the median</li>
+    </ol>
+    <p class="quiz-explain">The answer is the smallest of the k largest, which a min-heap exposes at its root. Each new element costs O(log k), and memory is k, not n.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+<h2 id="carry">Carry this</h2>
+<ul>
+  <li>Four questions pick the structure: static or dynamic, invertible or idempotent or neither, point or range updates, online or offline.</li>
+  <li>Invertible and static: prefix sums. Idempotent and static: sparse table, two overlapping blocks, O(1).</li>
+  <li>Updates and any associative operation: segment tree. Range updates: lazy tags that keep each node correct and its descendants owing.</li>
+  <li>Sums and counts with point updates: a Fenwick tree is enough.</li>
+  <li>Queries known up front: reorder them (Mo’s, or sort by right end and sweep).</li>
+  <li>Count pairs i &lt; j with a monotone condition: merge sort, one forward pointer per merge.</li>
+  <li>Sliding window over an operation you cannot undo: two stacks, each storing its own running aggregate.</li>
+  <li>Stream questions: decide what must be remembered, then pick the smallest structure that remembers exactly that.</li>
+</ul>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Antti Laaksonen, <em>Competitive Programmer’s Handbook</em> (free PDF from the author), chapters on range queries and tree queries: short, precise and code-first.</li>
+  <li>The cp-algorithms.com articles on sparse tables, segment trees and Mo’s algorithm: the most complete free references, with variants such as persistent and dynamic segment trees.</li>
+  <li>Robert Sedgewick and Kevin Wayne, <em>Algorithms</em> (4th edition), the mergesort section, for the merge itself and its invariants.</li>
+  <li>Next in this guide: <a href="dsa-trees.html#range-trees">the Fenwick tree on the trees page</a> if you skipped it, and <a href="sys-structures.html">Data structures in systems</a> for the sketches that answer stream questions approximately.</li>
+</ul>
+
+</article>
+</body>
+</html>

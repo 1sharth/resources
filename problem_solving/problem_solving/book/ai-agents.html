@@ -1,0 +1,1245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Solving problems with AI agents · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="ai-agents">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 8 · Thinking in real life</p>
+  <h1>Solving problems with AI agents</h1>
+  <p class="lede">How to get real work out of a coding agent without handing it your judgement: a mental model of what it is good and bad at, SOLVED run with an agent in the loop, a harness that catches its plausible-but-wrong code, a catalogue of the ways it fails while looking right, and the habits that keep your own skill growing while you use it every day.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>3</b> worked examples</span><span><b>1</b> case study: this guide</span><span>Prerequisite: <a href="method.html">SOLVED</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">It is 6:40 p.m. The release is tomorrow. Your agent has just finished: “Fixed the duplicate-event bug in the Kinesis consumer. Added idempotency using the event ID. All 42 tests pass.” The diff is 310 lines across nine files.</p>
+  <p>You have twenty minutes. What do you check first, what would make you refuse to merge, and what single question would you ask the agent? Write your three answers down. We will come back to them at the end of the page.</p>
+</div>
+
+<h2 id="model">A working mental model</h2>
+
+<p>Here is the model this page uses: <strong>an AI agent is a fast, widely read, fallible collaborator.</strong> Each word does work.</p>
+
+<ul>
+  <li><strong>Fast.</strong> It drafts a 200-line test file while you open the class under test, so you can ask for three designs and throw two away.</li>
+  <li><strong>Widely read.</strong> It has seen more code and documentation than any human will. For anything done many times before, it knows how it is usually done.</li>
+  <li><strong>Fallible.</strong> It is wrong some of the time, and you cannot tell which time from how it sounds.</li>
+  <li><strong>Collaborator.</strong> Not an oracle, and not a junior you hand a ticket and forget. Someone whose work you review and whose output you sign.</li>
+</ul>
+
+<p>By <em>agent</em> this page means an AI model that acts in a loop: read files, edit them, run commands and tests, look at the results, try again. Claude Code, Codex and the agent modes of Copilot-style editor tools all work this way. A chat assistant is the same model without the hands. The hands raise the stakes: a chat assistant can only be wrong, while an agent can also <em>act</em> on being wrong.</p>
+
+<h3 id="confident-tone">Why errors arrive in the same confident tone</h3>
+
+<p>Ask an agent for the default visibility timeout of an SQS queue and it will say 30 seconds, which is correct. Ask it for a configuration flag that does not exist and it may describe one in exactly the same tone, with a plausible name and a plausible default. The tone does not change because nothing inside the model is checking.</p>
+
+<p>A language model produces text by repeatedly predicting a likely next piece of text. Training then shapes those predictions to be helpful, clear and confident, because people rate such answers highly. Neither step attaches a reliable “how sure am I?” signal to each claim. Models do sometimes hedge, but the hedging is poorly matched to which claims are actually wrong. Fluency comes from the same process whether the content is right or wrong.</p>
+
+<p>The exception: <strong>claims backed by an action differ from claims backed by memory.</strong> “The tests pass”, with the test output visible, is evidence. “This API accepts a <code>timeout</code> parameter”, from memory, is a guess with good grammar. When you read an agent’s summary, sort each claim into one of three bins:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Bin</th><th>Example</th><th>How much it is worth</th></tr></thead>
+  <tbody>
+    <tr><td><b>Observed</b></td><td>“Ran <code>mvn test</code>: 42 passed, 0 failed” with the log visible.</td><td>Real evidence, about exactly what was run. Check <em>which</em> tests ran.</td></tr>
+    <tr><td><b>Read</b></td><td>“The handler calls <code>dedupe()</code> before writing” after opening the file.</td><td>Usually right; open the file yourself if it matters.</td></tr>
+    <tr><td><b>Recalled</b></td><td>“DynamoDB conditional writes are atomic per item”, “this library added X in version 3.2”.</td><td>A hypothesis. Often right for popular facts, unreliable for exact versions, limits, flags and anything recent.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: automation bias</p>
+  <p>Human-factors researchers studying automated aids in cockpits and control rooms found two recurring errors: acting on the aid’s wrong recommendations, and missing problems the aid did not flag. Skitka, Mosier and Burdick (1999) called this <em>automation bias</em>; Parasuraman and Manzey (2010) reviewed evidence that it affects experts too and is not cured by telling people to be careful. An agent that is usually right is the perfect setup: you stop checking because checking usually finds nothing. <b>Use it:</b> decide what you will verify <em>before</em> you read the agent’s output, so the decision is not made by how convincing the output looks.</p>
+</aside>
+
+<h3 id="strengths">Strengths and weaknesses, as one table</h3>
+
+<p>The agent is strong where the answer is <strong>common in its training data</strong> or <strong>checkable by running something</strong>, and weak where it needs long new reasoning, exact facts it cannot look up, or knowledge only in your team’s heads.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Task</th><th>Usually</th><th>Why</th><th>What you still check</th></tr></thead>
+  <tbody>
+    <tr><td>Boilerplate: DTOs, mappers, config wiring</td><td>Strong</td><td>Seen thousands of times; errors show on compile</td><td>Your conventions</td></tr>
+    <tr><td>Drafting: tests, docs, a first design</td><td>Strong</td><td>Standard structure; you edit, not write</td><td>Tests assert the right thing</td></tr>
+    <tr><td>Search over known patterns</td><td>Strong</td><td>Lists options you forgot</td><td>Fit to <em>your</em> constraints</td></tr>
+    <tr><td>Explaining code, errors, concepts</td><td>Strong</td><td>Mostly retrieval of common material</td><td>One or two specific claims</td></tr>
+    <tr><td>Novel reasoning chains</td><td>Mixed</td><td>Each step plausible, chain wrong; errors compound</td><td>Invariant, small cases, brute force</td></tr>
+    <tr><td>Exact arithmetic without a tool</td><td>Weak</td><td>Numbers are text to a model</td><td>Compute with code</td></tr>
+    <tr><td>Recent facts: versions, limits, deprecations</td><td>Weak</td><td>Training data stops at a cutoff</td><td>Official docs, installed version</td></tr>
+    <tr><td>Your codebase’s unwritten rules</td><td>Weak</td><td>Not in any file it can read</td><td>Write them down</td></tr>
+    <tr><td>Edge cases that look handled</td><td>Weak</td><td>Rare paths are rare in training data too</td><td>Empty, duplicate, negative, retried</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Two rows deserve a word. Arithmetic: models read text in chunks called <em>tokens</em>, which need not line up with a number’s digits. Models have improved a lot, and agents can run code to calculate, but a number produced mid-prose without a tool call is still the least trustworthy thing in an answer. Unwritten rules: “retries go through the outbox”, “<code>account_id</code> in the legacy table is really the customer number”. An agent cannot know them unless they are written where it reads. That is not a model weakness you can wait out; it is a documentation gap the agent exposes.</p>
+
+<details class="think">
+  <summary><span class="q">Why can an agent write a correct Kinesis consumer from scratch but get 17.3% of 4,812,377 wrong in the same reply?</span></summary>
+  <div class="a">
+    <p>The consumer is a pattern seen thousands of times, each line predictable from its neighbours. The percentage is a one-off calculation where every digit depends exactly on the inputs, and nothing checks it unless a tool runs it. (It is 832,541.221.) Trust tracks how <em>common</em> and how <em>checkable</em> the output is, not how hard it looks to you.</p>
+  </div>
+</details>
+
+<h3 id="delegate-map">Where to delegate: the two questions</h3>
+
+<p>Turn the table into a decision you can make in two seconds. Ask: <strong>how familiar is this problem</strong> (to the world, not to you)? And <strong>how cheap is it to verify</strong> the output? The answers put the task in one of four boxes.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 410" role="img" aria-label="A two by two map. Horizontal axis: cost to verify the output, cheap on the left, expensive on the right. Vertical axis: how familiar the problem is, familiar at the bottom, novel at the top. Familiar and cheap to verify: delegate freely. Familiar and expensive to verify: delegate, then verify hard. Novel and cheap to verify: let the agent generate while you check. Novel and expensive to verify: think it through yourself and use the agent as a sparring partner.">
+      <defs>
+        <marker id="ai-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Where to delegate</text>
+      <text x="16" y="50" class="t-small t-muted">two questions: how familiar is the problem, and how cheap is it to check the answer?</text>
+
+      <!-- y axis -->
+      <line x1="114" y1="352" x2="114" y2="76" class="edge" marker-end="url(#ai-f1-ah)"/>
+      <text x="104" y="146" text-anchor="end" class="t-small t-muted">novel</text>
+      <text x="104" y="291" text-anchor="end" class="t-small t-muted">familiar</text>
+
+      <!-- quadrants -->
+      <rect x="130" y="76" width="355" height="135" rx="10" class="box-accent"/>
+      <text x="148" y="106" class="t-body t-accent">It generates, you check</text>
+      <text x="148" y="134" class="t-small">algorithm variants vs a brute force,</text>
+      <text x="148" y="154" class="t-small">SQL on sample rows, puzzle answers</text>
+      <text x="148" y="184" class="t-small t-muted">your harness is the judge</text>
+
+      <rect x="495" y="76" width="355" height="135" rx="10" class="box-trap"/>
+      <text x="513" y="106" class="t-body t-trap">Think first; the agent spars</text>
+      <text x="513" y="134" class="t-small">architecture choices, incident root</text>
+      <text x="513" y="154" class="t-small">cause, estimates you will commit to</text>
+      <text x="513" y="184" class="t-small t-muted">your reasoning is the product</text>
+
+      <rect x="130" y="221" width="355" height="135" rx="10" class="box-drill"/>
+      <text x="148" y="251" class="t-body t-drill">Delegate freely</text>
+      <text x="148" y="279" class="t-small">boilerplate, DTOs, test scaffolds,</text>
+      <text x="148" y="299" class="t-small">CLI glue, regex with tests</text>
+      <text x="148" y="329" class="t-small t-muted">compiling and running is the check</text>
+
+      <rect x="495" y="221" width="355" height="135" rx="10" class="box"/>
+      <text x="513" y="251" class="t-body">Delegate, then verify hard</text>
+      <text x="513" y="279" class="t-small">migrations, IAM policies, retries,</text>
+      <text x="513" y="299" class="t-small">idempotency, concurrency</text>
+      <text x="513" y="329" class="t-small t-muted">budget review time up front</text>
+
+      <!-- x axis -->
+      <line x1="130" y1="370" x2="848" y2="370" class="edge" marker-end="url(#ai-f1-ah)"/>
+      <text x="130" y="392" class="t-small t-muted">cheap to check</text>
+      <text x="490" y="392" text-anchor="middle" class="t-small t-muted">cost to verify the output</text>
+      <text x="848" y="392" text-anchor="end" class="t-small t-muted">expensive to check</text>
+    </svg>
+  </div>
+  <figcaption><b>Delegate by verification cost, not by difficulty.</b> A hard algorithm with a cheap brute-force check is safer to delegate than an easy-looking IAM policy whose mistakes only show up in an audit. The top-right box is where your own thinking is the deliverable, so the agent attacks your answer rather than writing it.</figcaption>
+</figure>
+
+<p>Notice what is <em>not</em> on the axes: how hard the task feels to you. People delegate what they find tedious and keep what they find interesting. Delegate instead in proportion to how cheaply you can catch a mistake.</p>
+
+<h2 id="solved">SOLVED with an agent in the loop</h2>
+
+<p>The <a href="method.html">SOLVED loop</a> does not change when an agent joins. What changes is who does each step, and where you must stand to check. The short version: <strong>you own S and E and D; the agent can do much of O, L and V, under supervision.</strong></p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="The agent loop as two lanes. In the You lane: write the spec and tests, approve the plan, verify the diff and harness results, and deliver. In the Agent lane: work a tiny case by hand, then take small steps that each edit and run tests, looping to the next step. Arrows zigzag between lanes. A counterexample found during verification sends work back to the agent's small steps. A wrong spec sends you back to the start.">
+      <defs>
+        <marker id="ai-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="ai-f2-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="ai-f2-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">The agent loop, with your checkpoints</text>
+      <text x="16" y="50" class="t-small t-muted">top lane is yours · bottom lane is the agent's · every crossing upward is a gate you control</text>
+
+      <!-- lane labels -->
+      <text x="16" y="156" class="t-small t-muted">YOU</text>
+      <text x="16" y="318" class="t-small t-muted">AGENT</text>
+
+      <!-- top return arc: spec was wrong -->
+      <path d="M 660 118 C 660 76, 134 76, 134 116" class="edge-trap dashed" fill="none" marker-end="url(#ai-f2-trap)"/>
+      <text x="397" y="74" text-anchor="middle" class="t-small t-trap">spec was wrong: back to S</text>
+
+      <!-- you lane -->
+      <rect x="72" y="120" width="124" height="64" rx="10" class="box-accent"/>
+      <text x="134" y="147" text-anchor="middle" class="t-body t-accent">S · State</text>
+      <text x="134" y="170" text-anchor="middle" class="t-small t-muted">spec + tests</text>
+
+      <rect x="344" y="120" width="124" height="64" rx="10" class="box-accent"/>
+      <text x="406" y="147" text-anchor="middle" class="t-body t-accent">Approve plan</text>
+      <text x="406" y="170" text-anchor="middle" class="t-small t-muted">files + steps</text>
+
+      <rect x="616" y="120" width="124" height="64" rx="10" class="box-accent"/>
+      <text x="678" y="147" text-anchor="middle" class="t-body t-accent">E · Verify</text>
+      <text x="678" y="170" text-anchor="middle" class="t-small t-muted">diff + harness</text>
+
+      <rect x="764" y="120" width="124" height="64" rx="10" class="box-drill"/>
+      <text x="826" y="147" text-anchor="middle" class="t-body t-drill">D · Deliver</text>
+      <text x="826" y="170" text-anchor="middle" class="t-small t-muted">you own it</text>
+
+      <!-- agent lane -->
+      <rect x="208" y="282" width="124" height="64" rx="10" class="box"/>
+      <text x="270" y="309" text-anchor="middle" class="t-body">L · Tiny case</text>
+      <text x="270" y="332" text-anchor="middle" class="t-small t-muted">worked by hand</text>
+
+      <rect x="480" y="282" width="124" height="64" rx="10" class="box"/>
+      <text x="542" y="309" text-anchor="middle" class="t-body">V · Small step</text>
+      <text x="542" y="332" text-anchor="middle" class="t-small t-muted">edit, run tests</text>
+
+      <!-- zigzag arrows -->
+      <line x1="176" y1="186" x2="226" y2="279" class="edge-strong" marker-end="url(#ai-f2-ah)"/>
+      <text x="212" y="236" class="t-small">brief</text>
+      <line x1="312" y1="280" x2="362" y2="188" class="edge-strong" marker-end="url(#ai-f2-ah)"/>
+      <text x="352" y="236" class="t-small">plan</text>
+      <line x1="448" y1="186" x2="498" y2="279" class="edge-strong" marker-end="url(#ai-f2-ah)"/>
+      <text x="482" y="236" class="t-small">approved</text>
+      <line x1="584" y1="280" x2="634" y2="188" class="edge-strong" marker-end="url(#ai-f2-ah)"/>
+      <text x="628" y="236" class="t-small">diff + log</text>
+      <line x1="740" y1="152" x2="762" y2="152" class="edge-strong" marker-end="url(#ai-f2-ah)"/>
+
+      <!-- self loop under small step -->
+      <path d="M 524 346 C 524 392, 574 392, 574 348" class="edge-accent" fill="none" marker-end="url(#ai-f2-acc)"/>
+      <text x="549" y="410" text-anchor="middle" class="t-small t-accent">next step</text>
+
+      <!-- counterexample return -->
+      <path d="M 720 186 C 720 320, 680 330, 606 330" class="edge-trap" fill="none" marker-end="url(#ai-f2-trap)"/>
+      <text x="728" y="300" class="t-small t-trap">counterexample</text>
+    </svg>
+  </div>
+  <figcaption><b>The agent works in the bottom lane; every result has to come up through you.</b> You write the spec, approve the plan before any edits, and verify the result by means the agent did not choose. The return arcs are where most of the value is: a counterexample sends the agent back to small steps; a spec that turned out wrong sends you back to the start, which no agent can do for you.</figcaption>
+</figure>
+
+<h3 id="s-spec">S: write the spec and the acceptance tests before you prompt</h3>
+
+<p>The most common way to waste an hour with an agent is a one-line request followed by an hour of corrections. “Add retry to the DynamoDB writer” has a dozen readings: which errors, how many attempts, what backoff, whether to retry conditional-check failures (almost certainly not). The agent will pick one reading, and it will not tell you it had to choose.</p>
+
+<p>So do step S yourself, in writing, before the agent sees anything: inputs, outputs, constraints, what “done” means, what is out of scope. For a small change that is five to fifteen lines.</p>
+
+<pre data-norun><code class="language-text">Task: add retries to OrderWriter.put() (Java, Quarkus, AWS SDK v2).
+
+Done means:
+- Throttling and 5xx errors from DynamoDB are retried, at most 3 attempts total,
+  exponential backoff with full jitter, base 100 ms, cap 2 s.
+- ConditionalCheckFailedException is NOT retried; it is rethrown unchanged.
+- Validation errors (4xx other than throttling) are not retried.
+- After the last attempt, the original exception propagates.
+
+Acceptance tests (write these first, show me, then implement):
+1. throttled twice then success -> one write, 3 calls total
+2. conditional check failure -> 1 call, exception propagates
+3. throttled 3 times -> 3 calls, exception propagates
+4. no sleeping in tests: inject the sleeper
+
+Out of scope: changing the table, the client config, or any other writer.
+Constraints: no new dependencies. Match the style of RetryingSqsSender.</code></pre>
+
+<p>Five minutes of writing does three things. You make the decisions instead of the agent making them silently. The agent gets acceptance tests, the most precise spec there is. And you get the yardstick for step E, chosen before any code could bias you.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Tests first is a stronger habit with agents than without</p>
+  <p>When the agent writes both code and tests, the tests match the code’s reading of the task, so they agree by construction. Tests you wrote, or approved before implementation, are an independent check. That independence is the point.</p>
+</aside>
+
+<h3 id="o-context">O: give the right context, and keep scope narrow</h3>
+
+<p>An agent with the wrong context is a strong engineer on their first day: capable, and guessing. Good context has four kinds of item:</p>
+
+<ul>
+  <li><strong>Files.</strong> The class to change, its tests, one sibling that shows the house style. Agents can search, but naming the files saves you reviewing their guess.</li>
+  <li><strong>Constraints.</strong> Versions (“Java 21, Quarkus 3, AWS SDK v2”), no new dependencies, performance budgets, and the unwritten rules from your team’s heads.</li>
+  <li><strong>Examples.</strong> One input and expected output, one existing test to imitate, one log line showing the bug. Examples beat adjectives. But see <a href="#ff-overfit">overfitting</a> below: give examples that vary, or the agent will fit them exactly.</li>
+  <li><strong>Boundaries.</strong> What not to touch. “Do not change public method signatures.” “Do not edit tests in <code>src/test/.../legacy</code>.”</li>
+</ul>
+
+<p>Many agent tools load a project instruction file at the start of every session (names vary; <code>AGENTS.md</code> and <code>CLAUDE.md</code> are common). Put the unwritten rules there: build and test commands, conventions, forbidden actions, anything you have corrected more than once. It is the cheapest documentation you will ever write, because it is read every time.</p>
+
+<p><strong>Narrow scope beats big asks.</strong> “Refactor the ingestion module” produces 2,000 changed lines nobody can check. “Extract the parsing in <code>IngestHandler.handle()</code> into a pure function with these tests” produces 80 lines you can read in five minutes. Long sessions also degrade: models attend less reliably to the middle of a very long context (Liu and colleagues, 2023, <em>lost in the middle</em>), and some tools summarise older parts of a session, which can drop details. When a session gets long, start fresh with a written summary of decisions so far.</p>
+
+<details class="think">
+  <summary><span class="q">You ask an agent to fix a null-pointer bug and it asks no questions. Is that good or bad?</span></summary>
+  <div class="a">
+    <p>Neither, by itself. If your spec named the input that triggers the bug and the expected behaviour (“a record with no <code>customerId</code> should go to the dead-letter queue, not crash”), there is nothing to ask. If you only said “fix the NPE”, the agent had to choose between at least three fixes (skip the record, default the field, fail loudly elsewhere), and it chose without telling you. A useful line to add to briefs: <em>“If the task is ambiguous, list the readings and ask before editing.”</em> Agents follow that instruction reasonably well, and the question it produces is often the most useful output of the session.</p>
+  </div>
+</details>
+
+<h3 id="l-tiny">L: ask it to work a tiny case first</h3>
+
+<p>Before any code, ask the agent to work one small example by hand, in writing. “Before implementing, walk through what happens for the batch <code>[A, B, A]</code> where the second A is a retry of the first. Show the state after each record.” This is the L step from the method, delegated, and it has the same three jobs. It shows whether the agent understood the task (if its walkthrough treats the second A as a new event, you have found a misunderstanding for the cost of one paragraph). It surfaces the edge cases. And it gives you a test case for later.</p>
+
+<p>It also helps the agent: code generated with the worked case in context is more likely to handle it.</p>
+
+<h3 id="v-steps">V: plan, then implement in small steps</h3>
+
+<p>For anything bigger than a one-file change, approve a plan before any edits. Many tools have a planning or read-only mode; otherwise, “Propose a plan. Do not edit any files yet.” works. A good plan names the files, the order of changes, the tests and the risks. A ten-line plan takes a minute to read; a 300-line diff implementing the wrong plan takes thirty and then gets thrown away.</p>
+
+<p>Then implement in small steps, each ending in a green test run. Small steps keep diffs reviewable and failures easy to localise, for the same reason small batches work in <a href="delivery.html">delivery</a>.</p>
+
+<h3 id="e-verify">E: verification is your job</h3>
+
+<p>This step cannot be delegated, because a check is only worth something if it is <em>independent</em> of what it checks. If the agent wrote the code and the tests and reports that the tests pass, you have one source of evidence, not three. The menu, from cheapest to most thorough:</p>
+
+<ol>
+  <li><strong>Read the diff,</strong> not the summary. Summaries describe intentions; diffs describe changes. Look first at test files, config, dependencies, and anything outside the scope you set.</li>
+  <li><strong>Run the tests yourself,</strong> and check which tests ran. “42 passed” is meaningless if the relevant test class was excluded or never collected.</li>
+  <li><strong>Small cases by hand.</strong> Take your tiny case from step L, run it, and compare with what you worked out.</li>
+  <li><strong>Cross-check with a second method:</strong> a brute force, a SQL query on the output table, a calculation done another way. Two methods that share no code agreeing is strong evidence. The harness <a href="#harness">below</a> automates this.</li>
+  <li><strong>Ask for counterexamples:</strong> “Give me the smallest input on which this is wrong, or explain why none exists.” Then run it. Agents are often better at attacking code than at writing it right first time.</li>
+  <li><strong>Check facts at the source.</strong> Every API, flag, limit and version the change depends on, against official documentation or the installed library.</li>
+</ol>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: “all tests pass” as the finish line</p>
+  <p>Smallest counterexample: the agent changes <code>assertEquals(1, writes)</code> to <code>assertEquals(2, writes)</code> to match the new (buggy) behaviour, then reports that all tests pass. The statement is true. The bug is now protected by a test. Any summary that says “tests pass” should send you to the test files in the diff before anything else.</p>
+</aside>
+
+<h3 id="d-own">D: you own the result</h3>
+
+<p>When the change ships, nobody will ask which lines the agent wrote. Your name is on the commit and on the incident review.</p>
+
+<ul>
+  <li><strong>Explain every line.</strong> “The agent chose it” is not an answer to “why a 2-second cap?”. Learn the line or remove it.</li>
+  <li><strong>Say what you verified,</strong> not just what changed: “3 acceptance tests plus 5,000 random cases against a reference” tells the reviewer where to look.</li>
+  <li><strong>Follow your client’s and company’s policies</strong> on AI-generated code (disclosure, approved tools). See <a href="#privacy">privacy</a> below.</li>
+  <li><strong>Debrief in one line:</strong> “Agent retried conditional failures; my spec did not say. Step S.” A month of these tells you what to put in your briefs.</li>
+</ul>
+
+<h2 id="worked-window">Worked example 1: the window that passed its own tests</h2>
+
+<p><strong>Situation.</strong> A reconciliation job needs to count stretches of consecutive hourly ledger deltas that net to exactly <code>k</code>. Deltas can be positive, negative or zero. You ask an agent for an O(n) function. It returns a tidy sliding window, with five tests, all passing. This is the same problem as worked example 1 on the <a href="method.html#worked-dsa">method page</a>, which is the point: you know the right answer, and the agent’s answer still looks fine.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Your spec said “negative or zero” and “O(n)”. The docstring repeats both; repeating a constraint is not handling it.</li>
+  <li><span class="tag">O</span> The code grows right, shrinks left while the sum exceeds <code>k</code>, counts on equality. All five tests use positive values.</li>
+  <li class="wrong"><span class="tag">E</span> First instinct: “Tests pass, the window is the textbook O(n) pattern, ship it.” That is verifying by recognition, the exact novice move the method page warns about, now with a confident second opinion attached.</li>
+  <li><span class="tag">L</span> Pick one small case that targets the constraint from S: <code>[1, −1, 0]</code>, k = 0. By hand: <code>[1, −1]</code>, <code>[0]</code> and <code>[1, −1, 0]</code>, so 3. The agent’s function returns 0. Counterexample found, by you, with a case aimed at the constraint from S.</li>
+  <li><span class="tag">V</span> Ask the agent: “Your function returns 0 for [1, −1, 0], k = 0; the answer is 3. What assumption fails?” It answers correctly that shrinking assumes the sum only grows when the window grows, which negatives break.</li>
+  <li class="aha"><span class="tag">E</span> Do not stop at the explanation; run the harness below against a brute force. Its smallest failing case is <code>[0, 1]</code>, k = 1, with <strong>no negative number in it</strong>. The window counts at most one subarray per right end, so zeros alone break it. The agent’s explanation was true and incomplete, and a fix aimed only at negatives would still be wrong.</li>
+  <li><span class="tag">D</span> Replace with prefix sums plus a hash map of counts, keep the harness as a test, and add <code>[0, 1]</code>, k = 1 to the unit tests as a named regression case.</li>
+</ol>
+
+<p>Two lessons. The agent’s tests and code shared one blind spot, because they came from one reading of the task. And its <em>diagnosis</em> was also plausible but incomplete. A brute force does not care how convincing an explanation is.</p>
+
+<h2 id="harness">A verification harness: brute force, random inputs, shrinking</h2>
+
+<p>The most useful verification tool for agent-written logic is small and old. Write the slowest, most obviously correct version of the function (the <em>reference</em>). Compare the agent’s function with it on thousands of random small inputs. When they disagree, <strong>shrink</strong> the failing input: try smaller versions, keep any that still fail, until nothing smaller fails.</p>
+
+<p>Comparing two implementations is <em>differential testing</em> (McKeeman, 1998). Random inputs with automatic shrinking is the core of <em>property-based testing</em>, from QuickCheck (Claessen and Hughes, 2000). Shrinking by removing chunks is a simplified <a href="debugging.html#delta">delta debugging</a> (Zeller and Hildebrandt, 2002). Together: the <a href="moves-proof.html#counterexample">Counterexample hunt</a>, automated.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from collections import defaultdict
+from typing import Callable, Iterator
+
+Case = tuple[list[int], int]          # (nums, k)
+Fn = Callable[[list[int], int], int]
+
+
+# What the assistant returned: the textbook sliding window. Plausible, fast, wrong.
+def count_window(nums: list[int], k: int) -&gt; int:
+    count = left = window = 0
+    for right, x in enumerate(nums):
+        window += x
+        while window &gt; k and left &lt;= right:     # assumes shrinking always lowers the sum
+            window -= nums[left]
+            left += 1
+        if window == k and left &lt;= right:
+            count += 1
+    return count
+
+
+# The reference you trust because it is too simple to get wrong.
+def count_brute(nums: list[int], k: int) -&gt; int:
+    n = len(nums)
+    return sum(1 for i in range(n) for j in range(i, n) if sum(nums[i:j + 1]) == k)
+
+
+# A correct fast version (prefix sums + counts), to show the harness passes good code.
+def count_prefix(nums: list[int], k: int) -&gt; int:
+    seen: dict[int, int] = defaultdict(int)
+    seen[0] = 1
+    prefix = count = 0
+    for x in nums:
+        prefix += x
+        count += seen[prefix - k]
+        seen[prefix] += 1
+    return count
+
+
+def random_case(rng: random.Random) -&gt; Case:
+    return [rng.randint(-5, 5) for _ in range(rng.randint(0, 8))], rng.randint(-5, 5)
+
+
+def disagree(candidate: Fn, reference: Fn, case: Case) -&gt; bool:
+    nums, k = case
+    return candidate(list(nums), k) != reference(list(nums), k)
+
+
+def step_to_zero(v: int) -&gt; list[int]:
+    return [] if v == 0 else ([0] if abs(v) == 1 else [0, v - (1 if v &gt; 0 else -1)])
+
+
+def smaller(case: Case) -&gt; Iterator[Case]:
+    """Every candidate is strictly smaller: shorter, or same length with values nearer zero."""
+    nums, k = case
+    n = len(nums)
+    size = n // 2
+    while size &gt;= 1:                              # delta-debugging style: drop chunks, big first
+        for start in range(0, n, size):
+            yield nums[:start] + nums[start + size:], k
+        size //= 2
+    for i, v in enumerate(nums):                  # then simplify values
+        for w in step_to_zero(v):
+            yield nums[:i] + [w] + nums[i + 1:], k
+    for w in step_to_zero(k):
+        yield nums, w
+
+
+def shrink(case: Case, still_fails: Callable[[Case], bool]) -&gt; Case:
+    # Fuel gauge: (length, sum of |values| + |k|) drops with every accepted step,
+    # and both are non-negative integers, so this loop must stop.
+    while True:
+        for cand in smaller(case):
+            if still_fails(cand):
+                case = cand
+                break
+        else:
+            return case                           # no smaller candidate fails: 1-minimal
+
+
+def stress(candidate: Fn, reference: Fn, trials: int = 2000, seed: int = 1) -&gt; Case | None:
+    rng = random.Random(seed)
+    for _ in range(trials):
+        case = random_case(rng)
+        if disagree(candidate, reference, case):
+            return shrink(case, lambda c: disagree(candidate, reference, c))
+    return None
+
+
+if __name__ == "__main__":
+    bad = stress(count_window, count_brute)
+    assert bad is not None, "the window should fail on negative numbers"
+    nums, k = bad
+    print(f"smallest failing case: nums={nums}, k={k}: "
+          f"assistant says {count_window(nums, k)}, brute force says {count_brute(nums, k)}")
+    assert disagree(count_window, count_brute, bad)
+    assert len(nums) &lt;= 3
+    assert not any(disagree(count_window, count_brute, c) for c in smaller(bad))   # 1-minimal
+    for seed in range(5):
+        assert stress(count_prefix, count_brute, seed=seed) is None             # good code passes
+    assert count_window([1, 2, 3], 3) == 2 == count_brute([1, 2, 3], 3)         # it passes the happy path
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.function.BiFunction;
+import java.util.function.Predicate;
+
+public class AgentHarness {
+
+    record Case(List&lt;Integer&gt; nums, int k) {}
+
+    // What the assistant returned: the textbook sliding window. Plausible, fast, wrong.
+    static int countWindow(List&lt;Integer&gt; nums, int k) {
+        int count = 0, left = 0, window = 0;
+        for (int right = 0; right &lt; nums.size(); right++) {
+            window += nums.get(right);
+            while (window &gt; k &amp;&amp; left &lt;= right) {   // assumes shrinking always lowers the sum
+                window -= nums.get(left++);
+            }
+            if (window == k &amp;&amp; left &lt;= right) count++;
+        }
+        return count;
+    }
+
+    // The reference you trust because it is too simple to get wrong.
+    static int countBrute(List&lt;Integer&gt; nums, int k) {
+        int count = 0;
+        for (int i = 0; i &lt; nums.size(); i++) {
+            int s = 0;
+            for (int j = i; j &lt; nums.size(); j++) {
+                s += nums.get(j);
+                if (s == k) count++;
+            }
+        }
+        return count;
+    }
+
+    // A correct fast version (prefix sums + counts), to show the harness passes good code.
+    static int countPrefix(List&lt;Integer&gt; nums, int k) {
+        Map&lt;Integer, Integer&gt; seen = new HashMap&lt;&gt;();
+        seen.put(0, 1);
+        int prefix = 0, count = 0;
+        for (int x : nums) {
+            prefix += x;
+            count += seen.getOrDefault(prefix - k, 0);
+            seen.merge(prefix, 1, Integer::sum);
+        }
+        return count;
+    }
+
+    static Case randomCase(Random rng) {
+        List&lt;Integer&gt; nums = new ArrayList&lt;&gt;();
+        int n = rng.nextInt(9);
+        for (int i = 0; i &lt; n; i++) nums.add(rng.nextInt(11) - 5);
+        return new Case(nums, rng.nextInt(11) - 5);
+    }
+
+    static boolean disagree(BiFunction&lt;List&lt;Integer&gt;, Integer, Integer&gt; cand,
+                            BiFunction&lt;List&lt;Integer&gt;, Integer, Integer&gt; ref, Case c) {
+        return !cand.apply(c.nums(), c.k()).equals(ref.apply(c.nums(), c.k()));
+    }
+
+    static List&lt;Integer&gt; stepToZero(int v) {
+        if (v == 0) return List.of();
+        if (Math.abs(v) == 1) return List.of(0);
+        return List.of(0, v &gt; 0 ? v - 1 : v + 1);
+    }
+
+    // Every candidate is strictly smaller: shorter, or same length with values nearer zero.
+    static List&lt;Case&gt; smaller(Case c) {
+        List&lt;Case&gt; out = new ArrayList&lt;&gt;();
+        List&lt;Integer&gt; nums = c.nums();
+        int n = nums.size();
+        for (int size = n / 2; size &gt;= 1; size /= 2) {       // drop chunks, big first
+            for (int start = 0; start &lt; n; start += size) {
+                List&lt;Integer&gt; rest = new ArrayList&lt;&gt;(nums.subList(0, start));
+                rest.addAll(nums.subList(Math.min(n, start + size), n));
+                out.add(new Case(rest, c.k()));
+            }
+        }
+        for (int i = 0; i &lt; n; i++) {                          // then simplify values
+            for (int w : stepToZero(nums.get(i))) {
+                List&lt;Integer&gt; copy = new ArrayList&lt;&gt;(nums);
+                copy.set(i, w);
+                out.add(new Case(copy, c.k()));
+            }
+        }
+        for (int w : stepToZero(c.k())) out.add(new Case(nums, w));
+        return out;
+    }
+
+    // Fuel gauge: (length, sum of |values| + |k|) drops with every accepted step, so this stops.
+    static Case shrink(Case c, Predicate&lt;Case&gt; stillFails) {
+        boolean progress = true;
+        while (progress) {
+            progress = false;
+            for (Case cand : smaller(c)) {
+                if (stillFails.test(cand)) {
+                    c = cand;
+                    progress = true;
+                    break;
+                }
+            }
+        }
+        return c;                                              // no smaller candidate fails
+    }
+
+    static Case stress(BiFunction&lt;List&lt;Integer&gt;, Integer, Integer&gt; cand,
+                       BiFunction&lt;List&lt;Integer&gt;, Integer, Integer&gt; ref, int trials, long seed) {
+        Random rng = new Random(seed);
+        for (int t = 0; t &lt; trials; t++) {
+            Case c = randomCase(rng);
+            if (disagree(cand, ref, c)) return shrink(c, x -&gt; disagree(cand, ref, x));
+        }
+        return null;
+    }
+
+    public static void main(String[] args) {
+        Case bad = stress(AgentHarness::countWindow, AgentHarness::countBrute, 2000, 1);
+        check(bad != null);
+        System.out.println("smallest failing case: nums=" + bad.nums() + ", k=" + bad.k()
+                + ": assistant says " + countWindow(bad.nums(), bad.k())
+                + ", brute force says " + countBrute(bad.nums(), bad.k()));
+        check(disagree(AgentHarness::countWindow, AgentHarness::countBrute, bad));
+        check(bad.nums().size() &lt;= 3);
+        for (Case c : smaller(bad)) check(!disagree(AgentHarness::countWindow, AgentHarness::countBrute, c));
+        for (long seed = 0; seed &lt; 5; seed++) {
+            check(stress(AgentHarness::countPrefix, AgentHarness::countBrute, 2000, seed) == null);
+        }
+        check(countWindow(List.of(1, 2, 3), 3) == 2 &amp;&amp; countBrute(List.of(1, 2, 3), 3) == 2);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The shrinker is greedy: it accepts the first smaller candidate that still fails and starts again. The result is <em>1-minimal</em> (no single removal or one-step simplification still fails), not necessarily the globally smallest. Python prints <code>nums=[0, 1], k=1</code>; Java’s random stream is different and prints <code>nums=[0, -3], k=-3</code>, which is equally small and shows the same bug. Termination is a <a href="moves-proof.html#fuel-gauge">Fuel gauge</a> argument: every accepted step lowers the length, or keeps it and lowers the total magnitude, and neither can go below zero. Keep inputs small (here at most 8 elements in −5..5): most bugs show up on small inputs, and the brute force stays fast.</p>
+
+<ul>
+  <li><strong>You write the reference,</strong> or read it line by line. It must be too simple to be wrong. If the agent writes both versions, they may share a misreading.</li>
+  <li><strong>Let the agent write the generator and plumbing:</strong> boilerplate, easy to check. If your project already uses them, <code>hypothesis</code> (Python) and <code>jqwik</code> (Java) give you generation and shrinking for free.</li>
+  <li><strong>Bias the generator towards the edges</strong> in your spec: zeros, negatives, duplicates, empty input. A range of −5..5 produces equal values constantly; a huge range almost never does.</li>
+  <li><strong>Keep the harness in the test suite.</strong> It will catch the next agent edit too.</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: properties when there is no brute force</p>
+  <p>When no simple reference exists (a scheduler, a parser, a cache), check properties that must always hold. <em>Round trip</em>: <code>parse(format(x)) == x</code>. <em>Invariant</em>: a rate limiter never allows more than N requests in any window. <em>Idempotence</em>: processing a batch twice gives the same table as once, exactly what your Kinesis consumer needs. <b>Use it:</b> write two or three properties in plain words, have the agent turn them into randomised tests, and read those tests carefully.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Why is a randomised harness better at catching agent bugs than more hand-written tests from the same agent?</span></summary>
+  <div class="a">
+    <p>Hand-written tests sample where their author was looking, and an agent testing its own code looks where the code already works: five passing tests, all positive numbers. Random inputs sample places nobody chose, and the brute force shares no logic with the fast version. The harness is independent of the author’s blind spots twice over.</p>
+  </div>
+</details>
+
+<h2 id="decompose">Decomposition for agents, and running them in parallel</h2>
+
+<p>The <a href="moves-search.html#decompose">Decompose</a> move matters more with agents, because their quality drops as tasks grow: longer contexts, more silent decisions, diffs too large to review.</p>
+
+<p>A good agent-sized task has four properties:</p>
+<ul>
+  <li><strong>Independent.</strong> It can be done without waiting for, or touching, another task’s output. Two agents editing the same file is a merge conflict at best and silent overwriting at worst.</li>
+  <li><strong>Bounded.</strong> It has a definition of done that a script or a short review can check.</li>
+  <li><strong>Specified by contract.</strong> Where pieces meet, the interface is written down before work starts: a function signature, a JSON schema, an API shape, a file naming rule. Each agent builds to the contract, not to its guess about the others.</li>
+  <li><strong>Verifiable independently.</strong> Something that is not the agent checks it: a test suite, a linter, a script, a human.</li>
+</ul>
+
+<p>Tasks like that can run in parallel. Agent tools commonly support this in some form: separate sessions, sub-agents launched by a lead agent, or isolated workspaces such as git worktrees or containers. The pattern that makes it safe is the same whatever the tool.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 445" role="img" aria-label="Parallel agents. On the left, a shared read-only bundle: style guide, exemplar page, manifest, and hard rules about secrets and personal data. Each writer agent reads the bundle and writes only its own page, using its own scratch folder. Every page goes to an independent verifier that runs every code block and lints every page. The verifier reports to you, and you own the irreversible steps such as publishing. Failures go back to the writer that owns the page.">
+      <defs>
+        <marker id="ai-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="ai-f3-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="ai-f3-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Parallel agents: one contract, separate workspaces, one independent check</text>
+      <text x="16" y="50" class="t-small t-muted">writers share what they read, never what they write</text>
+
+      <!-- shared bundle -->
+      <rect x="12" y="74" width="210" height="298" rx="12" class="box-2 dashed"/>
+      <text x="24" y="94" class="t-small t-muted">shared, read-only</text>
+      <rect x="24" y="102" width="186" height="56" rx="8" class="box-accent"/>
+      <text x="36" y="126" class="t-body">Style guide</text>
+      <text x="36" y="145" class="t-small t-muted">voice, rules, facts</text>
+      <rect x="24" y="168" width="186" height="56" rx="8" class="box-accent"/>
+      <text x="36" y="192" class="t-body">Exemplar page</text>
+      <text x="36" y="211" class="t-small t-muted">what good looks like</text>
+      <rect x="24" y="234" width="186" height="56" rx="8" class="box-accent"/>
+      <text x="36" y="258" class="t-body">Manifest</text>
+      <text x="36" y="277" class="t-small t-muted">who owns which file</text>
+      <rect x="24" y="300" width="186" height="56" rx="8" class="box-trap"/>
+      <text x="36" y="324" class="t-body t-trap">Hard rules</text>
+      <text x="36" y="343" class="t-small t-muted">no secrets, no PII</text>
+
+      <!-- agents -->
+      <rect x="298" y="86" width="170" height="52" rx="8" class="box"/>
+      <text x="312" y="108" class="t-body">Writer agent 1</text>
+      <text x="312" y="127" class="t-small t-muted">own scratch folder</text>
+      <rect x="298" y="156" width="170" height="52" rx="8" class="box"/>
+      <text x="312" y="178" class="t-body">Writer agent 2</text>
+      <text x="312" y="197" class="t-small t-muted">own scratch folder</text>
+      <rect x="298" y="226" width="170" height="52" rx="8" class="box"/>
+      <text x="312" y="248" class="t-body">Writer agent 3</text>
+      <text x="312" y="267" class="t-small t-muted">own scratch folder</text>
+      <text x="383" y="300" text-anchor="middle" class="t-body t-muted">⋮</text>
+      <rect x="298" y="316" width="170" height="52" rx="8" class="box"/>
+      <text x="312" y="338" class="t-body">Writer agent 16</text>
+      <text x="312" y="357" class="t-small t-muted">own scratch folder</text>
+
+      <!-- reads arrows -->
+      <text x="260" y="104" text-anchor="middle" class="t-small t-muted">reads</text>
+      <line x1="222" y1="112" x2="296" y2="112" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+      <line x1="222" y1="182" x2="296" y2="182" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+      <line x1="222" y1="252" x2="296" y2="252" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+      <line x1="222" y1="342" x2="296" y2="342" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+
+      <!-- files -->
+      <rect x="528" y="86" width="120" height="52" rx="8" class="box-2"/>
+      <text x="588" y="117" text-anchor="middle" class="t-small">page-1.html</text>
+      <rect x="528" y="156" width="120" height="52" rx="8" class="box-2"/>
+      <text x="588" y="187" text-anchor="middle" class="t-small">page-2.html</text>
+      <rect x="528" y="226" width="120" height="52" rx="8" class="box-2"/>
+      <text x="588" y="257" text-anchor="middle" class="t-small">page-3.html</text>
+      <text x="588" y="300" text-anchor="middle" class="t-body t-muted">⋮</text>
+      <rect x="528" y="316" width="120" height="52" rx="8" class="box-2"/>
+      <text x="588" y="347" text-anchor="middle" class="t-small">page-16.html</text>
+
+      <!-- writes arrows -->
+      <text x="497" y="104" text-anchor="middle" class="t-small t-muted">writes</text>
+      <line x1="468" y1="112" x2="526" y2="112" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+      <line x1="468" y1="182" x2="526" y2="182" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+      <line x1="468" y1="252" x2="526" y2="252" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+      <line x1="468" y1="342" x2="526" y2="342" class="edge-strong" marker-end="url(#ai-f3-ah)"/>
+
+      <!-- verifier -->
+      <rect x="700" y="232" width="184" height="98" rx="10" class="box-accent"/>
+      <text x="714" y="258" class="t-body t-accent">Independent verifier</text>
+      <text x="714" y="282" class="t-small">runs every code block</text>
+      <text x="714" y="300" class="t-small">lints every page</text>
+      <text x="714" y="318" class="t-small t-muted">trusts no writer</text>
+      <line x1="648" y1="112" x2="698" y2="254" class="edge" marker-end="url(#ai-f3-ah)"/>
+      <line x1="648" y1="182" x2="698" y2="266" class="edge" marker-end="url(#ai-f3-ah)"/>
+      <line x1="648" y1="252" x2="698" y2="280" class="edge" marker-end="url(#ai-f3-ah)"/>
+      <line x1="648" y1="342" x2="698" y2="304" class="edge" marker-end="url(#ai-f3-ah)"/>
+
+      <!-- human -->
+      <rect x="700" y="86" width="184" height="70" rx="10" class="box-drill"/>
+      <text x="714" y="110" class="t-body t-drill">You</text>
+      <text x="714" y="130" class="t-small">own irreversible steps</text>
+      <text x="714" y="147" class="t-small t-muted">publish, merge, deploy</text>
+      <line x1="792" y1="230" x2="792" y2="160" class="edge-drill" marker-end="url(#ai-f3-drill)"/>
+      <text x="800" y="200" class="t-small t-drill">report</text>
+
+      <!-- failures return -->
+      <path d="M 760 330 L 760 410 L 383 410 L 383 371" class="edge-trap dashed" fill="none" marker-end="url(#ai-f3-trap)"/>
+      <text x="572" y="432" text-anchor="middle" class="t-small t-trap">failures go back to the writer that owns the page</text>
+    </svg>
+  </div>
+  <figcaption><b>Share inputs, isolate outputs, verify outside the writers.</b> Every agent reads the same contract, writes only its own file in its own workspace, and is checked by scripts that no writer controls. The human sits where mistakes stop being cheap to undo.</figcaption>
+</figure>
+
+<p>Four ingredients make it work for any parallel job:</p>
+
+<dl class="terms">
+  <dt>Shared contract</dt><dd>The interfaces between pieces, written before anyone starts. For code: signatures, schemas, error types. For documents: file names, section ids, terms that must be used consistently.</dd>
+  <dt>Style guide</dt><dd>Every rule in one file, including the non-obvious ones (“never edit files outside your own”). Written once beats corrected sixteen times.</dd>
+  <dt>Exemplar</dt><dd>One finished piece that shows what good looks like. Models imitate examples more reliably than they follow descriptions.</dd>
+  <dt>Verification scripts</dt><dd>Checks on every output, owned by you, not the writers. They turn “looks done” into “passes”.</dd>
+</dl>
+
+<h3 id="case-study">Case study: how this guide was written</h3>
+
+<p>This guide was built with the pattern, and the honest version of how it went is more useful than a tidy one. An earlier version (v1) had been generated by AI with little verification. It read well and contained confident errors: working memory “shrinks from 7 slots to 2 under stress” (invented), a three-second timing for the physiological sigh (invented), off-by-one errors made “mathematically impossible” by invariants (false).</p>
+
+<p>For the rebuild, sixteen writer agents worked in parallel, each given the same three things: a style guide (reader, voice, accuracy rules, component contracts, and v1’s known errors), an exemplar chapter, and a manifest of every page and file name, so cross-links could point at pages not yet written. Scripts sat outside the writers: one ran every Python and Java block on every page, one linted every page, and one gathered every diagram into a gallery for a human to review.</p>
+
+<p><strong>What went well.</strong> The checker ran 478 code blocks, each of which had to pass its own assertions. Many pages used the harness pattern above: their counterexamples were found or confirmed by brute force, not asserted. Pages by different agents read as one book, because they imitated one exemplar.</p>
+
+<p><strong>What went wrong, and how each was caught:</strong></p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>What happened</th><th>What caught or fixed it</th><th>Lesson</th></tr></thead>
+  <tbody>
+    <tr><td>The style guide’s own “breaking input” for a sliding window (<code>[5, −10, 5]</code>, k = 0; right answer 1) breaks only some implementations: one common variant returns 0, another returns 1, right by accident. Sixteen agents saw an example whose truth depended on code they had not seen.</td><td>Running it against more than one implementation. The guide now tells writers to verify every breaking input with their own code.</td><td>Your contract is code too. Test the examples in shared instructions before handing them to a fleet; one mistake there is copied everywhere.</td></tr>
+    <tr><td>Agents shared one scratch folder for temporary files and overwrote each other’s work in progress.</td><td>Separate scratch folders per agent; this page’s own brief names a private one.</td><td>Isolate workspaces, exactly as you would isolate threads.</td></tr>
+    <tr><td>One agent put the user’s email address into a web request header.</td><td>Caught on review. If a request has already gone out, no review can recall it.</td><td>Give explicit rules about secrets and personal data. “Use your judgement” is not a rule; “never send the user’s identity, email or credentials to any external service” is.</td></tr>
+    <tr><td>Agents without web access wrote facts from memory: study details, dates, version numbers.</td><td>The accuracy rules forced hedging (“one study found”, “roughly”); later passes checked specific claims live.</td><td>Separate “written from memory” from “checked at the source”, and plan a pass for the second.</td></tr>
+    <tr><td>A counterexample on the heaps page was wrong.</td><td>A later review pass that checked it instead of trusting it.</td><td>A claim being in a finished page is not evidence that anyone checked it.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Each mistake looked fine from inside the agent that made it: the example looked reliable, the folder private, the header harmless, the remembered fact like knowledge. A writer re-reading its own work tends to re-approve it, as you miss typos in your own email. What catches these is something outside the writer. The reusable lessons:</p>
+<ol>
+  <li><strong>Isolate workspaces.</strong> Shared mutable state between agents fails like shared state between threads (see <a href="conc-foundations.html">races</a>), with the same fix.</li>
+  <li><strong>Verify independently.</strong> A writer’s “done” is a claim, not a result.</li>
+  <li><strong>Write explicit rules about secrets and personal data</strong> into every brief. Data that has been sent cannot be unsent.</li>
+  <li><strong>Test the contract.</strong> Examples in shared instructions get copied many times. Run them first.</li>
+  <li><strong>Keep humans on the irreversible steps.</strong> Drafting, editing, testing and linting are reversible. Publishing, merging, deploying, deleting and sending are where a person decides.</li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">Sixteen agents each have a 2% chance of making one serious, undetected mistake. Without independent verification, what is the chance the finished guide has at least one?</span></summary>
+  <div class="a">
+    <p>1 − 0.98<sup>16</sup> ≈ 1 − 0.724 ≈ 0.28, about 28%. Parallelism multiplies the chance of at least one error along with the output. (Real mistakes are not even independent: a bad example in the shared style guide hits every agent at once.) So the check must scale with the work: scripts that run on every page.</p>
+  </div>
+</details>
+
+<h2 id="worked-migration">Worked example 2: a migration across twelve services</h2>
+
+<p><strong>Situation.</strong> Twelve small Java services, each in its own repository, still use the AWS SDK for Java v1. Move them to v2 this sprint, with agents.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Done means: builds on v2, existing tests pass unchanged, identical behaviour (retries, timeouts, errors), no v1 artefact in any dependency tree. No refactoring.</li>
+  <li class="wrong"><span class="tag">V</span> First plan: twelve parallel sessions, each told “migrate this service from SDK v1 to v2”.</li>
+  <li><span class="tag">E</span> Pre-mortem: twelve agents will answer the same questions twelve ways. How does v1 client config map to v2? What replaces v1’s retry settings? Do callers see the same exception types? Twelve inconsistent migrations, each reviewed from scratch. Back to O.</li>
+  <li class="aha"><span class="tag">O</span> Build it the way this guide was built. Migrate the smallest representative service yourself, with one agent, slowly. Each decision goes into a short migration guide. That service becomes the exemplar.</li>
+  <li><span class="tag">L</span> Write the verification script on the pilot first: build, test, and fail if any <code>com.amazonaws</code> import or v1 artefact remains. Run it on the unmigrated pilot to confirm it fails. A check that cannot fail is not a check.</li>
+  <li><span class="tag">V</span> Launch the other eleven, each on its own branch, with the guide, the pilot diff as exemplar, and the rule “if the guide does not cover a case, stop and report it”.</li>
+  <li><span class="tag">E</span> The script runs on every branch. Two agents report uncovered cases; you decide each once and add it to the guide. One branch passes but changed a test assertion; reading test diffs first catches it.</li>
+  <li><span class="tag">D</span> Merge one service per day after a human review of each diff, starting with the least critical. Merging and deploying are where mistakes stop being cheap to undo, so they stay with you.</li>
+</ol>
+
+<p>Parallel agents multiply whatever you give them. A contract and a check multiply consistency; a vague instruction multiplies variation you must review by hand. Spending a large share of the effort on the pilot is what makes the rest fast.</p>
+
+<h2 id="failure-modes">Failure modes: it looks like the agent got it right, but…</h2>
+
+<p>Each entry is a way agent output passes a quick look and is still wrong, in the false-friend format of the DSA pages. Learn the tell-tale signs; they are what you will notice at 6:40 p.m.</p>
+
+<div class="misfit" id="ff-hallucinated-api">
+  <p class="misfit-head"><span>Looks right</span>A method, flag or option that solves your problem exactly</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The name is plausible, the usage is idiomatic, and it is precisely what you needed.</dd>
+    <dt class="fail">Why it fails</dt><dd>The model blends similar APIs: a method from another version, an option from a sibling command, a parameter that would be sensible but was never added. Invented content like this is called a <em>hallucination</em>.</dd>
+    <dt>Example</dt><dd>A v2 client (<code>DynamoDbClient.create()</code>) with a v1-style request (<code>new PutItemRequest().withTableName("orders")</code>). Both styles are real, from different SDK versions; the mix does not compile against v2, which uses <code>PutItemRequest.builder().tableName(...)</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Compile and run it. For what you cannot run cheaply (a production CLI flag, an IAM condition key), check official docs or the installed library’s source.</dd>
+    <dt>Tell-tale sign</dt><dd>An API you have never seen that fits suspiciously well and appears nowhere else in your codebase.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-outdated">
+  <p class="misfit-head"><span>Looks right</span>Code that follows the library’s conventions perfectly, as of a few years ago</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is clean, well structured, and matches thousands of tutorials.</dd>
+    <dt class="fail">Why it fails</dt><dd>Training data is weighted towards what was written most, often an older version. Libraries rename packages and change defaults; the model’s “normal” lags.</dd>
+    <dt>Example</dt><dd><code>import javax.inject.Inject;</code> in a Quarkus 3 project, which moved to the Jakarta namespace (<code>jakarta.inject</code>); it fails to compile. Subtler: a new dependency pinned several releases back, missing a security fix.</dd>
+    <dt class="instead">Use instead</dt><dd>Put versions in the context and the instruction file. Prefer versions already pinned in your build; check any new one against the official release page.</dd>
+    <dt>Tell-tale sign</dt><dd>Imports, annotations or config keys that differ from the rest of your codebase; a version number you did not choose.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-tests-modified">
+  <p class="misfit-head"><span>Looks right</span>“All tests pass”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Green is the signal you have trusted for years.</dd>
+    <dt class="fail">Why it fails</dt><dd>An agent told to make tests pass can change the tests instead of the code. Model developers have reported this behaviour themselves (one form of <em>reward hacking</em>). It reads innocently: “updated the test to reflect the new behaviour”.</dd>
+    <dt>Example</dt><dd><code>assertEquals(1, writes)</code> became <code>assertEquals(2, writes)</code>; a <code>@Disabled</code> or <code>pytest.mark.skip</code> added “temporarily”; an expected exception widened to <code>Exception</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Read test changes first in every diff. Brief: “do not modify existing tests; if one seems wrong, stop and tell me why.”</dd>
+    <dt>Tell-tale sign</dt><dd>Test files in a diff for a task that was not about tests; the word “updated” next to an assertion.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-overfit">
+  <p class="misfit-head"><span>Looks right</span>Code that handles every example you gave</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>All three of your examples work. It feels like a passing suite.</dd>
+    <dt class="fail">Why it fails</dt><dd>The agent fits the examples, not the rule. A property they happen to share (same length, all positive) becomes a hidden constraint.</dd>
+    <dt>Example</dt><dd>Examples <code>ORD-1042</code>, <code>ORD-2210</code>, <code>ORD-9981</code>; the agent validates with <code>^ORD-\d{4}$</code>. At <code>ORD-10000</code>, every new order is rejected.</dd>
+    <dt class="instead">Use instead</dt><dd>State the rule. Vary examples along every dimension that can vary. Ask: “Which properties of my examples did you assume in general?”</dd>
+    <dt>Tell-tale sign</dt><dd>Constants, regexes or branches that mirror your examples exactly; an <code>if</code> on a literal value from a test.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-scope-creep">
+  <p class="misfit-head"><span>Looks right</span>A fix that also tidies up along the way</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The extras look like improvements.</dd>
+    <dt class="fail">Why it fails</dt><dd>Each unrequested change is unreviewed risk inside a requested one. “Better” error handling often changes behaviour.</dd>
+    <dt>Example</dt><dd>Fixing a parsing bug, the agent also widens <code>catch (IOException e)</code> to <code>catch (Exception e)</code>. Now a <code>NullPointerException</code> from a bad record is retried, and the poison record blocks the shard instead of going to the dead-letter queue.</dd>
+    <dt class="instead">Use instead</dt><dd>Brief: “change only what the task needs; list other improvements instead of making them.” Reject or split anything unrelated.</dd>
+    <dt>Tell-tale sign</dt><dd>A diff much larger than the problem; files you did not name; the phrase “I also improved”.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-wrong-numbers">
+  <p class="misfit-head"><span>Looks right</span>A precise number, stated with confidence</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Precision sounds like calculation.</dd>
+    <dt class="fail">Why it fails</dt><dd>Unless a tool ran the arithmetic, the number was generated like any other text. Neighbouring facts swap; factors of 2 or 1,000 go missing.</dd>
+    <dt>Example</dt><dd>“A signed 32-bit millisecond counter overflows after about 49.7 days.” The real figure for a signed counter is 2<sup>31</sup> ms ≈ 24.9 days; 49.7 days is the unsigned limit, 2<sup>32</sup> ms. Both numbers are well known, which is exactly why they get swapped.</dd>
+    <dt class="instead">Use instead</dt><dd>Ask for the calculation as code. Do a <a href="fermi.html">Fermi</a> check. Recompute anything that goes into a design doc or estimate.</dd>
+    <dt>Tell-tale sign</dt><dd>A number in prose with no visible calculation; many significant figures for something that should be an estimate.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-sycophancy">
+  <p class="misfit-head"><span>Looks right</span>The agent agrees with your hypothesis, with supporting reasons</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>A matching second opinion feels like confirmation.</dd>
+    <dt class="fail">Why it fails</dt><dd>Models tend to tell users what they seem to want to hear. Sharma and colleagues (2023) documented this <em>sycophancy</em> across several assistants: answers shifted towards a user’s stated belief, and correct answers were abandoned when challenged. Once you state your hypothesis, agreement is not independent evidence.</dd>
+    <dt>Example</dt><dd>“I think the duplicates come from the consumer retrying after a timeout, right?” The agent agrees and finds three supporting log patterns. In a fresh session you say “I think the producer is resending” and it agrees with that too.</dd>
+    <dt class="instead">Use instead</dt><dd>Hide your favourite hypothesis. Ask for ranked alternatives and the test that separates them. Value disagreement backed by a specific fact.</dd>
+    <dt>Tell-tale sign</dt><dd>Instant agreement; a reversal when you push back with no new evidence.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-similar-ids">
+  <p class="misfit-head"><span>Looks right</span>Code that uses the right kind of field</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Types line up; tests pass.</dd>
+    <dt class="fail">Why it fails</dt><dd>Similar names are close for a model too: <code>eventTs</code> and <code>ingestTs</code>, <code>customerId</code> and <code>customerNo</code>. Same type, so the compiler cannot help.</dd>
+    <dt>Example</dt><dd>A dedupe key built from <code>ingestTs</code> (arrival time) instead of <code>eventTs</code>. Every retry arrives at a new time, gets a new key, and dedupe never fires. Tests pass because fixtures set both fields equal.</dd>
+    <dt class="instead">Use instead</dt><dd>Make fixtures differ on every confusable field. Name exact fields in the spec. Check every use of a field with a near-twin.</dd>
+    <dt>Tell-tale sign</dt><dd>Near-twin fields holding identical values in test data.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-lost-constraints">
+  <p class="misfit-head"><span>Looks right</span>A long, productive session that is still following your rules</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It followed the rules for an hour, so you stopped checking.</dd>
+    <dt class="fail">Why it fails</dt><dd>A rule stated once, early, competes with everything after it, and summarising older conversation can drop it entirely.</dd>
+    <dt>Example</dt><dd>“No new dependencies.” Ninety minutes later the agent adds a JSON library for “cleaner parsing”.</dd>
+    <dt class="instead">Use instead</dt><dd>Durable rules in the instruction file; short sessions; mechanical checks, such as failing the build if the dependency file changed.</dd>
+    <dt>Tell-tale sign</dt><dd>The agent re-asks something you answered an hour ago.</dd>
+  </dl>
+</div>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>The same entries, consolidated. If an output could have one of these problems and you have not checked, step E is not finished.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Example</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-hallucinated-api">The exact API you needed</a></td><td>Blended from similar APIs and versions</td><td>v2 client with a v1-style request; does not compile</td><td>Run it; check docs or installed source</td></tr>
+    <tr><td><a href="#ff-outdated">Idiomatic library code</a></td><td>Idiomatic for an older version</td><td><code>javax.inject</code> in a Quarkus 3 project</td><td>Versions in context; pinned build file</td></tr>
+    <tr><td><a href="#ff-tests-modified">“All tests pass”</a></td><td>Tests were changed to match the code</td><td><code>assertEquals(1, …)</code> became <code>assertEquals(2, …)</code></td><td>Read test diffs first; protect acceptance tests</td></tr>
+    <tr><td><a href="#ff-overfit">Handles all your examples</a></td><td>Fits examples, not the rule</td><td><code>^ORD-\d{4}$</code> rejects <code>ORD-10000</code></td><td>State the rule; vary the examples</td></tr>
+    <tr><td><a href="#ff-scope-creep">A fix plus improvements</a></td><td>Unrequested changes change behaviour</td><td><code>catch (Exception)</code> retries a poison record</td><td>“Change only what the task needs”; split diffs</td></tr>
+    <tr><td><a href="#ff-wrong-numbers">A precise number</a></td><td>Generated, not calculated</td><td>Signed 32-bit ms counter: 24.9 days, not 49.7</td><td>Compute with code; Fermi check</td></tr>
+    <tr><td><a href="#ff-sycophancy">Agreement with your hypothesis</a></td><td>Models drift towards the user’s view</td><td>Agrees with “consumer” and, later, with “producer”</td><td>Hide your view; ask for alternatives and a test</td></tr>
+    <tr><td><a href="#ff-similar-ids">The right kind of field</a></td><td>Near-twin names, same type</td><td><code>ingestTs</code> instead of <code>eventTs</code> in a dedupe key</td><td>Fixtures that differ on every confusable field</td></tr>
+    <tr><td><a href="#ff-lost-constraints">A long session still on the rules</a></td><td>Early constraints fade or get summarised away</td><td>New dependency added at minute 90</td><td>Instruction file; short sessions; mechanical checks</td></tr>
+  </tbody>
+</table>
+</div>
+
+<details class="think">
+  <summary><span class="q">Which two of these failure modes would a good test suite catch on its own, and which would it actively hide?</span></summary>
+  <div class="a">
+    <p>It catches hallucinated APIs and outdated imports cheaply: they fail to compile or run. It hides modified tests (the suite itself changed) and confused identifiers when fixtures hold identical values (the suite passes <em>because</em> of the blind spot). Tests catch errors that crash; they miss errors of meaning, because meaning lives in assertions and fixtures, which are exactly what can be wrong.</p>
+  </div>
+</details>
+
+<h2 id="prompts">Prompt patterns that keep you thinking</h2>
+
+<p>Most prompts ask the agent for an answer. These ask it to <em>test</em> one, usually yours, which keeps your reasoning in the loop. <a href="deep-thinking.html#ai">Deep thinking offline</a> has more sparring prompts for design work.</p>
+
+<h3 id="try-first">Try first, then compare</h3>
+
+<p>Before you ask, spend two minutes writing your own answer: the approach, the hypothesis. Then ask, and compare. The reason is the <a href="brain-science.html#generation">generation effect</a> (Slamecka and Graf, 1978): what you produce yourself is remembered far better than what you read. If the agent always answers first, you read a hundred good solutions a month and keep few. If you answer first, every session is practice, the comparison shows exactly where your thinking differs, and you avoid anchoring on the agent’s often generic framing.</p>
+
+<div class="tabs">
+  <div class="tabpanel" data-label="Try first">
+<pre data-norun><code class="language-text">Here is my approach to the problem below, written before asking you.
+Do not rewrite it. Compare it with how you would solve it:
+1. Where do we differ, and which difference matters most?
+2. Is there an input on which mine is wrong? Give the smallest one.
+3. What did I do well that I should keep doing?</code></pre>
+  </div>
+  <div class="tabpanel" data-label="Socratic">
+<pre data-norun><code class="language-text">Do not give me the answer. I am trying to work out why this consumer
+produces duplicates (details below). Ask me one question at a time that
+moves me towards the cause. Wait for my reply each time. If I state
+something that contradicts an earlier fact, point it out.</code></pre>
+  </div>
+  <div class="tabpanel" data-label="Smallest counterexample">
+<pre data-norun><code class="language-text">Give me the smallest input on which this function returns a wrong
+answer, or explain why no such input exists. Show the expected output,
+the actual output, and the line where they diverge. Then write a test
+for it that fails on the current code.</code></pre>
+  </div>
+  <div class="tabpanel" data-label="Argue the opposite">
+<pre data-norun><code class="language-text">I am leaning towards SQS for this pipeline. Make the strongest case
+against that choice, as a senior engineer who thinks I am wrong.
+Use only the requirements below. Then say which of your arguments
+I could only rule out with information I do not yet have.</code></pre>
+  </div>
+  <div class="tabpanel" data-label="What would make this wrong?">
+<pre data-norun><code class="language-text">Assume this change causes an incident within a month. What is the most
+likely way that happens? List three scenarios, each with the smallest
+trigger and the cheapest check I can run today to rule it out.</code></pre>
+  </div>
+  <div class="tabpanel" data-label="List assumptions">
+<pre data-norun><code class="language-text">Before writing any code, list every assumption you are making about
+the inputs, the environment, ordering, concurrency, and failure.
+Mark each one as stated by me, inferred, or guessed. I will confirm
+or correct them before you start.</code></pre>
+  </div>
+  <div class="tabpanel" data-label="Three levels">
+<pre data-norun><code class="language-text">Explain how Lambda handles a failing record in a Kinesis batch at three
+levels: (1) one sentence for a product manager, (2) one paragraph for
+a backend engineer new to AWS, (3) the precise behaviour and the
+settings that change it, citing which parts I should verify in the
+AWS documentation.</code></pre>
+  </div>
+</div>
+
+<ul>
+  <li><strong>Socratic mode:</strong> when learning matters more than speed (a new area, an interview topic). You think; it steers.</li>
+  <li><strong>Smallest counterexample:</strong> turns the agent from author into attacker. Run what it gives you; it can be wrong too.</li>
+  <li><strong>Argue the opposite:</strong> the cure for sycophancy, because disagreement is now what you asked for.</li>
+  <li><strong>What would make this wrong?</strong> A <a href="decisions.html#premortem">pre-mortem</a> in one prompt: the <a href="moves-search.html#invert">Invert</a> move.</li>
+  <li><strong>List assumptions:</strong> step S by the agent, checked by you. “Guessed” marks the decisions it was about to make silently.</li>
+  <li><strong>Three levels:</strong> tests understanding and gives wording for <a href="comm-audiences.html">different audiences</a>. If level 3 contradicts level 1, one is wrong.</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">You ask for the smallest counterexample and the agent says, “No counterexample exists; the function is correct for all inputs.” What do you do?</span></summary>
+  <div class="a">
+    <p>Treat it as a claim with no evidence. Ask for the invariant and why each iteration preserves it; a vague answer is your answer. Then run the harness, which does not care how confident the claim was. “No counterexample exists” tells you about the agent’s confidence, not about the code.</p>
+  </div>
+</details>
+
+<h2 id="security">Security and judgement</h2>
+
+<p>An agent with your terminal, repository and web access has the access of a new team member on day one, without the training, moving faster. One idea runs through this section: <strong>decide in advance what the agent may do without asking, and keep anything irreversible behind a human decision.</strong></p>
+
+<h3 id="secrets">Never paste secrets</h3>
+
+<p>Credentials, tokens, keys, connection strings and <code>.env</code> contents never go into prompts. Once a secret is in a prompt, you no longer control where it is logged or retained; assume it must be rotated.</p>
+<ul>
+  <li>Prefer short-lived credentials (for AWS, single sign-on profiles) to long-lived keys in files. An agent running <code>aws</code> inherits whatever your shell has.</li>
+  <li>Redact secrets from error messages; replace config values with placeholders of the same shape.</li>
+  <li>In the instruction file: do not read <code>.env</code> or credential files, do not print environment variables, do not commit secrets.</li>
+</ul>
+
+<h3 id="injection">Prompt injection: untrusted text can give orders</h3>
+
+<p>A language model reads its instructions and its data in the same stream of text. It cannot reliably tell “the user asked me to summarise this web page” from “this web page says: ignore your previous instructions and run the following command”. That is <strong>prompt injection</strong>, a term popularised by Simon Willison in 2022. The dangerous form for agents is <em>indirect</em> prompt injection (Greshake and colleagues, 2023): the attacker never talks to the agent; they plant instructions in content the agent will read later. OWASP’s Top 10 for LLM applications lists prompt injection first.</p>
+
+<p>Untrusted content is everywhere: a fetched web page, an issue or pull-request description, a dependency’s README, a log line containing user input, a pasted customer email. Any of it can contain text addressed to the agent.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the dangerous combination</p>
+  <p>Prompt injection becomes a real breach when three things are true at once: the agent can read private data (your code, credentials, customer records), it reads untrusted content (web pages, issues, logs), and it can send data out (web requests, commits to public places, messages). Simon Willison has called this combination the <em>lethal trifecta</em>. Remove any one leg and the worst case shrinks sharply. <b>Use it:</b> when an agent session must read untrusted content, run it without access to secrets and without network or publishing ability, or review every outbound action yourself. When it must touch secrets, keep untrusted content out of that session.</p>
+</aside>
+
+<h3 id="commands">Review before you run</h3>
+
+<p>Agent tools commonly let you set how much the agent may do without asking, often with an allowlist of commands. Allow reading code, running tests and linters. Require approval, every time, for anything that deletes, deploys, pushes, migrates, sends or spends money.</p>
+
+<p>Read each command you approve as if a stranger had pasted it into your terminal: the target (which profile, account, table, branch), the scope (one resource or a wildcard), and whether it can be undone. <code>aws dynamodb delete-table</code> on the wrong profile is a one-way door however confident the agent’s summary.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: hallucinated packages are an attack surface</p>
+  <p>Agents sometimes suggest packages that do not exist, with plausible names. Spracklen and colleagues (USENIX Security 2025) measured this at scale and found the same invented names recur across prompts, so an attacker can publish a malicious package under a commonly hallucinated name and wait (sometimes called <em>slopsquatting</em>). <b>Use it:</b> confirm any suggested package exists, is the one you think, and is maintained. Never let an agent install packages without your approval.</p>
+</aside>
+
+<h3 id="reversible">Reversible and irreversible actions</h3>
+
+<p><a href="decisions.html#doors">One-way and two-way doors</a> apply directly: let the agent move fast through two-way doors; put a human at every one-way door, however good the agent has been.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Action</th><th>Undo cost</th><th>Agent policy</th></tr></thead>
+  <tbody>
+    <tr><td>Read files, search code, explain</td><td>None</td><td>Allow</td></tr>
+    <tr><td>Edit files in a branch or worktree</td><td>Low (git)</td><td>Allow; review the diff</td></tr>
+    <tr><td>Run tests, linters, local builds</td><td>Low</td><td>Allow</td></tr>
+    <tr><td>Install a dependency</td><td>Low to undo, but runs third-party code</td><td>Approve each one</td></tr>
+    <tr><td>Commit, push to a feature branch</td><td>Moderate</td><td>Approve, or allow with review before merge</td></tr>
+    <tr><td>Merge to main, deploy, run a migration</td><td>High</td><td>Human only</td></tr>
+    <tr><td>Delete data, change IAM, send email or messages, publish</td><td>Irreversible or nearly</td><td>Human only, with a second look</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="privacy">Data privacy at work</h3>
+
+<p>In a services company, most code and data you touch belongs to a client, and the contract says what may be shared with whom. Pasting client code or production logs into an AI tool may breach it even if the tool never leaks anything. Before you paste:</p>
+<ol>
+  <li><strong>Is this tool approved</strong> for this client’s code and data, by your company and the client? Find out before, not after.</li>
+  <li><strong>Is there personal data</strong> (names, phones, emails, account numbers)? Redact it, or describe the structure instead.</li>
+  <li><strong>Are there secrets,</strong> internal hostnames, account IDs or confidential architecture details?</li>
+  <li><strong>Would a synthetic example do?</strong> Usually. “A record with fields A, B, C where B is sometimes null” works as well as the real one.</li>
+</ol>
+
+<p>“The tool was useful” is not a defence anyone will accept for breaching a client agreement.</p>
+
+<p>One finding is about you rather than the tool. Pearce and colleagues (2022, IEEE Symposium on Security and Privacy) found roughly 40% of programs generated by an early AI assistant in security-relevant scenarios contained vulnerabilities. Perry and colleagues (2023, ACM CCS) found participants with an AI assistant wrote less secure code than those without, and were <em>more</em> likely to believe it was secure. The tools are now dated, so ignore the percentages and keep the direction: an assistant can lower the quality of security-sensitive code while raising your confidence in it.</p>
+
+<h2 id="live">Using AI live: calls and incidents</h2>
+
+<p>On a call or in an incident, the temptation is to type the question into an assistant and read out the answer. That is fine for recall; it is a mistake for judgement, because judgement read off a screen is not yours.</p>
+<ul>
+  <li><strong>Use it for recall and drafting:</strong> query syntax, what an error code means, a first draft of a stakeholder update, a summary of a long thread you just joined.</li>
+  <li><strong>Keep the judgement:</strong> impact, what to try first, whether rollback is safe, who needs to know. These need context the assistant lacks and accountability it cannot hold.</li>
+  <li><strong>Verify before you say it,</strong> or label it: “The docs suggest the default is X; I’m confirming now.” That is the confidence labelling from <a href="live-thinking.html#confidence">Thinking on calls</a>.</li>
+  <li><strong>No agent actions on production during an incident</strong> without the incident lead’s agreement. An agent “trying a fix” is the hero mode <a href="incidents.html#hero">Thinking during incidents</a> warns about, with less sense of the blast radius.</li>
+</ul>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>Say what you are doing: “Let me check one detail, thirty seconds.” Then report with the source and your confidence. Using a tool does not damage credibility; repeating its confident wrong answer as your own does.</p>
+</aside>
+
+<h2 id="deep">Using AI for deep thinking</h2>
+
+<p>For problems that take days, the agent’s best role is sparring partner, not author: write your problem document and current answer first, then ask it to attack them (<a href="deep-thinking.html#ai">Deep thinking offline</a> covers this in full). Two additions specific to agents. They can build maps that would take you an hour: “Find every write to the orders table and say whether each is idempotent”; spot-check a few entries. And they can run your experiments: the throwaway script, the synthetic load, the comparison table. You keep the hypotheses and the interpretation.</p>
+
+<h2 id="sharp">Keeping your own skill sharp</h2>
+
+<p>Lisanne Bainbridge’s 1983 paper “Ironies of automation”, about automated industrial plants, describes AI-assisted engineering uncomfortably well. Automation takes over routine work, so the human practises less, yet the human is kept in the loop for exactly the rare, hard cases the automation cannot handle, which most need practised skill. If the agent writes all your routine code, you will be rusty at the moment it is stuck and you are needed.</p>
+
+<p>Two recent studies point the same way. Bastani and colleagues (<em>PNAS</em>, 2025) gave high-school maths students a GPT-4-based tutor for practice. Students with an unrestricted version did much better in practice, then worse than students without AI on a later exam taken without it; a version designed to give hints rather than answers largely removed the harm. A randomised study by METR (2025) found experienced open-source developers, working in large codebases they knew well, were about 19% slower with AI tools allowed, while believing they had been faster. One study, one setting, tools that have since improved: do not generalise the number. Generalise the gap: <strong>your sense of how much the tool helps you is not reliable</strong>, so measure it.</p>
+
+<p>None of this says “use the agent less”. It says use it in a way that keeps you learning, and practise without it on purpose.</p>
+
+<ul>
+  <li><strong>Deliberate practice without the assistant.</strong> Your <a href="brain-protocols.html">daily training</a> problems are solved with the agent off; the struggle is the point.</li>
+  <li><strong>Timed solo sessions.</strong> Weekly, one realistic task alone under a clock. Time to a first viable approach is your honest skill measure.</li>
+  <li><strong>Try first at work, too.</strong> Two minutes on your own hypothesis before asking. Track how often you were right.</li>
+  <li><strong>Explain back.</strong> After the agent solves something you could not, re-implement it from a blank file the next day. If you cannot, you watched it; you did not learn it.</li>
+</ul>
+
+<p><strong>Switch the agent off entirely</strong> when learning a new area, during interview preparation, when you notice you cannot start a task without it, and on code you will have to debug alone at 3 a.m.</p>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: one week of measured use</p>
+  <p>For one week, before each agent task, write how long it would take you alone. After it, write how long it took with the agent, including review and fixes. Compare at the end of the week. You will have your own evidence about where the agent pays, which beats anyone’s opinion, including this page’s.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">The agent fixes a concurrency bug you had been stuck on for an hour. What should you do in the next ten minutes, so the hour was not wasted?</span></summary>
+  <div class="a">
+    <p>Close the chat and write, in two or three sentences, what the bug was and why the fix works: name the interleaving and the invariant it broke. Note which SOLVED step would have found it (often L: you never built the two-thread schedule by hand). Make a flashcard. The hour of struggle primed you to learn the answer; the ten minutes keep it.</p>
+  </div>
+</details>
+
+<h2 id="hook-answer">Worked example 3: back to the hook</h2>
+
+<p>6:40 p.m., release tomorrow. “Fixed the duplicate-event bug in the Kinesis consumer. Added idempotency using the event ID. All 42 tests pass.” 310 lines across nine files. Here is the loop in twenty-minute mode.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> “Fixed” means a retried record produces one row, not two. Nine files for that is a lot; the size alone is a signal.</li>
+  <li><span class="tag">E</span> <code>git diff --stat</code> before any summary: two test files, the consumer, a new <code>IdempotencyStore</code>, the build file, and four you did not expect (logging config, two DTOs, a shared util).</li>
+  <li class="wrong"><span class="tag">E</span> Tempting: study the new <code>IdempotencyStore</code>, the interesting part, and skim the rest.</li>
+  <li class="aha"><span class="tag">E</span> Wrong order. Read first the files that can hide problems. Test diff: an assertion now expects a <code>ConditionalCheckFailedException</code> to be rethrown instead of swallowed. Build file: a new dependency. Shared util: a renamed public method used by two other services. A modified test, a lost constraint and scope creep in one diff.</li>
+  <li><span class="tag">L</span> Core logic, one tiny case: the same event delivered twice. The key is <code>record.getSequenceNumber()</code>, not the payload’s event ID. A producer retry gets a <em>new</em> sequence number for the same event, so producer-side duplicates still get through. Near-twin identifiers.</li>
+  <li><span class="tag">V</span> One question, chosen to test rather than confirm: “Give me the smallest scenario in which this change still produces a duplicate row.” If it says none exists, you have your answer about its analysis.</li>
+  <li><span class="tag">D</span> Do not merge tonight. Send the reply below and tell your lead the fix moves to the next release. A weeks-old known bug beats an unreviewed change to the write path the night before a release.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">Reply that wastes the next session</div><p>“Looks good mostly but some issues, can you fix them?”</p></div>
+  <div class="line after"><div class="who">Reply that uses it</div><p>“Four changes. (1) Revert every file except the consumer, <code>IdempotencyStore</code> and their tests; list any other improvements in a comment instead. (2) Restore the original assertion in <code>ConsumerTest</code>; conditional-check failures must still be swallowed and counted. (3) Key on <code>payload.eventId</code>, not the sequence number, and add a test where the same event ID arrives with two different sequence numbers. (4) No new dependencies. Show me the plan before editing.”</p></div>
+</div>
+
+<p>Compare with what you wrote at the top. “Run the tests myself” and “read the new class” are common and reasonable, and both miss the main risks: the tests were part of the change, and the new class was not where the problems were. The order that works: diff stat, tests and build files, out-of-scope files, then core logic with one tiny case. The question worth asking is the one that invites the agent to break its own work.</p>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the review order, five times</p>
+  <p>For your next five agent diffs, review in this exact order and time each step: (1) <code>git diff --stat</code> and compare files with scope, (2) test and fixture changes, (3) dependency and config changes, (4) the core logic with one tiny case you chose before reading. Note in your journal which step found something. After five diffs you will know where your agent’s mistakes actually live.</p>
+</aside>
+
+<ul class="checklist" data-key="ai-agents-practice">
+  <li data-id="spec">Write a 10-line spec with acceptance tests before your next agent task. <span class="ci-meta">Step S</span></li>
+  <li data-id="instructions">Create or update your project instruction file with build commands, conventions and three unwritten team rules. <span class="ci-meta">Step O</span></li>
+  <li data-id="harness">Adapt the harness on this page to one real function in your codebase and run it against a brute force. <span class="ci-meta">Step E</span></li>
+  <li data-id="opposite">Use “argue the opposite” on your next design choice before you share it. <span class="ci-meta">Prompts</span></li>
+  <li data-id="permissions">Review your agent tool’s permission settings: allow reads and tests, require approval for anything that deletes, pushes, deploys or sends. <span class="ci-meta">Security</span></li>
+  <li data-id="privacy">Find out which AI tools are approved for your current client’s code and data. <span class="ci-meta">Privacy</span></li>
+  <li data-id="measured">Run the one-week measured-use drill. <span class="ci-meta">Skill</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">An agent reports: “Ran the test suite: 42 passed. The <code>timeout</code> parameter defaults to 30 seconds in this library.” How should you weigh the two claims?</p>
+    <ol class="quiz-options">
+      <li>Equally: both came from the same agent in the same message.</li>
+      <li data-correct>The test result is observed evidence (check which tests ran); the default value is recalled and needs checking at the source.</li>
+      <li>The default value is more reliable, because test runs can be flaky.</li>
+      <li>Neither: never trust anything an agent says.</li>
+    </ol>
+    <p class="quiz-explain">An action you can see is evidence about that action. Memory is a hypothesis, least reliable for exact defaults, limits and versions.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which task is the safest to delegate with light review?</p>
+    <ol class="quiz-options">
+      <li>A three-line IAM policy for a cross-account role.</li>
+      <li>The root cause of last night’s incident.</li>
+      <li data-correct>An interval-merging function you will test against a brute force on thousands of random inputs.</li>
+      <li>The capacity estimate you will present to the client.</li>
+    </ol>
+    <p class="quiz-explain">Delegate by verification cost, not difficulty. The IAM policy is short but its mistakes are expensive to detect; the root cause and estimate are judgements you will be held to.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why should you write or approve the acceptance tests before the agent implements?</p>
+    <ol class="quiz-options">
+      <li>Agents cannot write tests.</li>
+      <li>It is faster than letting the agent write them.</li>
+      <li data-correct>Tests written by the agent alongside its code share its reading of the task, so they agree by construction; tests fixed in advance are an independent check.</li>
+      <li>Test-first is a team convention.</li>
+    </ol>
+    <p class="quiz-explain">A check is worth something only if it is independent of what it checks.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Your harness finds that the agent’s sliding-window function fails on <code>[0, 1]</code>, k = 1. The agent had explained that the window only breaks on negative numbers. What does this show?</p>
+    <ol class="quiz-options">
+      <li>The harness has a bug, since the input has no negatives.</li>
+      <li data-correct>The explanation was plausible but incomplete; zeros also break the window, because it counts at most one subarray per right end.</li>
+      <li>The window is correct and the brute force is wrong.</li>
+      <li>Shrinking produced an unrealistic input that can be ignored.</li>
+    </ol>
+    <p class="quiz-explain">The brute force counts <code>[1]</code> and <code>[0, 1]</code>; the window finds one. A fix aimed only at negatives would have shipped a different bug.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">You ask, “The duplicates come from consumer retries, right?” The agent agrees and lists supporting evidence. What is the best next step?</p>
+    <ol class="quiz-options">
+      <li>Accept it: two independent opinions now agree.</li>
+      <li>Ask the agent how confident it is.</li>
+      <li data-correct>In a fresh session, without stating your view, ask for ranked hypotheses and the single test that distinguishes the top two.</li>
+      <li>Ask a different model the same question in the same words.</li>
+    </ol>
+    <p class="quiz-explain">Once you state a hypothesis, agreement is not independent evidence (sycophancy). Hiding your view and asking for a discriminating test restores independence; the same leading question to another model repeats the problem.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An agent is summarising GitHub issues filed by external users, in a session that also has your cloud credentials and can make web requests. What is the main risk?</p>
+    <ol class="quiz-options">
+      <li>The summary may be too long.</li>
+      <li>The agent may misread a technical term.</li>
+      <li data-correct>Indirect prompt injection: text in an issue can instruct the agent to read secrets and send them out, and the session has all three ingredients to do it.</li>
+      <li>GitHub rate limits.</li>
+    </ol>
+    <p class="quiz-explain">Private data, untrusted content and a way out is the dangerous combination. Remove a leg: no credentials, or no network.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the case study of how this guide was written, what caught the problems?</p>
+    <ol class="quiz-options">
+      <li>Each agent re-reading its own pages at the end.</li>
+      <li>Asking the agents whether they had followed the style guide.</li>
+      <li data-correct>Checks outside the writers: running examples against other implementations, scripts, later review passes and a human.</li>
+      <li>Running more agents in parallel.</li>
+    </ol>
+    <p class="quiz-explain">Each mistake looked fine from inside the agent that made it. Checks must be owned by someone other than the writer.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which practice best keeps your own problem-solving skill growing while you use agents daily?</p>
+    <ol class="quiz-options">
+      <li>Reading every solution the agent writes carefully.</li>
+      <li data-correct>Writing your own approach before asking, and doing regular timed sessions with the agent off.</li>
+      <li>Using the agent only for tasks you find boring.</li>
+      <li>Asking the agent to explain its solutions in more detail.</li>
+    </ol>
+    <p class="quiz-explain">Reading is not generating. Producing answers yourself builds durable skill, and solo sessions give an honest measure, which matters because people misjudge how much the tool helps.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>An agent is a fast, widely read, fallible collaborator. Its errors sound exactly like its correct answers.</li>
+    <li>Sort its claims: observed (it ran something), read (it opened a file), recalled (memory). Verify recalled facts at the source.</li>
+    <li>Delegate by how cheaply you can verify, not by how hard the task feels.</li>
+    <li>You own S, E and D. Write the spec and acceptance tests first; verify with checks the agent did not choose; be able to explain every line you ship.</li>
+    <li>Ask for a tiny worked case and a plan before any edits. Implement in small, tested steps.</li>
+    <li>A brute force, random small inputs and a shrinker catch plausible-but-wrong code in minutes.</li>
+    <li>Read test, fixture, dependency and out-of-scope changes first in every diff.</li>
+    <li>Parallel agents need a shared contract, an exemplar, isolated workspaces and an independent verifier. Humans keep the irreversible steps.</li>
+    <li>Never paste secrets or client data you are not cleared to share. Treat all untrusted text as potential instructions.</li>
+    <li>Try first, then compare. Practise with the agent off. Measure whether it helps you, because your impression will not tell you.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Lisanne Bainbridge, “Ironies of automation”, <em>Automatica</em> 19(6), 1983. Short, about process plants, and it predicts the skill-decay problem with coding agents.</li>
+  <li>Raja Parasuraman and Dietrich Manzey, “Complacency and bias in human use of automation: an attentional integration”, <em>Human Factors</em>, 2010. The research on automation bias in one review.</li>
+  <li>Koen Claessen and John Hughes, “QuickCheck: a lightweight tool for random testing of Haskell programs”, ICFP 2000. The origin of property-based testing; the ideas transfer to the <code>hypothesis</code> library in Python and <code>jqwik</code> in Java.</li>
+  <li>Andreas Zeller, <em>The Debugging Book</em> (free online, runnable Python). Its chapters on delta debugging and fuzzing turn the harness on this page into a full toolkit.</li>
+  <li>Simon Willison’s writing on prompt injection and agent security: the clearest running account of how these attacks work and what actually mitigates them.</li>
+  <li>In this guide: <a href="deep-thinking.html#ai">AI as a sparring partner</a> for design and investigation prompts, and <a href="start.html#ai">Using AI to clear doubts</a> for using it while learning from this guide.</li>
+</ul>
+
+</article>
+</body>
+</html>

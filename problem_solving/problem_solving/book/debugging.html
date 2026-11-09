@@ -1,0 +1,1427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Debugging as science · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="debugging">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 6 · Debugging &amp; delivery</p>
+  <h1>Debugging as science</h1>
+  <p class="lede">Debugging is the scientific method with a deadline. After this page you will be able to rank hypotheses instead of guessing, bisect almost anything (commits, data, config, time), shrink a failing input automatically, read a stack trace in the right order, recognise the common bug classes from their symptoms, and ask for help in a way that gets you a fast answer.</p>
+  <div class="ch-meta"><span><b>60 min</b> read</span><span><b>4</b> worked examples</span><span><b>6</b> katas</span><span>Prerequisite: <a href="method.html">SOLVED</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">A Lambda function reads ball-by-ball events from a Kinesis stream and writes them to DynamoDB. Since last Thursday, a few hundred items a day have a <code>recordedAt</code> that is exactly 5 hours 30 minutes early. Not all items. Not all from one match. Unit tests pass. When you replay a bad record on your laptop, it comes out correct. Two teammates have each shipped a “fix”. It is still happening.</p>
+  <p>Where do you start, and what are your first three hypotheses, in order? Write them down. We will solve it later on this page, and you can compare.</p>
+</div>
+
+<h2 id="science">Debugging is science, done fast</h2>
+
+<p>A bug is a gap between what you believe the system does and what it actually does. Your job is to find which belief is wrong. That is exactly the job of the scientific method: observe, propose an explanation, derive a prediction that could prove the explanation false, run the test, and keep or kill the explanation.</p>
+
+<p>Here is the difference in practice. A teammate says, “Maybe it’s the cache,” and restarts the service. The bug goes away for an hour. Nobody learned anything: a restart changes a dozen things at once (cache, connections, memory, thread state, the JIT’s compiled code). Compare: “If it’s the cache, then items read through the cache should be stale and items read directly from DynamoDB should be fresh. Let me compare the same key both ways.” That is a <strong>prediction</strong>, and the comparison is a <strong>test</strong>. Whatever the result, you know more than before.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 300" role="img" aria-label="The debugging loop: observe, hypothesise, predict, test, conclude. A failed prediction sends you back to hypothesise, which is progress. A surprise at conclusion sends you back to observe.">
+      <defs>
+        <marker id="debugging-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="debugging-f1-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="debugging-f1-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="20" y="28" class="t-title">The debugging loop</text>
+      <text x="20" y="46" class="t-small t-muted">each box produces something the next one needs · tags show the SOLVED step</text>
+
+      <path d="M 806 118 C 806 70, 94 70, 94 118" class="edge-accent dashed" marker-end="url(#debugging-f1-acc)"/>
+      <text x="450" y="70" text-anchor="middle" class="t-small t-accent">surprise? the model was wrong: observe again</text>
+
+      <rect x="20" y="120" width="148" height="96" rx="10" class="box-accent"/>
+      <text x="94" y="156" text-anchor="middle" class="t-body">Observe</text>
+      <text x="94" y="178" text-anchor="middle" class="t-small t-muted">symptoms, facts</text>
+      <text x="94" y="202" text-anchor="middle" class="t-small t-accent">S · O</text>
+
+      <rect x="198" y="120" width="148" height="96" rx="10" class="box"/>
+      <text x="272" y="156" text-anchor="middle" class="t-body">Hypothesise</text>
+      <text x="272" y="178" text-anchor="middle" class="t-small t-muted">ranked candidates</text>
+      <text x="272" y="202" text-anchor="middle" class="t-small t-accent">V</text>
+
+      <rect x="376" y="120" width="148" height="96" rx="10" class="box"/>
+      <text x="450" y="156" text-anchor="middle" class="t-body">Predict</text>
+      <text x="450" y="178" text-anchor="middle" class="t-small t-muted">if H, we will see…</text>
+      <text x="450" y="202" text-anchor="middle" class="t-small t-accent">E</text>
+
+      <rect x="554" y="120" width="148" height="96" rx="10" class="box"/>
+      <text x="628" y="156" text-anchor="middle" class="t-body">Test</text>
+      <text x="628" y="178" text-anchor="middle" class="t-small t-muted">cheapest decisive</text>
+      <text x="628" y="202" text-anchor="middle" class="t-small t-accent">E</text>
+
+      <rect x="732" y="120" width="148" height="96" rx="10" class="box-drill"/>
+      <text x="806" y="156" text-anchor="middle" class="t-body">Conclude</text>
+      <text x="806" y="178" text-anchor="middle" class="t-small t-muted">keep, kill, refine</text>
+      <text x="806" y="202" text-anchor="middle" class="t-small t-drill">D</text>
+
+      <line x1="168" y1="168" x2="196" y2="168" class="edge-strong" marker-end="url(#debugging-f1-ah)"/>
+      <line x1="346" y1="168" x2="374" y2="168" class="edge-strong" marker-end="url(#debugging-f1-ah)"/>
+      <line x1="524" y1="168" x2="552" y2="168" class="edge-strong" marker-end="url(#debugging-f1-ah)"/>
+      <line x1="702" y1="168" x2="730" y2="168" class="edge-strong" marker-end="url(#debugging-f1-ah)"/>
+
+      <path d="M 628 218 C 628 270, 272 270, 272 220" class="edge-trap" marker-end="url(#debugging-f1-trap)"/>
+      <text x="450" y="286" text-anchor="middle" class="t-small t-trap">prediction failed: one hypothesis dead (that is progress)</text>
+    </svg>
+  </div>
+  <figcaption><b>A failed prediction is progress, a fix you cannot explain is not.</b> Read left to right for one pass. The lower arc is the usual path: the test kills a hypothesis and you pick the next one. The upper arc is the important one: when a result surprises you, your model of the system is wrong, and no amount of hypothesising inside the wrong model will help.</figcaption>
+</figure>
+
+<p>The mapping to <a href="method.html">SOLVED</a> is direct. Observing and writing down the symptoms precisely is <b>S</b>. Knowing how the system is supposed to work, well enough to say where a symptom like this could come from, is <b>O</b>. Choosing the smallest failing case is <b>L</b>. Proposing hypotheses is <b>V</b>. Deriving predictions and testing them is <b>E</b>. Fixing, verifying the fix and writing it up is <b>D</b>.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The one-sentence rule</p>
+  <p>Before you change anything, finish this sentence out loud: “If my hypothesis is right, then when I do <em>X</em> I will see <em>Y</em>, and if it is wrong I will see <em>Z</em>.” If you cannot finish it, you are not testing; you are hoping. The sentence forces two things: a concrete action and an outcome that could embarrass you.</p>
+</aside>
+
+<h3 id="falsify">Why “prove it wrong” beats “prove it right”</h3>
+
+<p>Confirmation is cheap. If you suspect the cache and you find a log line that mentions the cache near the error, that feels like evidence, but the line would probably be there whether or not the cache is guilty. A useful test is one whose result would be <em>different</em> if your hypothesis were false. Statisticians call this the likelihood ratio; engineers can just ask: <strong>“Would I expect to see this even if I’m wrong?”</strong> If yes, it is not evidence.</p>
+
+<p>This is why “it works on my machine” is weak evidence of anything. It is equally consistent with a dozen environment differences. And it is why a bug that disappears after a change is not proof that the change fixed it. Intermittent bugs disappear on their own all the time.</p>
+
+<details class="think">
+  <summary><span class="q">Your hypothesis: a slow DynamoDB query causes the Lambda timeouts. You find that p99 DynamoDB latency rose at the same time as the timeouts. Is that good evidence?</span></summary>
+  <div class="a">
+    <p>Weaker than it looks. Ask what else would produce the same picture. If the Lambda is starved of CPU (say, someone lowered its memory setting, which also lowers its CPU share), every call it makes looks slower from inside the function, including DynamoDB calls, because the time includes the client’s own processing. If a downstream throttle causes retries, latency rises too. A sharper test: compare DynamoDB’s server-side metric (<code>SuccessfulRequestLatency</code> in CloudWatch, measured by DynamoDB itself) with the latency your client logs. If the server-side number is flat and the client-side number rose, the problem is on your side of the wire. Same symptom, different prediction, decisive result.</p>
+  </div>
+</details>
+
+<h3 id="ranking">Ranking hypotheses: likelihood × cheapness</h3>
+
+<p>You will usually have several candidate causes. Testing them in the order they came to mind is the default, and it is wasteful. Rank them on two axes:</p>
+<ul>
+  <li><strong>Likelihood</strong>: given everything you have observed, how probable is it? Base rates matter here. Recent changes, config errors and bad data are common causes. Compiler bugs and cosmic rays are not.</li>
+  <li><strong>Cost to test</strong>: how long, how risky, how many people does it need? Reading a diff takes two minutes. Reproducing a race under load takes a day.</li>
+</ul>
+
+<p>Test first whatever is likely and cheap. Then cheap and unlikely (because it is cheap, the expected payoff is still good: this is Agans’ “check the plug”). Then likely and expensive. Unlikely and expensive goes last, and often never. A useful refinement: prefer tests that split the remaining hypotheses roughly in half, even if they do not test any single one directly. “Does it happen in staging?” tests no single hypothesis, but it divides every hypothesis into “environment-specific” and “not”, which is the <a href="moves-search.html">Bisect</a> move applied to explanations.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="A two-by-two map of hypotheses: likelihood on the vertical axis, cost to test on the horizontal axis. Test the likely and cheap quadrant first, then cheap and unlikely, then likely and expensive; park the unlikely and expensive.">
+      <defs>
+        <marker id="debugging-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+      </defs>
+      <text x="20" y="28" class="t-title">Where to look first</text>
+      <text x="20" y="46" class="t-small t-muted">the hook’s hypotheses, placed after five minutes of looking at the bad records</text>
+
+      <rect x="120" y="70" width="370" height="140" class="box-drill"/>
+      <rect x="490" y="70" width="370" height="140" class="box"/>
+      <rect x="120" y="210" width="370" height="140" class="box-2"/>
+      <rect x="490" y="210" width="370" height="140" class="box-2"/>
+
+      <text x="132" y="90" class="t-small t-drill">1 · test first</text>
+      <text x="848" y="90" text-anchor="end" class="t-small t-muted">3 · plan it, run it next</text>
+      <text x="132" y="340" class="t-small t-muted">2 · check the plug (nearly free)</text>
+      <text x="848" y="340" text-anchor="end" class="t-small t-muted">4 · park</text>
+
+      <circle cx="200" cy="120" r="6" class="fill-drill"/>
+      <text x="214" y="124" class="t-small">fallback path uses local time</text>
+      <circle cx="240" cy="172" r="6" class="fill-drill"/>
+      <text x="254" y="176" class="t-small">upstream payload changed Thursday</text>
+      <circle cx="540" cy="150" r="6" class="fill-muted"/>
+      <text x="554" y="154" class="t-small">fails only under production load</text>
+      <circle cx="170" cy="250" r="6" class="fill-muted"/>
+      <text x="184" y="254" class="t-small">producer device clock wrong</text>
+      <circle cx="200" cy="296" r="6" class="fill-muted"/>
+      <text x="214" y="300" class="t-small">our deploy (log says none)</text>
+      <circle cx="560" cy="250" r="6" class="fill-muted"/>
+      <text x="574" y="254" class="t-small">two writers race on one item</text>
+      <circle cx="620" cy="296" r="6" class="fill-muted"/>
+      <text x="634" y="300" class="t-small">SDK serialisation bug</text>
+
+      <line x1="120" y1="372" x2="860" y2="372" class="edge" marker-end="url(#debugging-f2-ah)"/>
+      <text x="490" y="392" text-anchor="middle" class="t-small t-muted">cost to test (cheap → expensive)</text>
+      <line x1="100" y1="350" x2="100" y2="72" class="edge" marker-end="url(#debugging-f2-ah)"/>
+      <text x="86" y="210" text-anchor="middle" class="t-small t-muted" transform="rotate(-90 86 210)">likelihood</text>
+    </svg>
+  </div>
+  <figcaption><b>Order tests by expected information per minute, not by the order ideas arrived.</b> Top-left first. Bottom-left next, because nearly free tests are worth running even for unlikely causes. Top-right needs planning. Bottom-right is where teams waste days when the exciting hypothesis (a race, an SDK bug) wins over the boring one.</figcaption>
+</figure>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: the interesting hypothesis</p>
+  <p>Engineers rank hypotheses by how interesting they are. A race condition, a JVM bug or an AWS fault is a better story than a missing config key. Boring causes dominate real bug populations. When you catch yourself excited about a hypothesis, ask what its base rate is, and check the boring neighbours first.</p>
+</aside>
+
+<h2 id="what-changed">The first question: what changed?</h2>
+
+<p>A system that worked yesterday and fails today has, by definition, a difference between yesterday and today. Finding that difference is usually faster than understanding the failure from first principles. Google’s SRE book makes the same point in its troubleshooting chapter: systems have inertia, and a working system tends to stay working until something acts on it, so recent changes are a productive place to start.</p>
+
+<p>The trap is that people only count their own deploys. Make the list wider:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Kind of change</th><th>Where to look</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td>Your code</td><td>Deploy history, <code>git log --since</code></td><td>A refactor moved a null check.</td></tr>
+    <tr><td>Config</td><td>Parameter Store, env vars, feature flags, Quarkus profiles</td><td>A timeout changed from 30 s to 3 s in UAT only.</td></tr>
+    <tr><td>Dependencies</td><td>Lockfile / <code>mvn dependency:tree</code> diff, base images, Lambda layers</td><td>A transitive Jackson upgrade changed date parsing.</td></tr>
+    <tr><td>Platform</td><td>AWS Health Dashboard, managed runtime updates</td><td>A managed runtime patch, a changed default.</td></tr>
+    <tr><td>Data</td><td>Sample the inputs that fail vs those that pass</td><td>An upstream team added a new event type.</td></tr>
+    <tr><td>Volume and shape of traffic</td><td>CloudWatch request counts, payload sizes</td><td>A client batch job doubled its page size.</td></tr>
+    <tr><td>Time itself</td><td>The calendar</td><td>DST, month end, year end, 29 February, a certificate or token expiry.</td></tr>
+    <tr><td>Neighbours</td><td>Other teams’ change calendars</td><td>A shared VPC’s NAT gateway, a rotated secret.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>“Nothing changed” is almost never true. It usually means “nothing <em>I</em> changed, in the places <em>I</em> looked”. When the deploy log is empty, the next suspects are data and time.</p>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“We haven’t deployed anything since last week, so it can’t be a change on our side. Probably something on AWS.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“We haven’t deployed since last Tuesday, so I’m checking the other kinds of change. The failures started Thursday at about 11:40. I’m comparing failing and passing records now, and I’ve asked the producer team whether anything shipped on their side on Thursday.”</p></div>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the wolf fence</p>
+  <p>In 1982 Edward Gauss published a one-page note in <em>Communications of the ACM</em> called “The ‘Wolf Fence’ algorithm for debugging”. There is one wolf in Alaska. Build a fence down the middle, wait for it to howl, and see which side it is on. Repeat on that side. After a few fences, the wolf is in a pen small enough to see. Any time you can ask “is the problem on this side or that side?”, you get logarithmic search for free. Most engineers do it by accident with print statements; doing it deliberately makes it fast. <b>Use it:</b> before reading code line by line, ask what fence you could build: a log line in the middle of the path, a request replayed against half the services, half the config applied.</p>
+</aside>
+
+<h2 id="nine-rules">Agans’ nine rules, with your stack</h2>
+
+<p>David Agans’ <em>Debugging</em> (2002) distils debugging into nine rules. They read like common sense, which is the point: they are the common sense that disappears under pressure. Here is each one with an example from the kind of system you run.</p>
+
+<h3 id="rule-understand">1. Understand the system</h3>
+<p>Read the manual before you blame the machine. If you do not know that a Kinesis event source mapping retries a failed batch until it succeeds or the records expire (the default for stream sources), you will read a stuck shard as “Lambda stopped working”. If you do not know that Quarkus resolves <code>%prod.</code> prefixed properties only when the prod profile is active, a config bug will look like a code bug. Most “mysterious” behaviour is documented behaviour you have not read yet. Ten minutes in the docs for the component at the boundary of the symptom often saves hours.</p>
+
+<h3 id="rule-make-fail">2. Make it fail</h3>
+<p>You cannot test a hypothesis about a bug you cannot trigger. Find a way to make it fail on demand, ideally fast and locally. Note what you <em>control</em> (inputs, timing, environment) and vary those to make it fail more often. If a Lambda fails “sometimes”, capture the exact failing event from the logs or a dead-letter queue and replay it with <code>sam local invoke</code> or a unit test. Do not simulate the failure by forcing the code down the path you <em>think</em> is broken: that tests your hypothesis about the code, not the bug.</p>
+
+<h3 id="rule-look">3. Quit thinking and look</h3>
+<p>Theorising is cheaper than looking only until it is not. When you have two plausible theories, stop arguing and gather data that distinguishes them: add the log line, dump the actual payload, inspect the actual DynamoDB item, print the actual config the process loaded (not the config file you think it loaded). In the hook, the fastest progress comes from pulling twenty bad items and twenty good items and putting them side by side.</p>
+
+<h3 id="rule-divide">4. Divide and conquer</h3>
+<p>Narrow the search by halves. Find a point in the flow where the data is good and a later point where it is bad; check the midpoint. This is the <a href="moves-search.html">Bisect</a> move, and the next section is entirely about it.</p>
+
+<h3 id="rule-one-thing">5. Change one thing at a time</h3>
+<p>If you bump the SDK version, raise the Lambda memory and change the batch size in one deploy and the bug goes away, you do not know which change fixed it, or whether two of them interacted. Worse, one of them may have introduced a new bug you will meet next week. One change, one observation. When you are under time pressure and must change several things (in an incident, for instance), write down exactly what you changed and when, so you can unpick it later.</p>
+
+<h3 id="rule-audit">6. Keep an audit trail</h3>
+<p>Write down what you did, in what order, and what happened. Not in your head: in a text file or the ticket. The details you think are irrelevant (“I also cleared the local Maven cache”) are often the answer. An audit trail also stops you re-running a test you already ran two hours ago, and it turns your debugging session into a handover document if someone else picks it up.</p>
+
+<h3 id="rule-plug">7. Check the plug</h3>
+<p>Question the assumptions so basic you did not notice making them. Is the code you are reading the code that is running? (Is the Lambda alias pointing to the version you think? Did the container image actually rebuild?) Are you looking at the right account, region and environment? Is the log group the right one? Is the test even running, or is it being skipped? A surprising share of long debugging sessions end with “I was looking at staging”.</p>
+
+<h3 id="rule-fresh">8. Get a fresh view</h3>
+<p>Explain the problem to someone else. They bring different assumptions, and the act of explaining forces you to make yours explicit. Agans’ advice is to report symptoms, not your theory, so you do not infect them with your bias. More on this in <a href="#stuck">when you are stuck</a>.</p>
+
+<h3 id="rule-fixed">9. If you didn’t fix it, it ain’t fixed</h3>
+<p>A bug that disappears without an explanation will come back. Verify the fix by removing it and seeing the bug return, then putting it back and seeing the bug vanish. If you cannot do that, at least confirm that the fix addresses the mechanism you identified, and that the original failing input now passes. “Restarted the service and it’s fine now” is a mitigation, not a fix.</p>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: rule audit</p>
+  <p>Take the last bug that took you more than two hours. For each of the nine rules, write one line: did I follow it, and would following it earlier have saved time? Most people find one or two rules they habitually skip. Those are the ones to put on a sticky note.</p>
+</aside>
+
+<h2 id="bisect">Bisect everything</h2>
+
+<p>Bisection is binary search applied to a cause. It needs only two things: an ordered (or at least splittable) search space, and a test that says “bad” or “good”. If the space has <i>n</i> candidates, you need about log<sub>2</sub> <i>n</i> tests. A thousand commits take 10 tests. A million log lines take 20. That is why bisection beats inspection whenever the space is large.</p>
+
+<p>The <a href="moves-search.html">Bisect</a> move needs one property to be safe: the predicate must be <strong>monotonic</strong> over the ordering. Once the bug is present, it stays present (later commits, longer prefixes of the data, later timestamps). If the bug comes and goes, plain bisection can give you the wrong answer, and you need to make the test deterministic first (rule 2: make it fail).</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="Bisecting sixteen commits. Each test halves the range of suspects. After four tests, commit eleven is identified as the first bad commit.">
+      <text x="20" y="28" class="t-title">Sixteen commits, four tests</text>
+      <text x="20" y="46" class="t-small t-muted">shaded cells are still suspects · the outlined cell is the commit being tested</text>
+
+      <text x="20" y="92" class="t-small">test 1</text>
+      <text x="20" y="152" class="t-small">test 2</text>
+      <text x="20" y="212" class="t-small">test 3</text>
+      <text x="20" y="272" class="t-small">test 4</text>
+
+      <!-- row 1: suspects 1..16, test c9 -> good -->
+      <g>
+        <rect x="100" y="70" width="44" height="34" rx="4" class="box-2"/><text x="122" y="92" text-anchor="middle" class="t-small">1</text>
+        <rect x="148" y="70" width="44" height="34" rx="4" class="box-2"/><text x="170" y="92" text-anchor="middle" class="t-small">2</text>
+        <rect x="196" y="70" width="44" height="34" rx="4" class="box-2"/><text x="218" y="92" text-anchor="middle" class="t-small">3</text>
+        <rect x="244" y="70" width="44" height="34" rx="4" class="box-2"/><text x="266" y="92" text-anchor="middle" class="t-small">4</text>
+        <rect x="292" y="70" width="44" height="34" rx="4" class="box-2"/><text x="314" y="92" text-anchor="middle" class="t-small">5</text>
+        <rect x="340" y="70" width="44" height="34" rx="4" class="box-2"/><text x="362" y="92" text-anchor="middle" class="t-small">6</text>
+        <rect x="388" y="70" width="44" height="34" rx="4" class="box-2"/><text x="410" y="92" text-anchor="middle" class="t-small">7</text>
+        <rect x="436" y="70" width="44" height="34" rx="4" class="box-2"/><text x="458" y="92" text-anchor="middle" class="t-small">8</text>
+        <rect x="484" y="70" width="44" height="34" rx="4" class="box-accent"/><text x="506" y="92" text-anchor="middle" class="t-small t-accent">9</text>
+        <rect x="532" y="70" width="44" height="34" rx="4" class="box-2"/><text x="554" y="92" text-anchor="middle" class="t-small">10</text>
+        <rect x="580" y="70" width="44" height="34" rx="4" class="box-2"/><text x="602" y="92" text-anchor="middle" class="t-small">11</text>
+        <rect x="628" y="70" width="44" height="34" rx="4" class="box-2"/><text x="650" y="92" text-anchor="middle" class="t-small">12</text>
+        <rect x="676" y="70" width="44" height="34" rx="4" class="box-2"/><text x="698" y="92" text-anchor="middle" class="t-small">13</text>
+        <rect x="724" y="70" width="44" height="34" rx="4" class="box-2"/><text x="746" y="92" text-anchor="middle" class="t-small">14</text>
+        <rect x="772" y="70" width="44" height="34" rx="4" class="box-2"/><text x="794" y="92" text-anchor="middle" class="t-small">15</text>
+        <rect x="820" y="70" width="44" height="34" rx="4" class="box-trap"/><text x="842" y="92" text-anchor="middle" class="t-small t-trap">16</text>
+        <text x="506" y="120" text-anchor="middle" class="t-small t-drill">9 good → bug is after 9</text>
+      </g>
+
+      <!-- row 2: suspects 10..16, test c12 -> bad -->
+      <g>
+        <rect x="532" y="130" width="44" height="34" rx="4" class="box-2"/><text x="554" y="152" text-anchor="middle" class="t-small">10</text>
+        <rect x="580" y="130" width="44" height="34" rx="4" class="box-2"/><text x="602" y="152" text-anchor="middle" class="t-small">11</text>
+        <rect x="628" y="130" width="44" height="34" rx="4" class="box-accent"/><text x="650" y="152" text-anchor="middle" class="t-small t-accent">12</text>
+        <rect x="676" y="130" width="44" height="34" rx="4" class="box-2"/><text x="698" y="152" text-anchor="middle" class="t-small">13</text>
+        <rect x="724" y="130" width="44" height="34" rx="4" class="box-2"/><text x="746" y="152" text-anchor="middle" class="t-small">14</text>
+        <rect x="772" y="130" width="44" height="34" rx="4" class="box-2"/><text x="794" y="152" text-anchor="middle" class="t-small">15</text>
+        <rect x="820" y="130" width="44" height="34" rx="4" class="box-trap"/><text x="842" y="152" text-anchor="middle" class="t-small t-trap">16</text>
+        <text x="650" y="180" text-anchor="middle" class="t-small t-trap">12 bad → first bad is 10–12</text>
+      </g>
+
+      <!-- row 3: suspects 10..12, test c11 -> bad -->
+      <g>
+        <rect x="532" y="190" width="44" height="34" rx="4" class="box-2"/><text x="554" y="212" text-anchor="middle" class="t-small">10</text>
+        <rect x="580" y="190" width="44" height="34" rx="4" class="box-accent"/><text x="602" y="212" text-anchor="middle" class="t-small t-accent">11</text>
+        <rect x="628" y="190" width="44" height="34" rx="4" class="box-trap"/><text x="650" y="212" text-anchor="middle" class="t-small t-trap">12</text>
+        <text x="602" y="240" text-anchor="middle" class="t-small t-trap">11 bad → first bad is 10 or 11</text>
+      </g>
+
+      <!-- row 4: suspect 10, test c10 -> good -->
+      <g>
+        <rect x="532" y="250" width="44" height="34" rx="4" class="box-accent"/><text x="554" y="272" text-anchor="middle" class="t-small t-accent">10</text>
+        <rect x="580" y="250" width="44" height="34" rx="4" class="box-trap"/><text x="602" y="272" text-anchor="middle" class="t-small t-trap">11</text>
+        <text x="300" y="272" text-anchor="middle" class="t-small t-drill">10 good → 11 is the first bad commit</text>
+      </g>
+      <text x="20" y="316" class="t-small t-muted">log₂ 16 = 4 tests. With 1,000 commits it would be 10.</text>
+    </svg>
+  </div>
+  <figcaption><b>Each test removes half the suspects.</b> Commit 16 (the release) is known bad, and the last release is known good. Testing the middle commit and keeping the half that must contain the change finds the culprit in four builds instead of up to fifteen.</figcaption>
+</figure>
+
+<h3 id="git-bisect">git bisect, automated</h3>
+
+<p><code>git bisect</code> does the bookkeeping for you. You mark one commit bad and one good; git checks out the midpoint; you test and mark it; repeat. The step most people miss is <code>git bisect run</code>, which takes a script and runs the whole search unattended. The script’s exit code is the verdict: <code>0</code> means good, <code>125</code> means “this commit cannot be tested, skip it”, any other code from 1 to 127 means bad, and anything else aborts the bisect.</p>
+
+<pre data-norun><code class="language-bash">#!/usr/bin/env bash
+# bisect-test.sh: exit 0 = good, 1 = bad, 125 = cannot test this commit.
+# Keep the test OUTSIDE the repo (or untracked) so every checkout uses the same test.
+set -u
+
+# A commit that does not even compile cannot tell us anything: skip it.
+mvn -q -o -DskipTests package &gt;/dev/null 2&gt;&amp;1 || exit 125
+
+# The narrowest test that reproduces the bug. Not the whole suite.
+mvn -q -o test -Dtest=ScoreParserTest#parsesReviewEventWithoutTimestamp &gt;/dev/null 2&gt;&amp;1
+case $? in
+  0) exit 0 ;;   # test passed: good commit
+  *) exit 1 ;;   # test failed: bad commit
+esac</code></pre>
+
+<pre data-norun><code class="language-bash">cp bisect-test.sh /tmp/ &amp;&amp; chmod +x /tmp/bisect-test.sh
+git bisect start
+git bisect bad HEAD                # the current commit shows the bug
+git bisect good v2.14.0            # the last release that was fine
+git bisect run /tmp/bisect-test.sh # walks the history unattended
+# ... "a1b2c3d is the first bad commit"
+git bisect log &gt; /tmp/bisect.log   # your audit trail (rule 6)
+git bisect reset                   # back to where you started</code></pre>
+
+<p class="code-note">Two details that save hours. First, write the failing test <em>before</em> bisecting, and keep it outside the repository so old checkouts still have it. Second, if your history has many merge commits, <code>git bisect start --first-parent</code> (Git 2.29 and later) follows only the main line, so you find the merge that introduced the bug, then bisect inside that branch if you need to.</p>
+
+<details class="think">
+  <summary><span class="q">Your bisect blames a commit that only changed a README. What happened?</span></summary>
+  <div class="a">
+    <p>The predicate was not monotonic or not deterministic. Either the test is flaky (it failed by chance on that commit, so bisect went the wrong way at some step), or the failure depends on something outside the commit (a downloaded dependency, the time of day, a shared test database). Run the test several times on the blamed commit and its parent. If results vary, fix the test first: pin dependencies, use a fixed clock, isolate data. Bisection amplifies the reliability of your test: one wrong answer anywhere in ten steps sends you to the wrong place.</p>
+  </div>
+</details>
+
+<h3 id="bisect-other">Bisecting things that are not commits</h3>
+
+<p>Once you see bisection as “halve the suspects with one test”, it applies everywhere.</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Data</div><h4>Which record breaks the batch?</h4><p>A batch of 5,000 records fails. Process the first half. Fails? The culprit is there. Passes? It is in the second half. Thirteen tests find one bad record among 5,000.</p></div>
+  <div class="card"><div class="kicker">Config</div><h4>UAT works, prod fails</h4><p>Diff the two configs. Apply half of the differences to UAT. Still works? The cause is in the other half. Repeat. Config diffs are often only 20–40 keys: five or six tests.</p></div>
+  <div class="card"><div class="kicker">Time</div><h4>When did it start?</h4><p>Count errors for one-day windows over two weeks, then hours in the first bad day, then minutes. The start time is a key you can match against deploys and upstream changes.</p></div>
+  <div class="card"><div class="kicker">Code path</div><h4>Where does good data turn bad?</h4><p>Log the value at the middle of the processing pipeline. Correct there? The fault is downstream. A handful of log lines finds the guilty function.</p></div>
+  <div class="card"><div class="kicker">Dependencies</div><h4>Which upgrade broke it?</h4><p>Ten libraries changed in one dependency bump. Revert five. Then two or three. Then one.</p></div>
+  <div class="card"><div class="kicker">Infrastructure</div><h4>Which hop is slow?</h4><p>Measure latency at the midpoint of the request path (load balancer, service, database). The hop where the number jumps is the suspect.</p></div>
+</div>
+
+<p>Here is the data case as code: find the first record that breaks processing, testing prefixes. The prefix test is monotonic (once a prefix contains the poison record, every longer prefix does too), so binary search is safe.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">from typing import Callable
+
+
+def first_bad(n: int, is_bad: Callable[[int], bool]) -&gt; int:
+    """Smallest i in [0, n) with is_bad(i) True, or n if none.
+
+    Requires a monotonic predicate: once bad, always bad (commits after the
+    breaking one, prefixes longer than the poison record, later timestamps).
+    Invariant: everything below lo is good; hi is bad or hi == n.
+    """
+    lo, hi = 0, n
+    while lo &lt; hi:                  # fuel gauge: hi - lo halves each step
+        mid = (lo + hi) // 2
+        if is_bad(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def process(batch: list[dict]) -&gt; None:
+    """Stand-in for a Lambda handler that dies on a malformed record."""
+    for rec in batch:
+        int(rec["score"])           # raises ValueError on "N/A"
+
+
+if __name__ == "__main__":
+    records = [{"id": i, "score": str(i)} for i in range(5000)]
+    records[3117]["score"] = "N/A"
+    calls = 0
+
+    def prefix_fails(i: int) -&gt; bool:   # does processing records[0..i] fail?
+        global calls
+        calls += 1
+        try:
+            process(records[: i + 1])
+            return False
+        except ValueError:
+            return True
+
+    assert first_bad(len(records), prefix_fails) == 3117
+    assert calls &lt;= 13                  # ceil(log2(5000)) = 13 tests, not 5000
+    assert first_bad(0, lambda i: True) == 0
+    assert first_bad(10, lambda i: False) == 10
+    for n in range(1, 60):              # exhaustive check against a linear scan
+        for k in range(n + 1):
+            assert first_bad(n, lambda i, k=k: i &gt;= k) == k
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.function.IntPredicate;
+
+public class FirstBad {
+
+    // Smallest i in [0, n) with isBad(i), or n if none. Needs a monotonic predicate.
+    // Invariant: everything below lo is good; hi is bad or hi == n.
+    static int firstBad(int n, IntPredicate isBad) {
+        int lo = 0, hi = n;
+        while (lo &lt; hi) {                       // fuel gauge: hi - lo halves each step
+            int mid = lo + (hi - lo) / 2;       // no int overflow, unlike (lo + hi) / 2
+            if (isBad.test(mid)) hi = mid; else lo = mid + 1;
+        }
+        return lo;
+    }
+
+    static void process(List&lt;String&gt; scores) {
+        for (String s : scores) Integer.parseInt(s);   // throws on "N/A"
+    }
+
+    public static void main(String[] args) {
+        List&lt;String&gt; scores = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 5000; i++) scores.add(Integer.toString(i));
+        scores.set(3117, "N/A");
+        int[] calls = {0};
+        int idx = firstBad(scores.size(), i -&gt; {
+            calls[0]++;
+            try { process(scores.subList(0, i + 1)); return false; }
+            catch (NumberFormatException e) { return true; }
+        });
+        check(idx == 3117);
+        check(calls[0] &lt;= 13);
+        check(firstBad(0, i -&gt; true) == 0);
+        check(firstBad(10, i -&gt; false) == 10);
+        for (int n = 1; n &lt; 60; n++)
+            for (int k = 0; k &lt;= n; k++) {
+                final int kk = k;
+                check(firstBad(n, i -&gt; i &gt;= kk) == k);
+            }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">This is the same template as <a href="dsa-binary-search.html">binary search on answers</a>: a monotonic yes/no predicate, a half-open range, and the invariant “everything below <code>lo</code> is good”. The Java version computes the midpoint as <code>lo + (hi - lo) / 2</code>; the naive <code>(lo + hi) / 2</code> overflows for large indices, a bug that sat in the JDK’s own <code>Arrays.binarySearch</code> for years until Joshua Bloch wrote it up in 2006.</p>
+
+<p>For time windows, CloudWatch Logs Insights does the bucketing for you. Run a count per bucket, find the first non-zero bucket, then narrow the window and shrink the bucket:</p>
+
+<pre data-norun><code class="language-text">fields @timestamp, @message
+| filter @message like /recordedAt mismatch/
+| stats count(*) as errors by bin(1h)
+| sort bin(1h) asc</code></pre>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Lambda can bisect your batches for you</p>
+  <p>For Kinesis and DynamoDB Streams event sources, Lambda has a setting called <code>BisectBatchOnFunctionError</code> (“split batch on error” in the console). When your function fails on a batch, Lambda splits the batch in two and retries each half separately, so one poison record stops dragging the whole batch down with it. Combine it with <code>MaximumRetryAttempts</code>, <code>MaximumRecordAgeInSeconds</code> and an on-failure destination, and a bad record ends up isolated in a queue for you to inspect instead of blocking its shard until it expires. Even better for new code: return partial batch failures (<code>ReportBatchItemFailures</code>) so Lambda knows exactly which record failed. <b>Use it:</b> check these settings on every stream consumer you own. The default for stream sources is to retry until the records expire, which can block a shard for up to the stream’s retention period.</p>
+</aside>
+
+
+<h2 id="delta">Delta debugging: let the machine shrink it</h2>
+
+<p>Bisection finds <em>one</em> culprit in an ordered list. Many bugs need two or more ingredients at once: a JPY row <em>and</em> a later empty amount; a particular header <em>and</em> a particular body size. Halving the input then breaks the bug in both halves, and plain bisection is stuck.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: delta debugging</p>
+  <p>Andreas Zeller and Ralf Hildebrandt published an algorithm called <strong>ddmin</strong> (“Simplifying and Isolating Failure-Inducing Input”, <em>IEEE Transactions on Software Engineering</em>, 2002) that shrinks a failing input automatically, even when several parts of it are needed together. Their best-known example: an HTML page of several hundred lines that crashed Mozilla when printed shrank to a single <code>&lt;SELECT&gt;</code> tag. The idea now lives inside every property-based testing library (Hypothesis in Python, jqwik in Java) as <em>shrinking</em>, and in tools like C-Reduce for compiler bugs. <b>Use it:</b> when a failing input is big (a 3 MB JSON payload, a 2,000-line CSV, a long sequence of API calls), do not shrink it by hand. Write a predicate “does this still fail?” and let ddmin do the work while you think about something else.</p>
+</aside>
+
+<p>The algorithm, in plain words:</p>
+<ol>
+  <li>Split the failing input into <i>n</i> chunks (start with 2).</li>
+  <li>If any single chunk fails on its own, keep only that chunk and start again with <i>n</i> = 2.</li>
+  <li>Otherwise, if removing any one chunk still fails, remove it and keep going with slightly coarser chunks.</li>
+  <li>Otherwise, split finer (double <i>n</i>) and try again. Stop when the chunks are single elements and nothing can be removed.</li>
+</ol>
+
+<p>The result is <strong>1-minimal</strong>: removing any single element makes the failure disappear. That is not necessarily the smallest possible failing input (finding that is exponentially expensive in general), but in practice it is almost always small enough to read.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 360" role="img" aria-label="ddmin shrinking an eight-element input in which elements 2 and 6 together cause the failure. It removes chunks that are not needed, ending with exactly elements 2 and 6.">
+      <text x="20" y="28" class="t-title">ddmin on 8 elements (the bug needs 2 and 6 together)</text>
+      <text x="20" y="46" class="t-small t-muted">each row is the current failing input after a successful reduction · red cells are the two culprits</text>
+
+      <text x="20" y="92" class="t-small">start</text>
+      <text x="20" y="152" class="t-small">− {0,1}</text>
+      <text x="20" y="212" class="t-small">− {4,5}</text>
+      <text x="20" y="272" class="t-small">− {3}</text>
+      <text x="20" y="332" class="t-small">− {7}</text>
+
+      <!-- row y=70 -->
+      <rect x="120" y="70" width="44" height="34" rx="4" class="box-2"/><text x="142" y="92" text-anchor="middle">0</text>
+      <rect x="170" y="70" width="44" height="34" rx="4" class="box-2"/><text x="192" y="92" text-anchor="middle">1</text>
+      <rect x="220" y="70" width="44" height="34" rx="4" class="box-trap"/><text x="242" y="92" text-anchor="middle" class="t-trap">2</text>
+      <rect x="270" y="70" width="44" height="34" rx="4" class="box-2"/><text x="292" y="92" text-anchor="middle">3</text>
+      <rect x="320" y="70" width="44" height="34" rx="4" class="box-2"/><text x="342" y="92" text-anchor="middle">4</text>
+      <rect x="370" y="70" width="44" height="34" rx="4" class="box-2"/><text x="392" y="92" text-anchor="middle">5</text>
+      <rect x="420" y="70" width="44" height="34" rx="4" class="box-trap"/><text x="442" y="92" text-anchor="middle" class="t-trap">6</text>
+      <rect x="470" y="70" width="44" height="34" rx="4" class="box-2"/><text x="492" y="92" text-anchor="middle">7</text>
+      <text x="540" y="92" class="t-small t-muted">halves fail alone? no. quarters? no.</text>
+
+      <!-- row y=130 -->
+      <rect x="220" y="130" width="44" height="34" rx="4" class="box-trap"/><text x="242" y="152" text-anchor="middle" class="t-trap">2</text>
+      <rect x="270" y="130" width="44" height="34" rx="4" class="box-2"/><text x="292" y="152" text-anchor="middle">3</text>
+      <rect x="320" y="130" width="44" height="34" rx="4" class="box-2"/><text x="342" y="152" text-anchor="middle">4</text>
+      <rect x="370" y="130" width="44" height="34" rx="4" class="box-2"/><text x="392" y="152" text-anchor="middle">5</text>
+      <rect x="420" y="130" width="44" height="34" rx="4" class="box-trap"/><text x="442" y="152" text-anchor="middle" class="t-trap">6</text>
+      <rect x="470" y="130" width="44" height="34" rx="4" class="box-2"/><text x="492" y="152" text-anchor="middle">7</text>
+      <text x="540" y="152" class="t-small t-muted">complement of {0,1} still fails: drop {0,1}</text>
+
+      <!-- row y=190 -->
+      <rect x="220" y="190" width="44" height="34" rx="4" class="box-trap"/><text x="242" y="212" text-anchor="middle" class="t-trap">2</text>
+      <rect x="270" y="190" width="44" height="34" rx="4" class="box-2"/><text x="292" y="212" text-anchor="middle">3</text>
+      <rect x="420" y="190" width="44" height="34" rx="4" class="box-trap"/><text x="442" y="212" text-anchor="middle" class="t-trap">6</text>
+      <rect x="470" y="190" width="44" height="34" rx="4" class="box-2"/><text x="492" y="212" text-anchor="middle">7</text>
+      <text x="540" y="212" class="t-small t-muted">removing {2,3} passes; removing {4,5} fails</text>
+
+      <!-- row y=250 -->
+      <rect x="220" y="250" width="44" height="34" rx="4" class="box-trap"/><text x="242" y="272" text-anchor="middle" class="t-trap">2</text>
+      <rect x="420" y="250" width="44" height="34" rx="4" class="box-trap"/><text x="442" y="272" text-anchor="middle" class="t-trap">6</text>
+      <rect x="470" y="250" width="44" height="34" rx="4" class="box-2"/><text x="492" y="272" text-anchor="middle">7</text>
+      <text x="540" y="272" class="t-small t-muted">pairs exhausted, split to singles: drop {3}</text>
+
+      <!-- row y=310 -->
+      <rect x="220" y="310" width="44" height="34" rx="4" class="box-trap"/><text x="242" y="332" text-anchor="middle" class="t-trap">2</text>
+      <rect x="420" y="310" width="44" height="34" rx="4" class="box-trap"/><text x="442" y="332" text-anchor="middle" class="t-trap">6</text>
+      <text x="540" y="332" class="t-small t-drill">1-minimal: removing either one passes</text>
+    </svg>
+  </div>
+  <figcaption><b>ddmin keeps the input failing at every step and removes whatever is not needed.</b> Plain bisection would fail here: neither half fails alone, because the bug needs one element from each half. ddmin falls back to removing chunks (testing complements) and splitting finer, so it handles bugs with several ingredients.</figcaption>
+</figure>
+
+<p>Here it is as runnable code. The test case is a two-ingredient bug: a parser that fails only when an empty amount appears after a JPY row. ddmin shrinks 200 rows to the two that matter, using 113 runs of the predicate. For a single-ingredient bug in 10,000 elements it needs about two dozen runs, close to bisection.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">from typing import Callable, Sequence, TypeVar
+
+T = TypeVar("T")
+
+
+def ddmin(failing: Sequence[T], fails: Callable[[list[T]], bool]) -&gt; list[T]:
+    """Shrink a failing input to a 1-minimal failing input (Zeller's ddmin, simplified).
+
+    Invariant: `current` always fails. Each successful step makes it strictly
+    shorter (the fuel gauge), so the loop terminates.
+    """
+    current = list(failing)
+    assert fails(current), "start from an input that actually fails"
+    n = 2                                   # granularity: how many chunks to try
+    while len(current) &gt;= 2:
+        size = len(current) // n
+        chunks = [current[i * size:(i + 1) * size] for i in range(n - 1)]
+        chunks.append(current[(n - 1) * size:])
+        reduced = False
+        for i, chunk in enumerate(chunks):  # 1. does one chunk alone fail?
+            if fails(chunk):
+                current, n, reduced = chunk, 2, True
+                break
+        if not reduced:                     # 2. does removing one chunk still fail?
+            for i in range(n):
+                complement = [x for j, c in enumerate(chunks) if j != i for x in c]
+                if fails(complement):
+                    current, n, reduced = complement, max(n - 1, 2), True
+                    break
+        if not reduced:
+            if n &gt;= len(current):           # already at single-element granularity
+                break
+            n = min(n * 2, len(current))    # 3. split finer and try again
+    return current
+
+
+def crashes(rows: list[str]) -&gt; bool:
+    """A stand-in for a buggy parser: it fails only when a row with an empty
+    amount appears after a row in currency 'JPY' (a two-cause bug)."""
+    seen_jpy = False
+    for r in rows:
+        cur, amount = r.split(",")
+        if cur == "JPY":
+            seen_jpy = True
+        if seen_jpy and amount == "":
+            return True
+    return False
+
+
+if __name__ == "__main__":
+    import random
+    rows = [f"INR,{i}" for i in range(200)]
+    rows[37] = "JPY,500"
+    rows[150] = "USD,"                     # the empty amount
+    small = ddmin(rows, crashes)
+    assert small == ["JPY,500", "USD,"], small
+
+    # 1-minimal: removing any single element makes the failure disappear.
+    def one_minimal(xs, pred):
+        return all(not pred(xs[:i] + xs[i + 1:]) for i in range(len(xs)))
+
+    rng = random.Random(42)
+    for _ in range(300):                   # randomised: two hidden culprits
+        n = rng.randint(2, 60)
+        data = list(range(n))
+        a, b = sorted(rng.sample(data, 2))
+        pred = lambda xs, a=a, b=b: a in xs and b in xs
+        out = ddmin(data, pred)
+        assert out == [a, b] and one_minimal(out, pred), (n, a, b, out)
+    assert ddmin([1], lambda xs: 1 in xs) == [1]
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.function.Predicate;
+
+public class DeltaDebug {
+
+    // Invariant: `current` always fails. Every successful step makes it strictly
+    // shorter (the fuel gauge), so the loop terminates.
+    static &lt;T&gt; List&lt;T&gt; ddmin(List&lt;T&gt; failing, Predicate&lt;List&lt;T&gt;&gt; fails) {
+        List&lt;T&gt; current = new ArrayList&lt;&gt;(failing);
+        if (!fails.test(current)) throw new IllegalArgumentException("input does not fail");
+        int n = 2;
+        while (current.size() &gt;= 2) {
+            List&lt;List&lt;T&gt;&gt; chunks = split(current, n);
+            boolean reduced = false;
+            for (List&lt;T&gt; chunk : chunks) {                 // 1. one chunk alone fails?
+                if (fails.test(chunk)) {
+                    current = chunk; n = 2; reduced = true; break;
+                }
+            }
+            if (!reduced) {                                // 2. removing one chunk still fails?
+                for (int i = 0; i &lt; chunks.size(); i++) {
+                    List&lt;T&gt; complement = new ArrayList&lt;&gt;();
+                    for (int j = 0; j &lt; chunks.size(); j++) if (j != i) complement.addAll(chunks.get(j));
+                    if (fails.test(complement)) {
+                        current = complement; n = Math.max(n - 1, 2); reduced = true; break;
+                    }
+                }
+            }
+            if (!reduced) {
+                if (n &gt;= current.size()) break;            // single-element granularity reached
+                n = Math.min(n * 2, current.size());       // 3. split finer
+            }
+        }
+        return current;
+    }
+
+    static &lt;T&gt; List&lt;List&lt;T&gt;&gt; split(List&lt;T&gt; xs, int n) {
+        List&lt;List&lt;T&gt;&gt; out = new ArrayList&lt;&gt;();
+        int size = xs.size() / n;
+        for (int i = 0; i &lt; n - 1; i++) out.add(new ArrayList&lt;&gt;(xs.subList(i * size, (i + 1) * size)));
+        out.add(new ArrayList&lt;&gt;(xs.subList((n - 1) * size, xs.size())));
+        return out;
+    }
+
+    // Stand-in for a buggy parser: fails only when an empty amount follows a JPY row.
+    static boolean crashes(List&lt;String&gt; rows) {
+        boolean seenJpy = false;
+        for (String r : rows) {
+            String[] parts = r.split(",", -1);
+            if (parts[0].equals("JPY")) seenJpy = true;
+            if (seenJpy &amp;&amp; parts[1].isEmpty()) return true;
+        }
+        return false;
+    }
+
+    public static void main(String[] args) {
+        List&lt;String&gt; rows = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 200; i++) rows.add("INR," + i);
+        rows.set(37, "JPY,500");
+        rows.set(150, "USD,");
+        check(ddmin(rows, DeltaDebug::crashes).equals(List.of("JPY,500", "USD,")));
+
+        Random rng = new Random(42);
+        for (int t = 0; t &lt; 300; t++) {                    // randomised: two hidden culprits
+            int n = 2 + rng.nextInt(59);
+            List&lt;Integer&gt; data = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; n; i++) data.add(i);
+            int a = rng.nextInt(n), b;
+            do { b = rng.nextInt(n); } while (b == a);
+            int lo = Math.min(a, b), hi = Math.max(a, b);
+            Predicate&lt;List&lt;Integer&gt;&gt; pred = xs -&gt; xs.contains(lo) &amp;&amp; xs.contains(hi);
+            List&lt;Integer&gt; out = ddmin(data, pred);
+            check(out.equals(List.of(lo, hi)));
+            for (int i = 0; i &lt; out.size(); i++) {         // 1-minimal
+                List&lt;Integer&gt; less = new ArrayList&lt;&gt;(out);
+                less.remove(i);
+                check(!pred.test(less));
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Worst case ddmin needs O(n²) predicate runs; when one element is the culprit it behaves like bisection, O(log n). Real implementations cache predicate results, because the same subset gets tested more than once. Note the Java <code>split(",", -1)</code>: without the <code>-1</code>, Java’s <code>String.split</code> silently drops trailing empty strings, so <code>"USD,".split(",")</code> has length 1. That is a real bug class on its own (see the <a href="#catalogue">catalogue</a>).</p>
+
+<details class="think">
+  <summary><span class="q">Your predicate is “the parser throws any exception”. ddmin returns a 1-line input that throws, but it is a different bug from the one you were chasing. What went wrong, and how do you prevent it?</span></summary>
+  <div class="a">
+    <p>The predicate was too loose. While shrinking, ddmin produced an input that failed for a <em>different</em> reason (say, an empty file throws “no header row”), and your predicate could not tell the difference. This is called <em>slippage</em>. Make the predicate specific: match the exception type <em>and</em> the message or the top stack frame of the original failure. “Throws <code>NullPointerException</code> from <code>TimeUtil.toInstant</code>” is a good predicate; “throws something” is not. The same advice applies to <code>git bisect run</code> scripts: test for the bug you care about, not for any failure.</p>
+  </div>
+</details>
+
+<h2 id="repro">Minimal reproductions</h2>
+
+<p>A minimal reproduction (repro) is the smallest, self-contained setup that still shows the bug. It is the most valuable artefact in debugging, more valuable than the fix, because it turns the bug from a rumour into a fact that anyone can check. It is also how you get help from people who owe you nothing: library maintainers, AWS support, a busy architect.</p>
+
+<p>Building one is the <a href="moves-search.html">Small cases</a> move in reverse. You start from the big failing case and remove things until removing anything else makes the bug disappear:</p>
+<ol>
+  <li><strong>Freeze the failing input.</strong> Save the exact payload, config and versions. For a Lambda, that means the event JSON, environment variables, runtime version and layer versions.</li>
+  <li><strong>Remove the environment.</strong> Can you reproduce it in a unit test, with no AWS? If not, with a local container? Each layer you remove eliminates a family of hypotheses.</li>
+  <li><strong>Remove the data.</strong> Shrink the input (by hand or with ddmin).</li>
+  <li><strong>Remove the code.</strong> Delete callers, branches and features that do not affect the failure. Inline what remains.</li>
+  <li><strong>Stop when it is boring.</strong> When the repro is 20 lines, the bug is usually obvious. If it is not, the repro is ready to share.</li>
+</ol>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Why the repro often solves the bug</p>
+  <p>Every removal is a test. “I removed the retry wrapper and it still fails” kills a hypothesis. “I removed the date field and it passes” points straight at the cause. By the time you have a minimal repro, you have run dozens of cheap experiments without noticing. Many engineers report that building the repro is where they found the bug, which is why “make a repro” is good advice even when you never send it to anyone.</p>
+</aside>
+
+<h2 id="traces">Reading stack traces in the right order</h2>
+
+<p>A stack trace is the system telling you where it was when it gave up. Most people read it top to bottom and stop at the first line, which in a wrapped exception is usually the least informative line on the page. Java and Python print chained exceptions in <em>opposite</em> orders, which makes this worse.</p>
+
+<h3 id="traces-java">Java: read the last “Caused by” first</h3>
+
+<pre data-norun><code class="language-text">com.example.scores.IngestException: failed to process record from shardId-000000000003
+	at com.example.scores.ScoreHandler.handleRequest(ScoreHandler.java:58)
+	at com.example.scores.ScoreHandler.handleRequest(ScoreHandler.java:21)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	...
+Caused by: com.example.scores.ParseException: cannot parse event of type REVIEW
+	at com.example.scores.EventParser.parse(EventParser.java:77)
+	at com.example.scores.ScoreHandler.handleRequest(ScoreHandler.java:49)
+	... 3 more
+Caused by: java.lang.NullPointerException: Cannot invoke "String.isEmpty()" because the return value of "com.example.scores.RawEvent.ts()" is null
+	at com.example.scores.TimeUtil.toInstant(TimeUtil.java:14)
+	at com.example.scores.EventParser.parse(EventParser.java:71)
+	... 4 more</code></pre>
+
+<p>Java prints the outermost exception first. Each <code>Caused by:</code> goes one level deeper. The <strong>last</strong> <code>Caused by:</code> is the root of the chain, where the problem started: <code>RawEvent.ts()</code> returned null in <code>TimeUtil.toInstant</code>, line 14. The lines above it are wrappers that added context (“while parsing a REVIEW event”, “while processing shard 3”). Read the root, then read the wrappers upward for context. The <code>... 4 more</code> means “the remaining frames are the same as in the exception above”; Java elides them to save space.</p>
+
+<p>Within a single trace, read from the top frame down until you reach <strong>the first frame in your own code</strong>. Frames in framework code (<code>jdk.internal</code>, Quarkus, RESTEasy, the AWS SDK) are rarely where the bug is; they are where your bad input was finally noticed.</p>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know</p>
+  <p>Since JDK 14 (JEP 358, “Helpful NullPointerExceptions”, on by default from JDK 15), a <code>NullPointerException</code> tells you <em>which</em> expression was null, as in the trace above. If you see a bare <code>NullPointerException</code> with no message on a modern JDK, something caught and re-created it, or it is the JVM’s fast-throw optimisation: after a hot spot throws the same implicit exception many times, HotSpot may throw a pre-allocated exception with no stack trace. Look earlier in the logs for the first occurrence, which has the full trace. (<code>-XX:-OmitStackTraceInFastThrow</code> turns the optimisation off.)</p>
+</aside>
+
+<h3 id="traces-python">Python: the last line is the final error, the top may be the cause</h3>
+
+<pre data-norun><code class="language-text">Traceback (most recent call last):
+  File "/var/task/app/parse.py", line 31, in to_instant
+    return datetime.fromisoformat(payload["ts"])
+KeyError: 'ts'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/var/task/app/handler.py", line 18, in lambda_handler
+    event = parse_record(rec)
+  File "/var/task/app/parse.py", line 12, in parse_record
+    ts = to_instant(payload)
+  File "/var/task/app/parse.py", line 33, in to_instant
+    raise ParseError(f"bad timestamp in {payload.get('type')}") from e
+app.parse.ParseError: bad timestamp in REVIEW</code></pre>
+
+<p>Python prints “most recent call last”: within one traceback, the bottom frame is where the exception was raised and the very last line is the exception itself. With chained exceptions it prints the <strong>original</strong> exception first, then the one that wrapped it. So in Python, the root cause of a chain is near the <em>top</em>; in Java it is near the <em>bottom</em>. The connecting sentence tells you which kind of chain you have:</p>
+<ul>
+  <li><strong>“The above exception was the direct cause of the following exception”</strong>: someone wrote <code>raise X from e</code>. Deliberate wrapping; the upper exception is the cause.</li>
+  <li><strong>“During handling of the above exception, another exception occurred”</strong>: an <code>except</code> block itself crashed. Often the second error is a bug in your error handling (logging a variable that does not exist, for example), and it hides the real failure above it.</li>
+</ul>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: the swallowed cause</p>
+  <p><code>catch (Exception e) { throw new ServiceException("failed"); }</code> in Java, or <code>except Exception: raise ServiceError("failed")</code> inside an unrelated function in Python, throws away the root cause. The trace then ends at a message that says nothing. Always chain: <code>new ServiceException("failed to parse " + id, e)</code>, <code>raise ServiceError(...) from e</code>. When you are debugging a trace with no root cause, search the code for the wrapper and fix the chaining first. It is a one-line change that makes the next occurrence self-explanatory.</p>
+</aside>
+
+<h2 id="signals">Logs, metrics and traces</h2>
+
+<p>The three kinds of telemetry answer different questions. Using the wrong one is like searching for a word in a book by looking at its page count.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Signal</th><th>What it is</th><th>Answers</th><th>Weak at</th></tr></thead>
+  <tbody>
+    <tr><td><b>Metrics</b></td><td>Numbers aggregated over time: counts, rates, percentiles. CloudWatch <code>Errors</code>, <code>Duration</code>, <code>IteratorAge</code>.</td><td><em>Is</em> something wrong? <em>When</em> did it start? How big is it?</td><td>Why. Which request. Metrics are averages and counts; detail is gone.</td></tr>
+    <tr><td><b>Logs</b></td><td>Discrete events with detail. One line per thing that happened.</td><td><em>What</em> happened to this record? What was the payload, the error, the branch taken?</td><td>Seeing the whole system. Expensive to search at scale without structure.</td></tr>
+    <tr><td><b>Traces</b></td><td>The path of one request across services, with timings per hop (X-Ray, OpenTelemetry).</td><td><em>Where</em> did the time go? Which hop failed?</td><td>Sampled, so rare events may be missing. Hops that do not propagate context break the trace.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The usual flow in an investigation is metrics → traces → logs. Metrics tell you that errors started at 11:42 and are concentrated on one function. Traces (if you have them) tell you which hop is slow or failing. Logs tell you exactly what happened to one failing request. Then you go back to metrics to check that what you found explains the <em>whole</em> anomaly and not just one example.</p>
+
+<h3 id="correlation">Correlation IDs: one thread through every log</h3>
+
+<p>A correlation ID is a unique identifier minted once, at the edge of the system, and carried with a piece of work through every service, queue and log line it touches. With it, “what happened to order O-1?” is one query. Without it, you are matching timestamps across five log groups by eye.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="A correlation ID travelling through API Gateway, an ingest Lambda, a Kinesis stream, an enricher Lambda and DynamoDB, carried in a header, then in the record payload, then in the item, and logged at every step so one query finds the whole path.">
+      <defs>
+        <marker id="debugging-f5-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="20" y="28" class="t-title">One ID, minted once, carried everywhere</text>
+      <text x="20" y="46" class="t-small t-muted">correlationId = 7f3a… travels in a header, then in the payload, then in the stored item</text>
+
+      <rect x="20" y="80" width="132" height="64" rx="10" class="box-accent"/>
+      <text x="86" y="118" text-anchor="middle" class="t-body">API Gateway</text>
+      <rect x="202" y="80" width="132" height="64" rx="10" class="box"/>
+      <text x="268" y="118" text-anchor="middle" class="t-body">ingest Lambda</text>
+      <rect x="384" y="80" width="132" height="64" rx="10" class="box"/>
+      <text x="450" y="118" text-anchor="middle" class="t-body">Kinesis</text>
+      <rect x="566" y="80" width="132" height="64" rx="10" class="box"/>
+      <text x="632" y="118" text-anchor="middle" class="t-body">enricher Lambda</text>
+      <rect x="748" y="80" width="132" height="64" rx="10" class="box"/>
+      <text x="814" y="118" text-anchor="middle" class="t-body">DynamoDB</text>
+
+      <line x1="152" y1="112" x2="200" y2="112" class="edge-strong" marker-end="url(#debugging-f5-ah)"/>
+      <line x1="334" y1="112" x2="382" y2="112" class="edge-strong" marker-end="url(#debugging-f5-ah)"/>
+      <line x1="516" y1="112" x2="564" y2="112" class="edge-strong" marker-end="url(#debugging-f5-ah)"/>
+      <line x1="698" y1="112" x2="746" y2="112" class="edge-strong" marker-end="url(#debugging-f5-ah)"/>
+
+      <text x="86" y="168" text-anchor="middle" class="t-small t-muted">mints an ID, or</text>
+      <text x="86" y="184" text-anchor="middle" class="t-small t-muted">passes one through</text>
+      <text x="268" y="168" text-anchor="middle" class="t-small t-muted">logs it, puts it</text>
+      <text x="268" y="184" text-anchor="middle" class="t-small t-muted">inside the record</text>
+      <text x="450" y="168" text-anchor="middle" class="t-small t-muted">no headers here:</text>
+      <text x="450" y="184" text-anchor="middle" class="t-small t-muted">ID rides in payload</text>
+      <text x="632" y="168" text-anchor="middle" class="t-small t-muted">reads it, logs it</text>
+      <text x="632" y="184" text-anchor="middle" class="t-small t-muted">on every line</text>
+      <text x="814" y="168" text-anchor="middle" class="t-small t-muted">stores it as an</text>
+      <text x="814" y="184" text-anchor="middle" class="t-small t-muted">item attribute</text>
+
+      <rect x="20" y="226" width="860" height="78" rx="10" class="box-drill"/>
+      <text x="40" y="254" class="t-small t-drill">one query across both log groups (Logs Insights):</text>
+      <text x="40" y="282">filter correlationId = "7f3a…" | sort @timestamp asc</text>
+    </svg>
+  </div>
+  <figcaption><b>The ID is only useful if every hop carries it and every log line includes it.</b> HTTP hops carry it in a header. Streams and queues have no headers in the HTTP sense, so it must ride in the payload (or message attributes, for SQS). Storing it on the DynamoDB item lets you go from a bad row back to the request that wrote it.</figcaption>
+</figure>
+
+<p>The implementation is small. In Python, a <code>contextvars.ContextVar</code> plus a JSON log formatter puts the ID on every line without passing it through every function:</p>
+
+<pre><code class="language-python">import io
+import json
+import logging
+import uuid
+from contextvars import ContextVar
+
+correlation_id: ContextVar[str] = ContextVar("correlation_id", default="-")
+
+
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line: CloudWatch Logs Insights can filter on fields."""
+    def format(self, record: logging.LogRecord) -&gt; str:
+        return json.dumps({
+            "level": record.levelname,
+            "msg": record.getMessage(),
+            "correlationId": correlation_id.get(),
+        })
+
+
+def handler(event: dict, log: logging.Logger) -&gt; None:
+    # Reuse the upstream id if there is one; mint one only at the edge.
+    cid = event.get("correlationId") or str(uuid.uuid4())
+    token = correlation_id.set(cid)
+    try:
+        log.info("received order %s", event["orderId"])
+        log.info("wrote order to table")
+    finally:
+        correlation_id.reset(token)     # warm Lambdas reuse the process: do not leak ids
+
+
+if __name__ == "__main__":
+    buf = io.StringIO()
+    log = logging.getLogger("orders")
+    h = logging.StreamHandler(buf)
+    h.setFormatter(JsonFormatter())
+    log.addHandler(h)
+    log.setLevel(logging.INFO)
+
+    handler({"orderId": "O-1", "correlationId": "c-123"}, log)
+    handler({"orderId": "O-2"}, log)
+    lines = [json.loads(x) for x in buf.getvalue().splitlines()]
+    assert [x["correlationId"] for x in lines[:2]] == ["c-123", "c-123"]
+    assert lines[2]["correlationId"] == lines[3]["correlationId"] != "c-123"
+    assert correlation_id.get() == "-"   # nothing leaked into the next invocation
+    print("all checks passed")</code></pre>
+<p class="code-note">The <code>finally</code> matters on Lambda: a warm execution environment reuses the same process for the next invocation, so a leaked ID would stamp the next request’s logs with the wrong correlation ID, which is worse than none. In Quarkus, the equivalent is the logging MDC (<code>org.jboss.logging.MDC.put("correlationId", id)</code>) with <code>%X{correlationId}</code> in <code>quarkus.log.console.format</code>; clear it in a <code>finally</code> for the same reason. Powertools for AWS Lambda (Python and Java) has a logger that does this for you.</p>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">Note</p>
+  <p>Each Lambda invocation has its own request ID (<code>context.aws_request_id</code> in Python, <code>context.getAwsRequestId()</code> in Java), and Lambda puts it on its own log lines. That identifies one invocation, not one business transaction: a Kinesis batch of 100 records is one invocation, and one record may be retried across several. X-Ray propagates trace context through some AWS integrations but not every hop, so for stream and queue hops carry your own ID in the payload rather than relying on it.</p>
+</aside>
+
+<h2 id="bug-species">Bohrbugs, Heisenbugs and Mandelbugs</h2>
+
+<p>Not all bugs behave the same when you poke them, and the right strategy depends on which kind you have. The names come from physics jokes. Jim Gray’s 1985 Tandem report “Why Do Computers Stop and What Can Be Done About It?” contrasted <strong>Bohrbugs</strong> (solid and deterministic, like Bohr’s model of the atom) with <strong>Heisenbugs</strong> (which change or vanish when you try to observe them), and observed that many failures in production systems were transient and went away when the work was retried. Later work by Michael Grottke and Kishor Trivedi (IEEE <em>Computer</em>, 2007) added <strong>Mandelbugs</strong>, bugs whose causes are so tangled that their behaviour looks chaotic, and treated Heisenbugs as a special case of them.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Kind</th><th>Behaviour</th><th>Typical causes</th><th>Strategy</th></tr></thead>
+  <tbody>
+    <tr><td><b>Bohrbug</b></td><td>Same input, same failure, every time.</td><td>Logic errors, off-by-one, wrong config, missing null check.</td><td>Repro, bisect, shrink, fix. The easy kind.</td></tr>
+    <tr><td><b>Heisenbug</b></td><td>Disappears when you add logging, attach a debugger or run it slower.</td><td>Races, timing, uninitialised memory, optimiser-sensitive code.</td><td>Observe without perturbing: cheap counters, ring-buffer logs, post-mortem dumps. Make timing controllable (inject a clock, add latches in tests).</td></tr>
+    <tr><td><b>Mandelbug</b></td><td>Depends on many interacting conditions; looks random.</td><td>Load, ordering across services, state accumulated over time, environment interactions.</td><td>Collect many failing cases and look for the common factor. Reduce the system until a dimension stops mattering.</td></tr>
+    <tr><td><b>Aging-related</b></td><td>Gets worse the longer the process runs; a restart “fixes” it.</td><td>Memory, file-handle and connection leaks; unbounded caches; fragmentation.</td><td>Plot the resource over uptime. A restart is a mitigation (Grottke and Trivedi call it rejuvenation), not a fix.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<details class="think">
+  <summary><span class="q">A bug only happens in production and disappears when you turn on DEBUG logging. Name two mechanisms that could explain that.</span></summary>
+  <div class="a">
+    <p>(1) Timing: DEBUG logging adds I/O to the hot path, which slows threads down and changes their interleaving, so a race window closes. That points at <a href="conc-foundations.html">a race condition</a>. (2) Side effects in logging: a <code>toString()</code> called only at DEBUG level lazily initialises a field, forces a lazy-loaded collection to load, or touches a cache. With DEBUG off, the code runs on a half-initialised object. The second is easy to test: look at what the DEBUG statements evaluate. The first is tested by adding a cheap, non-blocking counter at the suspected race instead of a log line.</p>
+  </div>
+</details>
+
+<h2 id="catalogue">The bug catalogue: recognise them by their symptoms</h2>
+
+<p>Experienced debuggers seem to guess the cause from the symptom. They are not guessing; they are pattern matching against a catalogue built from years of bugs. You can shortcut some of those years. The table lists the bug classes that cause most of the pain in Java and Python backends, each with the symptom that gives it away and the first test to run.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Bug class</th><th>Tell-tale signs</th><th>First test</th></tr></thead>
+  <tbody>
+    <tr><td><b>Off-by-one</b></td><td>Count wrong by exactly one. First or last item missing. One record lost or duplicated per page of results. Fails only at boundaries (end of page, month, array).</td><td>Run with n = 0, 1, 2 and exactly at the boundary. Check every <code>&lt;</code> vs <code>&lt;=</code> and inclusive/exclusive range.</td></tr>
+    <tr><td><b>Null / None</b></td><td><code>NullPointerException</code>, <code>'NoneType' object has no attribute</code>. Only some records fail. Started after an upstream change.</td><td>Find the field. Compare failing and passing inputs: which optional field is missing?</td></tr>
+    <tr><td><b>Mutable default argument</b> (Python)</td><td>State leaks between calls. A list grows across warm Lambda invocations. First call correct, later calls wrong.</td><td>Look for <code>def f(x=[])</code> or <code>={}</code>. Call the function twice in a test.</td></tr>
+    <tr><td><b>equals/hashCode contract</b> (Java)</td><td>Duplicates in a <code>HashSet</code>. <code>map.get(key)</code> returns null for a key that is “equal”. Works with a <code>List</code>, fails with a <code>Set</code>.</td><td>Is <code>hashCode</code> overridden alongside <code>equals</code>? Was a key mutated after insertion?</td></tr>
+    <tr><td><b>Integer overflow</b></td><td>Negative numbers where none are possible. Values near 2,147,483,647. Works with test data, fails with production volumes. Timestamps wrong by decades.</td><td>Check types on the path: <code>int</code> holding milliseconds, sums, products, IDs. Use <code>Math.addExact</code> in a test.</td></tr>
+    <tr><td><b>Float comparison</b></td><td>Totals off by 0.01. “Equal” values compare unequal. Sum depends on order.</td><td>Is money in <code>double</code>/<code>float</code>? Is anything compared with <code>==</code>?</td></tr>
+    <tr><td><b>Time zones and DST</b></td><td>Off by exactly 5:30 (IST), 1 hour (DST) or one day (around midnight). Works on your laptop, fails on Lambda (which runs in UTC). Breaks twice a year in the client’s country.</td><td>Search for naive datetimes: <code>datetime.now()</code> without tz, <code>LocalDateTime</code> where an <code>Instant</code> belongs.</td></tr>
+    <tr><td><b>Character encoding</b></td><td><code>Ã©</code> instead of <code>é</code>, <code>&#xFFFD;</code>, <code>?</code> in names. Only accented or non-Latin text (Devanagari, Tamil) breaks. Length limits hit early.</td><td>Find every byte↔string conversion and check it names UTF-8 explicitly.</td></tr>
+    <tr><td><b>Cache staleness</b></td><td>The fix “didn’t work” until a restart. Different instances give different answers. Correct after some minutes (the TTL).</td><td>Read the same key through the cache and directly. Note the time since last write.</td></tr>
+    <tr><td><b>Race condition</b></td><td>Intermittent. Worse under load. Lost updates (counter slightly low). Vanishes when you add logging.</td><td>Find shared mutable state and read-modify-write sequences. See <a href="conc-foundations.html">Races, visibility &amp; deadlock</a>.</td></tr>
+    <tr><td><b>Resource leak</b></td><td>Fine after deploy, fails after hours or days. <code>Too many open files</code>, “timeout waiting for connection from pool”. Restart fixes it.</td><td>Plot the resource (connections, handles, heap) against uptime. A line that only goes up is a leak.</td></tr>
+    <tr><td><b>Config drift</b></td><td>Same artifact works in one environment, fails in another. “It worked in UAT.”</td><td>Diff the <em>effective</em> config of both environments, then bisect the diff.</td></tr>
+    <tr><td><b>Dependency conflict</b></td><td><code>NoSuchMethodError</code>, <code>NoClassDefFoundError</code>, <code>AbstractMethodError</code> at runtime though it compiled. Python <code>ImportError</code> after an install. Works in the IDE, fails in the packaged artifact.</td><td><code>mvn dependency:tree</code> for the class’s library; <code>pip check</code>; inspect the actual deployed package.</td></tr>
+    <tr><td><b>Retries causing duplicates</b></td><td>Duplicate rows, correlated with latency spikes or timeouts. Duplicates come in pairs with the same payload.</td><td>Compare duplicate timestamps with timeout and retry settings. Is the write idempotent?</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Several of these are easier to believe once you see them fail. Each check below shows the bug, then the fix.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Five Python bug classes, each shown failing and then fixed."""
+import math
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+
+# 1. Mutable default argument: the list is created ONCE, at def time.
+def add_tag_buggy(tag: str, tags: list[str] = []) -&gt; list[str]:
+    tags.append(tag)
+    return tags
+
+
+def add_tag(tag: str, tags: list[str] | None = None) -&gt; list[str]:
+    tags = [] if tags is None else tags
+    tags.append(tag)
+    return tags
+
+
+# 2. Off-by-one: "last 7 days" inclusive of today has 7 dates, not 8.
+def last_n_days_buggy(today: datetime, n: int) -&gt; list[str]:
+    return [(today - timedelta(days=d)).date().isoformat() for d in range(n + 1)]
+
+
+def last_n_days(today: datetime, n: int) -&gt; list[str]:
+    return [(today - timedelta(days=d)).date().isoformat() for d in range(n)]
+
+
+if __name__ == "__main__":
+    # 1. Mutable default
+    add_tag_buggy("a")
+    assert add_tag_buggy("b") == ["a", "b"]          # surprise: state leaked between calls
+    add_tag("a")
+    assert add_tag("b") == ["b"]
+
+    # 2. Off-by-one
+    t = datetime(2026, 3, 10)
+    assert len(last_n_days_buggy(t, 7)) == 8
+    assert len(last_n_days(t, 7)) == 7
+
+    # 3. Float comparison: binary floats cannot represent 0.1 exactly.
+    assert 0.1 + 0.2 != 0.3
+    assert math.isclose(0.1 + 0.2, 0.3)
+    assert Decimal("0.1") + Decimal("0.2") == Decimal("0.3")   # money: use Decimal
+
+    # 4. Time zones and DST. Lambda runs in UTC; your laptop runs in IST.
+    utc_event = datetime(2026, 3, 8, 6, 30, tzinfo=timezone.utc)
+    ist = utc_event.astimezone(ZoneInfo("Asia/Kolkata"))
+    assert (ist.hour, ist.minute) == (12, 0)                   # IST is UTC+5:30, no DST
+    ny = ZoneInfo("America/New_York")
+    before = datetime(2026, 3, 7, 12, 0, tzinfo=ny)            # Saturday, EST (UTC-5)
+    after = before + timedelta(days=1)                          # wall-clock arithmetic
+    # US clocks jumped forward on 8 March 2026: only 23 real hours elapsed.
+    assert after.astimezone(timezone.utc) - before.astimezone(timezone.utc) == timedelta(hours=23)
+    naive = datetime(2026, 3, 8, 12, 0)
+    assert naive.tzinfo is None                                 # naive: meaning depends on the machine
+
+    # 5. Encoding: UTF-8 bytes decoded as Latin-1 give mojibake.
+    raw = "café".encode("utf-8")
+    assert raw.decode("latin-1") == "cafÃ©"
+    assert raw.decode("utf-8") == "café"
+    assert len("café".encode("utf-8")) == 5                    # bytes != characters
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.math.BigDecimal;
+import java.util.HashSet;
+import java.util.Set;
+
+public class BugZoo {
+
+    // 1. equals without hashCode: HashSet looks in the wrong bucket first.
+    static final class BadKey {
+        final String matchId; final int ball;
+        BadKey(String m, int b) { matchId = m; ball = b; }
+        @Override public boolean equals(Object o) {
+            return o instanceof BadKey k &amp;&amp; k.matchId.equals(matchId) &amp;&amp; k.ball == ball;
+        }
+        // hashCode NOT overridden: equal objects get (almost certainly) different hashes.
+    }
+
+    // A record generates equals AND hashCode from its components.
+    record GoodKey(String matchId, int ball) {}
+
+    public static void main(String[] args) {
+        // 1. equals/hashCode contract
+        Set&lt;BadKey&gt; bad = new HashSet&lt;&gt;();
+        bad.add(new BadKey("M1", 7));
+        check(new BadKey("M1", 7).equals(new BadKey("M1", 7)));
+        check(!bad.contains(new BadKey("M1", 7)));            // "duplicate" not detected
+        Set&lt;GoodKey&gt; good = new HashSet&lt;&gt;();
+        good.add(new GoodKey("M1", 7));
+        check(good.contains(new GoodKey("M1", 7)));
+
+        // 2. Integer overflow: silent wrap-around.
+        int max = Integer.MAX_VALUE;
+        check(max + 1 == Integer.MIN_VALUE);
+        int lo = 1_500_000_000, hi = 2_000_000_000;
+        check((lo + hi) / 2 &lt; 0);                              // the classic binary-search bug
+        check(lo + (hi - lo) / 2 == 1_750_000_000);
+        long epochMillis = 1_780_000_000_000L;                 // a 2026 timestamp
+        check((int) epochMillis != epochMillis);               // truncated if stored in an int
+        try { Math.addExact(max, 1); check(false); }
+        catch (ArithmeticException expected) { /* fail loudly instead */ }
+
+        // 3. == on boxed Integers compares references; the cache covers -128..127 by default.
+        Integer a = 127, b = 127, c = 1000, d = 1000;
+        check(a == b);
+        check(c != d);                                         // same value, different objects
+        check(c.equals(d));
+
+        // 4. BigDecimal.equals compares scale too; compareTo compares value.
+        check(!new BigDecimal("1.0").equals(new BigDecimal("1.00")));
+        check(new BigDecimal("1.0").compareTo(new BigDecimal("1.00")) == 0);
+
+        // 5. Floating point: never compare money with ==.
+        check(0.1 + 0.2 != 0.3);
+        check(Math.abs((0.1 + 0.2) - 0.3) &lt; 1e-9);
+
+        // 6. String.split drops trailing empty strings unless you pass a negative limit.
+        check("USD,".split(",").length == 1);
+        check("USD,".split(",", -1).length == 2);
+
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The Python side covers mutable defaults, off-by-one, floats, time zones and encoding; the Java side covers equals/hashCode, overflow, boxed <code>==</code>, <code>BigDecimal</code> and <code>String.split</code>. The DST check uses 8 March 2026, when US clocks moved forward: adding “one day” to noon Saturday in New York gives noon Sunday, but only 23 real hours later. India has no DST, which is exactly why Indian teams get caught by it: your clients in the US, UK and Europe do.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: BigDecimal.equals is not numeric equality</p>
+  <p><code>new BigDecimal("1.0").equals(new BigDecimal("1.00"))</code> is <code>false</code>, because <code>equals</code> compares the scale (number of decimal places) as well as the value. <code>compareTo</code> returns 0. So a <code>HashSet&lt;BigDecimal&gt;</code> can hold both 1.0 and 1.00, and an amount read from a database column with scale 2 will not “equal” the same amount parsed from JSON as <code>1.0</code>. <b>Use it:</b> compare money with <code>compareTo</code>, or normalise with <code>stripTrailingZeros()</code> or <code>setScale</code> before using amounts as keys.</p>
+</aside>
+
+<h3 id="catalogue-cache">Caching staleness</h3>
+<p>A cache is a second copy of the truth, and every second copy can disagree with the first. The classic symptoms: you fix data in DynamoDB and the API still returns the old value; one Lambda instance returns new data and another returns old, because each warm environment holds its own in-memory cache; the bug “fixes itself” after five minutes. The mental model to keep: <strong>what invalidates this cache, and who is responsible for doing it?</strong> If the answer is “the TTL”, then every write is invisible for up to one TTL, and that is a product decision someone should have made on purpose. When debugging, always ask which copy you are looking at: browser, CDN (CloudFront), API Gateway cache, in-process cache, DAX or ElastiCache, or the table itself.</p>
+
+<h3 id="catalogue-race">Race conditions</h3>
+<p>Two pieces of work touch shared state, and the result depends on their timing. In serverless systems the “threads” are often whole Lambda invocations: two concurrent invocations both read a DynamoDB item, both add 1, both write back, and one increment is lost. The tell-tale is a count that is slightly low under load and correct in tests. The fix is to make the read-modify-write atomic: an <code>UpdateItem</code> with an <code>ADD</code> expression, or a conditional write with a version attribute (optimistic locking). Inside a JVM, the same bug shows up with unsynchronised shared fields. <a href="conc-foundations.html">Races, visibility &amp; deadlock</a> covers the reasoning tools in depth.</p>
+
+<h3 id="catalogue-leak">Connection and resource leaks</h3>
+<p>Something is acquired and not always released: a database connection on an exception path, a file handle, an HTTP response body nobody closed. Everything works until the pool or the operating system limit runs out. On Lambda this has a twist: execution environments are reused, so a client created <em>inside</em> the handler on every invocation and never closed can accumulate sockets in the same process, while a client created once outside the handler is reused (and is what AWS recommends). The test is to plot the resource against uptime or invocation count. Fix with try-with-resources in Java and context managers (<code>with</code>) in Python, which release on every path, including exceptions.</p>
+
+<h3 id="catalogue-drift">Config drift between environments</h3>
+<p>Dev, SIT, UAT and prod should differ only in deliberate ways (endpoints, sizes, credentials). Over months they drift: someone fixes a timeout in prod through the console, a feature flag is on in UAT only, a Quarkus profile property exists for <code>%uat</code> but not <code>%prod</code>. The symptom is “same artifact, different behaviour”. The fastest test is to dump the <em>effective</em> configuration of both environments (what the running process actually loaded, with secrets masked) and diff it, then bisect the diff. The lasting fix is configuration as code: every environment defined in the same repository, reviewed like code, with console changes treated as incidents.</p>
+
+<h3 id="catalogue-deps">Dependency version conflicts</h3>
+<p>Your code compiled against version 2.15 of a library and runs against 2.12, because another dependency pulled the older version and the build tool picked it. The JVM finds out only when the missing method is called, as a <code>NoSuchMethodError</code> deep in a code path you may rarely run. Maven resolves conflicts by “nearest definition wins” (the version closest to your project in the dependency tree), not “newest wins”, which surprises many people. Run <code>mvn dependency:tree -Dincludes=&lt;groupId&gt;</code> to see which version won and why, and pin it in <code>dependencyManagement</code> or import the library’s BOM. In Python, <code>pip check</code> reports incompatible installed versions, and a lockfile (pip-tools, Poetry, uv) prevents the drift. For Lambda, inspect the actual deployment package or layer: what is in the zip is the truth, not what is in <code>pom.xml</code>.</p>
+
+<h3 id="catalogue-dupes">Retries causing duplicates</h3>
+<p>Every retry mechanism assumes that doing the work twice is harmless. When it is not, retries become duplicates. In AWS the usual mechanisms are: an SQS message becomes visible again if the consumer has not deleted it before the visibility timeout expires (AWS recommends setting the queue’s visibility timeout to at least six times the Lambda function timeout for this reason); a Kinesis batch is retried in full when any record fails, so records before the failing one are processed again; a client SDK retries a request that actually succeeded but whose response was lost. The tell-tale is duplicates that cluster around timeouts and latency spikes. The fix is idempotency, not fewer retries: a conditional write such as <code>attribute_not_exists(pk)</code> keyed by a natural or client-supplied ID, or an idempotency table (Powertools for AWS Lambda has a utility for this). <a href="sys-distributed.html">Distributed invariants</a> explains why at-least-once delivery plus idempotency is the practical way to get “exactly once” behaviour.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: fixing the symptom class you recognise</p>
+  <p>The catalogue makes you fast, and fast is dangerous. Duplicates <em>usually</em> mean retries; sometimes they mean a report query with a fanning-out join. Off by 5:30 <em>usually</em> means time zones; sometimes it means a producer device set to the wrong zone. Use the catalogue to rank hypotheses, not to skip the test. The pattern tells you where to look first, and the test still decides.</p>
+</aside>
+
+<h2 id="stuck">When you are stuck</h2>
+
+<h3 id="rubber-duck">Explain it to a duck</h3>
+<p><em>The Pragmatic Programmer</em> (Hunt and Thomas, 1999) tells of a programmer who kept a rubber duck on the desk and explained bugs to it line by line. The duck never answers. It does not need to: explaining forces you to state each assumption in words, and the false one often sounds wrong the moment you say it aloud. A teammate works the same way, as does writing the problem out for a Slack message you never send. If you use an AI assistant as the duck, give it the symptoms and the evidence, not just your theory, or it will politely help you confirm the theory.</p>
+
+<h3 id="timebox">Timebox, then ask</h3>
+<p>Two failure modes: asking too early (you have not looked, so the helper does your looking) and asking too late (you spend a day on something a colleague would recognise in five minutes). A rule that works for many teams: <strong>if you have gone 30–60 minutes without a new hypothesis or a new fact, ask.</strong> The clock resets every time you learn something. The cost asymmetry favours asking: five minutes of a senior engineer’s time is cheap compared to a day of yours plus the delay to the client.</p>
+
+<p>How you ask decides how fast you get help. A good request has five parts:</p>
+<ol>
+  <li><strong>Expected</strong>: what should happen.</li>
+  <li><strong>Actual</strong>: what happens instead, with the exact error, IDs and timestamps.</li>
+  <li><strong>Repro</strong>: how to see it (or why you cannot yet).</li>
+  <li><strong>Ruled out</strong>: what you have already tested, <em>and how</em>.</li>
+  <li><strong>Ask</strong>: the specific thing you want from them.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“Hi, are you free? The enricher Lambda is giving issues. Can you check?”</p></div>
+  <div class="line after"><div class="who">After</div><p>“Hi Priya, 2-minute question when you have a moment. The enricher Lambda should write one item per event; since Thursday about 300 items a day have <code>recordedAt</code> exactly 5:30 early (example item and logs linked). Ruled out: our deploys (none since Tuesday) and producer clock skew (Kinesis arrival times are correct for the same records). All bad records are REVIEW events and have no <code>ts</code> field. My current guess is our fallback path uses local time. Do you know if the producer team changed the REVIEW payload on Thursday?”</p></div>
+</div>
+
+<p>The second version is longer and takes the helper less time, because it tells them what not to check, and its question has a yes/no answer. It also shows your thinking, which is how senior people decide how much to trust your conclusions later.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When a client or lead asks “any update?” on a bug you have not cracked, give the state of the search, not an apology: “Not fixed yet. We’ve narrowed it to records without a timestamp: all 300 bad items are that type, none of the good ones are. Two hypotheses left; the test that separates them takes about an hour. I’ll update you by 4.” This is SOLVED’s D step for unfinished work: answer, evidence, next step, time.</p>
+</aside>
+
+<h2 id="five-whys">Five whys, and where it breaks</h2>
+
+<p>The “five whys”, from the Toyota Production System, asks “why?” repeatedly until you reach a cause worth fixing. It is a good habit against stopping at the first answer: “the Lambda timed out” is a symptom, not a cause.</p>
+
+<p>It has three known weaknesses. It produces a <strong>single linear chain</strong>, while most failures have several contributing factors that only hurt in combination (the deploy had a bug <em>and</em> the test data was too small to show it <em>and</em> the alarm threshold was too high <em>and</em> the rollout was all-at-once). It <strong>stops where the asker’s knowledge stops</strong>, so two people asking five whys about the same incident get different “root causes”. And it <strong>drifts towards people</strong>: “why did the bug ship? Because the engineer didn’t test it” feels like an answer and prevents nothing.</p>
+
+<p>A better question for anything beyond a simple bug is: <em>what conditions made this possible, and which of them can we change?</em> List several contributing factors instead of one chain. For a single bug in your own code, five whys is fine. For an incident, see <a href="incidents.html#contributing">contributing factors</a> on the incidents page.</p>
+
+<div class="compare">
+  <div class="bad"><div class="label">One chain</div><p>Duplicates in the table. Why? The consumer processed messages twice. Why? Visibility timeout expired. Why? Processing took 40 s. Why? A slow third-party call. Why? Their API degraded. <b>Root cause: vendor.</b> Action: none we control.</p></div>
+  <div class="good"><div class="label">Contributing factors</div><p>(1) Visibility timeout (30 s) was shorter than the function’s worst-case duration. (2) The write was not idempotent. (3) The third-party call had no timeout of its own. (4) No alarm on <code>ApproximateAgeOfOldestMessage</code>. Each is fixable by us, and fixing (2) alone would have made the others harmless.</p></div>
+</div>
+
+<h2 id="production">Debugging in production, safely</h2>
+
+<p>Some bugs only exist in production: real data, real volume, real timing. You will need to investigate there. The rule is that <strong>your investigation must not become the next incident</strong>. In order of safety:</p>
+
+<ol>
+  <li><strong>Read before you write.</strong> Metrics, logs and traces you already have cost nothing to look at. Query them first. Querying the production database read-only (ideally a replica, or with tight limits) comes next.</li>
+  <li><strong>Add observation, not behaviour.</strong> A new log line or metric changes no outcomes. Lambda’s advanced logging controls (with the JSON log format, and a runtime or logging library that honours them) let you set the application log level in the function’s configuration, so you can turn on DEBUG for one function without a code change, and turn it off again afterwards (DEBUG at high volume costs real money in CloudWatch Logs).</li>
+  <li><strong>Sample.</strong> Log full payloads for 1% of requests, or only for a specific correlation ID, tenant or test account. You get the detail without the cost or the privacy exposure of logging everything.</li>
+  <li><strong>Feature flags.</strong> Put a diagnostic or candidate fix behind a flag scoped to one tenant or a test account. You can switch it off in seconds without a deploy.</li>
+  <li><strong>Dark launch / shadow mode.</strong> Run the new code path on real traffic, but discard its output and only compare it with the old path’s output. Mismatches are logged as evidence. Nothing user-visible changes.</li>
+  <li><strong>Canary.</strong> If you must change behaviour, change it for a small slice of traffic first, with a rollback ready. See <a href="delivery.html#canary">canary releases</a>.</li>
+</ol>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">Never in production</p>
+  <p>A suspending breakpoint on a shared server (it freezes every request on that thread, not only yours). “Quick fixes” to data by hand without a written, reviewed script and a backup. Logging secrets, tokens or personal data to “see what’s in the request” (that log may be retained for years and is now a compliance problem). Diagnostic flags with no owner and no removal date.</p>
+</aside>
+
+<h2 id="hook-solved">Worked example: the 5:30 bug from the hook</h2>
+
+<p>Back to the Lambda that stamps some items 5 hours 30 minutes early. Here is the investigation as it might really go, wrong turn included.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Precisely: some items, since last Thursday, <code>recordedAt</code> early by <em>exactly</em> 5:30. Replay on laptop is correct. Two “fixes” changed nothing. “Exactly 5:30” is the loudest fact: it is the IST offset from UTC. Something is mixing up time zones.</li>
+  <li><span class="tag">O</span> Where can a timestamp come from? (a) The event’s own <code>ts</code> field, set by the producer. (b) Something our code computes. (c) Kinesis’s <code>approximateArrivalTimestamp</code>. And where can a zone be applied? At the producer, in our parser, in our formatter.</li>
+  <li><span class="tag">V</span> Ranked hypotheses: H1, a producer with a wrong device time zone (likely given the offset, and cheap to test). H2, a code path in our consumer that uses local time (likely, cheap). H3, our own change on Thursday (cheap: deploy log). Races and SDK bugs: park.</li>
+  <li><span class="tag">E</span> H3 first because it takes one minute: no deploy since Tuesday. Dead.</li>
+  <li class="wrong"><span class="tag">E</span> H1: “If a producer clock is wrong, the bad records’ <code>ts</code> will disagree with their Kinesis arrival time by 5:30.” Pull twenty bad records from the stream archive to compare. The test cannot even run: <b>the bad records have no <code>ts</code> field at all.</b> The prediction was not falsified so much as made meaningless. Surprise means the model is wrong: back to observing.</li>
+  <li class="aha"><span class="tag">O</span> Quit thinking and look: put twenty bad and twenty good records side by side. Every bad one is <code>eventType: REVIEW</code> and has no <code>ts</code>. No good one is a REVIEW. So the bad items all go through the parser’s fallback branch for a missing <code>ts</code>, which reads <code>datetime.now().strftime("%Y-%m-%dT%H:%M:%S+05:30")</code>. On Lambda, the process time zone is UTC, so <code>now()</code> returns UTC wall-clock time and the code labels it as IST: 5:30 early. On a laptop set to IST, the same line is correct. That explains “works on my machine” too.</li>
+  <li><span class="tag">E</span> Prediction for the whole theory: (1) items stamped by the fallback should be early by 5:30 <em>minus</em> the processing delay, because <code>now()</code> is read slightly after the event happened; check: they are 5:30 early to within about a second, consistent with the low iterator age. (2) A unit test running the parser with <code>TZ=UTC</code> and a REVIEW record should reproduce it; it does, on the first try. (3) The producer team should have shipped REVIEW events on Thursday; they did, at 11:40, the same hour the errors began.</li>
+  <li><span class="tag">D</span> Fix: use <code>datetime.now(timezone.utc)</code> in the fallback, or better, use the record’s Kinesis arrival time, which is closer to when the event happened. Add the UTC test to CI. Ask the producer team to make <code>ts</code> mandatory in the event contract. Verify by reverting the fix locally and watching the test fail (rule 9). Debrief line: “Didn’t look at failing vs passing records until the second hour. Step O: compare populations first.”</li>
+</ol>
+
+<p>Why did the teammates’ fixes change nothing? Both edited the main formatting path, which handles records that <em>have</em> a <code>ts</code>, and those were never broken. Neither fix came with a prediction (“after this, REVIEW items will be correct”), so neither could be checked. That is Agans’ ninth rule in action.</p>
+
+<div class="script">
+  <div class="line before"><div class="who">Status update, before</div><p>“Still looking into the timestamp issue. Tried a couple of fixes. Seems to be some timezone thing. Will update.”</p></div>
+  <div class="line after"><div class="who">Status update, after</div><p>“Found it. All 300 bad items per day are REVIEW events, which the producer started sending on Thursday without a <code>ts</code> field. Our fallback for a missing <code>ts</code> uses local time, which is UTC on Lambda but labels it IST, so those items are exactly 5:30 early. Fix is a one-line change plus a test that runs in UTC; PR is up. We’ll backfill the 1,400 affected items with a script after the fix is live. I’ve asked the producer team to make <code>ts</code> mandatory.”</p></div>
+</div>
+
+<h2 id="worked-config">Worked example: “it works in UAT”</h2>
+
+<p>A Quarkus service that calls a partner’s REST API starts failing in production on the last working day of the month: about 4% of calls fail with a read timeout. The same build has run in UAT for two weeks with zero timeouts. The client wants to know why “testing didn’t catch it”.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Same artifact, two environments, different behaviour, starting on a specific date. That is two kinds of change at once: environment (config) and time (month end).</li>
+  <li><span class="tag">O</span> A call fails with a read timeout when the partner’s response time exceeds our configured timeout. So either the partner got slower, or our timeout is shorter in prod, or both.</li>
+  <li class="wrong"><span class="tag">V</span> “The partner is slow at month end; it’s their problem.” Partly true (their p99 is about 7 s at month end vs 2 s normally) and not actionable on its own. And it does not explain why UAT, which calls the partner’s sandbox, never failed, which is weak evidence anyway, because the sandbox does not carry month-end load.</li>
+  <li class="aha"><span class="tag">E</span> Diff the effective config of both environments. Thirty-one keys differ. Most are endpoints and credentials. One is not: prod has <code>%prod.quarkus.rest-client.partner.read-timeout=5000</code>, added eight months ago during an unrelated incident to fail fast, and never removed. UAT has 30 s. A 5 s timeout against a 7 s p99 fails a few percent of calls. Prediction: failing calls should take almost exactly 5 s. They do.</li>
+  <li><span class="tag">D</span> Short term: raise the prod timeout to match the partner’s published SLA and add a retry with backoff for idempotent calls. Long term: config as code, and a CI check that lists every key that differs between UAT and prod, so drift becomes visible in review. Answer to the client: “Testing used a sandbox that never sees month-end load, and a prod-only timeout from an earlier incident had been left in place. Both are now addressed.”</li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">The config diff had 31 keys. How would you find the culprit if no single key looked suspicious?</span></summary>
+  <div class="a">
+    <p>Bisect the diff. Copy half of the prod-only values into a UAT-like environment (not into prod) and run a load test that reproduces month-end latency from a stub partner. If timeouts appear, the culprit is in that half. Five tests cover 31 keys (2<sup>5</sup> = 32). Keep endpoints and credentials out of the bisection, since they are obviously supposed to differ; that is using your model to shrink the search space before bisecting it.</p>
+  </div>
+</details>
+
+<h2 id="katas">Katas: rank the hypotheses</h2>
+
+<p>Each kata gives you symptoms and a log excerpt. Before you open the answer, write down three hypotheses ranked by likelihood × cheapness, and the first test you would run. The answer is less important than the order you would test in.</p>
+
+<h3 id="kata-1">Kata 1: duplicate payments since Monday</h3>
+<p>An SQS-triggered Java Lambda writes payment records to DynamoDB. Since Monday, about 0.5% of payments appear twice. On Monday the team added a fraud-check call to a third-party API inside the handler. The function timeout is 60 s. Duplicates have the same payload and different item IDs (the item ID is a UUID generated in the handler).</p>
+<pre data-norun><code class="language-text">10:14:03.118 INFO  messageId=4c1e.. receiveCount=1 start payment P-88123
+10:14:33.201 INFO  messageId=4c1e.. receiveCount=2 start payment P-88123
+10:14:35.904 INFO  messageId=4c1e.. receiveCount=1 fraud-check ok in 32.7s, wrote item 9b2f..
+10:14:36.410 INFO  messageId=4c1e.. receiveCount=2 fraud-check ok in 3.2s, wrote item e071..</code></pre>
+<details class="think">
+  <summary><span class="q">Show a strong answer</span></summary>
+  <div class="a">
+    <p><b>H1 (likely, cheap):</b> the queue’s visibility timeout is shorter than the slow handler runs, so SQS redelivers the message while the first invocation is still working. Evidence already in the logs: the same <code>messageId</code>, <code>receiveCount=2</code>, and the second start is about 30 s after the first. Check the queue’s visibility timeout: if it is 30 s, this is confirmed. <b>H2 (cheap, less likely):</b> the producer sends twice. Ruled out by the identical <code>messageId</code>: a second send would get a new one. <b>H3 (unlikely, expensive):</b> a race between two writers. The log already explains the duplicate without one.</p>
+    <p><b>Contributing factors:</b> visibility timeout (30 s) &lt; worst-case processing time; a non-idempotent write (UUID generated per attempt); no timeout on the fraud-check call. <b>Fix:</b> make the write idempotent by keying the item on the payment ID with a conditional put (<code>attribute_not_exists</code>), set the visibility timeout to at least six times the function timeout as AWS recommends, and put a timeout on the third-party call. The idempotent write is the fix that matters; the others reduce how often it is needed.</p>
+  </div>
+</details>
+
+<h3 id="kata-2">Kata 2: works in tests, fails when deployed</h3>
+<p>A Java Lambda generates PDF statements. Last sprint, someone added a charting library, <code>acme-charts</code>. Unit tests pass (they mock the renderer). In the deployed function, every statement fails. The pom declares <code>acme-charts</code> before <code>acme-export</code>, and neither the team’s pom nor the parent declares <code>report-core</code> directly.</p>
+<pre data-norun><code class="language-text">java.lang.NoSuchMethodError: 'void com.acme.report.Renderer.render(java.io.OutputStream, com.acme.report.Options)'
+	at com.acme.export.PdfExporter.export(PdfExporter.java:88)
+	at com.example.statements.StatementHandler.handleRequest(StatementHandler.java:41)</code></pre>
+<details class="think">
+  <summary><span class="q">Show a strong answer</span></summary>
+  <div class="a">
+    <p><code>NoSuchMethodError</code> is a linkage error: code compiled against one version of a class runs against another. That moves “bug in our logic” to the bottom of the list. <b>H1 (likely, cheap):</b> a dependency conflict. <code>acme-export</code> needs <code>report-core</code> 2.x (which has the two-argument <code>render</code>); <code>acme-charts</code> brings <code>report-core</code> 1.4. Both are at the same depth in the tree, so Maven’s rule (nearest wins, then first declaration wins) picks 1.4, from the library declared first. Test: <code>mvn dependency:tree -Dincludes=com.acme.report</code> shows which version won and why. <b>H2 (cheap):</b> a stale Lambda layer with an old jar. Test: list the jars in the deployed package and layer. <b>H3:</b> code bug. Not with this error type.</p>
+    <p><b>Fix:</b> pin <code>report-core</code> in <code>dependencyManagement</code> to the 2.x version, check that <code>acme-charts</code> still works with it (run its code path in a test that does not mock the renderer), and add the Maven Enforcer plugin’s dependency convergence rule so conflicts fail the build instead of production.</p>
+  </div>
+</details>
+
+<h3 id="kata-3">Kata 3: errors that a deploy “fixes”</h3>
+<p>A Java Lambda that reads from DynamoDB starts throwing errors a few hours after each deploy. Error rates climb through the day. Deploying anything, even a no-op change, makes the errors disappear for a few hours.</p>
+<pre data-norun><code class="language-text">java.net.SocketException: Too many open files
+	at java.base/sun.nio.ch.Net.socket0(Native Method)
+	...
+	at software.amazon.awssdk.http.apache.ApacheHttpClient...
+	at com.example.lookup.LookupHandler.handleRequest(LookupHandler.java:27)</code></pre>
+<details class="think">
+  <summary><span class="q">Show a strong answer</span></summary>
+  <div class="a">
+    <p>“Gets worse with uptime, a restart fixes it” is the signature of an aging-related bug, and “too many open files” names the resource. Lambda execution environments have a limit of 1,024 file descriptors, and a deploy gives you fresh environments, which is why any deploy “fixes” it. <b>H1 (likely, cheap):</b> the handler creates a new SDK client (with its own HTTP connection pool) on every invocation and never closes it; sockets accumulate in the reused environment. Test: read line 27 of <code>LookupHandler</code>. <b>H2 (cheap):</b> response streams or files opened and not closed. Test: search for streams opened outside try-with-resources. <b>H3 (unlikely):</b> a platform problem. Many customers would see it.</p>
+    <p><b>Fix:</b> create the client once, outside the handler (a static field or the constructor), so it is reused across invocations, which is also AWS’s performance advice. Use try-with-resources for anything opened per invocation. Verify with a metric: log the count of open descriptors (on Linux, the entries in <code>/proc/self/fd</code>) every N invocations and watch it stay flat.</p>
+  </div>
+</details>
+
+<h3 id="kata-4">Kata 4: one order in a few thousand goes missing</h3>
+<p>A client’s nightly export calls your API, which pages through orders with a cursor: <code>WHERE created_at &gt; :last_seen ORDER BY created_at LIMIT 500</code>. Reconciliation finds a handful of missing orders on some nights and none on others. Missing orders are always imported in bulk by an upstream batch job.</p>
+<details class="think">
+  <summary><span class="q">Show a strong answer</span></summary>
+  <div class="a">
+    <p><b>H1 (likely, cheap):</b> an off-by-one at the page boundary caused by duplicate timestamps. A bulk import writes many orders with the same <code>created_at</code> (same millisecond, or a timestamp truncated to the second). If a page ends in the middle of a group of equal timestamps, the next page asks for <code>&gt; last_seen</code> and skips the rest of the group. Prediction: every missing order has the same <code>created_at</code> as the last order of some page. That is one query to check. <b>H2 (cheap):</b> the export job times out and does not resume correctly. Check its logs for incomplete runs. <b>H3 (less likely):</b> replication lag on a read replica hides recent rows.</p>
+    <p><b>Fix:</b> make the cursor unique and totally ordered: <code>ORDER BY created_at, id</code> with <code>WHERE (created_at, id) &gt; (:last_ts, :last_id)</code> (row-value comparison; supported by PostgreSQL and MySQL, or write it out with OR). Switching to <code>&gt;=</code> “fixes” the skip but creates duplicates instead: a different off-by-one. The general lesson: a pagination cursor must be a key with no ties.</p>
+  </div>
+</details>
+
+<h3 id="kata-5">Kata 5: month-end timeouts in one environment</h3>
+<p>Different team, same smell as the worked example. A Python Lambda calls a partner API with <code>requests</code>. In prod, calls fail with <code>ReadTimeout</code> mostly on Mondays between 09:00 and 10:00 IST. In UAT, never. Both run the same deployment package. Prod has 40 environment variables; UAT has 38.</p>
+<details class="think">
+  <summary><span class="q">Show a strong answer</span></summary>
+  <div class="a">
+    <p>Two kinds of change are in play: time (Monday morning load at the partner) and environment (two extra variables). <b>H1 (likely, cheap):</b> config drift: one of the two prod-only variables sets a short timeout, a different endpoint or a proxy. Test: diff the variables; there are only two candidates. <b>H2 (likely, medium cost):</b> the partner is slow on Monday mornings. Test: plot the partner’s response time by hour (from your own logs) and compare with failures. <b>H3 (less likely):</b> network path (NAT gateway limits, DNS). Test: check whether the failing calls take exactly your timeout (a timeout setting) or vary (a network problem).</p>
+    <p>H1 and H2 can both be true, and usually are: drift makes the system fragile, load exposes it. Note what “mostly on Mondays” tells you: an intermittent failure correlated with a calendar pattern almost always means load or a scheduled job, not randomness.</p>
+  </div>
+</details>
+
+<h3 id="kata-6">Kata 6: duplicate notifications for some matches</h3>
+<p>A Java service deduplicates match notifications with a <code>HashSet&lt;MatchEvent&gt;</code> of events already sent. Users get duplicate notifications, but only for events whose status changes after they are first seen (for example from <code>LIVE</code> to <code>FINISHED</code>). <code>MatchEvent</code> is a mutable class whose IDE-generated <code>equals</code> and <code>hashCode</code> include <code>status</code>. The code sets <code>event.setStatus(...)</code> on the same object later.</p>
+<details class="think">
+  <summary><span class="q">Show a strong answer</span></summary>
+  <div class="a">
+    <p><b>H1 (likely, cheap):</b> a mutable key. The event goes into the set while its status is <code>LIVE</code>, stored in the bucket for that hash. Then its status changes, its hash changes, and <code>contains</code> looks in a different bucket and returns false, so the “new” event is sent again. Even <code>remove</code> will fail to find it. The tell-tale is exactly the correlation in the symptom: duplicates only when a field in <code>hashCode</code> changes. Test: a three-line unit test (add, mutate, <code>contains</code>). <b>H2 (cheap):</b> two service instances each with their own in-memory set. Test: are duplicates sent from different hosts? <b>H3:</b> a race on the <code>HashSet</code> (not thread-safe). Possible, but it would not correlate with status changes.</p>
+    <p><b>Fix:</b> key the set on an immutable identity (a <code>record EventKey(String matchId, long sequence)</code>), not the mutable object. And if H2 is also true, the dedupe store has to be shared (a DynamoDB conditional write) rather than in memory.</p>
+  </div>
+</details>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the hypothesis card</p>
+  <p>For the next five bugs you work on, before touching code, write a card with three lines: the symptom in one precise sentence; three hypotheses, each with a likelihood (high/medium/low) and a cost to test (minutes/hours/days); and the prediction for the first test (“if H1, I will see…”). After the bug is fixed, note which hypothesis was right and where it was on your list. After five bugs you will know whether your ranking instincts are good, and in which direction they are biased.</p>
+</aside>
+
+<ul class="checklist" data-key="debugging-practice">
+  <li data-id="bisect-run">Use <code>git bisect run</code> with a script on a real repository (introduce a bug ten commits back in a scratch branch if you need one). <span class="ci-meta">Tooling</span></li>
+  <li data-id="ddmin">Run the ddmin code on a real failing payload from your work (or a large JSON that breaks a parser you write). <span class="ci-meta">Tooling</span></li>
+  <li data-id="corr-id">Check whether one transaction can be traced end to end in your system with a single query. If not, write down which hop loses the ID. <span class="ci-meta">Real world</span></li>
+  <li data-id="stream-settings">Audit one Kinesis or SQS consumer you own: bisect on error, max retries, max record age, on-failure destination, visibility timeout, idempotent writes. <span class="ci-meta">Real world</span></li>
+  <li data-id="utc-test">Run your test suite with <code>TZ=UTC</code> and again with <code>TZ=America/New_York</code>. Fix anything that fails. <span class="ci-meta">Real world</span></li>
+  <li data-id="rules">Do the nine-rules audit on your last long bug. <span class="ci-meta">Debrief</span></li>
+  <li data-id="ask">Next time you ask for help, use the five-part request. Note how long the answer takes. <span class="ci-meta">Communication</span></li>
+  <li data-id="katas">Do all six katas before opening the answers. Score yourself on ranking, not on the final answer. <span class="ci-meta">Katas</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">You restart a service and the bug disappears. What have you learned?</p>
+    <ol class="quiz-options">
+      <li>The bug was in the cache.</li>
+      <li>The bug is fixed.</li>
+      <li data-correct>Very little: a restart changes many things at once, and an intermittent bug can disappear on its own.</li>
+      <li>The bug was a memory leak.</li>
+    </ol>
+    <p class="quiz-explain">A restart clears caches, connections, memory, thread state and more. It is a fine mitigation, but as an experiment it changes too many variables at once to point at any of them. If the bug returns after a predictable time, that is evidence for an aging-related cause, which is something.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which hypothesis should you test first?</p>
+    <ol class="quiz-options">
+      <li>The one you find most interesting.</li>
+      <li>The most likely one, however long it takes to test.</li>
+      <li data-correct>A likely one that is cheap to test, or a test that splits the hypotheses roughly in half.</li>
+      <li>The one your lead suggested.</li>
+    </ol>
+    <p class="quiz-explain">Rank by expected information per minute. A cheap test that halves the space (“does it happen in staging?”) can be worth more than an expensive test of the single most likely cause.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In a Java stack trace with three “Caused by:” sections, where is the root cause?</p>
+    <ol class="quiz-options">
+      <li>The first line of the trace.</li>
+      <li data-correct>The last “Caused by:” section, at its first frame in your own code.</li>
+      <li>The last line of the trace.</li>
+      <li>The first “Caused by:” section.</li>
+    </ol>
+    <p class="quiz-explain">Java prints the outermost exception first and each cause below it, so the deepest cause comes last. Python prints chained exceptions the other way round: the original appears first.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why can plain bisection fail on a bug that needs two specific records to be present together, when ddmin succeeds?</p>
+    <ol class="quiz-options">
+      <li>Bisection is slower.</li>
+      <li data-correct>If the two records fall in different halves, neither half fails on its own, so bisection has nowhere to go; ddmin also tries removing chunks and keeps any smaller input that still fails.</li>
+      <li>Bisection only works on sorted data.</li>
+      <li>ddmin uses randomness.</li>
+    </ol>
+    <p class="quiz-explain">Bisection asks “which half contains the cause?”, which assumes the cause is in one place. ddmin asks “what can I remove and still fail?”, which works when the cause is spread out.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Errors appear a few hours after every deploy and grow through the day. Which bug class is most likely?</p>
+    <ol class="quiz-options">
+      <li>Off-by-one.</li>
+      <li>Config drift.</li>
+      <li data-correct>A resource leak (an aging-related bug).</li>
+      <li>Time zones.</li>
+    </ol>
+    <p class="quiz-explain">Behaviour that depends on uptime and resets on restart points to something accumulating: connections, file handles, memory, cache entries. Plot the resource against uptime to confirm.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Python Lambda produces timestamps exactly 5 hours 30 minutes off, but only in AWS. The most likely cause?</p>
+    <ol class="quiz-options">
+      <li>Clock skew on the Lambda host.</li>
+      <li data-correct>Naive local-time code: Lambda runs in UTC, your laptop in IST.</li>
+      <li>DynamoDB converts timestamps.</li>
+      <li>Daylight saving time in India.</li>
+    </ol>
+    <p class="quiz-explain">An exact offset equal to a time-zone difference is a strong tell. India has no daylight saving time, and host clocks are synchronised; neither would produce an exact 5:30.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What is the main weakness of “five whys” for an incident?</p>
+    <ol class="quiz-options">
+      <li>Five is too few.</li>
+      <li>It takes too long.</li>
+      <li data-correct>It produces one linear chain and one “root cause”, while incidents usually need several contributing factors at once.</li>
+      <li>It is only for manufacturing.</li>
+    </ol>
+    <p class="quiz-explain">It is a good habit for single bugs. For incidents, list the conditions that made the failure possible and ask which ones you can change. That usually gives several actions, some of which would have prevented the incident on their own.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which is the best request for help?</p>
+    <ol class="quiz-options">
+      <li>“Are you free? Something’s broken in the enricher.”</li>
+      <li>“I think it’s a race condition in the enricher. Can you confirm?”</li>
+      <li data-correct>Expected vs actual with IDs, how to reproduce, what you ruled out and how, and a specific question.</li>
+      <li>A link to the whole log group.</li>
+    </ol>
+    <p class="quiz-explain">The helper can skip everything you have ruled out and start where you are stuck. Leading with your theory alone primes them to confirm it.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>A bug is a false belief about the system. Debugging is finding which belief, with experiments.</li>
+    <li>Before changing anything, finish the sentence: “If H, then when I do X I will see Y.”</li>
+    <li>Rank hypotheses by likelihood × cheapness. Boring causes beat interesting ones.</li>
+    <li>Ask “what changed?” first, and include config, data, dependencies, traffic and the calendar.</li>
+    <li>Bisect anything you can order or split: commits, records, config keys, time windows, code paths. Make the test deterministic first.</li>
+    <li>When the bug needs several ingredients, let ddmin shrink the input for you.</li>
+    <li>Java: read the last “Caused by” first. Python: the original exception of a chain is printed first.</li>
+    <li>Metrics say when and how much, traces say where, logs say what. Carry a correlation ID through every hop.</li>
+    <li>Know the bug catalogue, then still run the test.</li>
+    <li>Timebox, then ask with expected, actual, repro, ruled out and a specific question.</li>
+    <li>If you didn’t fix it, it ain’t fixed.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>David J. Agans, <em>Debugging: The 9 Indispensable Rules for Finding Even the Most Elusive Software and Hardware Problems</em> (2002). Short, funny, and the source of the nine rules.</li>
+  <li>Andreas Zeller, <em>Why Programs Fail</em> (2nd ed., 2009), and his free online <em>The Debugging Book</em> with runnable Python chapters on delta debugging, statistical debugging and more.</li>
+  <li>Google, <em>Site Reliability Engineering</em> (2016), chapter 12, “Effective Troubleshooting”. Troubleshooting as the hypothetico-deductive method, applied to large systems.</li>
+  <li>Julia Evans, <em>The Pocket Guide to Debugging</em> (2022). Practical strategies, very readable.</li>
+  <li>Next in this guide: <a href="incidents.html">Thinking during incidents</a>, where the same reasoning has to happen with a clock running and people watching.</li>
+</ul>
+
+</article>
+</body>
+</html>

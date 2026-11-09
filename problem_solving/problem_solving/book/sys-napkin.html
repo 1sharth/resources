@@ -1,0 +1,1203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Napkin math, queues &amp; latency · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+<script src="assets/viz-sys-napkin.js" defer></script>
+</head>
+<body data-page="sys-napkin">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 4 · Algorithms inside systems</p>
+  <h1>Napkin math, queues &amp; latency</h1>
+  <p class="lede">The numbers and three or four laws that let you size a system, predict when it will fall over, and answer “will it hold?” on a call in under a minute, with arithmetic you can do in your head.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>4</b> worked examples</span><span>Prerequisite: <a href="moves-search.html">discovery moves</a> (Bound &amp; estimate)</span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">A week before a big sale, the capacity review shows your order service at 85% CPU with an average latency of 120 ms. An architect says: “We have 15% headroom. Marketing expects 10% more traffic. We’re fine.” Heads nod.</p>
+  <p>Your gut says this is wrong, but gut feelings do not win capacity reviews. What number would you put on the screen to show why, and how confident would you be? Write a one-sentence answer. By the end of this page you will be able to give one in numbers.</p>
+</div>
+
+<h2 id="why">Why napkin math is a thinking skill</h2>
+
+<p>In his talks around 2009, Jeff Dean showed a back-of-the-envelope question: how long does it take to build an image results page with 30 thumbnails, each 256 KB on disk? Read them one after another and you pay 30 disk seeks of 10 ms plus 30 reads at 30 MB/s: about 560 ms. Issue the reads in parallel and you pay roughly one seek plus one read: under 20 ms. Nobody wrote any code. The point was never the exact number. The point was knowing, in thirty seconds, <em>which design is in the right universe</em>.</p>
+
+<p>That is the <a href="moves-search.html">Bound &amp; estimate</a> move from Part 1, applied to systems. You are not predicting the future to three significant figures. You are answering questions like these:</p>
+<ul>
+  <li>Is this off by 10× from what we need, or by 10%? (The first is a redesign. The second is tuning.)</li>
+  <li>Which resource runs out first: CPU, memory, connections, concurrency, money?</li>
+  <li>Is the proposal physically possible? (No amount of code makes Mumbai to Virginia faster than light in fibre.)</li>
+  <li>When the system is in trouble, how long until it recovers on its own, if ever?</li>
+</ul>
+
+<p>Three rules make napkin math work.</p>
+<ol>
+  <li><strong>Round brutally.</strong> 86,400 seconds in a day is 10<sup>5</sup>. 1,024 is 1,000. You want the exponent right, not the mantissa. Two estimates within 2× of each other agree.</li>
+  <li><strong>Carry units the whole way.</strong> Requests per second times seconds gives requests. Bytes per request times requests per second gives bytes per second. If the units do not cancel to what you want, the formula is wrong, and this catches more mistakes than any other check.</li>
+  <li><strong>Sanity check against one known number.</strong> “That says one Lambda handles 50,000 requests per second. We know a single instance handles one request at a time. Something is off.”</li>
+</ol>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The SOLVED link</p>
+  <p>Estimation is mostly step <b>O</b> (organise a model: what flows, at what rate, through what) and step <b>E</b> (examine: does the number pass the sanity check?). The laws on this page (Little’s Law, the utilisation curve, the fan-out formula) are ready-made models. You pick the one whose shape matches your problem, plug in three numbers and get a bound. <a href="fermi.html">Fermi estimation</a> trains the general skill; this page gives you the system-specific models.</p>
+</aside>
+
+<h2 id="numbers">Numbers every engineer should know</h2>
+
+<p>Peter Norvig published a table of “approximate timing for various operations on a typical PC” in his essay <em>Teach Yourself Programming in Ten Years</em> (2001). Jeff Dean popularised an extended version as “Numbers everyone should know” in his talks around 2009–2010. The exact values have changed with hardware. The <em>ratios</em> have not changed much, and the ratios are what you reason with.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Operation</th><th class="num">Classic list (c. 2010)</th><th class="num">Rough modern value</th><th>What it tells you</th></tr></thead>
+  <tbody>
+    <tr><td>L1 cache reference</td><td class="num">0.5 ns</td><td class="num">~1 ns</td><td>The unit of “free”.</td></tr>
+    <tr><td>Branch mispredict</td><td class="num">5 ns</td><td class="num">a few ns</td><td>Why sorted data can make a loop faster.</td></tr>
+    <tr><td>L2 cache reference</td><td class="num">7 ns</td><td class="num">~3–5 ns</td><td></td></tr>
+    <tr><td>Mutex lock/unlock (uncontended)</td><td class="num">25 ns</td><td class="num">~20 ns</td><td>Cheap until threads fight over it; contended locks cost µs.</td></tr>
+    <tr><td>Main memory reference</td><td class="num">100 ns</td><td class="num">~100 ns</td><td>100× L1. Pointer-chasing data structures pay this per hop.</td></tr>
+    <tr><td>Send 2 KB over a 1 Gbps network</td><td class="num">20 µs</td><td class="num">~2 µs at 10 Gbps</td><td>Bandwidth is rarely the bottleneck for small messages; round trips are.</td></tr>
+    <tr><td>Read 1 MB sequentially from memory</td><td class="num">250 µs</td><td class="num">tens of µs</td><td>Scanning memory is fast. Scanning 10 GB is still seconds.</td></tr>
+    <tr><td>Random 4 KB read from SSD</td><td class="num">150 µs</td><td class="num">tens of µs (NVMe)</td><td>1,000× slower than memory.</td></tr>
+    <tr><td>Round trip within a datacenter</td><td class="num">500 µs</td><td class="num">~0.1–0.5 ms</td><td>Every network hop costs about this, before any work.</td></tr>
+    <tr><td>Disk seek (spinning)</td><td class="num">10 ms</td><td class="num">~5–10 ms</td><td>Why databases were designed around sequential I/O.</td></tr>
+    <tr><td>Read 1 MB sequentially from disk</td><td class="num">20 ms</td><td class="num">~5 ms HDD; ~0.2–0.5 ms SSD</td><td></td></tr>
+    <tr><td>Packet California → Netherlands → California</td><td class="num">150 ms</td><td class="num">~150 ms</td><td>Physics. It will not improve.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The “classic” column is the version that circulates online, built from Norvig’s and Dean’s figures (the SSD row was added in later circulated copies). The modern column is deliberately vague: it depends on the CPU, the instance type, the SSD model, how busy the neighbours are. Treat every value as “within a factor of 2–3”. If you need a real number for a decision, measure it. For napkin math, the order of magnitude is what you need.</p>
+
+<p>Here are the ones that matter most in your world, on a log scale so that each tick is 10× the previous one.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="Latency ladder on a log scale from 1 nanosecond to 1 second. L1 cache about 1 ns, mutex 20 ns, DRAM 100 ns, context switch a few microseconds, NVMe random read tens of microseconds, same-AZ round trip 0.1 to 0.5 ms, cross-AZ about 1 ms, DynamoDB GetItem single-digit ms, disk seek 10 ms, Mumbai to North Virginia round trip about 200 ms.">
+      <text x="16" y="28" class="t-title">The latency ladder (log scale: each tick is 10×)</text>
+      <text x="16" y="48" class="t-small t-muted">approximate, hardware-dependent orders of magnitude; measure before you rely on one</text>
+      <line x1="330" y1="74" x2="810" y2="74" class="edge"/>
+      <line x1="330" y1="70" x2="330" y2="78" class="edge"/><text x="330" y="64" text-anchor="middle" class="t-small t-muted">1 ns</text>
+      <line x1="383.3" y1="70" x2="383.3" y2="78" class="edge"/><text x="383.3" y="64" text-anchor="middle" class="t-small t-muted">10</text>
+      <line x1="436.7" y1="70" x2="436.7" y2="78" class="edge"/><text x="436.7" y="64" text-anchor="middle" class="t-small t-muted">100</text>
+      <line x1="490" y1="70" x2="490" y2="78" class="edge"/><text x="490" y="64" text-anchor="middle" class="t-small t-muted">1 µs</text>
+      <line x1="543.3" y1="70" x2="543.3" y2="78" class="edge"/><text x="543.3" y="64" text-anchor="middle" class="t-small t-muted">10</text>
+      <line x1="596.7" y1="70" x2="596.7" y2="78" class="edge"/><text x="596.7" y="64" text-anchor="middle" class="t-small t-muted">100</text>
+      <line x1="650" y1="70" x2="650" y2="78" class="edge"/><text x="650" y="64" text-anchor="middle" class="t-small t-muted">1 ms</text>
+      <line x1="703.3" y1="70" x2="703.3" y2="78" class="edge"/><text x="703.3" y="64" text-anchor="middle" class="t-small t-muted">10</text>
+      <line x1="756.7" y1="70" x2="756.7" y2="78" class="edge"/><text x="756.7" y="64" text-anchor="middle" class="t-small t-muted">100</text>
+      <line x1="810" y1="70" x2="810" y2="78" class="edge"/><text x="810" y="64" text-anchor="middle" class="t-small t-muted">1 s</text>
+
+      <text x="318" y="100" text-anchor="end" class="t-small">L1 cache hit</text>
+      <rect x="330" y="88" width="4" height="16" rx="2" class="fill-accent"/>
+      <text x="342" y="100" class="t-small t-muted">~1 ns</text>
+
+      <text x="318" y="130" text-anchor="end" class="t-small">Mutex lock/unlock, uncontended</text>
+      <rect x="330" y="118" width="69.4" height="16" rx="2" class="fill-accent"/>
+      <text x="407" y="130" class="t-small t-muted">~20 ns</text>
+
+      <text x="318" y="160" text-anchor="end" class="t-small">Main memory (DRAM) read</text>
+      <rect x="330" y="148" width="106.7" height="16" rx="2" class="fill-accent"/>
+      <text x="445" y="160" class="t-small t-muted">~100 ns</text>
+
+      <text x="318" y="190" text-anchor="end" class="t-small">Context switch</text>
+      <rect x="330" y="178" width="185.4" height="16" rx="2" class="fill-muted"/>
+      <text x="523" y="190" class="t-small t-muted">a few µs</text>
+
+      <text x="318" y="220" text-anchor="end" class="t-small">Random 4 KB read, NVMe SSD</text>
+      <rect x="330" y="208" width="250.6" height="16" rx="2" class="fill-muted"/>
+      <text x="588" y="220" class="t-small t-muted">tens of µs</text>
+
+      <text x="318" y="250" text-anchor="end" class="t-small">Network round trip, same AZ</text>
+      <rect x="330" y="238" width="292.1" height="16" rx="2" class="fill-drill"/>
+      <text x="630" y="250" class="t-small t-muted">~0.1–0.5 ms</text>
+
+      <text x="318" y="280" text-anchor="end" class="t-small">Round trip across AZs</text>
+      <rect x="330" y="268" width="320" height="16" rx="2" class="fill-drill"/>
+      <text x="658" y="280" class="t-small t-muted">~1 ms</text>
+
+      <text x="318" y="310" text-anchor="end" class="t-small">DynamoDB GetItem, typical</text>
+      <rect x="330" y="298" width="357.3" height="16" rx="2" class="fill-drill"/>
+      <text x="695" y="310" class="t-small t-muted">single-digit ms</text>
+
+      <text x="318" y="340" text-anchor="end" class="t-small">Hard-disk seek</text>
+      <rect x="330" y="328" width="373.3" height="16" rx="2" class="fill-muted"/>
+      <text x="711" y="340" class="t-small t-muted">~10 ms</text>
+
+      <text x="318" y="370" text-anchor="end" class="t-small">Mumbai ↔ N. Virginia round trip</text>
+      <rect x="330" y="358" width="442.7" height="16" rx="2" class="fill-trap"/>
+      <text x="780" y="370" class="t-small t-muted">~200 ms</text>
+    </svg>
+  </div>
+  <figcaption><b>Every rung is roughly 10× the one above it, and the network is where the big rungs live.</b> Blue is inside one machine’s CPU and memory, grey is storage and the OS, green is calls inside a region, red is crossing the planet. A design that adds one cross-region round trip has spent more time than a million memory reads.</figcaption>
+</figure>
+
+<p>To make the ratios stick, scale them to human time. Pretend one nanosecond is one second.</p>
+<ul>
+  <li>An L1 cache hit takes one second. A main-memory read takes a minute and a half.</li>
+  <li>A random SSD read (100 µs) takes about a day.</li>
+  <li>A round trip inside a datacenter (500 µs) takes about six days.</li>
+  <li>A disk seek (10 ms) takes about four months.</li>
+  <li>A packet from California to the Netherlands and back (150 ms) takes almost five years.</li>
+</ul>
+
+<p>Now look at a typical Lambda that reads one DynamoDB item, calls one internal HTTP service and writes one record to Kinesis. Three network round trips, each a few milliseconds. Whatever your Java or Python code does in between is almost certainly measured in microseconds. When someone proposes optimising the JSON parsing to speed up that function, the ladder tells you where the time actually goes before anyone opens a profiler.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: quoting the table as fact</p>
+  <p>These numbers are for intuition. A specific claim like “DynamoDB reads take 4 ms” in a design document will be wrong for someone’s workload (item size, consistency mode, cross-AZ hops, a cold connection with a fresh TLS handshake). Say “single-digit milliseconds, as a planning number; we will measure p99 in the load test”. The <a href="sys-aws.html">AWS page</a> covers service-specific behaviour.</p>
+</aside>
+
+<h3 id="powers">Powers of two and ten</h3>
+
+<p>Binary sizes and decimal sizes line up closely enough that you can switch between them freely in estimates. 2<sup>10</sup> = 1,024 ≈ 10<sup>3</sup>. That one fact gives you the rest.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Power of 2</th><th class="num">Exact</th><th class="num">≈ Power of 10</th><th>Name</th><th>Where you meet it</th></tr></thead>
+  <tbody>
+    <tr><td>2<sup>10</sup></td><td class="num">1,024</td><td class="num">10<sup>3</sup></td><td>thousand / KB</td><td>A small JSON document.</td></tr>
+    <tr><td>2<sup>16</sup></td><td class="num">65,536</td><td class="num">6.5 × 10<sup>4</sup></td><td></td><td>Port numbers; a 16-bit counter.</td></tr>
+    <tr><td>2<sup>20</sup></td><td class="num">1,048,576</td><td class="num">10<sup>6</sup></td><td>million / MB</td><td>A Kinesis shard’s write budget per second (1 MB/s).</td></tr>
+    <tr><td>2<sup>30</sup></td><td class="num">≈ 1.07 × 10<sup>9</sup></td><td class="num">10<sup>9</sup></td><td>billion / GB</td><td>Memory sizes; Lambda memory settings.</td></tr>
+    <tr><td>2<sup>31</sup> − 1</td><td class="num">2,147,483,647</td><td class="num">2 × 10<sup>9</sup></td><td></td><td>Java <code>int</code> max. Auto-increment IDs overflow here.</td></tr>
+    <tr><td>2<sup>32</sup></td><td class="num">≈ 4.3 × 10<sup>9</sup></td><td class="num">4 × 10<sup>9</sup></td><td></td><td>IPv4 addresses; 32-bit hash space.</td></tr>
+    <tr><td>2<sup>40</sup></td><td class="num">≈ 1.1 × 10<sup>12</sup></td><td class="num">10<sup>12</sup></td><td>trillion / TB</td><td>A year of logs for a busy pipeline.</td></tr>
+    <tr><td>2<sup>63</sup> − 1</td><td class="num">≈ 9.2 × 10<sup>18</sup></td><td class="num">10<sup>19</sup></td><td></td><td>Java <code>long</code> max. Nanoseconds since 1970 fit until 2262.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<details class="think">
+  <summary><span class="q">A table uses a Java <code>int</code> auto-increment primary key. It receives 300 inserts per second, around the clock. How long until it overflows?</span></summary>
+  <div class="a">
+    <p>2<sup>31</sup> ≈ 2.1 × 10<sup>9</sup>. 300 per second × 86,400 seconds per day ≈ 2.6 × 10<sup>7</sup> per day. Divide: about 83 days. Less than three months. If the key is unsigned or a database <code>INT</code> with a different range, adjust, but the point stands: <strong>signed 32-bit counters overflow at a few hundred events per second within months.</strong> This is a real, recurring production incident (often found at 3 a.m. when inserts suddenly fail). Use 64-bit keys for anything that grows. 2<sup>63</sup> at 300 per second lasts about 10<sup>9</sup> years.</p>
+  </div>
+</details>
+
+<h3 id="constants">Handy constants</h3>
+
+<p>Memorise these. They turn most estimates into one multiplication.</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Time</div><h4>1 day ≈ 10<sup>5</sup> s</h4><p>86,400 exactly. A 30-day month ≈ 2.6 million s (call it 2.5 × 10<sup>6</sup>). A year ≈ 3.15 × 10<sup>7</sup> s, which is close to π × 10<sup>7</sup>.</p></div>
+  <div class="card"><div class="kicker">Rates</div><h4>1 M/day ≈ 12/s</h4><p>1,000,000 / 86,400 = 11.6. So 100 M/day ≈ 1,200/s and 1 B/day ≈ 12,000/s. Then multiply by a peak factor.</p></div>
+  <div class="card"><div class="kicker">Peaks</div><h4>Peak ≈ 2–10× average</h4><p>A rule of thumb, not a law. Consumer traffic with a daily cycle often peaks at 2–3× average. Flash sales, match starts and batch jobs can be far spikier. Measure yours.</p></div>
+  <div class="card"><div class="kicker">Light</div><h4>~1 ms RTT per 100 km</h4><p>Light in fibre travels about 200,000 km/s, so 5 µs per km one way, 1 ms round trip per 100 km in a straight line. Real routes are longer.</p></div>
+  <div class="card"><div class="kicker">Size</div><h4>1 KB × 1 M = 1 GB</h4><p>Thousand × million = billion. A billion 1 KB records is a TB. A UUID is 16 bytes in binary, 36 as a string.</p></div>
+  <div class="card"><div class="kicker">Bandwidth</div><h4>1 Gbps ≈ 125 MB/s</h4><p>Divide bits by 8. A 10 Gbps link moves about 1 GB per second at best, ignoring protocol overhead.</p></div>
+</div>
+
+<h2 id="estimate">The estimation recipe</h2>
+
+<p>Every capacity estimate has the same shape. You start with a <em>driver</em> (users, devices, events, matches), convert it into a <em>rate</em> (per second), multiply by a <em>cost per unit</em> (bytes, CPU-milliseconds, rupees), and multiply by <em>time</em> (retention, billing period). Write that chain out before touching numbers.</p>
+
+<pre data-norun><code class="language-text">driver        →  rate (per s)      →  × cost per unit        →  × time
+10 M users       × 20 req/user/day     × 5 KB per response         × 365 days
+                 ÷ 86,400 s/day        = bytes/s (bandwidth)       = bytes (storage)
+                 × peak factor         × CPU-ms per req = cores    × price = money</code></pre>
+
+<p>Four kinds of estimate come out of it.</p>
+
+<dl class="terms">
+  <dt>QPS (queries per second)</dt>
+  <dd>Driver × actions per driver per day ÷ 10<sup>5</sup>, times a peak factor. 10 M daily users × 20 requests each = 2 × 10<sup>8</sup> per day ≈ 2,300/s average; at a 3× peak, roughly 7,000/s.</dd>
+  <dt>Storage</dt>
+  <dd>Writes per second × bytes per write × seconds of retention × replication factor × index overhead. Most people forget the last two, which together are often 2–5×.</dd>
+  <dt>Bandwidth</dt>
+  <dd>Requests per second × bytes per request. 7,000/s × 5 KB = 35 MB/s ≈ 280 Mbps. Usually fine inside AWS; can be expensive if it crosses regions or leaves AWS, because data transfer is billed per GB.</dd>
+  <dt>Cost</dt>
+  <dd>Units × unit price. The point is to find the line item that dominates. In serverless systems it is frequently something other than compute, as the next example shows.</dd>
+</dl>
+
+<h3 id="worked-logs">Worked example 1: a year of logs</h3>
+
+<p><strong>Problem.</strong> Your Kinesis-to-Lambda pipeline processes about 2,000 events per second, all day. Each event produces about three log lines in CloudWatch Logs, around 300 bytes each. Someone asks: “How much log data is that per year, and is it a problem?”</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Two outputs: volume per year, and whether the cost is material. “Material” needs a comparison point, so I also need the compute cost.</li>
+  <li><span class="tag">O</span> Chain: events/s × bytes/event → bytes/s → × seconds per day → × days. Then ingestion price per GB.</li>
+  <li><span class="tag">V</span> 3 lines × 300 B ≈ 1 KB per event. 2,000 events/s × 1 KB = 2 MB/s. Per day: 2 MB/s × 86,400 s ≈ 173 GB. Per year: × 365 ≈ 63 TB.</li>
+  <li class="wrong"><span class="tag">E</span> First instinct: “63 TB, but storage is cheap, a few cents per GB-month. Not a problem.”</li>
+  <li class="aha"><span class="tag">E</span> Wrong unit of cost. CloudWatch Logs charges mostly at <em>ingestion</em>, per GB written. At a list price of roughly $0.50 per GB ingested (us-east-1, standard log class, at the time of writing; check the current pricing page), 173 GB/day costs about $86 per day, or about $31,000 per year, before storage.</li>
+  <li><span class="tag">E</span> Comparison point. Say Lambda receives batches of 100 records, so 20 invocations per second, each running 200 ms at 512 MB. Compute = 20 × 0.2 s × 0.5 GB = 2 GB-seconds per second ≈ 173,000 GB-s per day. At about $0.0000167 per GB-s (x86, us-east-1 list price), that is about $3 per day, plus about $0.35 per day for 1.7 M requests at $0.20 per million.</li>
+  <li><span class="tag">D</span> “Logs cost roughly 25× what the Lambda compute does. Dropping per-event INFO lines to one line per batch, or sampling them, saves around $30k a year. Worth a ticket.”</li>
+</ol>
+
+<p>The exact prices will drift. The <em>shape</em> of the finding does not: per-event costs (log lines, metrics with high-cardinality dimensions, per-request API calls) scale with volume, while batched compute scales with batches. This is the most common surprise in serverless cost reviews, and you can find it with a napkin before anyone opens Cost Explorer.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>Say the chain, not only the result: “Two thousand events a second, about a kilobyte of logs each, is two megabytes a second, which is roughly 170 gigabytes a day. At fifty cents a gigabyte that’s about eighty-five dollars a day.” People can check each link as you speak, which makes the number believable. A bare “$31k a year” invites “where did that come from?”.</p>
+</aside>
+
+<h2 id="little">Little’s Law: the most useful equation in systems</h2>
+
+<p>A coffee shop serves 2 customers a minute, and each customer spends 5 minutes inside (queueing, ordering, waiting for the drink). How many people are in the shop on average? Ten. You did not need to know anything about how the queue is organised, how many baristas there are, or whether customers arrive in bursts. You only needed two averages.</p>
+
+<p>That is Little’s Law. John Little published the first general proof in 1961 (“A Proof for the Queuing Formula: L = λW”, <em>Operations Research</em>):</p>
+
+<p><span class="math">L = λ × W</span></p>
+
+<dl class="terms">
+  <dt>L</dt><dd>The average number of items inside the system: requests in flight, messages being processed, threads busy, people in the shop.</dd>
+  <dt>λ (lambda)</dt><dd>The average arrival rate, which equals the throughput when the system is stable (what goes in comes out).</dd>
+  <dt>W</dt><dd>The average time each item spends inside the system.</dd>
+</dl>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 300" role="img" aria-label="Little's Law: 5,000 requests per second arrive at a system, each spends 200 milliseconds inside, so on average 1,000 requests are inside at any moment, and 5,000 per second leave.">
+      <defs>
+        <marker id="sys-napkin-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Little’s Law: L = λ × W</text>
+      <text x="16" y="48" class="t-small t-muted">holds for long-run averages of any stable system, whatever the arrival pattern or queue order</text>
+      <line x1="70" y1="155" x2="294" y2="155" class="edge-strong" marker-end="url(#sys-napkin-f2-ah)"/>
+      <text x="182" y="143" text-anchor="middle" class="t-body">arrivals</text>
+      <text x="182" y="178" text-anchor="middle" class="t-accent">λ = 5,000 req/s</text>
+      <rect x="300" y="80" width="300" height="150" rx="12" class="box-accent"/>
+      <circle cx="330" cy="104" r="5" class="fill-accent"/><circle cx="352" cy="104" r="5" class="fill-accent"/><circle cx="374" cy="104" r="5" class="fill-accent"/><circle cx="396" cy="104" r="5" class="fill-accent"/><circle cx="418" cy="104" r="5" class="fill-accent"/><circle cx="440" cy="104" r="5" class="fill-accent"/><circle cx="462" cy="104" r="5" class="fill-accent"/><circle cx="484" cy="104" r="5" class="fill-accent"/><circle cx="506" cy="104" r="5" class="fill-accent"/><circle cx="528" cy="104" r="5" class="fill-accent"/><circle cx="550" cy="104" r="5" class="fill-accent"/><circle cx="572" cy="104" r="5" class="fill-accent"/>
+      <circle cx="330" cy="126" r="5" class="fill-accent"/><circle cx="352" cy="126" r="5" class="fill-accent"/><circle cx="374" cy="126" r="5" class="fill-accent"/><circle cx="396" cy="126" r="5" class="fill-accent"/><circle cx="418" cy="126" r="5" class="fill-accent"/><circle cx="440" cy="126" r="5" class="fill-accent"/><circle cx="462" cy="126" r="5" class="fill-accent"/><circle cx="484" cy="126" r="5" class="fill-accent"/><circle cx="506" cy="126" r="5" class="fill-accent"/><circle cx="528" cy="126" r="5" class="fill-accent"/><circle cx="550" cy="126" r="5" class="fill-accent"/><circle cx="572" cy="126" r="5" class="fill-accent"/>
+      <circle cx="330" cy="148" r="5" class="fill-accent"/><circle cx="352" cy="148" r="5" class="fill-accent"/><circle cx="374" cy="148" r="5" class="fill-accent"/><circle cx="396" cy="148" r="5" class="fill-accent"/><circle cx="418" cy="148" r="5" class="fill-accent"/><circle cx="440" cy="148" r="5" class="fill-accent"/><circle cx="462" cy="148" r="5" class="fill-accent"/><circle cx="484" cy="148" r="5" class="fill-accent"/><circle cx="506" cy="148" r="5" class="fill-accent"/><circle cx="528" cy="148" r="5" class="fill-accent"/><circle cx="550" cy="148" r="5" class="fill-accent"/><circle cx="572" cy="148" r="5" class="fill-accent"/>
+      <text x="450" y="186" text-anchor="middle" class="t-body">L = average number inside</text>
+      <text x="450" y="212" text-anchor="middle" class="t-accent">= 5,000 × 0.2 = 1,000 in flight</text>
+      <line x1="606" y1="155" x2="830" y2="155" class="edge-strong" marker-end="url(#sys-napkin-f2-ah)"/>
+      <text x="718" y="143" text-anchor="middle" class="t-body">departures</text>
+      <text x="718" y="178" text-anchor="middle" class="t-muted">5,000 req/s (stable)</text>
+      <line x1="300" y1="252" x2="600" y2="252" class="edge"/>
+      <line x1="300" y1="246" x2="300" y2="258" class="edge"/>
+      <line x1="600" y1="246" x2="600" y2="258" class="edge"/>
+      <text x="450" y="278" text-anchor="middle" class="t-body">W = 200 ms average time inside, per request</text>
+    </svg>
+  </div>
+  <figcaption><b>Know any two of throughput, latency and concurrency, and you know the third.</b> The dots are the requests that are inside the system at one instant. Double the latency at the same throughput and twice as many requests are inside, holding twice the threads, connections and memory.</figcaption>
+</figure>
+
+<p>The law is almost suspiciously general. It holds for long-run averages of any system that is stable (not growing without bound), regardless of the arrival distribution, the service-time distribution, the number of servers or the queueing order. That generality is why it is so useful: you can apply it to a whole service, a single thread pool, one database connection pool, or a Kinesis shard, and it holds for each.</p>
+
+<h3 id="little-uses">Where you use it every week</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Question</th><th>L (what you solve for)</th><th>λ</th><th>W</th></tr></thead>
+  <tbody>
+    <tr><td>How much Lambda concurrency do I need?</td><td>Concurrent executions</td><td>Invocations per second</td><td>Average duration</td></tr>
+    <tr><td>How big should the thread pool be?</td><td>Busy threads</td><td>Requests per second per instance</td><td>Time a request holds a thread</td></tr>
+    <tr><td>How many DB connections will we hold?</td><td>Connections in use</td><td>Queries per second</td><td>Time each query holds a connection</td></tr>
+    <tr><td>How far behind is the consumer?</td><td>Backlog (messages)</td><td>Arrival rate</td><td>Age of the oldest unprocessed message, roughly</td></tr>
+    <tr><td>How long does an item wait in this queue? (solve for W)</td><td>Queue depth</td><td>Drain rate</td><td><b>W = L / λ</b></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>AWS states the Lambda version in its documentation: concurrency equals average requests per second times average request duration in seconds. 100 requests per second at 500 ms needs about 50 concurrent executions. The same arithmetic explains a classic incident shape: a downstream dependency slows from 100 ms to 3 s, throughput stays the same, and the concurrency you need jumps 30×, straight into the account’s concurrency limit. Nothing about your function changed. W did.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Why timeouts are a capacity control</p>
+  <p>Read Little’s Law backwards: <strong>a timeout is a cap on W, and therefore a cap on L.</strong> If a call can hang for 30 s, then at 1,000 requests per second it can tie up 30,000 threads or concurrent executions before anything else breaks. A 1 s timeout caps that at 1,000. Timeouts are usually discussed as user experience. They are just as much a way to stop a slow dependency from consuming all of your concurrency. <a href="sys-distributed.html">Distributed invariants</a> covers how to pick and propagate them.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Your Lambda has reserved concurrency of 100 and an average duration of 2 s. What is the most throughput it can sustain? What happens if traffic is 80 per second?</span></summary>
+  <div class="a">
+    <p>Rearrange: λ = L / W = 100 / 2 = 50 invocations per second, at most. At 80 per second, the excess 30 per second has nowhere to go. For synchronous invocations (API Gateway in front), those requests are throttled and the caller gets errors. For an SQS event source, messages stay in the queue and the backlog grows by about 30 per second. For a Kinesis or DynamoDB Streams source, the iterator age grows. In every case the fix options are the same three: raise L (more concurrency), lower W (faster function, bigger batches so per-record time drops), or lower λ (filter or shed). Little’s Law tells you which lever moves the number and by how much.</p>
+  </div>
+</details>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: averages in, averages out</p>
+  <p>Little’s Law is about <em>averages</em> over a long window. It tells you average concurrency, not peak concurrency. If traffic arrives in 10-second bursts at 5× the average, you need capacity for the burst, or a queue that absorbs it. Use the law with the peak rate and a realistic latency (the latency you get <em>when things are slow</em>, not the happy-path p50), and then add headroom for the reasons in the next section.</p>
+</aside>
+
+<h3 id="worked-capacity">Worked example 2: capacity for a 5,000 req/s API</h3>
+
+<p><strong>Problem.</strong> A new API must handle 5,000 requests per second at peak. Average latency in testing is 200 ms, of which about 150 ms is a call to a Postgres database. You are asked: “How many instances, and will the database cope?”</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Two outputs: compute capacity, and the database’s connection count. “Cope” means the DB will not run out of connections or CPU.</li>
+  <li><span class="tag">O</span> Little’s Law at two levels. Whole request: λ = 5,000/s, W = 0.2 s. Database: λ = 5,000/s (one query per request), W = 0.15 s per query holding a connection.</li>
+  <li><span class="tag">V</span> In flight: 5,000 × 0.2 = <b>1,000 concurrent requests</b>. On Lambda that is 1,000 concurrent executions on average. On containers with a thread per request and 200 worker threads per pod, that is 5 pods fully busy.</li>
+  <li class="wrong"><span class="tag">V</span> “So 5 pods, maybe 6 for safety.”</li>
+  <li class="aha"><span class="tag">E</span> Two mistakes. First, 5 pods would run at 100% utilisation of their threads, and the next section shows that latency explodes well before 100%. Target maybe 60–70% busy: 1,000 / 0.65 ≈ 1,500 threads, about 8 pods, plus one per AZ for failure tolerance. Second, and bigger: the database. Connections in use = 5,000 × 0.15 = <b>750 connections</b>. Many Postgres deployments are configured for a few hundred at most, and each connection costs memory on the server.</li>
+  <li><span class="tag">E</span> Extreme case: the DB slows to 600 ms during a vacuum or a bad query plan. Connections needed: 5,000 × 0.6 = 3,000. Threads needed: 5,000 × 0.65 ≈ 3,250. Both pools exhaust at once, and requests queue in front of them. Without timeouts, this is how a slow database becomes a full outage.</li>
+  <li><span class="tag">V</span> Levers, in order of cost: cut W (index the query, cache the hot reads so most requests never touch the DB), cap W (query timeouts, a bounded pool with a short wait timeout that fails fast), pool connections centrally (a proxy such as PgBouncer or RDS Proxy multiplexes many client connections over fewer DB connections), or reduce λ to the DB (batch writes).</li>
+  <li><span class="tag">D</span> “About 1,000 requests in flight at peak, so roughly 8 pods at 65% target utilisation. The real constraint is the database: 750 connections held at once. We need either caching to cut DB calls, or a connection proxy, and a timeout on the DB call so that a slow database cannot exhaust our threads.”</li>
+</ol>
+
+<p>Notice what the method bought you. Without Little’s Law, the conversation is about pod counts. With it, you found the real bottleneck (the database) in one multiplication, and the failure mode (slow DB exhausts both pools) in a second.</p>
+
+<p>The functions below are the whole toolkit of this page as code. Each one is one line of arithmetic; the value is in knowing which line to reach for.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import math
+
+
+def in_flight(throughput_per_s: float, latency_s: float) -&gt; float:
+    """Little's Law, L = lambda * W: average number of requests in progress."""
+    return throughput_per_s * latency_s
+
+
+def drain_time_s(backlog: float, drain_per_s: float, arrive_per_s: float) -&gt; float:
+    """Time to empty a backlog while new work keeps arriving.
+    The backlog shrinks by (drain - arrive) per second: that is the fuel gauge."""
+    net = drain_per_s - arrive_per_s
+    return math.inf if net &lt;= 0 else backlog / net
+
+
+def mm1_response(service_s: float, utilisation: float) -&gt; float:
+    """Mean time in system for one server, random arrivals: S / (1 - rho)."""
+    return math.inf if utilisation &gt;= 1 else service_s / (1 - utilisation)
+
+
+def usl_throughput(n: int, alpha: float, beta: float, one_node: float = 1.0) -&gt; float:
+    """Gunther's Universal Scalability Law. alpha = contention (serial part),
+    beta = coherency (cost of nodes keeping each other in sync)."""
+    return one_node * n / (1 + alpha * (n - 1) + beta * n * (n - 1))
+
+
+def usl_peak(alpha: float, beta: float) -&gt; float:
+    """Node count where USL throughput peaks: sqrt((1 - alpha) / beta)."""
+    return math.sqrt((1 - alpha) / beta)
+
+
+def retry_amplification(attempts_per_layer: list[int]) -&gt; int:
+    """Worst-case calls reaching the bottom layer when every layer retries."""
+    return math.prod(attempts_per_layer)
+
+
+if __name__ == "__main__":
+    # 5,000 req/s at 200 ms average latency -&gt; about 1,000 requests in flight.
+    assert in_flight(5_000, 0.200) == 1_000
+    # 2M messages behind, consumer drains 3,000/s, producers add 2,000/s: ~33 minutes.
+    assert round(drain_time_s(2_000_000, 3_000, 2_000) / 60) == 33
+    assert drain_time_s(10, 5, 5) == math.inf          # never drains
+    assert abs(mm1_response(0.010, 0.9) - 0.100) &lt; 1e-12  # 10 ms at 90% busy -&gt; 100 ms
+    # USL: with alpha=0.05, beta=0.001 throughput peaks near 31 nodes, then FALLS.
+    peak = usl_peak(0.05, 0.001)
+    assert 30 &lt; peak &lt; 32
+    assert usl_throughput(60, 0.05, 0.001) &lt; usl_throughput(31, 0.05, 0.001)
+    # Amdahl is USL with beta = 0: throughput never falls, it only flattens.
+    assert usl_throughput(1000, 0.05, 0) &gt; usl_throughput(100, 0.05, 0)
+    assert retry_amplification([3, 3, 3]) == 27
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">public class NapkinMath {
+
+    /** Little's Law: average requests in progress = throughput x latency. */
+    static double inFlight(double throughputPerSec, double latencySec) {
+        return throughputPerSec * latencySec;
+    }
+
+    /** The backlog shrinks by (drain - arrive) each second: the fuel gauge. */
+    static double drainTimeSec(double backlog, double drainPerSec, double arrivePerSec) {
+        double net = drainPerSec - arrivePerSec;
+        return net &lt;= 0 ? Double.POSITIVE_INFINITY : backlog / net;
+    }
+
+    /** One server, random arrivals (M/M/1): mean time in system = S / (1 - rho). */
+    static double mm1Response(double serviceSec, double utilisation) {
+        return utilisation &gt;= 1 ? Double.POSITIVE_INFINITY : serviceSec / (1 - utilisation);
+    }
+
+    /** Gunther's USL: alpha = contention, beta = coherency (crosstalk). */
+    static double uslThroughput(int n, double alpha, double beta) {
+        return n / (1 + alpha * (n - 1) + beta * n * (double) (n - 1));
+    }
+
+    static double uslPeak(double alpha, double beta) {
+        return Math.sqrt((1 - alpha) / beta);
+    }
+
+    static long retryAmplification(int... attemptsPerLayer) {
+        long total = 1;
+        for (int a : attemptsPerLayer) total *= a;
+        return total;
+    }
+
+    public static void main(String[] args) {
+        check(inFlight(5_000, 0.200) == 1_000);
+        check(Math.round(drainTimeSec(2_000_000, 3_000, 2_000) / 60) == 33);
+        check(Double.isInfinite(drainTimeSec(10, 5, 5)));
+        check(Math.abs(mm1Response(0.010, 0.9) - 0.100) &lt; 1e-12);
+        double peak = uslPeak(0.05, 0.001);
+        check(peak &gt; 30 &amp;&amp; peak &lt; 32);
+        check(uslThroughput(60, 0.05, 0.001) &lt; uslThroughput(31, 0.05, 0.001));
+        check(uslThroughput(1000, 0.05, 0) &gt; uslThroughput(100, 0.05, 0));
+        check(retryAmplification(3, 3, 3) == 27);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">These are planning formulas, not simulators. <code>drain_time_s</code> returns infinity when the consumer is not faster than the producer, which is the single most important fact about any backlog. The USL constants (0.05, 0.001) are illustrative; you fit your own from load-test measurements.</p>
+
+<h2 id="queueing">Why “85% busy” is not 15% headroom</h2>
+
+<p>Here is the hook’s answer. Picture a single checkout counter. Customers arrive at random, and each takes a random amount of time to serve. If the cashier is busy 50% of the time, a new customer usually finds the counter free or nearly free. At 90% busy, the counter is free only 10% of the time; a short burst of arrivals builds a queue, and because the cashier is rarely idle, the queue takes a long time to clear. Busy time is not the problem. <strong>Idle time is what absorbs randomness</strong>, and at high utilisation there is almost none left.</p>
+
+<p>Queueing theory makes that precise, and you can get the result yourself from the law in the previous section. The simplest model is called <strong>M/M/1</strong>: random (“Markovian”) arrivals, random service times, one server. Write <span class="math">W</span> for the average time a request spends in the system, <span class="math">S</span> for the service time, and <span class="math">ρ</span> (“rho”) for utilisation: the fraction of time the server is busy, which is arrival rate × service time.</p>
+
+<p>A request that turns up has to wait for everything already in the system to clear, and then be served itself. So <span class="math">W = S + (time to clear what is already there)</span>. Little’s Law hands you that second term. The average number of requests in the system is <span class="math">L = λW</span>, and each needs <span class="math">S</span> to serve, so clearing them takes <span class="math">λW × S</span>. And <span class="math">λS</span> is exactly <span class="math">ρ</span>. The queue ahead of you costs <span class="math">ρW</span>:</p>
+
+<p class="math">W = S + ρW   ⟹   W(1 − ρ) = S   ⟹   W = S / (1 − ρ)</p>
+
+<p>That is the entire model, and the feedback in it is the whole story. <strong>Your wait depends on the queue, and the queue depends on how long everyone waits.</strong> Each extra point of utilisation feeds back on itself, which is why the cost of load accelerates instead of accumulating. At <span class="math">ρ = 1</span> the equation has no finite solution at all.</p>
+
+<p>Two assumptions hide in that one line. The arriving request has to see the system in its average state, which holds when arrivals are random and independent of each other. And the job in progress must still need <span class="math">S</span> on average however long it has already been running, which is what “random service times” buys you. Real services bend both, usually in the direction that makes things worse: arrivals cluster, and service times vary more than the model assumes. The shape of the curve survives either way, so treat the numbers below as optimistic.</p>
+
+<p>Plug in numbers.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th class="num">Utilisation</th><th class="num">1 / (1 − ρ)</th><th>A 10 ms request takes, on average</th><th>Of which waiting in line</th></tr></thead>
+  <tbody>
+    <tr><td class="num">50%</td><td class="num">2×</td><td>20 ms</td><td>10 ms</td></tr>
+    <tr><td class="num">80%</td><td class="num">5×</td><td>50 ms</td><td>40 ms</td></tr>
+    <tr><td class="num">90%</td><td class="num">10×</td><td>100 ms</td><td>90 ms</td></tr>
+    <tr><td class="num">95%</td><td class="num">20×</td><td>200 ms</td><td>190 ms</td></tr>
+    <tr><td class="num">99%</td><td class="num">100×</td><td>1,000 ms</td><td>990 ms</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide"><div class="fig-frame"><div class="viz" id="viz-queue">
+  <div class="viz-controls">
+    <label>Utilisation ρ <input type="range" id="q-rho" min="1" max="99" step="1" value="85"><output id="q-rho-out">85%</output></label>
+    <label>Service time S <input type="range" id="q-s" min="1" max="100" step="1" value="10"><output id="q-s-out">10 ms</output></label>
+    <button type="button" id="q-bump">Add 10% traffic</button> <button type="button" id="q-sim">Simulate 500,000 requests</button> <button type="button" id="q-reset">Reset</button>
+  </div>
+  <svg class="dg" viewBox="0 0 900 500" role="img" aria-label="Chart of response time divided by service time against utilisation for a single server with random arrivals, drawn to scale. The curve is flat until about 60 percent, reaches 5 times at 80 percent, 10 times at 90 percent and 20 times at 95 percent, and goes to infinity at 100 percent. A strip below shows the busy and idle fractions of the server."></svg>
+  <p class="viz-readout" id="q-readout">With JavaScript on, drag the utilisation slider to walk the dot along the curve, press “Add 10% traffic” to see where a modest traffic rise lands you, and press Simulate to check the formula against half a million randomly generated requests.</p>
+</div></div><figcaption><b>Latency is flat for most of the range, then goes vertical.</b> Below about 60% busy the multiple stays under 2.5×, so adding load barely changes anything and teams learn the wrong lesson. Past 80% each extra percentage point costs more than the last; at 100% the line is a vertical asymptote and the queue grows without limit. Set ρ to 85% and press “Add 10% traffic” to watch the dot jump from 6.7× to 15×. The Simulate button runs an actual queue of half a million random arrivals; below about 90% busy it lands within a percent or two of the curve, so the formula is not asking to be taken on trust. Push it past 95% and the simulation itself starts disagreeing with the formula by several percent, which is not a bug in either one. Near saturation the queue spends long stretches deep in backlog, so the average needs an enormous sample before it settles. A system whose average latency is that hard to measure is a system you should not be running at that load.</figcaption></figure>
+
+<p>Now the hook. At 85% utilisation, M/M/1 predicts an average response of 1 / 0.15 ≈ 6.7× the service time. Add 10% more traffic at the same service time and utilisation becomes 93.5%; the multiple becomes 1 / 0.065 ≈ 15×. <strong>A 10% increase in traffic more than doubles the average latency.</strong> (The two red dots on the chart.) “15% headroom” treats capacity as linear. Queues are not linear.</p>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“I’m not sure 15% is enough. It feels tight. Maybe we should add a couple of instances to be safe?”</p></div>
+  <div class="line after"><div class="who">With the model</div><p>“Queueing latency doesn’t grow linearly with load. At 85% busy, a simple queueing model already puts us at about 7× the bare service time. Ten percent more traffic takes us to 93% and roughly 15×, so average latency more than doubles and the tail gets much worse. I’d target 60 to 70% at the expected peak, which means about 30% more capacity than we have. We can confirm with a load test at 1.1× peak before the sale.”</p></div>
+</div>
+
+<h3 id="sim-mm1">See it happen: an M/M/1 simulation</h3>
+
+<p>Do not trust a formula you have never seen produce its result. This simulation runs 400,000 requests through a single first-in-first-out server with random arrivals and random service times. It uses <em>Lindley’s recursion</em>: the next customer’s wait is whatever is left of the previous customer’s wait plus service, minus the gap between their arrivals (and never less than zero). That one line is the whole queue.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def simulate_mm1(utilisation: float, n: int = 400_000, service_ms: float = 10.0,
+                 seed: int = 1) -&gt; float:
+    """Simulate a single FIFO server with random (Poisson) arrivals and random
+    (exponential) service times. Return mean response time / mean service time.
+
+    Lindley's recursion: the next customer waits for whatever is left of the
+    previous customer's wait + service, minus the gap between their arrivals.
+    """
+    rng = random.Random(seed)
+    arrival_rate = utilisation / service_ms          # customers per ms
+    wait = 0.0
+    total_response = 0.0
+    for _ in range(n):
+        service = rng.expovariate(1 / service_ms)
+        total_response += wait + service              # time in system = queue + service
+        gap = rng.expovariate(arrival_rate)           # time until the next arrival
+        wait = max(0.0, wait + service - gap)
+    return (total_response / n) / service_ms
+
+
+if __name__ == "__main__":
+    for rho in (0.5, 0.8, 0.9):
+        measured = simulate_mm1(rho)
+        theory = 1 / (1 - rho)
+        print(f"utilisation {rho:.0%}: response = {measured:5.2f} x service "
+              f"(theory {theory:.1f}x)")
+        assert abs(measured - theory) / theory &lt; 0.15, (rho, measured, theory)
+    # Extreme cases: nearly idle server means almost no queueing.
+    assert simulate_mm1(0.01, n=50_000) &lt; 1.05
+    # Same arrival rate, server slowed by 10%: from 80% to 88% busy, latency jumps.
+    assert simulate_mm1(0.88) &gt; 1.5 * simulate_mm1(0.8)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Random;
+
+public class QueueHockeyStick {
+
+    // Exponential random variable with the given mean (inverse-CDF method).
+    static double exp(Random rng, double mean) {
+        return -mean * Math.log(1.0 - rng.nextDouble());
+    }
+
+    /** Single FIFO server, Poisson arrivals, exponential service (M/M/1).
+     *  Returns mean response time divided by mean service time. */
+    static double simulateMm1(double utilisation, int n, double serviceMs, long seed) {
+        Random rng = new Random(seed);
+        double meanGap = serviceMs / utilisation;   // mean time between arrivals
+        double wait = 0, totalResponse = 0;
+        for (int i = 0; i &lt; n; i++) {
+            double service = exp(rng, serviceMs);
+            totalResponse += wait + service;          // queue time + service time
+            double gap = exp(rng, meanGap);
+            wait = Math.max(0, wait + service - gap); // Lindley's recursion
+        }
+        return (totalResponse / n) / serviceMs;
+    }
+
+    public static void main(String[] args) {
+        for (double rho : new double[]{0.5, 0.8, 0.9}) {
+            double measured = simulateMm1(rho, 400_000, 10.0, 1);
+            double theory = 1 / (1 - rho);
+            System.out.printf("utilisation %.0f%%: response = %5.2f x service (theory %.1fx)%n",
+                    rho * 100, measured, theory);
+            check(Math.abs(measured - theory) / theory &lt; 0.15);
+        }
+        check(simulateMm1(0.01, 50_000, 10.0, 1) &lt; 1.05);
+        check(simulateMm1(0.88, 400_000, 10.0, 1) &gt; 1.5 * simulateMm1(0.8, 400_000, 10.0, 1));
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Runs in about a second. At 90% the measured value wobbles around 10× from seed to seed, because near saturation a few long busy periods dominate the average: the variance itself grows with utilisation. That wobble is the same thing your p99 does in production at high load. Try ρ = 0.97 and watch the estimate swing between runs.</p>
+
+<details class="think">
+  <summary><span class="q">You have two options for the same total traffic: one big server at 80% utilisation, or two half-speed servers each at 80% with separate queues. Which gives lower latency? What about one shared queue feeding two half-speed servers?</span></summary>
+  <div class="a">
+    <p>The single fast server wins over two separate half-speed queues: each half-speed server has double the service time, so at the same 80% utilisation its response time is double (5 × 2S versus 5 × S). Separate queues also suffer from bad luck: one can have a backlog while the other sits idle. A <strong>shared queue</strong> feeding both servers fixes that (no server idles while work waits), and lands between the two. This is the pooling effect, and it is why supermarkets and airports increasingly use one snake queue for many counters. In systems: one shared SQS queue consumed by many workers behaves better than pinning work to specific workers, and a single larger connection pool beats several small per-tenant pools, unless you want isolation (see bulkheads in <a href="patterns-resilience.html">resilience patterns</a>).</p>
+  </div>
+</details>
+
+<h3 id="queue-caveats">What the simple model gets wrong, and why it still helps</h3>
+
+<p>M/M/1 assumes random arrivals and exponentially distributed service times, with one server. Your system differs on every count. Here is the direction of each error, so you know whether the model is optimistic or pessimistic.</p>
+
+<ul>
+  <li><strong>Less variable service times help.</strong> If every request took exactly the same time (M/D/1), the <em>waiting</em> part of the latency would be half the M/M/1 value. Many CPU-bound handlers sit between the two.</li>
+  <li><strong>Burstier arrivals hurt.</strong> Batch jobs, retries, clients synchronised by a cron schedule and fan-out all make arrivals more clustered than random, which makes the curve steeper.</li>
+  <li><strong>More servers delay the knee.</strong> With many servers sharing one queue (a thread pool of 200, a Lambda fleet), you can run at higher utilisation before waiting grows, because a request only waits when <em>all</em> servers are busy. The knee still exists; it moves right.</li>
+  <li><strong>Utilisation is per resource.</strong> The bottleneck may not be CPU. A connection pool, a lock, a single Kinesis shard or a single DynamoDB partition can be at 95% while CPU reads 40%. Find the busiest resource; it sets the curve.</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Kingman’s formula</p>
+  <p>John Kingman’s approximation (1961) for a single server with any arrival and service distributions says: waiting time ≈ <span class="math">(ρ / (1 − ρ)) × ((c<sub>a</sub>² + c<sub>s</sub>²) / 2) × service time</span>, where c<sub>a</sub> and c<sub>s</sub> are the coefficients of variation (standard deviation ÷ mean) of the gaps between arrivals and of the service times. It has three factors: utilisation, variability, and service time. Halving variability is worth as much as halving the ρ/(1 − ρ) term. <b>Use it:</b> when you cannot add capacity, reduce variability. Split slow requests into their own queue, cap batch sizes, spread scheduled jobs with jitter, and cut the long tail of service times. Each one lowers the variability factor and the waiting time with it.</p>
+</aside>
+
+<p>The practical rules that fall out of all this:</p>
+<ol>
+  <li><strong>Keep headroom at peak.</strong> For latency-sensitive, single-queue resources, many teams aim for roughly 50–70% utilisation at expected peak. Systems with many parallel servers and steady traffic can run hotter. There is no universal number; the curve tells you why there is a number.</li>
+  <li><strong>Watch the slope, not the level.</strong> If latency has started rising with load, you are at the knee. The next 10% of traffic will cost far more than the last 10%.</li>
+  <li><strong>Queues hide overload until they do not.</strong> A queue absorbs a burst beautifully. Under <em>sustained</em> overload it only converts “errors now” into “very late answers later”, and late answers are often worthless.</li>
+</ol>
+
+<h2 id="percentiles">Percentiles, not averages</h2>
+
+<p>A service with a 50 ms average can be making one user in fifty wait three seconds. The average blends them into a number that describes nobody. That is why latency targets are written as percentiles.</p>
+
+<dl class="terms">
+  <dt>p50 (median)</dt><dd>Half of requests are faster than this. The typical experience.</dd>
+  <dt>p99</dt><dd>99% of requests are faster; 1 in 100 is slower. For a user who makes 100 requests in a session, they will probably meet it.</dd>
+  <dt>p99.9</dt><dd>1 in 1,000 is slower. Matters at high volume and with fan-out (next section).</dd>
+  <dt>max</dt><dd>Often a single outlier; useful for spotting stalls, noisy for alerting.</dd>
+</dl>
+
+<p>Latency distributions in real systems are skewed: a big hump of fast requests and a long tail of slow ones (garbage-collection pauses, cold starts, retries, a slow disk, a lock held a little too long). The mean gets dragged by the tail but hides its shape. When someone shows you an average latency, ask for p50 and p99. When they show you p99, ask how many requests sit behind it.</p>
+
+<h3 id="no-avg-percentiles">You cannot average percentiles</h3>
+
+<p>Here is a mistake that appears in dashboards everywhere. Two hosts serve one API.</p>
+<ul>
+  <li>Host A served 9,800 requests. Its p99 is 100 ms.</li>
+  <li>Host B is unhealthy. It served 200 requests, every one of them around 1 s. Its p99 is 1 s.</li>
+</ul>
+
+<p>The combined fleet served 10,000 requests. The slowest 1% of them is 100 requests, and all 100 came from host B. So the true fleet p99 is about <b>1 s</b>. The plain average of the two p99s is 550 ms. The request-weighted average, which feels more rigorous, is (9,800 × 100 + 200 × 1,000) / 10,000 = <b>118 ms</b>, which looks healthy while 2% of all users wait a full second. Neither average means anything. A percentile is a position in a sorted list, and you cannot recover the merged list’s positions from two summaries.</p>
+
+<p>What does merge correctly is a <strong>histogram</strong>: counts of requests per latency bucket. Add the bucket counts across hosts, then read the percentile from the merged histogram. This is why serious latency libraries (HdrHistogram, the histogram types in Prometheus and OpenTelemetry) record histograms, and why aggregations should be done on raw values or histograms, never on precomputed percentiles. In CloudWatch, percentiles over custom metrics require publishing the individual values (or value-and-count pairs); if you publish pre-aggregated statistic sets (sum, count, min, max), CloudWatch cannot compute percentiles from them except in degenerate cases.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: “p99 of p99s”</p>
+  <p>Dashboards that show the average (or max) of per-host p99 lines, or that compute daily p99 by averaging hourly p99s, are reporting a number with no defined meaning. Smallest counterexample: the two hosts above. If the tool only gives you per-host percentiles, look at the worst host and the request counts side by side, and treat any fleet-wide figure as unknown until it is computed from merged data.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: coordinated omission</p>
+  <p>Gil Tene (who wrote HdrHistogram and the load tool wrk2) named a measurement bug that makes most homemade load tests lie. A typical load generator sends a request, waits for the reply, then sends the next. Suppose it should send 100 requests per second, each normally takes 1 ms, and the server stalls for 2 seconds once in a 100-second run. The generator waits politely through the stall and records <em>one</em> slow request. Real users, who do not wait for each other, would have sent about 200 requests into that stall, and about 100 of them (1% of the run) would have waited more than a second. The test reports p99 ≈ 1 ms; users experienced p99 ≈ 1 s. The tool “coordinated” with the server and omitted exactly the bad samples. <b>Use it:</b> load-test with an open-loop generator that sends at a fixed rate regardless of replies, and measure latency from when each request <em>should</em> have been sent. Be suspicious of any benchmark whose p99 looks too good. His talk “How NOT to Measure Latency” is worth an hour.</p>
+</aside>
+
+<h2 id="tail">The tail at scale</h2>
+
+<p>Your search API calls 100 backend shards in parallel and waits for all of them. Each shard is fast: 99% of its replies come back in 10 ms. One reply in 100 takes a second (a GC pause, a compaction, a noisy neighbour). How often is the <em>user’s</em> request slow?</p>
+
+<p>The user’s request is fast only if all 100 shards are fast. That probability is 0.99<sup>100</sup> ≈ 0.366. So about <strong>63% of user requests take a second or more</strong>, even though each individual server is slow only 1% of the time. Jeffrey Dean and Luiz André Barroso made this the centrepiece of “The Tail at Scale” (<em>Communications of the ACM</em>, 2013), using this same example: 1-in-100 slow leaves and a fan-out of 100 produce 63% slow user requests.</p>
+
+<p><span class="math">P(user request is slow) = 1 − (1 − p)<sup>N</sup></span>, where p is the chance one leaf is slow and N is the fan-out. For small p, a handy approximation is N × p while that product is well below 1.</p>
+
+<p>That formula is the complement rule doing its usual job: “at least one is slow” is easier to count as “not all of them are fast”. Each leaf is fast with probability <span class="math">1 − p</span>, and if the leaves fail independently, all N being fast is <span class="math">(1 − p)<sup>N</sup></span>. Subtract from 1. <a href="math-probability.html#complement">Probability from first principles</a> builds that rule, and the independence assumption underneath it, from the sample space up. The assumption is the part to watch: leaves sharing a rack, a dependency or a deployment are not independent, and correlated slowness makes the real number worse than this curve.</p>
+
+<figure class="fig-wide"><div class="fig-frame"><div class="viz" id="viz-fanout">
+  <div class="viz-controls">
+    <label>Leaf slow probability p <input type="range" id="f-p" min="1" max="100" step="1" value="10"><output id="f-p-out">1.00%</output></label>
+    <label>Fan-out N <input type="range" id="f-n" min="1" max="300" step="1" value="100"><output id="f-n-out">100</output></label>
+    <label><input type="checkbox" id="f-hedge"> Show hedging</label>
+  </div>
+  <svg class="dg" viewBox="0 0 900 450" role="img" aria-label="Chart of the fraction of user requests that hit at least one slow server, against fan-out N. When each server is slow 1 percent of the time the curve rises steeply: about 9.6 percent at N equals 10, 39 percent at 50, 63 percent at 100 and 87 percent at 200. A second line shows hedged requests, about 1 percent at N equals 100."></svg>
+  <p class="viz-readout" id="f-readout">With JavaScript on, drag the fan-out to see how fast a rare event at one leaf becomes a common event for the user, and tick “hedging” to see the fix.</p>
+</div></div><figcaption><b>A rare event at the leaf is a routine event for the user.</b> At p = 1% and a fan-out of 100, nearly two thirds of user requests wait for at least one slow leaf, even though every individual server is behaving. Drag p down to 0.1% and the curve relaxes, which is the real argument for attacking p99 at the leaves rather than the average. Tick “hedging” to see why sending a second copy of a slow request works so well: it needs <em>both</em> copies to be slow, p² per leaf, which pushes the curve back down to roughly where a single server sat.</figcaption></figure>
+
+<p>The same arithmetic applies to <em>sequential</em> calls and to sessions. A page load that makes 30 API calls in a row meets at least one p99 event about 26% of the time (1 − 0.99<sup>30</sup>). A Step Functions workflow with 20 steps, each with a 1% chance of a slow retry, has an 18% chance of at least one. Long chains and wide fan-outs both promote the tail of each part into the middle of the whole.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+SLOW_MS = 1000.0
+
+
+def leaf_latency(rng: random.Random) -&gt; float:
+    """One server: usually 5-15 ms, but 1 request in 100 hits a 1-second hiccup
+    (GC pause, noisy neighbour, cold cache...)."""
+    return SLOW_MS if rng.random() &lt; 0.01 else rng.uniform(5, 15)
+
+
+def hedged_leaf(rng: random.Random, hedge_after_ms: float) -&gt; tuple[float, int]:
+    """Send to one replica; if no reply after hedge_after_ms, also send to a second
+    replica and take whichever answers first. Returns (latency, requests sent)."""
+    first = leaf_latency(rng)
+    if first &lt;= hedge_after_ms:
+        return first, 1
+    second = hedge_after_ms + leaf_latency(rng)
+    return min(first, second), 2
+
+
+def fraction_slow(fanout: int, trials: int, rng: random.Random,
+                  hedge_after_ms: float | None = None) -&gt; tuple[float, float]:
+    """A user request waits for ALL `fanout` leaves. Return (fraction of user
+    requests that took &gt;= 1 s, extra leaf requests sent as a fraction)."""
+    slow = sent = 0
+    for _ in range(trials):
+        worst = 0.0
+        for _ in range(fanout):
+            if hedge_after_ms is None:
+                lat, n = leaf_latency(rng), 1
+            else:
+                lat, n = hedged_leaf(rng, hedge_after_ms)
+            worst = max(worst, lat)
+            sent += n
+        slow += worst &gt;= SLOW_MS
+    return slow / trials, sent / (trials * fanout) - 1
+
+
+if __name__ == "__main__":
+    rng = random.Random(42)
+    for fanout in (1, 10, 100):
+        measured, _ = fraction_slow(fanout, 20_000, rng)
+        theory = 1 - 0.99 ** fanout
+        print(f"fan-out {fanout:3}: {measured:6.1%} of user requests slow (theory {theory:.1%})")
+        assert abs(measured - theory) &lt; 0.02
+    hedged, extra = fraction_slow(100, 20_000, rng, hedge_after_ms=20)
+    print(f"fan-out 100, hedged at 20 ms: {hedged:.1%} slow, {extra:.1%} extra requests")
+    assert hedged &lt; 0.03 and extra &lt; 0.02
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Random;
+
+public class FanoutTail {
+    static final double SLOW_MS = 1000.0;
+
+    // One server: usually 5-15 ms, but 1 request in 100 hits a 1-second hiccup.
+    static double leafLatency(Random rng) {
+        return rng.nextDouble() &lt; 0.01 ? SLOW_MS : 5 + 10 * rng.nextDouble();
+    }
+
+    record Result(double fractionSlow, double extraRequests) {}
+
+    /** A user request waits for ALL leaves. hedgeAfterMs &lt; 0 means no hedging. */
+    static Result run(int fanout, int trials, Random rng, double hedgeAfterMs) {
+        long slow = 0, sent = 0;
+        for (int t = 0; t &lt; trials; t++) {
+            double worst = 0;
+            for (int i = 0; i &lt; fanout; i++) {
+                double lat = leafLatency(rng);
+                sent++;
+                if (hedgeAfterMs &gt;= 0 &amp;&amp; lat &gt; hedgeAfterMs) {
+                    // no reply yet: ask a second replica, take whichever answers first
+                    lat = Math.min(lat, hedgeAfterMs + leafLatency(rng));
+                    sent++;
+                }
+                worst = Math.max(worst, lat);
+            }
+            if (worst &gt;= SLOW_MS) slow++;
+        }
+        return new Result((double) slow / trials, (double) sent / ((long) trials * fanout) - 1);
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(42);
+        for (int fanout : new int[]{1, 10, 100}) {
+            double measured = run(fanout, 20_000, rng, -1).fractionSlow();
+            double theory = 1 - Math.pow(0.99, fanout);
+            System.out.printf("fan-out %3d: %5.1f%% slow (theory %.1f%%)%n",
+                    fanout, measured * 100, theory * 100);
+            check(Math.abs(measured - theory) &lt; 0.02);
+        }
+        Result hedged = run(100, 20_000, rng, 20);
+        System.out.printf("fan-out 100, hedged at 20 ms: %.1f%% slow, %.1f%% extra requests%n",
+                hedged.fractionSlow() * 100, hedged.extraRequests() * 100);
+        check(hedged.fractionSlow() &lt; 0.03 &amp;&amp; hedged.extraRequests() &lt; 0.02);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The simulation reproduces 1 − 0.99<sup>N</sup> and then shows hedging: with a backup request sent after 20 ms (about the leaf’s normal worst case), the share of slow user requests falls from about 63% to about 1%, at the cost of about 1% extra leaf requests. The backup is only sent for the leaves that are already late, which is why it is cheap.</p>
+
+<h3 id="hedging">What to do about the tail</h3>
+
+<p>Dean and Barroso’s point is that you cannot eliminate variability in large systems, so you design to tolerate it, the way you design for failed disks. The techniques they describe:</p>
+
+<ul>
+  <li><strong>Hedged requests.</strong> Send the request to one replica. If it has not answered within, say, the 95th-percentile latency, send it to a second replica and use whichever answers first. This caps extra load at roughly 5%. The paper reports a Google benchmark (reading 1,000 keys spread over 100 BigTable servers) where hedging after 10 ms cut the 99.9th-percentile latency from 1,800 ms to 74 ms while sending only 2% more requests.</li>
+  <li><strong>Tied requests.</strong> Send to two replicas at once, each tagged with the other’s identity; whichever starts executing first tells the other to cancel. This attacks queueing delay, which is often the biggest part of the tail.</li>
+  <li><strong>Reduce fan-out or tolerate partial results.</strong> For search or recommendations, answering from 98 of 100 shards after a deadline is usually better than waiting. For payments, it is not. Know which kind of request you have.</li>
+  <li><strong>Remove variability at the source.</strong> Background work (compaction, GC, log rotation) scheduled or throttled so it does not collide with traffic; smaller partitions so a slow one is cheaper to move.</li>
+</ul>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: hedging something that is not safe to repeat</p>
+  <p>A hedged or tied request is a deliberate duplicate. It is safe for reads and for idempotent writes. For a non-idempotent write (charge a card, send an SMS, append a ledger row), hedging is a retry storm you chose to start. Make the operation idempotent first (<a href="sys-distributed.html">distributed invariants</a> shows how), or do not hedge it.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Your Lambda calls three downstream services in sequence. Each has p99 = 300 ms and p50 = 30 ms. Is the function’s p99 about 900 ms, about 300 ms, or something else?</span></summary>
+  <div class="a">
+    <p>Something else, and you cannot get it exactly from the percentiles alone (they do not add, for the same reason they do not average). Reason it through: the chance that at least one of the three calls lands in its own worst 1% is 1 − 0.99<sup>3</sup> ≈ 3%. So about 3% of invocations include at least one call of 300 ms or more, which means the function’s p99 is <em>at least</em> around 300 ms plus the other two calls’ typical time, roughly 360 ms. Rarely will two calls be slow at once (about 0.03%), so 900 ms is far too pessimistic for p99. The useful habit: in a chain of k calls, each call’s worst 1% shows up in about k% of requests. So the chain’s p99 is set by something like each call’s p99.7 (for k = 3), not its p99. If the chain needs a 300 ms p99, each call needs roughly that at p99.7, with room left for the other calls.</p>
+  </div>
+</details>
+
+<h2 id="scaling">Why adding nodes can make it slower</h2>
+
+<p>Doubling the servers rarely doubles the throughput. Two laws describe why, and between them they explain most disappointing scale-out results.</p>
+
+<h3 id="amdahl">Amdahl’s Law: the serial part sets the ceiling</h3>
+
+<p>Gene Amdahl (1967) observed that if a fraction of the work cannot be parallelised, it limits the speed-up no matter how many processors you add. If 5% of each job is serial (a single writer, a global lock, a single coordinator, one hot DynamoDB partition key), the best possible speed-up is 1 / 0.05 = 20×, however many nodes you throw at it. With n nodes: <span class="math">speed-up = 1 / ((1 − p) + p / n)</span>, where p is the parallel fraction.</p>
+
+<h3 id="usl">The Universal Scalability Law: coordination makes it go down</h3>
+
+<p>Neil Gunther’s Universal Scalability Law (USL) adds a second cost. Nodes that must keep each other in sync (cache coherence, distributed locks, cross-shard queries, consensus, chatty replication) pay a cost that grows with the number of <em>pairs</em> of nodes, roughly n². Its throughput formula:</p>
+
+<p><span class="math">X(n) = n / (1 + α(n − 1) + βn(n − 1))</span></p>
+
+<p>Here α (alpha) is <em>contention</em>, the serial fraction from Amdahl, and β (beta) is <em>coherency</em>, the per-pair cost of keeping data consistent. When β = 0 you get Amdahl’s curve, which flattens but never falls. When β &gt; 0, throughput peaks at <span class="math">n* = √((1 − α) / β)</span> and then <em>decreases</em>: each extra node adds more coordination cost than work.</p>
+
+<figure class="fig-wide"><div class="fig-frame"><div class="viz" id="viz-usl">
+  <div class="viz-controls">
+    <label>Contention α <input type="range" id="u-alpha" min="0" max="300" step="5" value="50"><output id="u-alpha-out">5.0%</output></label>
+    <label>Coherency β <input type="range" id="u-beta" min="0" max="500" step="5" value="100"><output id="u-beta-out">0.100%</output></label>
+    <button type="button" id="u-reset">Reset</button>
+  </div>
+  <svg class="dg" viewBox="0 0 900 450" role="img" aria-label="Throughput against number of nodes for three models. Ideal linear scaling goes off the chart. Amdahl's Law with 5 percent contention flattens towards a ceiling of 20 times. The Universal Scalability Law curve rises, peaks around 31 nodes and then falls."></svg>
+  <p class="viz-readout" id="u-readout">With JavaScript on, drag α to see the ceiling drop, and drag β to watch the curve bend back down. Set β to zero and the two curves meet.</p>
+</div></div><figcaption><b>Contention flattens the curve; coordination bends it back down.</b> The dashed line is what the budget assumes. Amdahl’s curve is what a single serial bottleneck allows: it flattens towards 1/α but never falls. The red USL curve is what you get when nodes must also talk to each other. Drag β down to zero and the red curve lands exactly on Amdahl’s, which is the clearest way to see that Amdahl is the special case with no coordination cost. At the defaults (α = 5%, β = 0.1%) the peak sits at 31 nodes: past that, every node you add makes the whole system slower.</figcaption></figure>
+
+<p>Where you meet α and β in a serverless pipeline:</p>
+<ul>
+  <li><strong>Contention (α).</strong> A hot partition key in DynamoDB or Kinesis: all traffic for one match, one tenant or one device lands on one partition, and adding consumers does nothing for it. A single-row counter everyone increments. A global lock in a Lambda that uses a DynamoDB item as a mutex.</li>
+  <li><strong>Coherency (β).</strong> Every worker invalidating every other worker’s cache. Consumers that coordinate leases with each other (more consumers, more lease traffic). Scatter-gather queries whose cost grows with the number of shards.</li>
+</ul>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone says “we’ll just scale out”, ask one question: “What’s shared between the nodes?” Shared state (a key, a lock, a counter, a leader) is α. Talking between nodes is β. If the answer is “nothing”, scale-out will be nearly linear. If it is “the same partition key”, it will not scale at all, and you have saved the team a load test.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: you can fit the USL from four measurements</p>
+  <p>Measure throughput at, say, 1, 2, 4 and 8 nodes (or threads, or consumers). Fit α and β to those points with any least-squares tool (a spreadsheet is enough). Now you can predict the peak and see whether your problem is contention or coherency before buying 32 nodes. Gunther’s <em>Guerrilla Capacity Planning</em> (2007) walks through it. <b>Use it:</b> next time a load test shows “2× nodes gave 1.4× throughput”, fit the curve instead of guessing.</p>
+</aside>
+
+<h2 id="retries">Retries multiply</h2>
+
+<p>A user clicks “Pay”. The browser retries failed calls up to 3 times. The API tier calls the payments service and retries up to 3 times. The payments service calls the database and retries up to 3 times. The database is struggling and every call times out. How many database calls can that one click produce?</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 360" role="img" aria-label="A tree showing retry amplification. One client request becomes up to 3 attempts at the API tier, up to 9 calls to the service, and up to 27 calls to the database.">
+      <text x="16" y="28" class="t-title">Retry amplification: 3 layers × 3 attempts = up to 27×</text>
+      <text x="16" y="48" class="t-small t-muted">each layer independently retries what it sees failing, and the attempts multiply</text>
+<line x1="540.0" y1="90" x2="311.5" y2="160" class="edge"/>
+<line x1="540.0" y1="90" x2="540.0" y2="160" class="edge"/>
+<line x1="540.0" y1="90" x2="768.5" y2="160" class="edge"/>
+<line x1="311.5" y1="160" x2="235.4" y2="230" class="edge"/>
+<line x1="311.5" y1="160" x2="311.5" y2="230" class="edge"/>
+<line x1="311.5" y1="160" x2="387.7" y2="230" class="edge"/>
+<line x1="540.0" y1="160" x2="463.8" y2="230" class="edge"/>
+<line x1="540.0" y1="160" x2="540.0" y2="230" class="edge"/>
+<line x1="540.0" y1="160" x2="616.2" y2="230" class="edge"/>
+<line x1="768.5" y1="160" x2="692.3" y2="230" class="edge"/>
+<line x1="768.5" y1="160" x2="768.5" y2="230" class="edge"/>
+<line x1="768.5" y1="160" x2="844.6" y2="230" class="edge"/>
+<line x1="235.4" y1="230" x2="210.0" y2="300" class="edge"/>
+<line x1="235.4" y1="230" x2="235.4" y2="300" class="edge"/>
+<line x1="235.4" y1="230" x2="260.8" y2="300" class="edge"/>
+<line x1="311.5" y1="230" x2="286.2" y2="300" class="edge"/>
+<line x1="311.5" y1="230" x2="311.5" y2="300" class="edge"/>
+<line x1="311.5" y1="230" x2="336.9" y2="300" class="edge"/>
+<line x1="387.7" y1="230" x2="362.3" y2="300" class="edge"/>
+<line x1="387.7" y1="230" x2="387.7" y2="300" class="edge"/>
+<line x1="387.7" y1="230" x2="413.1" y2="300" class="edge"/>
+<line x1="463.8" y1="230" x2="438.5" y2="300" class="edge"/>
+<line x1="463.8" y1="230" x2="463.8" y2="300" class="edge"/>
+<line x1="463.8" y1="230" x2="489.2" y2="300" class="edge"/>
+<line x1="540.0" y1="230" x2="514.6" y2="300" class="edge"/>
+<line x1="540.0" y1="230" x2="540.0" y2="300" class="edge"/>
+<line x1="540.0" y1="230" x2="565.4" y2="300" class="edge"/>
+<line x1="616.2" y1="230" x2="590.8" y2="300" class="edge"/>
+<line x1="616.2" y1="230" x2="616.2" y2="300" class="edge"/>
+<line x1="616.2" y1="230" x2="641.5" y2="300" class="edge"/>
+<line x1="692.3" y1="230" x2="666.9" y2="300" class="edge"/>
+<line x1="692.3" y1="230" x2="692.3" y2="300" class="edge"/>
+<line x1="692.3" y1="230" x2="717.7" y2="300" class="edge"/>
+<line x1="768.5" y1="230" x2="743.1" y2="300" class="edge"/>
+<line x1="768.5" y1="230" x2="768.5" y2="300" class="edge"/>
+<line x1="768.5" y1="230" x2="793.8" y2="300" class="edge"/>
+<line x1="844.6" y1="230" x2="819.2" y2="300" class="edge"/>
+<line x1="844.6" y1="230" x2="844.6" y2="300" class="edge"/>
+<line x1="844.6" y1="230" x2="870.0" y2="300" class="edge"/>
+<circle cx="540.0" cy="90" r="10" class="fill-accent"/>
+<circle cx="311.5" cy="160" r="8" class="fill-accent"/>
+<circle cx="540.0" cy="160" r="8" class="fill-accent"/>
+<circle cx="768.5" cy="160" r="8" class="fill-accent"/>
+<circle cx="235.4" cy="230" r="7" class="fill-drill"/>
+<circle cx="311.5" cy="230" r="7" class="fill-drill"/>
+<circle cx="387.7" cy="230" r="7" class="fill-drill"/>
+<circle cx="463.8" cy="230" r="7" class="fill-drill"/>
+<circle cx="540.0" cy="230" r="7" class="fill-drill"/>
+<circle cx="616.2" cy="230" r="7" class="fill-drill"/>
+<circle cx="692.3" cy="230" r="7" class="fill-drill"/>
+<circle cx="768.5" cy="230" r="7" class="fill-drill"/>
+<circle cx="844.6" cy="230" r="7" class="fill-drill"/>
+<circle cx="210.0" cy="300" r="6" class="fill-trap"/>
+<circle cx="235.4" cy="300" r="6" class="fill-trap"/>
+<circle cx="260.8" cy="300" r="6" class="fill-trap"/>
+<circle cx="286.2" cy="300" r="6" class="fill-trap"/>
+<circle cx="311.5" cy="300" r="6" class="fill-trap"/>
+<circle cx="336.9" cy="300" r="6" class="fill-trap"/>
+<circle cx="362.3" cy="300" r="6" class="fill-trap"/>
+<circle cx="387.7" cy="300" r="6" class="fill-trap"/>
+<circle cx="413.1" cy="300" r="6" class="fill-trap"/>
+<circle cx="438.5" cy="300" r="6" class="fill-trap"/>
+<circle cx="463.8" cy="300" r="6" class="fill-trap"/>
+<circle cx="489.2" cy="300" r="6" class="fill-trap"/>
+<circle cx="514.6" cy="300" r="6" class="fill-trap"/>
+<circle cx="540.0" cy="300" r="6" class="fill-trap"/>
+<circle cx="565.4" cy="300" r="6" class="fill-trap"/>
+<circle cx="590.8" cy="300" r="6" class="fill-trap"/>
+<circle cx="616.2" cy="300" r="6" class="fill-trap"/>
+<circle cx="641.5" cy="300" r="6" class="fill-trap"/>
+<circle cx="666.9" cy="300" r="6" class="fill-trap"/>
+<circle cx="692.3" cy="300" r="6" class="fill-trap"/>
+<circle cx="717.7" cy="300" r="6" class="fill-trap"/>
+<circle cx="743.1" cy="300" r="6" class="fill-trap"/>
+<circle cx="768.5" cy="300" r="6" class="fill-trap"/>
+<circle cx="793.8" cy="300" r="6" class="fill-trap"/>
+<circle cx="819.2" cy="300" r="6" class="fill-trap"/>
+<circle cx="844.6" cy="300" r="6" class="fill-trap"/>
+<circle cx="870.0" cy="300" r="6" class="fill-trap"/>
+      <text x="16" y="94" class="t-small">1 user click</text>
+      <text x="16" y="164" class="t-small">API tier: 3 attempts</text>
+      <text x="16" y="234" class="t-small">service: up to 9 calls</text>
+      <text x="16" y="304" class="t-small t-trap">database: up to 27 calls</text>
+      <text x="540" y="340" text-anchor="middle" class="t-small t-trap">the struggling database receives 27× the load, exactly when it can least afford it</text>
+    </svg>
+  </div>
+  <figcaption><b>Retries are multiplicative across layers.</b> One click becomes 3 browser attempts, each of which the API turns into 3 service calls, each of which the service turns into 3 database calls. Five layers at 3 attempts each would be 243×. The load arrives exactly when the bottom layer is already failing.</figcaption>
+</figure>
+
+<p>The answer is 3 × 3 × 3 = 27. Retries feel like a local, safe decision at every layer, and each layer’s author is right in isolation. The product is what hurts. This is a large part of how a brief slowdown turns into an outage, and it is one of the most common mechanisms behind the metastable failures described below.</p>
+
+<p>The fixes, in rough order of value:</p>
+<ol>
+  <li><strong>Retry at one layer.</strong> Usually the one closest to the user or the one that owns the idempotency key. Other layers fail fast and pass the error up.</li>
+  <li><strong>Use a retry budget.</strong> Google’s SRE book (chapter “Handling Overload”) describes capping retries per request (for example, at most three attempts) and also per client: a client only retries while retries are below about 10% of its requests. When the downstream is really down, the budget runs out and the extra load stops. The AWS SDKs’ standard retry mode has a similar client-side retry quota.</li>
+  <li><strong>Back off with jitter.</strong> Exponential delays with randomisation, so that retries spread out instead of arriving in synchronised waves. Details and code in <a href="sys-distributed.html">distributed invariants</a>.</li>
+  <li><strong>Do not retry what cannot succeed.</strong> A 400 or a validation error will fail again. A throttling error (429) means “slow down”, so retry later and less, not immediately.</li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">A Lambda processes SQS messages. The SDK inside it retries DynamoDB calls 3 times. The function is configured so that SQS redelivers a failed message up to 5 times before it goes to a dead-letter queue. A DynamoDB table starts throttling. What is the worst-case write amplification, and what would you change?</span></summary>
+  <div class="a">
+    <p>Up to 3 × 5 = 15 attempts per message, and SQS redelivery also re-runs any work the function did before the failing call. If each message makes several DynamoDB writes, the earlier ones are repeated too (which is only safe if they are idempotent). Changes: keep the SDK retries modest and with backoff, let SQS’s visibility timeout act as the slow outer retry, use partial batch responses so one bad record does not redrive the whole batch, make the writes idempotent (conditional writes keyed by message ID), and alarm on the dead-letter queue. On the <a href="sys-aws.html">AWS page</a> you will find the specific knobs.</p>
+  </div>
+</details>
+
+<h2 id="overload">Backpressure vs load shedding</h2>
+
+<p>When work arrives faster than you can do it, there are only three things that can happen: you store the excess (a queue), you slow the sender down (backpressure), or you refuse some of it (load shedding). Pretending there is a fourth option is how outages happen.</p>
+
+<div class="compare">
+  <div><div class="label">Backpressure</div>
+    <p>The consumer signals “slow down” and the producer actually slows. A bounded queue whose <code>put</code> blocks when full. TCP flow control. A Kinesis consumer that reads more slowly (the stream holds the data). Reactive Streams’ <code>request(n)</code>.</p>
+    <p><b>Works when</b> the producer can wait: batch jobs, stream processors, internal pipelines. The cost is latency, which moves upstream.</p>
+  </div>
+  <div><div class="label">Load shedding</div>
+    <p>The system refuses work it cannot finish in time, as cheaply and as early as possible. HTTP 429 or 503 with a <code>Retry-After</code>. API Gateway throttling. Dropping requests whose deadline has already passed.</p>
+    <p><b>Works when</b> the producer cannot wait: human users, real-time feeds. The cost is errors, but bounded latency for everyone you do serve.</p>
+  </div>
+</div>
+
+<p>The thing to avoid is the unbounded middle: an unbounded queue in front of a slow consumer. Under sustained overload, Little’s Law says the wait grows with the queue. Every request still gets served eventually, but after its user has given up, so you do all the work and deliver none of the value. A bounded queue plus a clear policy for “full” (block or reject) is almost always better.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: serve the newest request first when overloaded</p>
+  <p>In “Fail at Scale” (<em>ACM Queue</em>, 2015), Ben Maurer described how Facebook’s servers handle queue build-up. Normally a queue is first-in-first-out. Under overload, the oldest requests in a queue are the ones most likely to have already timed out at the client, so serving them first wastes capacity on answers nobody will read. Their approach combined Controlled Delay (shorten queue timeouts when a queue has not emptied recently) with adaptive LIFO (switch to last-in-first-out when a queue is building). <b>Use it:</b> attach a deadline to each piece of work and drop expired work before doing it. For a stream consumer, that might mean skipping or fast-pathing records older than their usefulness (a live score update from ten minutes ago).</p>
+</aside>
+
+<h2 id="metastable">Metastable failures: when removing the cause does not fix it</h2>
+
+<p>Here is an outage pattern that confuses people the first time. A brief trigger (a deploy, a 30-second network blip, a cache flush) causes errors. The trigger goes away. The system stays down. Rolling back changes nothing. Only drastic action, like blocking most traffic, brings it back.</p>
+
+<p>Nathan Bronson, Abutalib Aghayev, Aleksey Charapko and Timothy Zhu gave this a name in “Metastable Failures in Distributed Systems” (HotOS 2021). A system is <em>metastable</em> when it has a bad state that sustains itself. The ingredients:</p>
+
+<ul>
+  <li><strong>A vulnerable state.</strong> The system is running at high load, efficiently, thanks to some optimisation (a cache with a high hit rate, connection reuse, a warm JIT).</li>
+  <li><strong>A trigger.</strong> Something pushes it briefly over capacity.</li>
+  <li><strong>A sustaining effect.</strong> The overload itself creates extra work that keeps load above capacity even after the trigger ends. Retries are the classic one: timeouts cause retries, retries add load, load causes timeouts. A cold cache is another: misses go to the database, the database slows, requests time out before results can repopulate the cache.</li>
+</ul>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="Three states. Stable moves to vulnerable as load grows, and back as load falls. Vulnerable moves to metastable on a trigger. Metastable has a self-sustaining loop of retries and cache misses. The only path from metastable back to stable is cutting load hard.">
+      <defs>
+        <marker id="sys-napkin-f7-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="sys-napkin-f7-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="sys-napkin-f7-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Metastable failure: the bad state feeds itself</text>
+      <text x="16" y="48" class="t-small t-muted">after Bronson et al., HotOS 2021</text>
+      <rect x="40" y="130" width="220" height="80" rx="10" class="box-drill"/>
+      <text x="150" y="164" text-anchor="middle" class="t-body">Stable</text>
+      <text x="150" y="188" text-anchor="middle" class="t-small t-muted">load well below capacity</text>
+      <rect x="340" y="130" width="220" height="80" rx="10" class="box"/>
+      <text x="450" y="164" text-anchor="middle" class="t-body">Vulnerable</text>
+      <text x="450" y="188" text-anchor="middle" class="t-small t-muted">high load, still healthy</text>
+      <rect x="640" y="130" width="220" height="80" rx="10" class="box-trap"/>
+      <text x="750" y="164" text-anchor="middle" class="t-body">Metastable</text>
+      <text x="750" y="188" text-anchor="middle" class="t-small t-muted">failing, and stays failing</text>
+      <line x1="262" y1="150" x2="336" y2="150" class="edge-strong" marker-end="url(#sys-napkin-f7-ah)"/>
+      <text x="300" y="120" text-anchor="middle" class="t-small">load grows</text>
+      <line x1="338" y1="190" x2="264" y2="190" class="edge-strong" marker-end="url(#sys-napkin-f7-ah)"/>
+      <text x="300" y="230" text-anchor="middle" class="t-small">load falls</text>
+      <line x1="562" y1="170" x2="636" y2="170" class="edge-trap" marker-end="url(#sys-napkin-f7-trap)"/>
+      <text x="600" y="120" text-anchor="middle" class="t-small t-trap">trigger</text>
+      <text x="600" y="230" text-anchor="middle" class="t-small t-trap">(a blip)</text>
+      <path d="M 720 128 C 720 78, 780 78, 780 126" fill="none" class="edge-trap" marker-end="url(#sys-napkin-f7-trap)"/>
+      <text x="750" y="70" text-anchor="middle" class="t-small t-trap">sustaining loop: retries, cold cache</text>
+      <path d="M 750 212 C 750 300, 150 300, 150 214" fill="none" class="edge-drill dashed" marker-end="url(#sys-napkin-f7-drill)"/>
+      <text x="450" y="296" text-anchor="middle" class="t-small t-drill">recovery: cut load hard (shed, stop retries, warm the cache), then restore slowly</text>
+    </svg>
+  </div>
+  <figcaption><b>The trigger is not the cause; the loop is.</b> In the vulnerable state everything looks fine, which is why teams happily run there. A trigger tips it over, and the sustaining loop keeps it failing after the trigger is gone. The way back goes around the bottom: reduce load below what the degraded system can handle, then let it recover.</figcaption>
+</figure>
+
+<p>Napkin math helps here in two ways. Before an incident, ask: “If our cache hit rate dropped from 95% to 0% for a minute, what load would the database see?” If the answer is 20× its capacity, you are running in the vulnerable state, and a cache flush is a trigger. During an incident, recognise the shape: if the trigger is gone and the system is still down, look for the loop and cut it (turn off retries, shed load, throttle at the edge) rather than hunting for a second root cause.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>“The deploy was rolled back ten minutes ago and we’re still failing, so the deploy is no longer the problem. Something is keeping the load up. My bet is retries: every timeout produces three more calls. Can we cut retries to zero or shed half the traffic at the gateway for five minutes and see if it recovers?” That is a hypothesis, a mechanism and a cheap test, in fifteen seconds.</p>
+</aside>
+
+<h2 id="worked-drain">Worked example 3: “When will we be caught up?”</h2>
+
+<p><strong>Problem.</strong> A Kinesis consumer fell behind during an outage of a downstream service. The outage is fixed. The iterator age (how old the oldest unprocessed record is) is 40 minutes. Records arrive at 2,000 per second. With the downstream healthy again, your consumer can process 3,000 per second. A product manager asks when the data will be current.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> We need a time until iterator age is near zero. Inputs: age 40 min, arrivals 2,000/s, maximum drain 3,000/s.</li>
+  <li><span class="tag">O</span> Backlog first. If arrivals were steady, 40 minutes of records are waiting: 2,000/s × 2,400 s = 4.8 million records. (That is Little’s Law again: backlog ≈ arrival rate × wait.)</li>
+  <li class="wrong"><span class="tag">V</span> 4.8 M ÷ 3,000 per second = 1,600 s, about 27 minutes.</li>
+  <li class="aha"><span class="tag">E</span> That forgets that new records keep arriving while we drain. The backlog is a fuel gauge that only shrinks by the <em>difference</em>: 3,000 − 2,000 = 1,000 per second. Time = 4.8 M ÷ 1,000 = 4,800 s = <b>80 minutes</b>. Three times the naive answer.</li>
+  <li><span class="tag">E</span> General form: catch-up time = age × λ / (μ − λ), where μ is the drain rate. With μ only 1.5× λ, catch-up takes 2× the age. If μ were 1.1× λ, it would take 10× the age: 40 minutes behind would take nearly 7 hours. And if μ ≤ λ, the fuel gauge never falls: the backlog grows forever.</li>
+  <li><span class="tag">L</span> Extreme case: retention. Kinesis keeps records for 24 hours by default; records older than that expire unread, which is silent data loss. While μ &gt; λ the iterator age only falls, so we are safe. If μ &lt; λ, the age <em>grows</em> by (1 − μ/λ) seconds every second. A consumer only 10% too slow gains 0.1 s of age per second and crosses 24 hours in about 10 days, quietly, unless someone alarms on iterator age.</li>
+  <li><span class="tag">D</span> “About an hour and twenty minutes at current throughput. If we raise consumer parallelism to process 4,000 per second, it drops to 40 minutes. Age is falling, so nothing will expire.”</li>
+</ol>
+
+<p>This one formula answers a question you will be asked in nearly every incident involving a queue or a stream. The <a href="sys-aws.html">AWS page</a> covers how to actually raise μ for Kinesis, SQS and DynamoDB Streams consumers.</p>
+
+<details class="think">
+  <summary><span class="q">During catch-up, your consumer writes to DynamoDB at 3,000 per second instead of the usual 2,000. What else might break?</span></summary>
+  <div class="a">
+    <p>Everything downstream sees 1.5× normal load for 80 minutes: DynamoDB write capacity (throttling if provisioned, or a cost spike if on-demand), any API the consumer calls, any alarms tuned to normal rates. Catch-up is a load test you did not schedule. If the downstream throttles, μ drops and your 80 minutes stretches. Before raising parallelism, check what the extra throughput lands on. Sometimes the right move is to catch up deliberately slower, or to skip records that are no longer useful (stale live scores) and keep only the latest state per key.</p>
+  </div>
+</details>
+
+<h2 id="worked-sanity">Worked example 4: five sanity checks in five minutes</h2>
+
+<p>The fastest value of napkin math is catching an impossible claim before it becomes a project. Each of these takes under a minute.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Claim heard in a meeting</th><th>Napkin check</th><th>Verdict</th></tr></thead>
+  <tbody>
+    <tr><td>“The new consumer handles 50,000 records/s: 50 shards, one Lambda invocation at a time per shard, one DynamoDB write per record.”</td><td>Each shard’s consumer must do 1,000 records/s, so 1 ms per record, including a DynamoDB write that alone takes several ms. (50 shards is also exactly the stream’s write limit at 1,000 records/s per shard: zero headroom.)</td><td>Impossible one write at a time. Plausible with batch writes, parallel writes or more parallelism per shard (see the <a href="sys-aws.html">AWS page</a>).</td></tr>
+    <tr><td>“We’ll keep 30 days of raw events in DynamoDB.”</td><td>2,000/s × 2.6 M s ≈ 5 billion items. At 1 KB each ≈ 5 TB.</td><td>At DynamoDB’s standard storage list price (about $0.25 per GB-month in us-east-1) that is over $1,000 a month for storage alone; S3 at a tenth of that price is the natural home for raw history.</td></tr>
+    <tr><td>“Users in India will get 50 ms responses from the us-east-1 deployment.”</td><td>Mumbai ↔ N. Virginia round trip is about 200 ms before any work, and a new TLS connection needs more than one round trip.</td><td>Impossible. Needs a region or edge closer to users.</td></tr>
+    <tr><td>“Doubling the consumers will halve the lag.”</td><td>Check for a hot key: if 40% of records share one partition key, that 40% goes through one shard and one consumer whatever you do.</td><td>Possibly false. Look at per-shard metrics before scaling.</td></tr>
+    <tr><td>“We have 30% headroom, so we can take 30% more traffic.”</td><td>At 70% busy, 30% more traffic means 91%: response multiple goes from 3.3× to 11×.</td><td>Latency more than triples. Not headroom in the sense they mean.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: one estimate a day (10 minutes, two weeks)</p>
+  <p>Pick one number from your own system each day and estimate it before looking: today’s invocations of a Lambda, a table’s size, a stream’s bytes per day, a month’s CloudWatch Logs bill, the concurrency of a function at peak. Write the chain (driver → rate → cost per unit → time), then check the real value in CloudWatch or Cost Explorer. Log the ratio of your guess to the truth. Within two weeks most people get inside 3×, and the misses teach you which link in the chain you keep getting wrong.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<ul class="checklist" data-key="sys-napkin-practice">
+  <li data-id="ladder">Write the latency ladder from memory (10 rungs, order of magnitude each). Check against this page. <span class="ci-meta">Recall</span></li>
+  <li data-id="constants">Without a calculator: 5 M events/day in events per second; 300 req/s in requests per month; 2 MB/s in TB per year. <span class="ci-meta">Arithmetic</span></li>
+  <li data-id="little-own">Apply Little’s Law to one of your Lambdas: invocations/s × average duration. Compare with the ConcurrentExecutions metric. <span class="ci-meta">Real world</span></li>
+  <li data-id="pool">Find one connection pool or thread pool in a Quarkus service. Compute required size from peak rate × hold time. Is it configured above or below that? <span class="ci-meta">Real world</span></li>
+  <li data-id="sim">Run the M/M/1 simulation at 0.95 and 0.97 with three seeds each. Note how much the result varies. <span class="ci-meta">Code</span></li>
+  <li data-id="percentile-audit">Audit one dashboard: is any panel averaging percentiles across hosts or time windows? <span class="ci-meta">Real world</span></li>
+  <li data-id="retry-map">Draw the retry map for one request path in your system: every layer, its attempts, its timeout. Multiply. <span class="ci-meta">Real world</span></li>
+  <li data-id="drain">For one stream or queue, compute catch-up time if it fell 1 hour behind, using its real arrival and drain rates. <span class="ci-meta">Real world</span></li>
+  <li data-id="lc">Bound & estimate in DSA: before coding, estimate the operation count from constraints for three LeetCode problems (n = 10⁵ → O(n log n) ≈ 2 × 10⁶). See <a href="dsa-reading.html">Reading a problem</a>. <span class="ci-meta">DSA</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A service handles 400 requests per second with an average latency of 50 ms. On average, how many requests are in flight?</p>
+    <ol class="quiz-options">
+      <li>8</li>
+      <li data-correct>20</li>
+      <li>80</li>
+      <li>It depends on the arrival distribution.</li>
+    </ol>
+    <p class="quiz-explain">L = λW = 400 × 0.05 = 20. Little’s Law holds for long-run averages whatever the arrival or service distribution, which is why the last option is wrong. The distribution matters for peaks and percentiles, not for the average.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">For a single server with random arrivals, utilisation goes from 80% to 90%. Roughly what happens to average response time?</p>
+    <ol class="quiz-options">
+      <li>It rises by about 12%.</li>
+      <li>It rises by about 50%.</li>
+      <li data-correct>It doubles.</li>
+      <li>It stays the same until 100%.</li>
+    </ol>
+    <p class="quiz-explain">1/(1 − 0.8) = 5×; 1/(1 − 0.9) = 10×. Twelve percent more load, double the latency. That non-linearity is why “headroom” has to be computed, not read off the CPU graph.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Host A’s p99 is 80 ms over 50,000 requests. Host B’s p99 is 400 ms over 500 requests. What is the fleet p99?</p>
+    <ol class="quiz-options">
+      <li>240 ms, the average.</li>
+      <li>About 83 ms, the request-weighted average.</li>
+      <li>400 ms, the maximum.</li>
+      <li data-correct>It cannot be determined from these numbers.</li>
+    </ol>
+    <p class="quiz-explain">Percentiles do not combine. You need the merged distribution: raw values or histograms with compatible buckets. Every option except the last is a guess dressed as a calculation.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A request fans out to 50 servers, each slow 2% of the time, independently. Roughly what share of requests are slow?</p>
+    <ol class="quiz-options">
+      <li>2%</li>
+      <li>Around 30%</li>
+      <li data-correct>Around 64%</li>
+      <li>100%</li>
+    </ol>
+    <p class="quiz-explain">1 − 0.98<sup>50</sup> ≈ 1 − 0.364 = 0.636. (The quick approximation N × p = 100% overshoots here because N × p is not small; use it only when the product is well below 1.)</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A load test using a closed-loop tool (send, wait for reply, send next) reports p99 = 4 ms. In production users see multi-second stalls. What is the most likely measurement problem?</p>
+    <ol class="quiz-options">
+      <li>The test ran from a different region.</li>
+      <li data-correct>Coordinated omission: the tool stopped sending during stalls, so the stalls were barely sampled.</li>
+      <li>The p99 should have been an average.</li>
+      <li>The test used too few threads.</li>
+    </ol>
+    <p class="quiz-explain">A closed-loop tool waits out the stall and records one slow request where real users would have sent hundreds. Fix with a fixed-rate (open-loop) generator that measures from intended send time.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A backlog of 600,000 messages. Arrivals 1,000/s. Your consumer drains 1,200/s. How long to catch up?</p>
+    <ol class="quiz-options">
+      <li>About 8 minutes</li>
+      <li>About 10 minutes</li>
+      <li data-correct>About 50 minutes</li>
+      <li>Never</li>
+    </ol>
+    <p class="quiz-explain">The backlog shrinks by 1,200 − 1,000 = 200 per second. 600,000 / 200 = 3,000 s = 50 minutes. Dividing by 1,200 (8.3 minutes) forgets that new messages keep arriving.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A load test shows throughput rising to 16 nodes and then <em>falling</em> as you add more. Which model explains a fall, and what is the likely cause?</p>
+    <ol class="quiz-options">
+      <li>Amdahl’s Law: a serial bottleneck.</li>
+      <li data-correct>The Universal Scalability Law: coordination cost between nodes (coherency) that grows faster than the work they add.</li>
+      <li>Little’s Law: latency went up.</li>
+      <li>The tail at scale.</li>
+    </ol>
+    <p class="quiz-explain">Amdahl’s curve flattens but never falls. Only a cost that grows with pairs of nodes (the β term) makes throughput decrease. Look for cache invalidation chatter, lock or lease traffic, or cross-shard queries.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An incident’s trigger (a bad deploy) was rolled back 15 minutes ago, but error rates are still at 80%. What is the most useful next hypothesis?</p>
+    <ol class="quiz-options">
+      <li>The rollback did not work; roll back again.</li>
+      <li>There is a second, unrelated bug.</li>
+      <li data-correct>A sustaining loop (retries, cold caches, queued expired work) is keeping load above capacity; cut load to break it.</li>
+      <li>Wait; it will recover on its own once queues drain.</li>
+    </ol>
+    <p class="quiz-explain">This is the metastable failure shape. The first two can be true, but the cheapest high-value test is to reduce load (disable retries, shed at the edge) and see whether the system recovers. Waiting fails because the loop sustains itself.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Napkin math is the Bound &amp; estimate move: get the exponent right, carry units, sanity-check against one known number.</li>
+    <li>Memorise the ladder: ~1 ns cache, ~100 ns memory, tens of µs SSD, ~0.5 ms in-region round trip, ~10 ms disk seek, 100+ ms across continents.</li>
+    <li>1 day ≈ 10<sup>5</sup> s. 1 M/day ≈ 12/s. 1 Gbps ≈ 125 MB/s. ~1 ms round trip per 100 km of fibre.</li>
+    <li>Little’s Law, L = λW: concurrency = throughput × latency. Use it for Lambda concurrency, thread pools, connection pools and lag. Timeouts cap W and therefore L.</li>
+    <li>Response ≈ service / (1 − utilisation): 2× at 50%, 5× at 80%, 10× at 90%, 100× at 99%. Keep headroom at peak.</li>
+    <li>Use percentiles. Never average them; merge histograms.</li>
+    <li>Fan-out promotes each part’s tail into the whole: 1 − 0.99<sup>100</sup> ≈ 63%. Hedge idempotent requests.</li>
+    <li>Contention flattens scaling; coordination reverses it. Ask “what is shared?”.</li>
+    <li>Retries multiply across layers (3 × 3 × 3 = 27). Retry at one layer, with a budget and jitter.</li>
+    <li>Catch-up time = backlog / (drain − arrival). If drain ≤ arrival, it never ends.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Jeffrey Dean &amp; Luiz André Barroso, “The Tail at Scale”, <em>Communications of the ACM</em> 56(2), 2013. Short, practical, and the source of the fan-out arithmetic and hedged requests.</li>
+  <li>Mor Harchol-Balter, <em>Performance Modeling and Design of Computer Systems: Queueing Theory in Action</em> (2013). The friendliest serious book on queueing; read the first chapters for intuition.</li>
+  <li>Neil Gunther, <em>Guerrilla Capacity Planning</em> (2007). The USL with worked fitting examples.</li>
+  <li>Betsy Beyer et al. (eds.), <em>Site Reliability Engineering</em> (2016), chapters “Handling Overload” and “Addressing Cascading Failures”. Retry budgets, load shedding and why systems fall over.</li>
+  <li>Bronson, Aghayev, Charapko &amp; Zhu, “Metastable Failures in Distributed Systems”, HotOS 2021. Eight pages that will change how you read incident timelines.</li>
+  <li>Gil Tene, “How NOT to Measure Latency” (conference talk). Coordinated omission and why your benchmarks are probably wrong.</li>
+  <li>Next in this guide: <a href="sys-structures.html">Data structures inside real systems</a>, then <a href="sys-aws.html">your AWS stack</a>, where these numbers meet Kinesis shards and Lambda concurrency.</li>
+</ul>
+
+</article>
+</body>
+</html>

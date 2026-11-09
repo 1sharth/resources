@@ -1,0 +1,1492 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The OS under your code · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="cs-os">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">CS foundations</p>
+  <h1>The OS under your code</h1>
+  <p class="lede">The operating system decides how much memory your service really uses, how many connections it can hold, when it gets the CPU and how it dies. After this page you will read RSS, load average, exit code 137 and “too many open files” as precise statements about the OS, and know which command to run next.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>4</b> worked incidents</span><span>Prerequisite: <a href="conc-foundations.html">Concurrency foundations</a> helps</span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">The container has a 2 GiB memory limit. The JVM runs with <code>-Xmx1536m</code>. Heap graphs show usage peaking at 1.1 GB, well under the maximum. There is no <code>OutOfMemoryError</code> in the logs. Twice a day the container dies with exit code 137 and the reason <code>OOMKilled</code>.</p>
+  <p>Where did the other 900 MB go? Who killed the process, and why did Java never get a chance to complain? Write down your best guess. We answer it in the <a href="#inc-oom">first worked incident</a>.</p>
+</div>
+
+<h2 id="why">Why the OS is in every incident</h2>
+
+<p>Your Java or Python code never touches the hardware. It asks the kernel for memory, for a socket, for a file, for a timer, and the kernel decides. Most confusing production behaviour is the kernel’s accounting showing through: memory your code never allocated, a limit nobody set, a signal nobody handled, a thread that was runnable but not running.</p>
+
+<p>You do not need a course in operating systems for this. You need a small set of models that are precise enough to predict what you will see, and the commands that check them. This page is that set, with Linux as the reference because that is what runs your containers, ECS tasks and Lambda functions. Where macOS or another system behaves differently, it says so.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Symptom you will meet</th><th>The OS idea behind it</th><th>Section</th></tr></thead>
+  <tbody>
+    <tr><td>OOMKilled, exit 137, with heap headroom</td><td>The kernel counts resident memory, not heap</td><td><a href="#memory">Virtual memory</a></td></tr>
+    <tr><td>“Free memory is only 200 MB”</td><td>Page cache is reclaimable</td><td><a href="#page-cache">Page cache</a></td></tr>
+    <tr><td><code>Too many open files</code></td><td>Per-process descriptor limit</td><td><a href="#fds">File descriptors</a></td></tr>
+    <tr><td>Load average 12 with the CPU mostly idle</td><td>Linux load counts tasks waiting on I/O</td><td><a href="#load-average">Load average</a></td></tr>
+    <tr><td>p99 spikes at low CPU in a container</td><td>CPU quota throttling</td><td><a href="#throttling">Throttling</a></td></tr>
+    <tr><td>Every request slow, CPU near zero, reactive service</td><td>The event loop thread is blocked</td><td><a href="#io-models">I/O models</a></td></tr>
+    <tr><td>Exit 143, or 137 after exactly 30 seconds</td><td>Signals and the grace period</td><td><a href="#signals">Signals</a></td></tr>
+    <tr><td>Durations that come out negative</td><td>Wall clock versus monotonic clock</td><td><a href="#time">Time</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>This page is the <em>O</em> in <a href="method.html">SOLVED</a> for production systems: the model you need before you can venture a hypothesis. The incidents at the end run the whole loop.</p>
+
+<h2 id="process">Processes and threads</h2>
+
+<h3 id="process-what">A process is a container of resources</h3>
+
+<p>Run <code>java -jar app.jar</code> and the kernel creates a <strong>process</strong>: a running program plus everything the kernel tracks for it. Concretely, a process owns:</p>
+<ul>
+  <li>an <strong>address space</strong>: its private view of memory (next section),</li>
+  <li>a <strong>file descriptor table</strong>: the numbered handles to its open files and sockets,</li>
+  <li>one or more <strong>threads</strong>: the things that actually run on a CPU,</li>
+  <li>credentials (user and group), a current directory, <strong>environment variables</strong>, <strong>resource limits</strong>, and signal handlers,</li>
+  <li>a process ID (PID) and a parent. When it exits, it leaves an exit code for the parent to collect.</li>
+</ul>
+
+<p>On Linux, new processes come from <code>fork</code> (copy the current process; memory is shared copy-on-write until either side writes) followed by <code>exec</code> (replace the program image). That pair is why a child inherits its parent’s environment, open descriptors and limits, which matters later when we talk about containers and shells.</p>
+
+<h3 id="threads">A thread is a line of execution inside it</h3>
+
+<p>A <strong>thread</strong> has its own stack, registers and instruction pointer, and shares everything else in the process: the heap, the descriptors, the limits. Two threads can read the same object; two processes cannot without explicit shared memory. That sharing is what makes threads cheap to communicate and easy to get wrong (<a href="conc-foundations.html">Concurrency foundations</a> covers the races and locks).</p>
+
+<p>The Linux scheduler does not schedule processes. It schedules threads (the kernel calls both “tasks”). A process with 200 threads is 200 schedulable entities. Java’s <code>Thread</code> (a “platform thread”) maps one to one onto a kernel thread. A Python <code>threading.Thread</code> is also a real kernel thread, but in the standard CPython build only one of them runs Python bytecode at a time because of the GIL, the global interpreter lock (optional free-threaded builds exist since 3.13; see <a href="conc-foundations.html#python">the GIL section</a>).</p>
+
+<h3 id="jvm-inside">What a JVM or Python process actually contains</h3>
+
+<p>Here is the part most engineers have never looked at. A “Java process” is far more than your heap and your threads.</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">JVM</div><h4>Memory regions</h4><p>The Java heap (bounded by <code>-Xmx</code>). Metaspace for class metadata (unbounded by default). The code cache for JIT-compiled code (240 MB reserved by default in recent JDKs). One stack per thread (1 MB reserved each by default on 64-bit Linux). GC bookkeeping. Direct <code>ByteBuffer</code>s (Netty, NIO, gRPC). Native libraries and whatever they <code>malloc</code>.</p></div>
+  <div class="card"><div class="kicker">JVM</div><h4>Threads you did not start</h4><p>GC worker threads, JIT compiler threads, a signal dispatcher, reference handler, finalizer, plus every pool your frameworks create: Vert.x event loops, worker pools, the AWS SDK’s HTTP client, a scheduler. An idle Quarkus service commonly has a few dozen.</p></div>
+  <div class="card"><div class="kicker">CPython</div><h4>Memory regions</h4><p>Interpreter state, Python objects (small ones in pymalloc arenas, large ones from <code>malloc</code>), and memory owned by C extensions such as NumPy, which Python’s own tools (<code>tracemalloc</code>) may not see. Freed objects do not always give memory back to the OS: one live object keeps its whole arena resident.</p></div>
+  <div class="card"><div class="kicker">CPython</div><h4>Threads and processes</h4><p>Your threads, plus any the libraries start (boto3’s transfer manager, a metrics exporter). <code>multiprocessing</code> and Gunicorn workers are separate processes, each with its own copy of the interpreter and its own memory. Four workers means roughly four times the baseline RSS.</p></div>
+</div>
+
+<details class="think">
+  <summary><span class="q">How would you count the threads in a running JVM, without attaching a profiler?</span></summary>
+  <div class="a">
+    <p>Three cheap ways. <code>grep Threads /proc/&lt;pid&gt;/status</code> on Linux gives the kernel’s count. <code>ps -o nlwp= -p &lt;pid&gt;</code> prints the same number (NLWP = number of lightweight processes, the old name for threads). <code>jcmd &lt;pid&gt; Thread.print</code> or <code>kill -3 &lt;pid&gt;</code> prints a full thread dump with names, which tells you <em>who</em> created them. If the count climbs steadily over hours, something creates threads per request or per connection and never stops them. Each one costs a stack and a kernel task, and on Lambda there is a hard limit of 1,024 processes and threads per execution environment.</p>
+  </div>
+</details>
+
+<h2 id="memory">Virtual memory in practice</h2>
+
+<h3 id="virtual">Every address you see is virtual</h3>
+
+<p>When your code reads address <code>0x7f3a12345000</code>, that is not a location in RAM. It is an address in the process’s private <strong>virtual address space</strong>. The CPU translates it to a physical address using <strong>page tables</strong> that the kernel maintains per process. Memory is managed in <strong>pages</strong>, typically 4 KiB on x86-64 Linux (16 KiB on Apple Silicon Macs).</p>
+
+<p>The consequence that matters day to day: <strong>reserving address space and using RAM are different events.</strong> When a program asks for 512 MB with <code>mmap</code>, the kernel records “this range is valid” and hands back an address. No RAM is used yet. The first time the program writes to a page, the CPU raises a <strong>page fault</strong>, the kernel finds a free physical page, zeroes it, maps it in, and resumes the program. That is demand paging. The JVM relies on it: <code>-Xmx4g</code> reserves 4 GB of address space at startup, but RAM is only committed as the heap actually grows into it.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 470" role="img" aria-label="Process memory layout on Linux: from low to high addresses, program text, data, the brk heap, a large mmap area holding shared libraries, the Java heap, metaspace, code cache, direct buffers, malloc arenas and thread stacks, then the main stack and kernel space. Only touched pages are resident, and the container limit counts all resident pages, not just the Java heap.">
+      <defs>
+        <marker id="cs-os-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">One process, one virtual address space (Linux, 64-bit)</text>
+      <text x="16" y="50" class="t-small t-muted">low addresses at the bottom · grey bars = pages actually resident in RAM</text>
+
+      <!-- column of regions: x 40..340 -->
+      <rect x="40" y="70" width="300" height="40" rx="6" class="box-2"/>
+      <text x="190" y="95" text-anchor="middle" class="t-body">kernel space (not accessible)</text>
+
+      <rect x="40" y="118" width="300" height="40" rx="6" class="box"/>
+      <text x="190" y="143" text-anchor="middle" class="t-body">main thread stack ↓</text>
+
+      <rect x="40" y="166" width="300" height="160" rx="6" class="box-accent"/>
+      <text x="190" y="190" text-anchor="middle" class="t-body t-accent">mmap area</text>
+      <text x="190" y="210" text-anchor="middle" class="t-small t-muted">shared libraries, mapped files,</text>
+      <text x="190" y="226" text-anchor="middle" class="t-small t-muted">anonymous mappings, thread stacks</text>
+      <rect x="60" y="244" width="120" height="10" class="fill-muted"/>
+      <rect x="60" y="262" width="60" height="10" class="fill-muted"/>
+      <rect x="60" y="280" width="200" height="10" class="fill-muted"/>
+      <rect x="60" y="298" width="30" height="10" class="fill-muted"/>
+
+      <rect x="40" y="334" width="300" height="40" rx="6" class="box"/>
+      <text x="190" y="359" text-anchor="middle" class="t-body">brk heap (malloc) ↑</text>
+
+      <rect x="40" y="382" width="300" height="34" rx="6" class="box"/>
+      <text x="190" y="404" text-anchor="middle" class="t-body">data + bss (globals)</text>
+
+      <rect x="40" y="424" width="300" height="34" rx="6" class="box"/>
+      <text x="190" y="446" text-anchor="middle" class="t-body">text (program code)</text>
+
+      <!-- arrow to JVM breakdown -->
+      <line x1="342" y1="246" x2="418" y2="246" class="edge-strong" marker-end="url(#cs-os-f1-ah)"/>
+      <text x="380" y="236" text-anchor="middle" class="t-small t-muted">holds</text>
+
+      <!-- JVM breakdown: x 420..640 -->
+      <text x="530" y="86" text-anchor="middle" class="t-body">inside a JVM’s mmap area</text>
+      <rect x="420" y="100" width="220" height="40" rx="6" class="box-accent"/>
+      <text x="530" y="125" text-anchor="middle" class="t-body">Java heap (-Xmx)</text>
+      <rect x="420" y="146" width="220" height="30" rx="6" class="box"/>
+      <text x="530" y="166" text-anchor="middle">metaspace</text>
+      <rect x="420" y="182" width="220" height="30" rx="6" class="box"/>
+      <text x="530" y="202" text-anchor="middle">code cache (JIT)</text>
+      <rect x="420" y="218" width="220" height="30" rx="6" class="box"/>
+      <text x="530" y="238" text-anchor="middle">thread stacks × N</text>
+      <rect x="420" y="254" width="220" height="30" rx="6" class="box"/>
+      <text x="530" y="274" text-anchor="middle">direct buffers</text>
+      <rect x="420" y="290" width="220" height="30" rx="6" class="box"/>
+      <text x="530" y="310" text-anchor="middle">GC structures</text>
+      <rect x="420" y="326" width="220" height="30" rx="6" class="box"/>
+      <text x="530" y="346" text-anchor="middle">malloc arenas, libs</text>
+
+      <!-- bracket: what -Xmx covers vs what the cgroup counts -->
+      <path d="M 652 102 L 662 102 L 662 138 L 652 138" class="edge" fill="none"/>
+      <text x="672" y="118" class="t-small">-Xmx bounds</text>
+      <text x="672" y="134" class="t-small">only this</text>
+      <path d="M 652 148 L 676 148 L 676 354 L 652 354" class="edge-trap" fill="none"/>
+      <text x="688" y="236" class="t-small t-trap">no -Xmx limit here;</text>
+      <text x="688" y="252" class="t-small t-trap">separate flags or none</text>
+
+      <rect x="420" y="384" width="460" height="74" rx="8" class="box-trap"/>
+      <text x="650" y="410" text-anchor="middle" class="t-body">container limit counts resident pages of ALL of it</text>
+      <text x="650" y="432" text-anchor="middle" class="t-small t-muted">(plus page cache charged to the cgroup)</text>
+      <text x="650" y="448" text-anchor="middle" class="t-small t-muted">exceed it → kernel OOM killer → SIGKILL → exit 137</text>
+    </svg>
+  </div>
+  <figcaption><b>The heap is one region among many, and the kernel only counts what is resident.</b> The left column is the classic Linux layout; the right expands what a JVM keeps in the mmap area. <code>-Xmx</code> limits only the top box. Everything below it also becomes resident memory when touched, and the container limit applies to the total.</figcaption>
+</figure>
+
+<h3 id="rss">RSS, virtual size, and what the container counts</h3>
+
+<p>Two numbers appear in <code>ps</code>, <code>top</code> and every dashboard:</p>
+<dl class="terms">
+  <dt>VSZ / VIRT (virtual size)</dt><dd>Total address space the process has reserved. Often huge (a JVM with a 4 GB heap may show 8 GB or more) and almost never what you care about. It costs nothing until touched.</dd>
+  <dt>RSS / RES (resident set size)</dt><dd>Pages of this process currently in physical RAM. This is close to what memory limits care about. It includes shared pages (shared libraries, shared file mappings), so summing RSS across processes over-counts.</dd>
+  <dt>PSS (proportional set size, Linux)</dt><dd>RSS with each shared page divided among the processes sharing it. The fair number when you add up several worker processes. Find it in <code>/proc/&lt;pid&gt;/smaps_rollup</code>.</dd>
+</dl>
+
+<p>A container memory limit is enforced by a <strong>memory cgroup</strong> (control group: the kernel feature that meters and limits a group of processes; details in <a href="cs-containers.html">Containers, VMs &amp; serverless</a>). The cgroup counts the anonymous memory of every process inside it (heap, stacks, malloc) plus page cache for files those processes read or wrote. When the total hits the limit, the kernel first tries to reclaim page cache. If it cannot free enough, the OOM killer kills a process in the cgroup.</p>
+
+<p>The demo below makes the virtual/resident split visible. The Python tab maps 512 MB and shows that only the pages you write become resident. The Java tab allocates 128 MB of direct buffers and shows that the heap does not move while RSS grows by 128 MB: memory that no heap graph will ever show you.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import mmap
+import os
+import subprocess
+
+MB = 1024 * 1024
+
+
+def rss_vsz_kb() -&gt; tuple[int, int]:
+    """Resident and virtual size of this process in KiB, as ps reports them (Linux and macOS)."""
+    out = subprocess.run(["ps", "-o", "rss=,vsz=", "-p", str(os.getpid())],
+                         capture_output=True, text=True, check=True).stdout.split()
+    return int(out[0]), int(out[1])
+
+
+if __name__ == "__main__":
+    rss0, vsz0 = rss_vsz_kb()
+
+    region = mmap.mmap(-1, 512 * MB)        # anonymous mapping: address space, no RAM yet
+    rss1, vsz1 = rss_vsz_kb()
+    assert vsz1 - vsz0 &gt;= 500 * 1024, "virtual size grows by the whole mapping"
+    assert rss1 - rss0 &lt; 32 * 1024, "but almost nothing is resident"
+
+    for offset in range(0, 128 * MB, mmap.PAGESIZE):
+        region[offset] = 1                  # first write to each page: page fault, kernel supplies RAM
+    rss2, _ = rss_vsz_kb()
+    assert rss2 - rss1 &gt; 100 * 1024, "touched pages are now resident"
+
+    region.close()                          # munmap: pages go back to the kernel
+    rss3, _ = rss_vsz_kb()
+    assert rss2 - rss3 &gt; 100 * 1024, "unmapped pages are no longer resident"
+
+    print(f"page size {mmap.PAGESIZE} B")
+    print(f"after mmap 512 MB : virtual +{(vsz1 - vsz0) // 1024} MB, resident +{(rss1 - rss0) // 1024} MB")
+    print(f"after touching 128 MB: resident +{(rss2 - rss0) // 1024} MB")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryMXBean;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+public class OffHeapDemo {
+    static final long MB = 1024 * 1024;
+
+    static long rssKb() throws Exception {
+        Process ps = new ProcessBuilder("ps", "-o", "rss=", "-p",
+                String.valueOf(ProcessHandle.current().pid())).start();
+        String out = new String(ps.getInputStream().readAllBytes()).trim();
+        ps.waitFor();
+        return Long.parseLong(out);
+    }
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
+        BufferPoolMXBean direct = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)
+                .stream().filter(b -&gt; b.getName().equals("direct")).findFirst().orElseThrow();
+
+        long heap0 = mem.getHeapMemoryUsage().getUsed();
+        long direct0 = direct.getMemoryUsed();
+        long rss0 = rssKb();
+
+        List&lt;ByteBuffer&gt; buffers = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 4; i++) buffers.add(ByteBuffer.allocateDirect((int) (32 * MB))); // zeroed, so touched
+
+        long heap1 = mem.getHeapMemoryUsage().getUsed();
+        long direct1 = direct.getMemoryUsed();
+        long rss1 = rssKb();
+
+        check(direct1 - direct0 == 128 * MB, "direct pool should grow by exactly 128 MB");
+        check(heap1 - heap0 &lt; 16 * MB, "the heap barely moves: the bytes live outside it");
+        check(rss1 - rss0 &gt; 100 * 1024, "but the process really holds them: RSS grows");
+
+        System.out.printf("heap max (-Xmx)   : %d MB%n", mem.getHeapMemoryUsage().getMax() / MB);
+        System.out.printf("heap used change  : %+d MB%n", (heap1 - heap0) / MB);
+        System.out.printf("direct buffers    : %+d MB%n", (direct1 - direct0) / MB);
+        System.out.printf("RSS change        : %+d MB%n", (rss1 - rss0) / 1024);
+        System.out.printf("non-heap in use   : %d MB (metaspace, code cache...)%n",
+                mem.getNonHeapMemoryUsage().getUsed() / MB);
+        System.out.printf("JVM threads       : %d (each has its own stack)%n",
+                ManagementFactory.getThreadMXBean().getThreadCount());
+        check(buffers.size() == 4, "keep the buffers reachable until here");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Both use <code>ps -o rss=</code>, which works on Linux and macOS and reports KiB. On macOS the virtual size does not shrink cleanly after unmapping, so the Python check only asserts on RSS there. <code>allocateDirect</code> zeroes the buffer, which touches every page, which is why RSS grows immediately. Run the Java tab with <code>-XX:MaxDirectMemorySize=64m</code> and it fails with <code>OutOfMemoryError: Direct buffer memory</code>: by default the cap equals the maximum heap size, so direct memory can double what you budgeted.</p>
+
+<h3 id="page-cache">The page cache, and why free memory looks low</h3>
+
+<p>Linux uses otherwise idle RAM to cache file contents: the <strong>page cache</strong>. Read a 2 GB log file once and the next read comes from RAM. This memory is still available to programs: when a process needs memory, the kernel drops clean cached pages and hands them over. So on a healthy Linux box that has been up a while, “free” memory is low by design.</p>
+
+<pre data-norun><code class="language-text">$ free -h
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       5.1Gi       420Mi       112Mi       9.8Gi       9.9Gi
+Swap:             0B          0B          0B</code></pre>
+
+<p>Read <strong>available</strong>, not <strong>free</strong>. <code>available</code> is the kernel’s estimate of how much memory could be given to new work without swapping, including reclaimable cache. Above, 420 MiB is free and almost 10 GiB is available. That machine is fine. (These numbers are illustrative.)</p>
+
+<div class="misfit" id="ff-free-memory">
+  <p class="misfit-head"><span>Looks like it fits</span>“Free memory is low, so we are running out of memory”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The column is literally called <code>free</code>, and on a laptop low free memory usually means trouble.</dd>
+    <dt class="fail">Why it fails</dt><dd>Linux fills idle RAM with page cache on purpose and reclaims it on demand. Low <code>free</code> with high <code>available</code> is a well-used, healthy machine.</dd>
+    <dt>Breaking input</dt><dd>The <code>free -h</code> output above: 420 MiB free, 9.9 GiB available, no swap activity, no OOM kills in <code>dmesg</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Watch <code>available</code>, swap-in/out (<code>si</code>/<code>so</code> in <code>vmstat 1</code>), memory pressure (PSI: <code>/proc/pressure/memory</code> on kernels with it enabled), and OOM events.</dd>
+    <dt>Tell-tale sign</dt><dd><code>buff/cache</code> is large and nothing is actually failing.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: page cache is charged to your container</p>
+  <p>Inside a memory cgroup, page cache from files your processes touch counts toward the limit. A service that writes large temporary files can show memory “usage” near its limit while its heap is small. Clean cache is reclaimed before an OOM kill, so this is usually harmless, but it explains alarming dashboards. Kubernetes reports a <em>working set</em> (usage minus inactive file cache) for exactly this reason, and that is the number its eviction logic uses. <b>Use it:</b> when container memory looks high, split it into anonymous memory and file cache (<code>memory.stat</code> in the cgroup: <code>anon</code> and <code>file</code> on cgroup v2) before you call it a leak.</p>
+</aside>
+
+<h3 id="swap">Swap</h3>
+
+<p><strong>Swap</strong> is disk space the kernel can move anonymous pages to when RAM runs short. It turns an out-of-memory crash into a slowdown, and a severe one: a page fault served from disk takes a fraction of a millisecond on fast SSD versus about a hundred nanoseconds from RAM (see <a href="sys-napkin.html#numbers">the latency numbers</a>). A JVM whose heap is partly swapped out is especially bad, because a full GC touches every live object. Many server fleets and Kubernetes nodes run without swap for that reason (newer Kubernetes versions can support it, behind configuration). When you see sustained non-zero <code>si</code>/<code>so</code> in <code>vmstat</code>, the box is thrashing and latency will follow.</p>
+
+<h3 id="mmap">mmap: files as memory</h3>
+
+<p><code>mmap</code> can also map a <em>file</em> into the address space. Reading the memory reads the file, through the page cache, with no <code>read()</code> calls. Kafka, Lucene (and so Elasticsearch and OpenSearch), LMDB and the JVM’s class-data sharing all use it. Two consequences: mapped file pages show up in RSS (so RSS can look large for a process that is mostly reading index files), and they are reclaimable like cache. In Java this is <code>FileChannel.map</code>; in Python, <code>mmap.mmap(f.fileno(), 0)</code>.</p>
+
+<h3 id="oom-killer">Overcommit and the OOM killer</h3>
+
+<p>By default Linux <strong>overcommits</strong>: it lets processes reserve more memory than exists, betting that much of it will never be touched (demand paging makes the bet usually safe). When the bet fails and the kernel needs a page it cannot find or reclaim, it invokes the <strong>OOM killer</strong>. It picks a victim by a badness score (<code>/proc/&lt;pid&gt;/oom_score</code>) driven mainly by how much memory the process uses, shifted by <code>oom_score_adj</code> (−1000 to +1000; −1000 exempts the process). Kubernetes sets <code>oom_score_adj</code> by QoS class, so pods without requests and limits die first.</p>
+
+<p>The victim gets <strong>SIGKILL</strong>. It cannot catch it, log it, or run cleanup. That is why the hook’s JVM never threw <code>OutOfMemoryError</code>: the JVM’s own limit (the heap) was never reached. The kernel’s limit (the cgroup) was, and the kernel does not ask.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th><code>java.lang.OutOfMemoryError</code> / Python <code>MemoryError</code></th><th>OOM kill</th></tr></thead>
+  <tbody>
+    <tr><td>Who decides</td><td>The runtime: heap, metaspace or direct-buffer cap reached, or <code>malloc</code> failed</td><td>The kernel: the cgroup or the whole machine is out of memory</td></tr>
+    <tr><td>What you see</td><td>An exception and stack trace (if anything can still log)</td><td>Nothing in your logs. Exit code 137, <code>OOMKilled</code> in Kubernetes, “OutOfMemoryError: Container killed due to memory usage” in an ECS stopped reason, a line in <code>dmesg</code></td></tr>
+    <tr><td>Heap dump on error</td><td>Possible with <code>-XX:+HeapDumpOnOutOfMemoryError</code></td><td>Never: the process is already gone</td></tr>
+    <tr><td>Usual fix</td><td>Find what fills that specific region</td><td>Budget all regions to fit the limit (worked in <a href="#inc-oom">incident 1</a>)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<pre data-norun><code class="language-bash"># Was it the kernel? (needs root on many hosts; on a node, not inside the pod)
+dmesg -T | grep -iE 'killed process|out of memory'
+# Kubernetes: the last termination reason
+kubectl get pod my-pod -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'
+# Who would be killed first on this host?
+for p in /proc/[0-9]*; do echo "$(cat $p/oom_score 2&gt;/dev/null) $(cat $p/comm 2&gt;/dev/null)"; done | sort -rn | head</code></pre>
+
+<div class="misfit" id="ff-xmx-container">
+  <p class="misfit-head"><span>Looks like it fits</span>Set <code>-Xmx</code> equal to the container memory limit</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“The container has 2 GB, so give Java 2 GB.” The heap is the only memory number most Java engineers configure.</dd>
+    <dt class="fail">Why it fails</dt><dd>The process also needs metaspace, code cache, thread stacks, GC structures, direct buffers and native allocations, none of which are inside <code>-Xmx</code>. The cgroup counts them all.</dd>
+    <dt>Breaking input</dt><dd>2 GiB limit, <code>-Xmx2g</code>: the heap alone can reach the limit, so the first burst of non-heap memory ends in an OOM kill. Even <code>-Xmx1536m</code> fails once 200 threads, Netty buffers and metaspace add 500+ MB.</dd>
+    <dt class="instead">Use instead</dt><dd>Size the heap at roughly 50–75% of the limit (<code>-XX:MaxRAMPercentage</code> makes it relative), cap direct memory and metaspace explicitly, and measure the rest with Native Memory Tracking.</dd>
+    <dt>Tell-tale sign</dt><dd>Exit 137 with no <code>OutOfMemoryError</code> and heap graphs comfortably below max.</dd>
+  </dl>
+</div>
+
+<h2 id="stack-heap">Stack vs heap</h2>
+
+<p>Every thread has a <strong>stack</strong>: a region where each method call pushes a frame holding its local variables and return address, popped when the call returns. Allocation is a pointer bump, freeing is automatic, and the memory is private to the thread. The <strong>heap</strong> is shared by all threads and holds objects whose lifetime is not tied to one call. In Java, local primitives and references live on the stack; the objects they point to live on the heap (unless the JIT’s escape analysis proves an object never leaves the method and avoids the allocation). In CPython, essentially every object is on the heap and frames are heap objects too.</p>
+
+<p>Stacks have a fixed maximum size, set when the thread is created. Exceed it with deep recursion and you get <code>StackOverflowError</code> in Java. Python guards earlier with its own counter: <code>RecursionError</code> at a recursion limit of 1,000 by default, which is an interpreter setting, not the OS stack size. Raising the limit without raising the stack can crash the interpreter with a segmentation fault instead.</p>
+
+<p>Practical numbers for the JVM on 64-bit Linux: each platform thread reserves 1 MB of stack by default (<code>-Xss</code> or <code>-XX:ThreadStackSize</code>), but only the pages actually touched become resident. A thread with a shallow call stack might use tens of KB; a deep framework stack, a few hundred KB. So 500 threads do not cost 500 MB of RSS, but they can easily cost 50–200 MB, plus a kernel task each.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Why this matters for virtual threads</p>
+  <p>A Java virtual thread does not own an OS stack. When it blocks, its frames are copied to the heap and the carrier (OS) thread runs something else. That is how a JVM can hold a million virtual threads: they cost heap, not reserved stacks and kernel tasks. See <a href="conc-foundations.html#virtual-threads">Java 21 virtual threads</a>.</p>
+</aside>
+
+<h2 id="fds">File descriptors and “too many open files”</h2>
+
+<p>Open a file in Python and print <code>f.fileno()</code>: you get a small integer like 3. That integer is a <strong>file descriptor</strong> (fd): an index into the process’s table of open kernel objects. Every <code>read</code>, <code>write</code> and <code>close</code> names the object by that number. 0, 1 and 2 are standard input, output and error. Everything after that is yours.</p>
+
+<p>The important word is <em>everything</em>. On Linux, descriptors cover regular files, directories, TCP and UDP sockets, Unix sockets, pipes, epoll instances, eventfds, timerfds, inotify watches and more. Your Quarkus service holding 400 keep-alive connections, a Kafka client, a database pool of 20 and some log files is holding several hundred descriptors before it reads a single file.</p>
+
+<p>Each process has a limit, <code>RLIMIT_NOFILE</code>, with a <strong>soft</strong> value (enforced) and a <strong>hard</strong> value (the ceiling up to which an unprivileged process may raise its own soft limit). When the table is full, the next <code>open</code>, <code>socket</code> or <code>accept</code> fails with <code>EMFILE</code>, “Too many open files”. Java surfaces it as <code>java.io.IOException: Too many open files</code> or <code>java.net.SocketException</code>; Python as <code>OSError: [Errno 24] Too many open files</code>. A different error, <code>ENFILE</code>, means the whole system’s table is full, which is rare.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Where the limit comes from</th><th>Typical value</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>A login shell (<code>ulimit -n</code>)</td><td class="num">1,024 soft</td><td>Common Linux default; your laptop terminal is not production</td></tr>
+    <tr><td>systemd service</td><td><code>LimitNOFILE=</code> in the unit</td><td><code>/etc/security/limits.conf</code> does <em>not</em> apply to services</td></tr>
+    <tr><td>Docker / containerd container</td><td>Inherited from the runtime: 1,024 soft (524,288 hard) on recent Docker and containerd; 65,535 on Fargate</td><td>Override with <code>--ulimit nofile=</code> or <code>ulimits</code> in an ECS task definition</td></tr>
+    <tr><td>AWS Lambda</td><td class="num">1,024</td><td>Fixed quota per execution environment; cannot be raised</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Values vary by distribution and runtime version. The only reliable answer for a running process is <code>cat /proc/&lt;pid&gt;/limits</code>.</p>
+
+<p>The demo counts descriptors, leaks some, and then (in Python) lowers its own soft limit to hit <code>EMFILE</code> on purpose, in a bounded way, and restores it. The Java tab reads the same count through <code>UnixOperatingSystemMXBean</code>, which is also a cheap metric to export from any JVM service.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import errno
+import os
+import resource
+
+
+def open_fd_count() -&gt; int:
+    # Linux lists this process's descriptors in /proc/self/fd; macOS in /dev/fd.
+    path = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    return len(os.listdir(path))
+
+
+def leak_until_emfile(headroom: int = 16) -&gt; int:
+    """Lower our own soft limit, leak files until the kernel refuses. Bounded and reversible."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (open_fd_count() + headroom, hard))
+    leaked = []
+    try:
+        while len(leaked) &lt; 10_000:          # safety bound: never loop forever
+            leaked.append(open(os.devnull, "rb"))
+        raise AssertionError("limit was never enforced")
+    except OSError as e:
+        assert e.errno == errno.EMFILE, e    # EMFILE = "Too many open files"
+        return len(leaked)
+    finally:
+        for f in leaked:
+            f.close()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+if __name__ == "__main__":
+    base = open_fd_count()
+
+    leaked = [open(os.devnull, "rb") for _ in range(50)]   # opened, never closed
+    assert open_fd_count() - base &gt;= 45
+    for f in leaked:
+        f.close()
+    assert open_fd_count() - base &lt;= 2
+
+    for _ in range(1_000):                  # the fix: the with-block closes on every path
+        with open(os.devnull, "rb") as f:
+            f.read(1)
+    assert open_fd_count() - base &lt;= 2
+
+    n = leak_until_emfile()
+    assert 1 &lt;= n &lt;= 10_000
+    print(f"leaked {n} files before EMFILE; soft limit restored to "
+          f"{resource.getrlimit(resource.RLIMIT_NOFILE)[0]}")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import com.sun.management.UnixOperatingSystemMXBean;
+import java.io.FileInputStream;
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.List;
+
+public class FdLeakDemo {
+    static UnixOperatingSystemMXBean os() {
+        if (ManagementFactory.getOperatingSystemMXBean() instanceof UnixOperatingSystemMXBean u) return u;
+        throw new IllegalStateException("needs Linux or macOS");
+    }
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        long base = os().getOpenFileDescriptorCount();
+
+        List&lt;FileInputStream&gt; leaked = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 50; i++) leaked.add(new FileInputStream("/dev/null")); // never closed
+        long during = os().getOpenFileDescriptorCount();
+        check(during - base &gt;= 45, "expected about 50 more descriptors, got " + (during - base));
+        for (FileInputStream in : leaked) in.close();
+        // A small tolerance: the JVM itself may open a file (a class jar) at any moment.
+        check(os().getOpenFileDescriptorCount() - base &lt;= 3, "close() should release them");
+
+        for (int i = 0; i &lt; 1_000; i++) {
+            try (FileInputStream in = new FileInputStream("/dev/null")) { // closed on every path
+                in.read();
+            }
+        }
+        check(os().getOpenFileDescriptorCount() - base &lt;= 3, "try-with-resources must not leak");
+
+        System.out.printf("open now: %d, soft limit: %d%n",
+                os().getOpenFileDescriptorCount(), os().getMaxFileDescriptorCount());
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The leak is the list comprehension that opens without closing. In real code it hides in a code path that returns early or throws before <code>close()</code>, which <code>with</code> and try-with-resources make impossible. Java’s garbage collector may eventually close an unreachable <code>FileInputStream</code> through a cleaner, which is exactly why fd leaks are intermittent: they depend on GC timing. Never rely on it. The JVM raises its own soft limit to the hard limit at startup on Linux and macOS (the <code>MaxFDLimit</code> flag), which is why Java and Python report different soft limits on the same machine.</p>
+
+<pre data-norun><code class="language-bash">ls /proc/&lt;pid&gt;/fd | wc -l                 # how many open right now (Linux)
+lsof -p &lt;pid&gt; | awk '{print $5}' | sort | uniq -c | sort -rn   # by type: REG, IPv4, sock, FIFO...
+lsof -p &lt;pid&gt; -a -i TCP | awk '{print $9}' | sort | uniq -c | sort -rn | head   # sockets by peer
+ss -tanp | awk '{print $1}' | sort | uniq -c   # TCP states: ESTAB, TIME-WAIT, CLOSE-WAIT...</code></pre>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: CLOSE_WAIT is your bug, TIME_WAIT usually is not</p>
+  <p>A TCP socket in <code>CLOSE_WAIT</code> means the remote side closed the connection and <em>your process has not called close()</em>. It still holds a descriptor. Hundreds of them pointing at one host is a leak in your code: a response body never consumed or closed, a client never closed. <code>TIME_WAIT</code> is the opposite: the side that closed first keeps the connection’s identity reserved for a while (60 seconds on Linux) so stray packets cannot confuse a new connection. The descriptor is already released; what it can exhaust is ephemeral ports to one destination under very high connection churn. <b>Use it:</b> when <code>ss -tan</code> shows many CLOSE_WAIT, look for unclosed responses and clients; when it shows many TIME_WAIT, reuse connections (keep-alive pools) instead of opening one per request.</p>
+</aside>
+
+<div class="misfit" id="ff-raise-ulimit">
+  <p class="misfit-head"><span>Looks like it fits</span>“Too many open files”, so raise the ulimit</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The error names the limit, and raising a number is a one-line change that makes the error go away for a while.</dd>
+    <dt class="fail">Why it fails</dt><dd>If the count grows with uptime or with requests served, it is a leak. A higher limit only moves the crash later, and the leaked sockets also hold memory, ports and server-side connections.</dd>
+    <dt>Breaking input</dt><dd>A service that leaks one socket per 100 requests hits 1,024 after about 100,000 requests; at a limit of 65,536, after about 6.5 million. Same bug, a longer fuse.</dd>
+    <dt class="instead">Use instead</dt><dd>Plot the open-fd count over time. Flat and near the limit: raise it. Climbing: find the leak with <code>lsof</code> grouped by type and peer.</dd>
+    <dt>Tell-tale sign</dt><dd>The error appears hours or days after a deploy, and a restart “fixes” it.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: a deleted file still uses disk</p>
+  <p>Deleting a file removes its name. The data stays on disk until the last descriptor to it is closed. If a process still has a 40 GB log file open after logrotate deleted it, <code>df</code> says the disk is full and <code>du</code> cannot find what is using it. <b>Use it:</b> <code>lsof +L1</code> lists open files with zero links (deleted but held). Restart or signal the holder to reopen its logs. And if <code>df</code> shows free space but writes fail with “No space left on device”, run <code>df -i</code>: the filesystem may be out of inodes (millions of tiny files).</p>
+</aside>
+
+<h2 id="syscalls">Syscalls: the boundary between your code and the kernel</h2>
+
+<p>Your code runs in <strong>user mode</strong>, where the CPU will not let it touch hardware or other processes’ memory. Anything that needs the kernel (reading a socket, opening a file, allocating address space, creating a thread, sleeping) is a <strong>system call</strong>: the program puts arguments in registers, executes a special instruction, and the CPU switches into <strong>kernel mode</strong> to run the kernel’s handler. When it returns, you are back in user mode with a result or an error number (<code>errno</code>).</p>
+
+<p>A trivial syscall costs somewhere from tens to a few hundred nanoseconds, more with some CPU-vulnerability mitigations. That is cheap once and expensive a million times, which is why buffering exists. <code>BufferedOutputStream</code>, Python’s buffered file objects and logging frameworks batch many small writes into one <code>write</code> syscall. A logger that flushes on every line turns each log statement into a syscall. Some calls, like reading the clock with <code>clock_gettime</code>, avoid the kernel entirely through the vDSO (a small kernel-provided library mapped into every process).</p>
+
+<p>The error numbers are worth knowing by name, because exceptions often just wrap them:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>errno</th><th>Meaning</th><th>Where you see it</th></tr></thead>
+  <tbody>
+    <tr><td><code>EMFILE</code></td><td>Process fd table full</td><td>“Too many open files”</td></tr>
+    <tr><td><code>ENOSPC</code></td><td>No space (blocks or inodes)</td><td>“No space left on device”</td></tr>
+    <tr><td><code>EAGAIN</code> / <code>EWOULDBLOCK</code></td><td>Would block; try later</td><td>Non-blocking sockets (normal), or thread creation hitting a limit</td></tr>
+    <tr><td><code>ECONNREFUSED</code></td><td>Nothing listening on that port</td><td>Service not up, wrong port</td></tr>
+    <tr><td><code>ECONNRESET</code></td><td>Peer sent a TCP reset</td><td>Load balancer or server dropped an idle keep-alive connection</td></tr>
+    <tr><td><code>EPIPE</code></td><td>Write to a connection the peer closed</td><td>“Broken pipe”</td></tr>
+    <tr><td><code>ETIMEDOUT</code></td><td>Connect or keepalive timed out</td><td>Security group dropping packets, peer down</td></tr>
+    <tr><td><code>EINTR</code></td><td>Interrupted by a signal</td><td>Mostly retried for you by Java and by Python (PEP 475)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="strace">strace at a glance</h3>
+
+<p>On Linux, <code>strace</code> prints every syscall a process makes. It answers questions logs cannot: which config file did it actually open, what is it blocked on right now, why does startup take 8 seconds.</p>
+
+<pre data-norun><code class="language-bash">strace -f -tt -e trace=openat,connect -p &lt;pid&gt;   # which files and hosts, with timestamps (-f: all threads)
+strace -c -f -p &lt;pid&gt;                              # Ctrl-C after 10 s: a table of counts and time per syscall
+strace -f -e trace=network python3 app.py          # run under strace from the start</code></pre>
+
+<pre data-norun><code class="language-text">openat(AT_FDCWD, "/etc/app/config.yaml", O_RDONLY) = -1 ENOENT (No such file or directory)
+openat(AT_FDCWD, "/app/config.yaml", O_RDONLY) = 3
+connect(7, {sa_family=AF_INET, sin_port=htons(5432), sin_addr=inet_addr("10.0.3.17")}, 16) = -1 EINPROGRESS
+epoll_wait(5, [], 1024, 1000)           = 0</code></pre>
+
+<p>That illustrative excerpt answers three questions at once: the first config path does not exist, the app fell back to <code>/app/config.yaml</code>, and the database connection is non-blocking and still in progress. Two warnings. strace uses <code>ptrace</code> and can slow the target by an order of magnitude or more, so use it briefly in production, or prefer lower-overhead tools like <code>perf trace</code> or bpftrace where available. And in a container you usually need the <code>SYS_PTRACE</code> capability. On macOS the rough equivalent, <code>dtruss</code>, is restricted by System Integrity Protection; it is usually easier to reproduce in a Linux container.</p>
+
+<h2 id="scheduling">Scheduling in practice</h2>
+
+<h3 id="cpu-io">CPU-bound and I/O-bound</h3>
+
+<p>At any moment each thread is in one of a few states. <strong>Running</strong> on a core. <strong>Runnable</strong>: ready, waiting for a core. <strong>Sleeping</strong> (<code>S</code> in <code>ps</code>): waiting for an event such as data on a socket or a timer, and interruptible by signals. <strong>Uninterruptible</strong> (<code>D</code>): waiting inside the kernel, usually on disk or network filesystem I/O, and not even <code>kill -9</code> takes effect until it returns.</p>
+
+<p>A <strong>CPU-bound</strong> task spends its time running: JSON parsing of large payloads, compression, encryption, image resizing, a tight loop. Adding threads beyond the core count does not make it faster; they just take turns. An <strong>I/O-bound</strong> task spends its time sleeping: waiting for DynamoDB, an HTTP API, a Kinesis <code>GetRecords</code>. Here more concurrent waits help, up to the limits of whatever you are waiting on. Most backend services are I/O-bound with CPU-bound moments, and the thread or concurrency count should follow the ratio. (<a href="conc-foundations.html#pools">Thread pools and how to size them</a> gives the formula.)</p>
+
+<h3 id="context-switch">Context switches</h3>
+
+<p>When the kernel moves a core from one thread to another, it saves registers, switches stacks and possibly page tables: a <strong>context switch</strong>. The direct cost is on the order of microseconds; the indirect cost (the new thread finds the CPU caches full of someone else’s data) can be larger. A <strong>voluntary</strong> switch happens when a thread blocks (I/O, lock, sleep). An <strong>involuntary</strong> one happens when the scheduler preempts a thread that still wanted to run, usually because there are more runnable threads than cores.</p>
+
+<pre data-norun><code class="language-bash">vmstat 1                                   # cs column: context switches per second, system-wide
+grep ctxt_switches /proc/&lt;pid&gt;/status      # voluntary_ctxt_switches / nonvoluntary_ctxt_switches
+pidstat -w 1                               # per-process cswch/s and nvcswch/s (sysstat package)</code></pre>
+
+<p>Rising involuntary switches with flat throughput is the signature of too many runnable threads competing for too few cores.</p>
+
+<div class="misfit" id="ff-more-threads">
+  <p class="misfit-head"><span>Looks like it fits</span>More threads means more throughput</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Raising a pool from 10 to 50 threads once fixed a slow batch job that was waiting on a remote API.</dd>
+    <dt class="fail">Why it fails</dt><dd>That works only while threads mostly wait. Once the bottleneck is CPU cores, a database, a lock or a downstream rate limit, extra threads add context switches, memory and contention, and can make latency worse.</dd>
+    <dt>Breaking input</dt><dd>A CPU-bound transform on a 2-vCPU container: 2 threads finish 1,000 records in about the same time as 32 threads, and the 32-thread run shows thousands of involuntary switches per second and higher tail latency. With a CPU quota (next section) it can be slower still.</dd>
+    <dt class="instead">Use instead</dt><dd>Find the bottleneck first (USE method in <a href="perf-sql.html#use">Performance</a>). Size CPU-bound pools near the core count, I/O-bound concurrency by Little’s Law against the downstream’s capacity.</dd>
+    <dt>Tell-tale sign</dt><dd>CPU at or near 100% of the quota, or a downstream already saturated, before you add threads.</dd>
+  </dl>
+</div>
+
+<h3 id="load-average">Load average, as Linux defines it</h3>
+
+<p><code>uptime</code> prints three numbers, for example <code>load average: 7.92, 6.10, 4.05</code>. They are exponentially damped moving averages over roughly 1, 5 and 15 minutes of the number of tasks that are <strong>running, runnable, or in uninterruptible sleep</strong>. That third group is Linux-specific (most other Unix systems count only CPU demand), and it is the source of most misreadings: a box with many threads stuck on a slow EBS volume or an NFS mount has a high load average and idle CPUs. Brendan Gregg’s 2017 article “Linux Load Averages: Solving the Mystery” traces this decision back to a 1993 kernel patch.</p>
+
+<p>Reading it: compare to the number of cores, then look at the trend (1-minute above 15-minute means rising), then split it. <code>vmstat 1</code> shows <code>r</code> (runnable) and <code>b</code> (blocked in D state) separately, and <code>us sy id wa st</code> shows where CPU time goes.</p>
+
+<div class="misfit" id="ff-load-average">
+  <p class="misfit-head"><span>Looks like it fits</span>“Load average 8 on 8 cores means 100% CPU”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>On a pure CPU workload, load roughly equal to core count does mean the cores are fully used, and that is how load is usually taught.</dd>
+    <dt class="fail">Why it fails</dt><dd>On Linux, load also counts tasks in uninterruptible I/O wait. It says nothing about which resource is busy, and it is an average over time, not an instant.</dd>
+    <dt>Breaking input</dt><dd>Eight threads blocked on reads from a throttled EBS volume, CPU 90% idle: <code>vmstat</code> shows <code>r</code> ≈ 0, <code>b</code> ≈ 8, high <code>wa</code>, and load average ≈ 8.</dd>
+    <dt class="instead">Use instead</dt><dd><code>vmstat 1</code> for runnable versus blocked, <code>mpstat -P ALL 1</code> for per-core CPU, <code>iostat -xz 1</code> for disk, and pressure stall information (<code>/proc/pressure/cpu</code>, <code>io</code>) where enabled.</dd>
+    <dt>Tell-tale sign</dt><dd>High load with low <code>us</code>+<code>sy</code>, high <code>wa</code>, or many processes in state <code>D</code> in <code>ps</code>.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">Load average is 12 on a 4-core instance, but CPU utilisation is 30%. What do you check, in order?</span></summary>
+  <div class="a">
+    <p>The gap between 12 and the roughly 1.2 cores of CPU demand must be tasks in uninterruptible sleep. <code>vmstat 1</code> confirms it: expect a large <code>b</code> column and noticeable <code>wa</code>. Then find which device: <code>iostat -xz 1</code> for high <code>await</code> and <code>%util</code> on a disk, or <code>mount</code> and <code>ps -eo state,pid,comm,wchan | awk '$1=="D"'</code> to see what the D-state tasks are waiting in (an NFS or EFS mount is a classic). On EC2, also check whether a gp2 volume ran out of burst credits or a gp3 volume is at its provisioned IOPS. The fix is in the storage path, not in adding CPU.</p>
+  </div>
+</details>
+
+<h3 id="throttling">CPU limits and throttling in containers</h3>
+
+<p>A container “CPU limit” on Linux is usually enforced by the CFS bandwidth controller (cgroup v1 <code>cpu.cfs_quota_us</code>, v2 <code>cpu.max</code>). It is not a slower CPU. It is a <strong>time budget per period</strong>: with the default 100 ms period, a limit of 1 CPU means the container’s threads together may run for 100 ms of CPU time in each 100 ms window. Four busy threads on a multi-core host spend that budget in 25 ms of wall time, and then <em>every thread in the container is paused for the remaining 75 ms</em>. A request that arrives at the wrong moment waits up to 75 ms before it even starts.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 290" role="img" aria-label="CPU quota throttling: with a 1-CPU limit and a 100 millisecond period, four threads running in parallel use the whole 100 millisecond budget in the first 25 milliseconds of each period and are then throttled for 75 milliseconds, so a request arriving during the throttled window waits.">
+      <defs>
+        <marker id="cs-os-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Limit 1 CPU = 100 ms of CPU time per 100 ms period</text>
+      <text x="16" y="50" class="t-small t-muted">four threads, all busy, on a host with spare cores</text>
+
+      <!-- labels column -->
+      <text x="100" y="91" text-anchor="end" class="t-small">thread 1</text>
+      <text x="100" y="121" text-anchor="end" class="t-small">thread 2</text>
+      <text x="100" y="151" text-anchor="end" class="t-small">thread 3</text>
+      <text x="100" y="181" text-anchor="end" class="t-small">thread 4</text>
+
+      <!-- timeline: x 120..840 = 0..200 ms, 3.6 px per ms -->
+      <!-- period 1: run 0-25 ms (x 120-210), throttled 25-100 (210-480) -->
+      <rect x="120" y="78" width="90" height="20" class="fill-accent"/>
+      <rect x="120" y="108" width="90" height="20" class="fill-accent"/>
+      <rect x="120" y="138" width="90" height="20" class="fill-accent"/>
+      <rect x="120" y="168" width="90" height="20" class="fill-accent"/>
+      <rect x="210" y="78" width="270" height="110" class="fill-trap" opacity="0.18"/>
+      <text x="345" y="138" text-anchor="middle" class="t-body t-trap">throttled 75 ms</text>
+      <!-- period 2 -->
+      <rect x="480" y="78" width="90" height="20" class="fill-accent"/>
+      <rect x="480" y="108" width="90" height="20" class="fill-accent"/>
+      <rect x="480" y="138" width="90" height="20" class="fill-accent"/>
+      <rect x="480" y="168" width="90" height="20" class="fill-accent"/>
+      <rect x="570" y="78" width="270" height="110" class="fill-trap" opacity="0.18"/>
+      <text x="705" y="138" text-anchor="middle" class="t-body t-trap">throttled 75 ms</text>
+
+      <!-- axis -->
+      <line x1="120" y1="204" x2="840" y2="204" class="edge"/>
+      <line x1="120" y1="198" x2="120" y2="210" class="edge"/>
+      <line x1="210" y1="198" x2="210" y2="210" class="edge"/>
+      <line x1="480" y1="198" x2="480" y2="210" class="edge"/>
+      <line x1="840" y1="198" x2="840" y2="210" class="edge"/>
+      <text x="120" y="226" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="210" y="226" text-anchor="middle" class="t-small t-muted">25 ms</text>
+      <text x="480" y="226" text-anchor="middle" class="t-small t-muted">100 ms</text>
+      <text x="840" y="226" text-anchor="middle" class="t-small t-muted">200 ms</text>
+
+      <!-- request arrival -->
+      <line x1="270" y1="256" x2="270" y2="192" class="edge-trap" marker-end="url(#cs-os-f2-ah)"/>
+      <text x="282" y="262" class="t-small t-trap">request arrives at 42 ms: waits until 100 ms before it can run</text>
+    </svg>
+  </div>
+  <figcaption><b>A CPU limit is a budget, and parallel threads spend it fast.</b> Average CPU over a minute might read 25% of the host, yet requests see 75 ms stalls every period. That is the classic “p99 spikes, CPU looks low” pattern in containers.</figcaption>
+</figure>
+
+<p>Check it directly: the cgroup’s <code>cpu.stat</code> has <code>nr_throttled</code> and <code>throttled_usec</code> (cgroup v2; v1 uses <code>throttled_time</code> in nanoseconds). If <code>nr_throttled</code> climbs with every period, you are being throttled regardless of what average utilisation says. Fixes: fewer busy threads (GC threads count too), a higher limit, or no CPU limit with a sensible request, depending on your platform’s policy (<a href="cs-containers.html">Containers, VMs &amp; serverless</a> covers the trade-off).</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: your runtime may not know it is in a container</p>
+  <p>Modern JVMs (JDK 10+, backported to 8u191) read the cgroup CPU limit and report it from <code>Runtime.availableProcessors()</code>, which sizes GC threads, the common <code>ForkJoinPool</code> and many framework pools. CPython’s <code>os.cpu_count()</code> returns the host’s logical CPUs, not your quota: a container limited to 2 CPUs on a 64-core node sees 64, and code that starts <code>cpu_count()</code> worker processes starts 64. Python 3.13 added <code>os.process_cpu_count()</code>, which respects CPU affinity but still not the CFS quota. <b>Use it:</b> set worker counts explicitly from configuration in containers, and log the value your runtime detects at startup.</p>
+</aside>
+
+<h2 id="io-models">I/O models: how one thread serves thousands of connections</h2>
+
+<p>A service holding 10,000 open WebSocket or keep-alive connections, of which maybe 50 have data at any instant, is the problem every I/O model answers. There are two basic shapes.</p>
+
+<h3 id="blocking-io">Blocking I/O: one thread per connection</h3>
+
+<p>In the classic model, a thread calls <code>read()</code> on a socket and the kernel puts the thread to sleep until data arrives. The code is simple and sequential: read the request, call the database, write the response. The cost is one thread per concurrent connection. With platform threads that means a stack reservation, a kernel task and scheduler work for each, and a pool that caps concurrency at its size. Servlet containers, JDBC, <code>requests</code> and boto3 all work this way. It is a perfectly good model up to a few hundred or a few thousand concurrent operations.</p>
+
+<h3 id="event-loop">Non-blocking I/O and readiness: the event loop</h3>
+
+<p>Put the socket in non-blocking mode and <code>read()</code> never sleeps: if there is no data it returns immediately with <code>EAGAIN</code>. That alone would force you to poll in a loop. The missing piece is a kernel facility that answers <em>which of these thousands of descriptors are ready right now?</em> On Linux that is <strong>epoll</strong>; on macOS and the BSDs, <strong>kqueue</strong>. You register descriptors once, then call <code>epoll_wait</code>, which sleeps until at least one is ready and returns just the ready ones. Its cost scales with the number of ready descriptors, not the number registered.</p>
+
+<p>An <strong>event loop</strong> is a thread running this cycle forever: wait for readiness, run the handler for each ready descriptor (parse bytes, start a database call, write a response), repeat. One thread can serve thousands of connections because it never waits on any single one. It waits on all of them at once, in one syscall.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 430" role="img" aria-label="Left: blocking I/O, one thread per connection, most threads asleep in the kernel waiting for data. Right: an event loop, one thread calling epoll_wait over thousands of registered sockets, receiving only the ready ones and running a short handler for each; any handler that blocks stalls every connection.">
+      <defs>
+        <marker id="cs-os-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-os-f3-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Blocking: a thread per connection</text>
+      <text x="470" y="30" class="t-title">Event loop: one thread, many sockets</text>
+
+      <!-- LEFT panel -->
+      <text x="40" y="66" class="t-small t-muted">conn</text>
+      <text x="170" y="66" class="t-small t-muted">thread</text>
+      <text x="300" y="66" class="t-small t-muted">state</text>
+
+      <rect x="30" y="80" width="80" height="34" rx="6" class="box"/><text x="70" y="102" text-anchor="middle">sock 7</text>
+      <rect x="150" y="80" width="110" height="34" rx="6" class="box-accent"/><text x="205" y="102" text-anchor="middle">T1</text>
+      <text x="280" y="102" class="t-small t-accent">running handler</text>
+      <line x1="110" y1="97" x2="148" y2="97" class="edge"/>
+
+      <rect x="30" y="126" width="80" height="34" rx="6" class="box"/><text x="70" y="148" text-anchor="middle">sock 8</text>
+      <rect x="150" y="126" width="110" height="34" rx="6" class="box"/><text x="205" y="148" text-anchor="middle">T2</text>
+      <text x="280" y="148" class="t-small t-muted">asleep in read()</text>
+      <line x1="110" y1="143" x2="148" y2="143" class="edge"/>
+
+      <rect x="30" y="172" width="80" height="34" rx="6" class="box"/><text x="70" y="194" text-anchor="middle">sock 9</text>
+      <rect x="150" y="172" width="110" height="34" rx="6" class="box"/><text x="205" y="194" text-anchor="middle">T3</text>
+      <text x="280" y="194" class="t-small t-muted">asleep in read()</text>
+      <line x1="110" y1="189" x2="148" y2="189" class="edge"/>
+
+      <text x="70" y="232" text-anchor="middle" class="t-muted">⋮</text>
+      <text x="205" y="232" text-anchor="middle" class="t-muted">⋮</text>
+
+      <rect x="30" y="250" width="80" height="34" rx="6" class="box"/><text x="70" y="272" text-anchor="middle">sock N</text>
+      <rect x="150" y="250" width="110" height="34" rx="6" class="box"/><text x="205" y="272" text-anchor="middle">TN</text>
+      <text x="280" y="272" class="t-small t-muted">asleep in read()</text>
+      <line x1="110" y1="267" x2="148" y2="267" class="edge"/>
+
+      <rect x="30" y="310" width="380" height="96" rx="8" class="box-2"/>
+      <text x="44" y="334" class="t-body">N connections → N threads</text>
+      <text x="44" y="356" class="t-small t-muted">simple sequential code; each thread costs a stack</text>
+      <text x="44" y="374" class="t-small t-muted">and a kernel task; the pool size caps concurrency</text>
+      <text x="44" y="392" class="t-small t-muted">(virtual threads remove most of that cost)</text>
+
+      <!-- divider -->
+      <line x1="440" y1="60" x2="440" y2="410" class="grid-line"/>
+
+      <!-- RIGHT panel -->
+      <rect x="470" y="70" width="170" height="150" rx="8" class="box"/>
+      <text x="555" y="94" text-anchor="middle" class="t-body">registered fds</text>
+      <text x="555" y="116" text-anchor="middle" class="t-small t-muted">sock 7, 8, 9, …</text>
+      <text x="555" y="134" text-anchor="middle" class="t-small t-muted">10,000 sockets</text>
+      <rect x="490" y="152" width="130" height="24" rx="4" class="box-accent"/>
+      <text x="555" y="169" text-anchor="middle" class="t-small">ready: 8, 4021</text>
+      <text x="555" y="204" text-anchor="middle" class="t-small t-muted">kernel (epoll / kqueue)</text>
+
+      <rect x="700" y="70" width="180" height="70" rx="8" class="box-accent"/>
+      <text x="790" y="98" text-anchor="middle" class="t-body">event loop thread</text>
+      <text x="790" y="120" text-anchor="middle" class="t-small t-muted">epoll_wait(…) sleeps</text>
+
+      <path d="M 642 164 C 670 164, 670 110, 698 110" class="edge-accent" fill="none" marker-end="url(#cs-os-f3-ah-acc)"/>
+      <text x="670" y="198" text-anchor="middle" class="t-small t-accent">ready</text>
+      <text x="670" y="214" text-anchor="middle" class="t-small t-accent">list</text>
+
+      <rect x="700" y="170" width="180" height="34" rx="6" class="box"/>
+      <text x="790" y="192" text-anchor="middle">handle(8): parse</text>
+      <rect x="700" y="212" width="180" height="34" rx="6" class="box"/>
+      <text x="790" y="234" text-anchor="middle">handle(4021): write</text>
+      <line x1="790" y1="140" x2="790" y2="168" class="edge-strong" marker-end="url(#cs-os-f3-ah)"/>
+
+      <path d="M 882 229 C 896 229, 896 105, 882 105" class="edge-strong" fill="none" marker-end="url(#cs-os-f3-ah)"/>
+
+      <rect x="470" y="270" width="410" height="136" rx="8" class="box-trap"/>
+      <text x="484" y="294" class="t-body t-trap">The one rule: never block the loop thread</text>
+      <text x="484" y="318" class="t-small">a handler that calls a blocking API (JDBC, boto3,</text>
+      <text x="484" y="336" class="t-small">time.sleep, a sync HTTP client) or burns CPU for</text>
+      <text x="484" y="354" class="t-small">300 ms stops ALL 10,000 connections for 300 ms</text>
+      <text x="484" y="378" class="t-small t-muted">fix: async client, or hand the call to a worker</text>
+      <text x="484" y="396" class="t-small t-muted">pool / virtual thread and resume on completion</text>
+    </svg>
+  </div>
+  <figcaption><b>Blocking I/O parks a thread per waiting connection; an event loop parks one thread on all of them.</b> On the right, the kernel returns only the ready descriptors, and the loop thread runs a short handler for each before waiting again. The price is the rule in red: every handler must return quickly.</figcaption>
+</figure>
+
+<h3 id="jvm-io">How Java maps onto this: NIO, Netty, Vert.x, Quarkus</h3>
+
+<ul>
+  <li><strong>Java NIO</strong> (<code>java.nio.channels.Selector</code>) is the JDK’s wrapper over readiness APIs: it uses epoll on Linux and kqueue on macOS.</li>
+  <li><strong>Netty</strong> builds event loops on NIO (or on its own native epoll and kqueue transports). Each event loop is one thread owning many channels.</li>
+  <li><strong>Vert.x</strong> runs on Netty. It creates event loop threads (by default twice the number of cores) and a separate worker pool for blocking code. Its blocked-thread checker logs a warning like <code>Thread vert.x-eventloop-thread-0 has been blocked for 2345 ms, time limit is 2000 ms</code> when a handler holds a loop thread too long.</li>
+  <li><strong>Quarkus</strong> runs its HTTP layer on Vert.x. In Quarkus REST (formerly RESTEasy Reactive), the method signature chooses the thread in recent versions: methods returning <code>Uni</code>, <code>Multi</code> or <code>CompletionStage</code> run on the event loop; methods returning plain values run on a worker thread. <code>@Blocking</code> and <code>@NonBlocking</code> override that, and <code>@RunOnVirtualThread</code> runs the method on a virtual thread. Check your version’s guide, because the defaults have changed over releases.</li>
+  <li><strong>Virtual threads</strong> (Java 21) give back the blocking programming model at event-loop cost: when a virtual thread blocks on a socket, the JDK parks it and its carrier thread runs another. Caveat: blocking while holding a <code>synchronized</code> monitor pinned the carrier until JDK 24 (JEP 491). See <a href="conc-foundations.html#virtual-threads">virtual threads</a>.</li>
+</ul>
+
+<h3 id="python-io">How Python maps onto it: asyncio</h3>
+
+<p><code>asyncio</code>’s event loop uses the <code>selectors</code> module, which picks epoll on Linux and kqueue on macOS. Each <code>await</code> on I/O registers interest and yields control back to the loop, which runs other coroutines until the descriptor is ready. One thread, cooperative switching: a coroutine runs until it awaits, and nothing can interrupt it before that. (Background in <a href="conc-foundations.html#asyncio">Python asyncio</a>.)</p>
+
+<p>So an <code>async def</code> handler that calls boto3, <code>requests</code>, a sync database driver, <code>time.sleep</code>, or does 300 ms of CPU work stops every other coroutine for that long. The fixes: an async client (aiobotocore, httpx’s async client, asyncpg), or <code>await asyncio.to_thread(blocking_fn, …)</code> to run the call on a worker thread. Run with <code>PYTHONASYNCIODEBUG=1</code> (or <code>asyncio.run(main(), debug=True)</code>) and the loop logs any callback that holds it longer than 100 ms by default.</p>
+
+<p>The demo below measures both halves. First, 50 waits of 100 ms each: 5 blocking threads need 10 rounds, while one event-loop thread (or Java virtual threads) waits for all of them at once. Second, a 10 ms heartbeat on the loop: a handler that blocks the loop thread for 300 ms creates a 300 ms gap, while the same wait moved to a worker thread leaves the heartbeat regular.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+N, WAIT = 50, 0.1          # 50 requests, each waiting 100 ms on "the network"
+
+
+def blocking_call(_: int) -&gt; None:
+    time.sleep(WAIT)        # the thread is parked in the kernel until the wait ends
+
+
+async def non_blocking_call() -&gt; None:
+    await asyncio.sleep(WAIT)   # registers a wake-up and gives the thread back to the loop
+
+
+def with_pool(workers: int) -&gt; float:
+    start = time.perf_counter()
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(blocking_call, range(N)))
+    return time.perf_counter() - start
+
+
+async def with_event_loop() -&gt; float:
+    start = time.perf_counter()
+    await asyncio.gather(*(non_blocking_call() for _ in range(N)))
+    return time.perf_counter() - start
+
+
+async def worst_tick_gap(handler) -&gt; float:
+    """Run a 10 ms heartbeat on the loop while `handler` runs; return the longest gap seen."""
+    gaps: list[float] = []
+    done = asyncio.Event()
+
+    async def heartbeat() -&gt; None:
+        last = time.perf_counter()
+        while not done.is_set():
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0.05)
+    await handler()
+    await asyncio.sleep(0.05)
+    done.set()
+    await beat
+    return max(gaps)
+
+
+async def handler_blocks_loop() -&gt; None:
+    time.sleep(0.3)                          # a sync SDK call inside async code: freezes everything
+
+
+async def handler_offloads() -&gt; None:
+    await asyncio.to_thread(time.sleep, 0.3)  # same wait, on a worker thread
+
+
+if __name__ == "__main__":
+    pool5 = with_pool(5)
+    pool50 = with_pool(50)
+    loop1 = asyncio.run(with_event_loop())
+    assert pool5 &gt;= 0.9, pool5               # 50 waits / 5 threads = 10 rounds of 100 ms
+    assert pool50 &lt; 0.6 and loop1 &lt; 0.6      # everything waits at once
+    bad = asyncio.run(worst_tick_gap(handler_blocks_loop))
+    good = asyncio.run(worst_tick_gap(handler_offloads))
+    assert bad &gt;= 0.28, bad
+    assert good &lt; 0.15, good
+    print(f"5 threads: {pool5:.2f}s  50 threads: {pool50:.2f}s  1 event-loop thread: {loop1:.2f}s")
+    print(f"worst heartbeat gap: blocking handler {bad * 1000:.0f} ms, offloaded {good * 1000:.0f} ms")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+public class EventLoopDemo {
+    static final int N = 50;
+    static final long WAIT_MS = 100;
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    /** Time to finish N blocking waits on the given executor (close() waits for all tasks). */
+    static long elapsedMs(ExecutorService executor) {
+        long start = System.nanoTime();
+        try (executor) {
+            for (int i = 0; i &lt; N; i++) executor.submit(() -&gt; sleep(WAIT_MS));
+        }
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    /** A single "event loop" thread runs a 10 ms heartbeat; a handler then runs on it. */
+    static long worstGapMs(boolean offload) throws InterruptedException {
+        ScheduledExecutorService loop = Executors.newSingleThreadScheduledExecutor();
+        ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+        List&lt;Long&gt; ticks = new ArrayList&lt;&gt;();          // only the loop thread writes it
+        loop.scheduleAtFixedRate(() -&gt; ticks.add(System.nanoTime()), 0, 10, TimeUnit.MILLISECONDS);
+        Thread.sleep(50);
+        Runnable blockingCall = () -&gt; sleep(300);       // e.g. a JDBC query or a sync HTTP call
+        if (offload) loop.execute(() -&gt; workers.execute(blockingCall)); // like Vert.x executeBlocking
+        else loop.execute(blockingCall);                // runs ON the loop thread
+        Thread.sleep(500);
+        loop.shutdown();
+        check(loop.awaitTermination(2, TimeUnit.SECONDS), "loop did not stop");
+        workers.close();
+        long worst = 0;
+        for (int i = 1; i &lt; ticks.size(); i++) worst = Math.max(worst, ticks.get(i) - ticks.get(i - 1));
+        return worst / 1_000_000;
+    }
+
+    public static void main(String[] args) throws Exception {
+        long fixed5 = elapsedMs(Executors.newFixedThreadPool(5));
+        long virtual = elapsedMs(Executors.newVirtualThreadPerTaskExecutor());
+        check(fixed5 &gt;= 900, "5 platform threads need 10 rounds: " + fixed5);
+        check(virtual &lt; 600, "virtual threads all wait at once: " + virtual);
+
+        long bad = worstGapMs(false);
+        long good = worstGapMs(true);
+        check(bad &gt;= 250, "blocking on the loop should stall the heartbeat: " + bad);
+        check(good &lt; 150, "offloading should keep the heartbeat regular: " + good);
+
+        System.out.printf("5 platform threads: %d ms, virtual threads: %d ms%n", fixed5, virtual);
+        System.out.printf("worst heartbeat gap: blocking %d ms, offloaded %d ms%n", bad, good);
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note"><code>time.sleep</code> and <code>Thread.sleep</code> stand in for a blocking network call; to the scheduler they look the same (a thread asleep in the kernel). The Java “event loop” is a single-threaded scheduled executor, which has the same property as a Vert.x loop: anything slow on that thread delays everything queued behind it. The heartbeat gap is the metric to borrow: an event-loop lag gauge in production catches blocking calls before customers do.</p>
+
+<div class="misfit" id="ff-async-cpu">
+  <p class="misfit-head"><span>Looks like it fits</span>“Make it async so the CPU-heavy part runs faster”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Async rewrites famously turn slow I/O-heavy services into fast ones, so “async” gets filed under “faster”.</dd>
+    <dt class="fail">Why it fails</dt><dd>Async overlaps <em>waiting</em>. CPU work still runs on one thread, and in an event loop it also blocks every other request for its duration. Python’s GIL means threads do not parallelise pure-Python CPU work either.</dd>
+    <dt>Breaking input</dt><dd>An <code>async def</code> endpoint that spends 200 ms building a PDF: at 10 concurrent requests the last one waits about 2 seconds, and health checks time out meanwhile.</dd>
+    <dt class="instead">Use instead</dt><dd>Process pool (<code>ProcessPoolExecutor</code>) or a separate worker service for Python CPU work; a bounded worker pool sized near the core count in Java; or move the work to a queue.</dd>
+    <dt>Tell-tale sign</dt><dd>A profile where your own code, not waiting, dominates the request time.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: epoll does not work for regular files</p>
+  <p>Readiness APIs are for things that can be “not ready”: sockets, pipes, terminals. A regular file is always considered ready, and Linux rejects adding one to epoll (<code>EPERM</code>). A disk read that misses the page cache still blocks the calling thread. That is why event-loop runtimes hand file I/O to thread pools (Node’s libuv does, and so do Python libraries like aiofiles), and why <code>io_uring</code>, a newer Linux completion-based interface, exists. <b>Use it:</b> treat file reads and writes inside an event loop as blocking calls, and offload large ones.</p>
+</aside>
+
+<h2 id="signals">Signals and graceful shutdown</h2>
+
+<p>A <strong>signal</strong> is a small asynchronous notification the kernel delivers to a process: a number, nothing else. The process can run a handler for most signals, ignore some, or accept the default action, which for most of them is to terminate. Two signals cannot be caught, blocked or ignored: <code>SIGKILL</code> (9) and <code>SIGSTOP</code>.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Signal</th><th>No.</th><th>Who sends it</th><th>What to do with it</th></tr></thead>
+  <tbody>
+    <tr><td><code>SIGTERM</code></td><td class="num">15</td><td><code>kill</code>, <code>docker stop</code>, Kubernetes, ECS, systemd</td><td>Shut down gracefully. This is the polite request.</td></tr>
+    <tr><td><code>SIGINT</code></td><td class="num">2</td><td>Ctrl-C in a terminal</td><td>Python raises <code>KeyboardInterrupt</code>; the JVM runs shutdown hooks</td></tr>
+    <tr><td><code>SIGKILL</code></td><td class="num">9</td><td><code>kill -9</code>, the OOM killer, orchestrators after the grace period</td><td>Nothing. The process is gone; no handler, no <code>finally</code>, no flush</td></tr>
+    <tr><td><code>SIGQUIT</code></td><td class="num">3</td><td><code>kill -3</code></td><td>The JVM prints a thread dump to stdout and keeps running</td></tr>
+    <tr><td><code>SIGHUP</code></td><td class="num">1</td><td>Terminal closed; by convention “reload config”</td><td>Nginx and many daemons reload; default action terminates</td></tr>
+    <tr><td><code>SIGPIPE</code></td><td class="num">13</td><td>Writing to a closed pipe or socket</td><td>Python ignores it at startup so you get <code>BrokenPipeError</code></td></tr>
+    <tr><td><code>SIGSEGV</code></td><td class="num">11</td><td>The CPU, on an invalid memory access</td><td>A native crash: JNI, a C extension, or a JVM bug</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="exit-codes">Exit codes 137 and 143</h3>
+
+<p>When a process is killed by signal N, shells, Docker, Kubernetes and ECS report its exit code as <strong>128 + N</strong>. So <strong>137 = 128 + 9</strong> (SIGKILL) and <strong>143 = 128 + 15</strong> (SIGTERM). 139 is SIGSEGV. A JVM that receives SIGTERM runs its shutdown hooks and then exits with 143 even when the shutdown was perfectly clean, so 143 from Java is normal during deploys.</p>
+
+<p>137 is the one to investigate, and it does not by itself mean “out of memory”. Two very different causes produce it: the OOM killer, or an orchestrator that sent SIGTERM, waited out the grace period, and then sent SIGKILL. Tell them apart with the termination reason (<code>OOMKilled</code> in Kubernetes, the ECS stopped reason) and timing: a kill exactly 30 seconds after a stop was requested is a grace-period kill.</p>
+
+<details class="think">
+  <summary><span class="q">Your Java service exits with 143 on every deploy. A colleague wants to “fix the crash”. What do you tell them?</span></summary>
+  <div class="a">
+    <p>143 means “terminated by SIGTERM”, which is exactly what the orchestrator sends on every deploy. The JVM handles SIGTERM by running shutdown hooks and then exiting with 128 + 15, even if every hook finished cleanly. The question to ask is not the exit code but whether the shutdown was graceful: did in-flight requests complete, were offsets or checkpoints committed, did the process exit before the grace period? Check the logs for your shutdown messages and for any requests failing during deploys. A 137 after a stop request would be the real problem.</p>
+  </div>
+</details>
+
+<h3 id="graceful">What a graceful shutdown does</h3>
+
+<p>When SIGTERM arrives, a well-behaved service:</p>
+<ol>
+  <li><strong>Stops taking new work.</strong> Fails its readiness check or deregisters from the load balancer; stops polling SQS or Kinesis; stops accepting connections.</li>
+  <li><strong>Finishes in-flight work, with a deadline</strong> shorter than the grace period.</li>
+  <li><strong>Commits progress.</strong> Deletes processed SQS messages, checkpoints Kinesis sequence numbers, commits Kafka offsets, flushes buffered writes, logs and metrics.</li>
+  <li><strong>Releases resources</strong> (connections, locks, leases) and exits.</li>
+</ol>
+
+<p>The orchestrator’s side of the contract is the grace period: Kubernetes waits <code>terminationGracePeriodSeconds</code> (default 30 s), ECS waits the container’s <code>stopTimeout</code> (default 30 s), <code>docker stop</code> waits 10 s. Then SIGKILL. One Kubernetes subtlety: removing the pod from Service endpoints happens in parallel with SIGTERM, so for a short window new requests can still arrive after the signal. A short <code>preStop</code> sleep is the usual workaround.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="Shutdown timeline with a 30 second grace period. Top row, graceful: SIGTERM at zero, stop accepting work, drain in-flight work, commit offsets, exit within a few seconds. Bottom row, SIGTERM ignored: the process keeps working until 30 seconds, then SIGKILL ends it mid-job with exit code 137 and uncommitted work.">
+      <defs>
+        <marker id="cs-os-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cs-os-f4-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">From SIGTERM to exit: the grace period</text>
+
+      <!-- axis: x 140..860 = 0..30 s, 24 px per s -->
+      <line x1="140" y1="280" x2="860" y2="280" class="edge"/>
+      <line x1="140" y1="274" x2="140" y2="286" class="edge"/>
+      <line x1="860" y1="274" x2="860" y2="286" class="edge"/>
+      <text x="140" y="302" text-anchor="middle" class="t-small t-muted">0 s</text>
+      <text x="860" y="302" text-anchor="middle" class="t-small t-muted">30 s</text>
+      <text x="500" y="302" text-anchor="middle" class="t-small t-muted">grace period (Kubernetes / ECS default)</text>
+
+      <!-- SIGTERM marker -->
+      <line x1="140" y1="62" x2="140" y2="270" class="edge-strong dashed"/>
+      <text x="146" y="72" class="t-small">SIGTERM</text>
+      <!-- SIGKILL marker -->
+      <line x1="860" y1="62" x2="860" y2="270" class="edge-trap dashed"/>
+      <text x="854" y="72" text-anchor="end" class="t-small t-trap">SIGKILL</text>
+
+      <!-- Row 1 graceful -->
+      <text x="128" y="114" text-anchor="end" class="t-small">graceful</text>
+      <rect x="140" y="96" width="48" height="28" rx="4" class="box-accent"/>
+      <text x="164" y="115" text-anchor="middle" class="t-small">stop</text>
+      <rect x="190" y="96" width="126" height="28" rx="4" class="box"/>
+      <text x="253" y="115" text-anchor="middle" class="t-small">drain in-flight</text>
+      <rect x="318" y="96" width="72" height="28" rx="4" class="box"/>
+      <text x="354" y="115" text-anchor="middle" class="t-small">commit</text>
+      <rect x="392" y="96" width="60" height="28" rx="4" class="box-drill"/>
+      <text x="422" y="115" text-anchor="middle" class="t-small">exit</text>
+      <text x="464" y="115" class="t-small t-drill">exit 0 (Python handler) or 143 (JVM), nothing lost</text>
+
+      <!-- Row 2 slow hook but deadline -->
+      <text x="128" y="174" text-anchor="end" class="t-small">deadline</text>
+      <rect x="140" y="156" width="48" height="28" rx="4" class="box-accent"/>
+      <text x="164" y="175" text-anchor="middle" class="t-small">stop</text>
+      <rect x="190" y="156" width="480" height="28" rx="4" class="box"/>
+      <text x="430" y="175" text-anchor="middle" class="t-small">drain, but give up at 20 s (below the grace period)</text>
+      <rect x="672" y="156" width="60" height="28" rx="4" class="box-drill"/>
+      <text x="702" y="175" text-anchor="middle" class="t-small">exit</text>
+      <text x="744" y="175" class="t-small t-muted">rest retried</text>
+
+      <!-- Row 3 ignored -->
+      <text x="128" y="234" text-anchor="end" class="t-small t-trap">ignored</text>
+      <rect x="140" y="216" width="718" height="28" rx="4" class="box-trap"/>
+      <text x="500" y="235" text-anchor="middle" class="t-small">keeps polling and processing; never hears SIGTERM (e.g. a shell as PID 1)</text>
+      <text x="852" y="262" text-anchor="end" class="t-small t-trap">killed mid-job: exit 137</text>
+    </svg>
+  </div>
+  <figcaption><b>The grace period is a deadline you must beat, not a delay you can ignore.</b> The top row is the goal. The middle row is the safe fallback: bound the drain so you always exit on your own terms. The bottom row is what happens when SIGTERM never reaches your code: SIGKILL at 30 seconds, mid-job, with no chance to commit.</figcaption>
+</figure>
+
+<p>The demo runs the service as a real child process and plays orchestrator: SIGTERM, wait out a grace period, then SIGKILL. In Python it compares no handler (default action: exit 143, nothing drained, no <code>finally</code> or <code>atexit</code>), a handler that drains (exit 0), and a process that ignores SIGTERM (killed, 137). In Java, a shutdown hook drains in-flight work (exit 143 with work finished), and a hook that blocks on something slow overruns the grace period and ends in 137.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import signal
+import subprocess
+import sys
+import time
+
+# The service under test. It runs in a child process so we can really signal it.
+SERVICE = r"""
+import signal, sys, threading, time
+mode = sys.argv[1]
+stopping = threading.Event()
+if mode == "graceful":
+    signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
+elif mode == "ignores-term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+# mode "default": no handler, so SIGTERM's default action (terminate) applies
+print("ready", flush=True)
+done = 0
+while not stopping.is_set():
+    time.sleep(0.05)      # one unit of in-flight work; a handler does not cut it short
+    done += 1
+    print(f"finished job {done}", flush=True)
+print("drained: stopped taking work, exiting 0", flush=True)
+sys.exit(0)
+"""
+
+
+def stop_like_an_orchestrator(mode: str, grace_s: float = 1.0) -&gt; tuple[int, str]:
+    """SIGTERM, wait up to the grace period, then SIGKILL. Returns (shell exit code, output)."""
+    child = subprocess.Popen([sys.executable, "-I", "-c", SERVICE, mode],
+                             stdout=subprocess.PIPE, text=True)
+    assert child.stdout.readline().strip() == "ready"
+    time.sleep(0.12)                          # let it get some work in flight
+    child.send_signal(signal.SIGTERM)
+    try:
+        child.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        child.kill()                          # SIGKILL: cannot be caught, blocked or ignored
+        child.wait()
+    output = child.stdout.read()
+    child.stdout.close()
+    rc = child.returncode                     # Python reports "killed by signal N" as -N
+    return (128 + -rc if rc &lt; 0 else rc), output   # shells and Docker report it as 128 + N
+
+
+if __name__ == "__main__":
+    code, out = stop_like_an_orchestrator("default")
+    assert code == 143 and "drained" not in out      # 143 = 128 + 15 (SIGTERM)
+    code, out = stop_like_an_orchestrator("graceful")
+    assert code == 0 and "drained" in out
+    code, out = stop_like_an_orchestrator("ignores-term", grace_s=0.5)
+    assert code == 137 and "drained" not in out      # 137 = 128 + 9 (SIGKILL)
+    print("default handler -&gt; 143, graceful -&gt; 0, ignores SIGTERM -&gt; 137 after the grace period")
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class GracefulShutdownDemo {
+    /** The service under test, started as a separate JVM so it can really be signalled. */
+    static class Service {
+        public static void main(String[] args) throws Exception {
+            boolean stuckHook = args[0].equals("stuck-hook");
+            AtomicBoolean stopping = new AtomicBoolean();
+            CountDownLatch drained = new CountDownLatch(1);
+            Thread worker = new Thread(() -&gt; {
+                int done = 0;
+                while (!stopping.get()) {
+                    try { Thread.sleep(50); } catch (InterruptedException e) { return; } // one unit of work
+                    System.out.println("finished job " + (++done));
+                }
+                System.out.println("drained");
+                drained.countDown();
+            });
+            worker.start();
+            // Runs on SIGTERM (and on System.exit). Never runs on SIGKILL.
+            Runtime.getRuntime().addShutdownHook(new Thread(() -&gt; {
+                try {
+                    if (stuckHook) Thread.sleep(10_000);  // e.g. a remote "deregister" call with no timeout
+                    stopping.set(true);                   // 1. stop taking new work
+                    drained.await(2, TimeUnit.SECONDS);   // 2. finish in-flight work, with a deadline
+                } catch (InterruptedException ignored) { }
+            }));
+            System.out.println("ready");
+            worker.join();
+        }
+    }
+
+    record Result(int exitCode, String output) { }
+
+    static Result stopLikeAnOrchestrator(String mode, long graceMs) throws Exception {
+        // Output goes to a file: Process.destroy() closes the parent's pipes, so a pipe would lose the tail.
+        Path log = Files.createTempFile("service", ".log");
+        String java = ProcessHandle.current().info().command().orElse("java");
+        Process p = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
+                "GracefulShutdownDemo$Service", mode).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!Files.readString(log).contains("ready")) {
+            check(System.nanoTime() &lt; deadline, "service did not start");
+            Thread.sleep(10);
+        }
+        Thread.sleep(120);                                 // let it get some work in flight
+        p.destroy();                                       // SIGTERM on Linux and macOS
+        if (!p.waitFor(graceMs, TimeUnit.MILLISECONDS)) {
+            p.destroyForcibly();                           // SIGKILL
+            p.waitFor();
+        }
+        String output = Files.readString(log);
+        Files.delete(log);
+        return new Result(p.exitValue(), output);           // Java reports signal N as 128 + N
+    }
+
+    static void check(boolean ok, String msg) {
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Result graceful = stopLikeAnOrchestrator("graceful", 3_000);
+        check(graceful.exitCode() == 143, "a JVM stopped by SIGTERM exits 143, hooks or not: " + graceful.exitCode());
+        check(graceful.output().contains("drained"), "the hook let in-flight work finish");
+
+        Result stuck = stopLikeAnOrchestrator("stuck-hook", 1_000);
+        check(stuck.exitCode() == 137, "a hook that overruns the grace period ends in SIGKILL: " + stuck.exitCode());
+        check(!stuck.output().contains("drained"), "the drain never completed");
+
+        System.out.println("graceful: 143 with work drained; stuck hook: 137, nothing drained");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The Python handler only sets a flag; the real work happens in the main loop, which is the safe pattern because signal handlers run between bytecodes at arbitrary points. Since Python 3.5, a <code>time.sleep</code> interrupted by a handler resumes for its remaining time, so the in-flight job finishes. In Java, shutdown hooks run concurrently with your other threads, which keep running until the hooks finish; the stuck hook models a “deregister” call made without a timeout. Every remote call in a shutdown path needs one. In Quarkus, prefer the framework’s shutdown events and <code>quarkus.shutdown.timeout</code> over raw hooks.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: PID 1 ignores signals it has no handler for</p>
+  <p>In a container, your entrypoint runs as PID 1 of its PID namespace, and Linux treats that process specially: signals for which it has not installed a handler are not delivered from inside the namespace, and from outside only SIGKILL and SIGSTOP are forced through. The JVM installs a SIGTERM handler, so <code>java</code> as PID 1 shuts down. CPython does not install one by default, so a plain <code>python app.py</code> as PID 1 silently ignores <code>docker stop</code> and dies 10 or 30 seconds later by SIGKILL. And a Dockerfile <code>CMD</code> in shell form (<code>CMD python app.py</code>) makes <code>/bin/sh</code> PID 1, which typically does not forward SIGTERM to your program at all. <b>Use it:</b> use exec form (<code>CMD ["python", "app.py"]</code>), or <code>exec</code> in entrypoint scripts, install a SIGTERM handler, and consider a tiny init such as tini (<code>docker run --init</code>). More in <a href="cs-containers.html">Containers, VMs &amp; serverless</a>.</p>
+</aside>
+
+<div class="misfit" id="ff-kill-9">
+  <p class="misfit-head"><span>Looks like it fits</span><code>kill -9</code> to restart it cleanly</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It always works, immediately, even when the process is hung. Plain <code>kill</code> “didn’t do anything”.</dd>
+    <dt class="fail">Why it fails</dt><dd>SIGKILL skips every handler, <code>finally</code> block, shutdown hook and buffer flush. In-flight requests fail, uncommitted offsets are reprocessed, buffered logs and metrics vanish, temporary files and leases stay behind. If SIGTERM “did nothing”, that is a bug to fix (often the PID 1 problem), not a reason to skip it.</dd>
+    <dt>Breaking input</dt><dd>The Python demo’s <code>ignores-term</code> case: work in progress, no “drained” line, exit 137. A Kinesis consumer killed this way reprocesses its last batch from the previous checkpoint.</dd>
+    <dt class="instead">Use instead</dt><dd><code>kill -TERM</code>, wait a bounded time, then <code>-KILL</code> only if needed. For a hung JVM, take a thread dump first with <code>kill -3</code> so you learn why.</dd>
+    <dt>Tell-tale sign</dt><dd>Duplicates or gaps after every restart; exit code 137 in deploy logs.</dd>
+  </dl>
+</div>
+
+<h2 id="caches">CPU caches and false sharing, briefly</h2>
+
+<p>The CPU does not read single bytes from RAM. It moves memory in <strong>cache lines</strong>, 64 bytes on x86 and most ARM server cores (Apple’s M-series use 128). A hit in the L1 cache costs about a nanosecond; a trip to main memory around a hundred (the full ladder is in <a href="sys-napkin.html#numbers">Numbers every engineer should know</a>). Two practical consequences. Sequential access over a contiguous array is fast because each line fetched serves the next several elements; chasing pointers through a linked structure or an <code>ArrayList&lt;Integer&gt;</code> of boxed objects is slower because every step can miss. And when two threads on different cores write <em>different</em> variables that happen to share a cache line, the line ping-pongs between the cores’ caches: <strong>false sharing</strong>. It looks like contention with no lock in sight. <code>LongAdder</code> exists partly for this reason (see <a href="conc-foundations.html#longadder">LongAdder</a>). You will rarely need to fix false sharing yourself in service code, but you should recognise it in a benchmark that scales worse than it should.</p>
+
+<h2 id="time">Time: wall clock vs monotonic clock</h2>
+
+<p>The OS gives you two different clocks, and mixing them up produces bugs that appear once a month.</p>
+<ul>
+  <li>The <strong>wall clock</strong> (<code>System.currentTimeMillis()</code>, <code>Instant.now()</code>, Python <code>time.time()</code>, <code>datetime.now()</code>) tells you the date and time. NTP or chrony can adjust it, usually by slewing it gradually but sometimes by stepping it; an administrator or a VM restore can set it. It can jump backwards.</li>
+  <li>The <strong>monotonic clock</strong> (<code>System.nanoTime()</code>, Python <code>time.monotonic()</code> and <code>time.perf_counter()</code>) only moves forward at a steady rate from an arbitrary starting point. Its absolute value means nothing; differences between two readings are reliable.</li>
+</ul>
+
+<p>Rule: <strong>timestamps</strong> (log lines, records, “created at”) use the wall clock; <strong>durations, timeouts and rate limits</strong> use the monotonic clock. A timeout computed from wall-clock time can fire instantly or never after a clock step, and a latency metric computed from it can come out negative. The JDK’s own timed waits and Python’s <code>time.sleep</code> already use monotonic time. Comparing wall-clock times across machines adds clock skew on top; <a href="sys-distributed.html">Distributed invariants</a> covers why you should not order events across machines by timestamp alone.</p>
+
+<div class="misfit" id="ff-wall-clock-duration">
+  <p class="misfit-head"><span>Looks like it fits</span>Measuring elapsed time with <code>currentTimeMillis()</code> or <code>time.time()</code></p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is the first clock everyone learns, and it gives sensible numbers almost all the time.</dd>
+    <dt class="fail">Why it fails</dt><dd>The wall clock can be stepped. Any duration that spans the step is wrong by the size of the step, in either direction.</dd>
+    <dt>Breaking input</dt><dd>Start at 10:00:00.500, NTP steps the clock back by 2 s, end at 09:59:59.000 real-time-later: computed latency −1.5 s; a retry deadline computed the same way is pushed 2 s further out.</dd>
+    <dt class="instead">Use instead</dt><dd><code>System.nanoTime()</code> / <code>time.monotonic()</code> (or <code>perf_counter()</code>) for every duration; wall clock only for timestamps.</dd>
+    <dt>Tell-tale sign</dt><dd>Negative or absurd latencies in metrics, timeouts that misbehave right after a host boots or resumes.</dd>
+  </dl>
+</div>
+
+<h2 id="env-limits">Environment variables and ulimits</h2>
+
+<h3 id="env">Environment variables</h3>
+
+<p>The environment is a list of <code>KEY=value</code> strings copied into a process when it starts, and inherited by its children. Three facts prevent most confusion. First, it is a <em>copy</em>: changing a variable in a running process (or in your shell) does not affect any other process, and a running service will not see a new value until restarted. Second, on Linux the starting environment of a process is readable at <code>/proc/&lt;pid&gt;/environ</code> by the same user and by root, and shows up in crash reports and debug dumps; secrets in environment variables are convenient, not hidden. On Lambda and ECS, prefer fetching secrets from Secrets Manager or Parameter Store at init (or referencing them in the task definition so they are injected at start, not baked into images). Third, many runtime settings are environment variables: <code>JAVA_TOOL_OPTIONS</code> (picked up by every JVM that starts, which is how you add flags to Lambda’s Java runtime), <code>PYTHONUNBUFFERED</code>, <code>MALLOC_ARENA_MAX</code>, <code>TZ</code>.</p>
+
+<h3 id="ulimits">ulimits: per-process resource limits</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Limit</th><th><code>ulimit</code> flag</th><th>When it bites</th></tr></thead>
+  <tbody>
+    <tr><td><code>RLIMIT_NOFILE</code></td><td><code>-n</code></td><td>“Too many open files”</td></tr>
+    <tr><td><code>RLIMIT_NPROC</code></td><td><code>-u</code></td><td>Counts threads per user on Linux: <code>OutOfMemoryError: unable to create native thread</code> despite free memory</td></tr>
+    <tr><td><code>RLIMIT_STACK</code></td><td><code>-s</code></td><td>Main-thread stack size; deep native recursion</td></tr>
+    <tr><td><code>RLIMIT_CORE</code></td><td><code>-c</code></td><td>0 means no core dump after a native crash</td></tr>
+    <tr><td><code>RLIMIT_MEMLOCK</code></td><td><code>-l</code></td><td>Locked memory: some io_uring and eBPF tools</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Where limits are set depends on how the process starts: <code>ulimit</code> in the launching shell, <code>/etc/security/limits.conf</code> for PAM login sessions only, <code>LimitNOFILE=</code> and friends in a systemd unit, <code>--ulimit</code> for Docker, <code>ulimits</code> in an ECS task definition. Kubernetes has no per-pod ulimit field; pods inherit the container runtime’s defaults. Whatever you configured, verify with <code>cat /proc/&lt;pid&gt;/limits</code> on the live process.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: “unable to create native thread” is rarely about memory</p>
+  <p>This Java error means the <code>pthread_create</code> call failed. Usually the cause is a limit on <em>tasks</em>, not bytes: <code>RLIMIT_NPROC</code> for the user, the cgroup’s <code>pids.max</code> in containers, the Lambda limit of 1,024 processes and threads, or <code>kernel.threads-max</code>. Sometimes it is address space or memory for the stack. <b>Use it:</b> count threads first (<code>/proc/&lt;pid&gt;/status</code>), compare with <code>/proc/&lt;pid&gt;/limits</code> and <code>pids.max</code>, and look for a pool or client that creates threads per request.</p>
+</aside>
+
+<h2 id="lambda">Lambda’s execution environment, seen as an OS</h2>
+
+<p>Lambda hides servers, not operating systems. Your function runs as an ordinary Linux process inside an <strong>execution environment</strong>, which AWS runs in a Firecracker microVM. Everything on this page still applies; the limits are just fixed and the lifecycle is unusual.</p>
+
+<dl class="terms">
+  <dt>Lifecycle</dt><dd><strong>Init</strong> starts the runtime and runs your global or static initialisation once. <strong>Invoke</strong> runs your handler, one event at a time per environment for standard functions. Between invokes the environment is <strong>frozen</strong>. Eventually it is shut down, and you are not told in advance unless an extension is registered.</dd>
+  <dt>Freeze and thaw</dt><dd>While frozen, every thread is paused: background threads do not run, timers do not fire, buffered logs and metrics are not flushed. Idle connections may be closed by the other end (or by a load balancer or NAT) while you are frozen, so the first call after a thaw can fail with a connection reset. SDK retries usually absorb it; your own HTTP clients need retries on idempotent calls too.</dd>
+  <dt>/tmp</dt><dd>The only writable path. 512 MB by default, configurable up to 10,240 MB. It survives across invocations in the <em>same</em> environment and is never shared between environments, so it is a cache, not storage. Clean up large files or the next invocation inherits them.</dd>
+  <dt>Memory and CPU</dt><dd>You choose memory (128 MB to 10,240 MB) and get CPU in proportion: about one full vCPU at 1,769 MB, up to six at the maximum. Below about 1.8 GB, a CPU-bound function cannot benefit from more threads, because it does not have even one whole core. See <a href="perf-sql.html#lambda-perf">Lambda: memory is also CPU</a>.</dd>
+  <dt>Fixed limits</dt><dd>1,024 file descriptors and 1,024 processes plus threads per environment. They are hard quotas, not ulimits you can raise.</dd>
+  <dt>Out of memory</dt><dd>When the function exceeds its memory, the log shows <code>Runtime exited with error: signal: killed</code> and <code>Max Memory Used</code> equal to the configured size. Same kernel kill, different wording.</dd>
+</dl>
+
+<p>Practical consequences. Create SDK clients and connection pools once, at init, and reuse them (<a href="sys-aws.html#lambda-reuse">environment reuse</a> covers the trap side of this). Flush anything that matters (metrics, logs, async writes) before the handler returns, because after it returns you may be frozen indefinitely. Pass JVM flags through the <code>JAVA_TOOL_OPTIONS</code> environment variable. And treat a growing fd or thread count across invocations as a leak that will eventually crash one environment at a time, which looks like random, unreproducible failures.</p>
+
+<details class="think">
+  <summary><span class="q">A Lambda function starts a background thread that sends metrics every 10 seconds. The metrics arrive in irregular bursts, and some go missing. Why?</span></summary>
+  <div class="a">
+    <p>The background thread only runs while the environment is thawed, which is during invocations. Between invocations the whole process is frozen, so the 10-second timer is not ticking in real time from the function’s point of view; it fires late, when the next invocation thaws the process, and several overdue sends happen at once. When the environment is shut down after being idle, any metrics still buffered are lost. The fix is to flush synchronously before returning (or use the CloudWatch embedded metric format, which writes metrics as log lines during the invocation), or to use an extension designed to flush after the invocation.</p>
+  </div>
+</details>
+
+<h2 id="commands">The incident toolkit: commands and what each answers</h2>
+
+<p>Commands are only useful if you know which question each answers. Brendan Gregg’s “Linux Performance Analysis in 60,000 Milliseconds” (Netflix Tech Blog, 2015) proposes a first-minute sequence: <code>uptime</code>, <code>dmesg | tail</code>, <code>vmstat 1</code>, <code>mpstat -P ALL 1</code>, <code>pidstat 1</code>, <code>iostat -xz 1</code>, <code>free -m</code>, <code>sar -n DEV 1</code>, <code>sar -n TCP,ETCP 1</code>, <code>top</code>. The table below is the same idea organised by question.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Question</th><th>Command (Linux)</th><th>Look at</th></tr></thead>
+  <tbody>
+    <tr><td>Is it CPU, and whose?</td><td><code>top</code> / <code>htop</code> (press <code>H</code> in top for threads)</td><td><code>%CPU</code> per process; <code>us sy wa st</code> in the header; <code>st</code> = time stolen by the hypervisor</td></tr>
+    <tr><td>Saturated or waiting?</td><td><code>vmstat 1</code></td><td><code>r</code> vs core count, <code>b</code>, <code>si</code>/<code>so</code> (swap), <code>cs</code>, <code>wa</code></td></tr>
+    <tr><td>Is memory really short?</td><td><code>free -h</code></td><td><code>available</code>, not <code>free</code></td></tr>
+    <tr><td>Which process holds memory?</td><td><code>ps aux --sort=-rss | head</code></td><td>RSS in KiB; VSZ is mostly noise</td></tr>
+    <tr><td>Did the kernel kill something?</td><td><code>dmesg -T | tail -50</code></td><td>OOM kills, disk errors, dropped packets, segfaults</td></tr>
+    <tr><td>Is a disk the bottleneck?</td><td><code>iostat -xz 1</code></td><td><code>r_await</code>/<code>w_await</code> (ms per I/O), <code>aqu-sz</code>, <code>%util</code></td></tr>
+    <tr><td>Disk full?</td><td><code>df -h</code>, <code>df -i</code>, <code>du -sh /path/* | sort -h</code></td><td>Blocks and inodes; then where the space went</td></tr>
+    <tr><td>What sockets, in what state?</td><td><code>ss -tanp</code>, <code>ss -s</code> (older: <code>netstat -tanp</code>)</td><td>ESTAB per peer, CLOSE-WAIT, TIME-WAIT, listen backlog (<code>ss -ltn</code>: Recv-Q)</td></tr>
+    <tr><td>What does this process have open?</td><td><code>lsof -p &lt;pid&gt;</code>, <code>ls -l /proc/&lt;pid&gt;/fd</code></td><td>Counts by type and peer; deleted files</td></tr>
+    <tr><td>Threads, state, limits?</td><td><code>ps -eLf</code>, <code>cat /proc/&lt;pid&gt;/status</code>, <code>/proc/&lt;pid&gt;/limits</code></td><td><code>Threads</code>, <code>VmRSS</code>, context switches, the real limits</td></tr>
+    <tr><td>What is it doing right now?</td><td><code>jcmd &lt;pid&gt; Thread.print</code>, <code>py-spy dump --pid &lt;pid&gt;</code>, <code>strace -p</code></td><td>Stacks of every thread; what the loop thread is stuck in</td></tr>
+    <tr><td>Where does JVM native memory go?</td><td><code>jcmd &lt;pid&gt; VM.native_memory summary</code></td><td>Needs <code>-XX:NativeMemoryTracking=summary</code> at startup</td></tr>
+  </tbody>
+</table>
+</div>
+
+<pre data-norun><code class="language-text">$ vmstat 1
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 9  0      0 412004  80212 9812044    0    0     3    40 5120 9811 88 10  2  0  0
+11  0      0 410876  80212 9812100    0    0     0    12 5302 10240 90  9  1  0  0</code></pre>
+
+<p>Reading that illustrative output: <code>r</code> of 9–11 on a 4-core box means runnable threads are queueing for CPU; <code>us</code> near 90 says it is your code, not the kernel (<code>sy</code>) or I/O (<code>wa</code>); swap is idle. Diagnosis: CPU saturation. Next step: a profiler on the busiest process (<a href="perf-sql.html#profiling">Profiling</a>). Two lines took ten seconds and ruled out memory, disk and swap.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>Say what each command ruled out, not just what it showed. “vmstat: run queue of ten on four cores, ninety percent user time, no swap, no I/O wait. So it’s CPU, in our process. I’m taking a profile now; give me three minutes.” That sentence moves the call from guessing to one owner and one test, which is the <a href="method.html#worked-call">60-second loop</a> applied to a box.</p>
+</aside>
+
+<h2 id="incidents">Four incidents, worked through</h2>
+
+<p>Each one runs the <a href="method.html">SOLVED</a> loop with a realistic wrong turn. The scenarios are composites of common failure patterns, not reports of specific outages.</p>
+
+<h3 id="inc-oom">Incident 1: OOMKilled with heap headroom (the hook)</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Quarkus service, 2 GiB container limit, <code>-Xmx1536m</code>. Exit 137, reason <code>OOMKilled</code>, twice a day, no <code>OutOfMemoryError</code>. Heap “used” peaks at 1.1 GB. Question: what makes resident memory exceed 2 GiB?</li>
+  <li class="wrong"><span class="tag">V</span> First instinct: a heap leak, so take heap dumps and raise <code>-Xmx</code> to 1,800 MB to buy time. The dumps show nothing growing, and the bigger heap makes kills more frequent. That was the clue: the heap was never the limit that was hit.</li>
+  <li><span class="tag">O</span> Model the process as the sum of regions from <a href="#virtual">the layout diagram</a>, and remember what the kernel counts: resident pages, not “used heap”. Two corrections follow. Heap <em>committed</em> is not heap <em>used</em>: G1 grows the committed heap towards <code>-Xmx</code> under load and the touched pages stay resident even after objects die, so the heap’s contribution to RSS is close to 1,536 MB, not 1.1 GB. And everything outside the heap is extra.</li>
+  <li><span class="tag">E</span> Measure instead of guessing. Restart one instance with <code>-XX:NativeMemoryTracking=summary</code> and run <code>jcmd 1 VM.native_memory summary</code> at peak. An illustrative breakdown: heap committed 1,536 MB; class metadata 140 MB; code cache 70 MB; threads 260 (stacks resident ≈ 130 MB); GC structures 80 MB; “Other” (direct buffers from Netty and the SDK) 160 MB. That is already ≈ 2,116 MB, before glibc malloc arenas and native libraries that NMT does not see. Compare with the container’s RSS: the remainder is native memory outside the JVM’s accounting.</li>
+  <li class="aha"><span class="tag">O</span> The aha: <strong>the limit is on the process, the flag is on one region.</strong> Nothing leaked. The budget never fitted, and the kills came at daily peaks when thread count and buffer use rose.</li>
+  <li><span class="tag">D</span> Fix by budget: heap to about 65% of the limit (<code>-XX:MaxRAMPercentage=65</code>, ≈ 1.3 GB), cap <code>-XX:MaxDirectMemorySize=192m</code> and <code>-XX:MaxMetaspaceSize=256m</code> so overruns fail loudly as Java errors with a stack trace, bound the thread pools, set <code>MALLOC_ARENA_MAX=2</code> to limit glibc’s per-thread arenas, and alert on RSS at 85% of the limit. Or raise the limit if the workload truly needs it. Debrief: “Assumed heap = process. Step O: model the whole address space.”</li>
+</ol>
+
+<p>Back to the hook: the missing 900 MB was committed heap the graphs did not show plus every non-heap region, and the killer was the kernel’s cgroup OOM killer, which sends SIGKILL and gives Java no chance to throw.</p>
+
+<h3 id="inc-fds">Incident 2: “Too many open files” from leaked HTTP clients</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A Java 21 Lambda function calls a partner REST API. After a deploy, roughly 1 in 300 invocations fails with <code>java.net.SocketException: Too many open files</code>, sometimes with <code>unable to create native thread</code>. Cold invocations never fail.</li>
+  <li><span class="tag">L</span> Extreme cases tell the story: fresh environments are fine, long-lived warm ones fail. Something accumulates <em>per invocation</em> within an environment, and both descriptors and threads are hitting their 1,024 quotas.</li>
+  <li class="wrong"><span class="tag">V</span> Wrong turn: “The partner is slow; raise memory and add retries.” More memory changes neither quota, and retries create even more of whatever is leaking.</li>
+  <li><span class="tag">E</span> Add one log line per invocation: the open-fd count from <code>UnixOperatingSystemMXBean</code> and the thread count from <code>ThreadMXBean</code>. Both climb linearly: a few descriptors and one thread per invocation. Listing <code>/proc/self/fd</code> with <code>readlink</code> shows sockets plus <code>anon_inode:[eventpoll]</code> entries: one epoll instance per invocation means one selector per invocation, which means one HTTP client per invocation.</li>
+  <li class="aha"><span class="tag">O</span> The deploy had moved <code>HttpClient.newHttpClient()</code> from a static field into the handler “for isolation”. Each <code>java.net.http.HttpClient</code> owns a selector thread, an epoll descriptor and a connection pool, and (before JDK 21 added <code>close()</code>) is only cleaned up when it becomes unreachable and is collected, so keep-alive sockets and threads outlive the invocation.</li>
+  <li><span class="tag">D</span> One client, created at init, shared by all invocations. Add the fd and thread counts as metrics with an alarm on growth. Debrief: “The resource was the client, not the request. Step O: list what each object owns at the OS level.” The Python version of this bug is a <code>boto3.client(...)</code> or <code>requests.Session()</code> created inside the handler; the fix is the same.</li>
+</ol>
+
+<h3 id="inc-loop">Incident 3: the event loop blocked by a synchronous call</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A Quarkus REST endpoint returning <code>Uni&lt;Order&gt;</code>. At moderate load p99 jumps from 40 ms to 2 s, <em>every</em> endpoint slows including <code>/health</code>, and CPU is at 15%.</li>
+  <li><span class="tag">O</span> Slow everywhere at low CPU means waiting, and slow everywhere at once means shared waiting. In a reactive service the shared thing is the event loop: a handful of threads serving all connections.</li>
+  <li class="wrong"><span class="tag">V</span> Wrong turn: double the pods and raise the worker pool size. Latency barely moves: the work is not on worker threads, and every new pod has the same blocked loops.</li>
+  <li><span class="tag">E</span> Two pieces of evidence. The logs contain Vert.x warnings: <code>Thread vert.x-eventloop-thread-3 has been blocked for 2450 ms</code>, with a stack trace. And a thread dump (<code>jcmd &lt;pid&gt; Thread.print</code>) shows the <code>vert.x-eventloop-thread-*</code> threads inside a socket read in the AWS SDK’s synchronous HTTP client, called from a <code>.map(...)</code> in the endpoint.</li>
+  <li class="aha"><span class="tag">O</span> A synchronous <code>DynamoDbClient.getItem</code> was called inside the reactive pipeline, so it ran on the loop thread. Each 20–50 ms DynamoDB call froze every connection owned by that loop. The <a href="#io-models">heartbeat demo</a> is this incident in miniature.</li>
+  <li><span class="tag">D</span> Use the async client (<code>DynamoDbAsyncClient</code>, wrapped in <code>Uni</code>), or mark the endpoint <code>@Blocking</code> (worker pool) or <code>@RunOnVirtualThread</code>. Add an event-loop lag metric. Debrief: “Reactive signature, blocking body. Step E: ask which thread runs each call.” Python twin: an <code>async def</code> FastAPI handler calling boto3, found with <code>py-spy dump</code> and fixed with an async client or <code>asyncio.to_thread</code>.</li>
+</ol>
+
+<h3 id="inc-sigterm">Incident 4: SIGTERM ignored, hard kill, lost and duplicated work</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A Python SQS consumer on ECS Fargate. Every deploy, tasks take exactly 30 seconds to stop and exit with 137. Afterwards, some customers receive duplicate notifications, and a few S3 objects are half-written.</li>
+  <li><span class="tag">L</span> “Exactly 30 seconds” is the ECS default <code>stopTimeout</code>. Exit 137 at that moment is a grace-period SIGKILL, not an OOM kill. So SIGTERM is either not arriving or not acted on.</li>
+  <li class="wrong"><span class="tag">V</span> Wrong turn: raise <code>stopTimeout</code> to 120 seconds “to give it more time”. Deploys now take four times longer and the duplicates continue: a process that never hears SIGTERM uses none of the extra time.</li>
+  <li><span class="tag">E</span> ECS Exec into a running task and run <code>ps -o pid,comm</code>. The Dockerfile uses shell form, <code>CMD python consumer.py</code>. Depending on the shell, either <code>/bin/sh</code> stays PID 1 and does not forward SIGTERM, or it execs Python, which becomes PID 1 with no SIGTERM handler, and PID 1 ignores unhandled signals. Either way, the signal never reaches code that acts on it.</li>
+  <li class="aha"><span class="tag">O</span> The duplicates follow from SQS semantics: messages being processed at SIGKILL were never deleted, reappeared after the visibility timeout and were processed again, and the notification step was not idempotent. The half-written objects were uploads cut off mid-way.</li>
+  <li><span class="tag">D</span> Exec form (<code>CMD ["python", "consumer.py"]</code>), a SIGTERM handler that stops polling and finishes the current batch with a 20-second deadline, deleting each message only after its work completes. Add an idempotency key to notifications so any redelivery is harmless, because SIGKILL can still happen (an OOM kill, a host failure). Debrief: “Assumed the signal arrived. Step S: check what PID 1 is.” See <a href="sys-distributed.html">Distributed invariants</a> for why at-least-once delivery requires idempotent consumers.</li>
+</ol>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>Each of these is a sensible-sounding reading of an OS number or a reasonable-looking fix. Rows link to the full entries.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-free-memory">“Free memory is low, so we are out of memory”</a></td><td>Idle RAM holds reclaimable page cache</td><td>420 MiB free, 9.9 GiB available, no swap, no OOM</td><td><code>available</code>, swap activity, PSI, OOM events</td></tr>
+    <tr><td><a href="#ff-xmx-container"><code>-Xmx</code> = container memory</a></td><td>Non-heap regions also count against the limit</td><td>2 GiB limit, <code>-Xmx2g</code>: OOM kill with no Java error</td><td>Heap ≈ 50–75% of limit; cap other regions; measure with NMT</td></tr>
+    <tr><td><a href="#ff-raise-ulimit">Raise the ulimit for “too many open files”</a></td><td>A leak only crashes later</td><td>1 socket leaked per 100 requests: 100k requests to 1,024; 6.5M to 65,536</td><td>Plot fd count; climbing means find the leak</td></tr>
+    <tr><td><a href="#ff-more-threads">More threads = more throughput</a></td><td>Only while threads wait on something unsaturated</td><td>CPU-bound work on 2 vCPUs: 32 threads no faster than 2, worse tail</td><td>Find the bottleneck; size by cores or Little’s Law</td></tr>
+    <tr><td><a href="#ff-load-average">Load 8 on 8 cores = 100% CPU</a></td><td>Linux load counts uninterruptible I/O waits</td><td><code>r</code> 0, <code>b</code> 8, CPU 90% idle, load ≈ 8</td><td><code>vmstat</code>, <code>mpstat</code>, <code>iostat</code>, PSI</td></tr>
+    <tr><td><a href="#ff-async-cpu">Async makes CPU work faster</a></td><td>Async overlaps waiting; CPU work blocks the loop</td><td>200 ms PDF in <code>async def</code>: 10th request waits ≈ 2 s</td><td>Process or worker pool; a queue</td></tr>
+    <tr><td><a href="#ff-kill-9"><code>kill -9</code> to restart cleanly</a></td><td>Skips every handler, flush and commit</td><td>Demo: no drain, exit 137; consumer reprocesses its batch</td><td>SIGTERM, bounded wait, then SIGKILL</td></tr>
+    <tr><td><a href="#ff-wall-clock-duration">Durations from the wall clock</a></td><td>The wall clock can step</td><td>2 s backward step: latency −1.5 s</td><td><code>nanoTime()</code>, <code>monotonic()</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: read a box in sixty seconds</p>
+  <p>On any Linux host or container you can reach (a dev EC2 instance, a local Docker container), run <code>uptime; free -h; vmstat 1 5; df -h; ss -s</code> and say out loud one sentence per command: what it rules in or out. Then pick your service’s process and read <code>/proc/&lt;pid&gt;/status</code> and <code>/proc/&lt;pid&gt;/limits</code>. Do this weekly for a month until it is faster than opening a dashboard.</p>
+</aside>
+
+<ul class="checklist" data-key="cs-os-practice">
+  <li data-id="demos">Run all four demos on this page in both languages; change one parameter in each and predict the result first. <span class="ci-meta">Hands-on</span></li>
+  <li data-id="budget">Write the memory budget for one of your JVM services: limit, heap, metaspace, threads × stack, direct memory, headroom. <span class="ci-meta">Your system</span></li>
+  <li data-id="nmt">Start a service locally with <code>-XX:NativeMemoryTracking=summary</code> and compare <code>jcmd VM.native_memory summary</code> with its RSS. <span class="ci-meta">Java</span></li>
+  <li data-id="fd-metric">Export open-fd and thread counts as metrics from one service (or log them per Lambda invocation). <span class="ci-meta">Observability</span></li>
+  <li data-id="pid1">Check every Dockerfile you own: exec form? Who is PID 1? Does the app handle SIGTERM within the grace period? <span class="ci-meta">Containers</span></li>
+  <li data-id="blocking">Find one place in a reactive or asyncio service where a blocking call might run on the loop; prove it with a thread dump or <code>py-spy dump</code>. <span class="ci-meta">I/O</span></li>
+  <li data-id="throttle">Read <code>cpu.stat</code> for a container under load and decide whether it is being throttled. <span class="ci-meta">Containers</span></li>
+  <li data-id="clocks">Grep your codebase for durations computed from <code>currentTimeMillis()</code> or <code>time.time()</code>. <span class="ci-meta">Code</span></li>
+  <li data-id="strace">Run <code>strace -f -e trace=openat,connect</code> on a service starting up in a Linux container and list every file and host it touches. <span class="ci-meta">Linux</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A container with a 4 GiB limit is OOMKilled. The JVM heap max is 2.5 GB and there is no <code>OutOfMemoryError</code> in the logs. What is the most likely explanation?</p>
+    <ol class="quiz-options">
+      <li>The heap filled up but the error was not logged.</li>
+      <li data-correct>Resident memory across all regions (committed heap plus metaspace, threads, direct buffers, native allocations) exceeded the cgroup limit, and the kernel killed the process.</li>
+      <li>Swap was full.</li>
+      <li>The JVM exited because of a bug in a shutdown hook.</li>
+    </ol>
+    <p class="quiz-explain">An OOM kill is the kernel enforcing the cgroup limit with SIGKILL; the JVM never sees it coming. If the heap had filled, Java would have thrown <code>OutOfMemoryError</code> first. Measure the non-heap regions with Native Memory Tracking and budget them.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt"><code>free -h</code> shows 300 MiB free and 11 GiB available on a 16 GiB host. What do you conclude?</p>
+    <ol class="quiz-options">
+      <li>The host is nearly out of memory; scale up.</li>
+      <li>There is a memory leak.</li>
+      <li data-correct>Memory is fine: most of the used RAM is reclaimable page cache.</li>
+      <li>Swap must be disabled.</li>
+    </ol>
+    <p class="quiz-explain"><code>available</code> estimates what new work could get without swapping, including cache the kernel will drop on demand. Low <code>free</code> is normal on Linux. Worry about low <code>available</code>, swap activity, or OOM kills.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">On an 8-core host, load average is 8.1. <code>vmstat 1</code> shows <code>r</code> = 1, <code>b</code> = 7 and CPU 85% idle. What is going on?</p>
+    <ol class="quiz-options">
+      <li>The CPUs are saturated.</li>
+      <li data-correct>Most of the load is tasks in uninterruptible sleep, typically waiting on disk or a network filesystem.</li>
+      <li>The load average is broken.</li>
+      <li>There are too many context switches.</li>
+    </ol>
+    <p class="quiz-explain">Linux load counts D-state tasks as well as runnable ones. With <code>b</code> = 7 and idle CPUs, look at <code>iostat -xz 1</code> and the mounts the blocked tasks are waiting on.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">During deploys, tasks stop exactly 30 seconds after the stop request with exit code 137. What is the most likely cause?</p>
+    <ol class="quiz-options">
+      <li>The OOM killer.</li>
+      <li>A segmentation fault.</li>
+      <li data-correct>The process did not exit after SIGTERM, so the orchestrator sent SIGKILL at the end of the grace period.</li>
+      <li>The health check failed.</li>
+    </ol>
+    <p class="quiz-explain">137 = 128 + 9. The timing matches the default grace period. Check whether SIGTERM reaches the app at all (PID 1, shell-form CMD) and whether the shutdown path has a deadline.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An <code>async def</code> handler in a Python service calls <code>boto3</code>’s <code>get_item</code> directly. What happens under concurrent load?</p>
+    <ol class="quiz-options">
+      <li>Nothing special: boto3 detects the event loop and becomes async.</li>
+      <li>Each request gets its own thread automatically.</li>
+      <li data-correct>Each call blocks the event loop thread, so every other request on that loop waits for it.</li>
+      <li>The call fails with a RuntimeError.</li>
+    </ol>
+    <p class="quiz-explain">boto3 is synchronous. Inside a coroutine, its socket reads block the only thread running the loop. Use an async client or <code>await asyncio.to_thread(...)</code>, and enable asyncio debug mode to catch slow callbacks.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt"><code>ss -tan</code> shows 900 sockets in <code>CLOSE-WAIT</code> to one downstream host, and the number keeps growing. Where is the bug?</p>
+    <ol class="quiz-options">
+      <li data-correct>In your process: the peer closed those connections and your code never called close (unclosed responses or clients).</li>
+      <li>In the downstream host, which is not closing connections.</li>
+      <li>In the kernel’s TIME_WAIT handling.</li>
+      <li>Nowhere: CLOSE_WAIT is a normal transient state.</li>
+    </ol>
+    <p class="quiz-explain">CLOSE_WAIT means “the other side has closed; waiting for the local application to close”. Only your code can leave it. Each one holds a file descriptor until you do.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which clock should a request timeout use?</p>
+    <ol class="quiz-options">
+      <li>The wall clock, because it is the most accurate.</li>
+      <li data-correct>The monotonic clock (<code>System.nanoTime()</code>, <code>time.monotonic()</code>), because it never jumps.</li>
+      <li>Either; they are the same on Linux.</li>
+      <li>The database server’s clock.</li>
+    </ol>
+    <p class="quiz-explain">The wall clock can be stepped by NTP or an operator, which makes durations wrong or negative. The monotonic clock is meaningless as a date but reliable for differences, which is all a timeout needs.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A CPU-bound Python Lambda at 512 MB is slow. A colleague proposes splitting the work across 4 threads. What do you expect?</p>
+    <ol class="quiz-options">
+      <li>About 4× faster.</li>
+      <li>About 2× faster.</li>
+      <li data-correct>No real gain: the GIL serialises pure-Python CPU work, and at 512 MB the function has well under one vCPU anyway. Raise the memory setting (and use processes or native code if you need parallelism).</li>
+      <li>It fails because Lambda forbids threads.</li>
+    </ol>
+    <p class="quiz-explain">Lambda allocates CPU in proportion to memory, about one vCPU at 1,769 MB. Below that, extra threads compete for a fraction of a core. For CPU-bound work, the memory slider is the CPU slider.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Memory limits count resident pages of the whole process. <code>-Xmx</code> bounds one region; budget them all and measure with NMT.</li>
+    <li>VSZ is reservation, RSS is reality. On Linux, read <code>available</code>, not <code>free</code>.</li>
+    <li>An OOM kill is SIGKILL from the kernel: exit 137, no stack trace. A Java <code>OutOfMemoryError</code> is a different event with a different fix.</li>
+    <li>Descriptors cover files, sockets, pipes and epoll. A count that climbs is a leak; CLOSE_WAIT points at your code.</li>
+    <li>Load average on Linux includes I/O waits. Split it with <code>vmstat</code> before you blame the CPU.</li>
+    <li>A container CPU limit is a time budget per 100 ms; parallel threads spend it and then everything stalls. Check <code>nr_throttled</code>.</li>
+    <li>An event loop serves thousands of connections by waiting on all of them in one syscall. One blocking call in a handler stalls them all.</li>
+    <li>137 = SIGKILL, 143 = SIGTERM. Handle SIGTERM, drain with a deadline under the grace period, and make PID 1 your app, in exec form.</li>
+    <li>Durations use the monotonic clock; timestamps use the wall clock.</li>
+    <li>Lambda is Linux with fixed limits: 1,024 fds and threads, CPU tied to memory, frozen between invocations, <code>/tmp</code> that persists per environment.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Remzi and Andrea Arpaci-Dusseau, <a href="https://pages.cs.wisc.edu/~remzi/OSTEP/"><em>Operating Systems: Three Easy Pieces</em></a> (free online). The clearest textbook on virtual memory, scheduling and concurrency; read the virtualisation chapters first.</li>
+  <li>Brendan Gregg, <em>Systems Performance: Enterprise and the Cloud</em>, 2nd edition (2020), and his <a href="https://www.brendangregg.com/linuxperf.html">Linux performance tools page</a>, which maps every tool to the part of the system it observes.</li>
+  <li>Brendan Gregg, “Linux Load Averages: Solving the Mystery” (2017) and “Linux Performance Analysis in 60,000 Milliseconds” (Netflix Tech Blog, 2015).</li>
+  <li>Michael Kerrisk, <em>The Linux Programming Interface</em> (2010), and the <a href="https://man7.org/linux/man-pages/">Linux man pages</a> he maintains: <code>man 7 signal</code>, <code>man 7 epoll</code>, <code>man 5 proc</code>.</li>
+  <li>AWS documentation, <a href="https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html">the Lambda execution environment lifecycle</a>.</li>
+  <li>Next in this guide: <a href="cs-containers.html">Containers, VMs &amp; serverless</a>, for namespaces, cgroups and how limits are enforced.</li>
+</ul>
+
+</article>
+</body>
+</html>

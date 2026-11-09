@@ -1,0 +1,2271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Architecture &amp; resilience patterns · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="patterns-resilience">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 5 · Design &amp; code structure</p>
+  <h1>Architecture &amp; resilience patterns</h1>
+  <p class="lede">Most outages are not one failure. They are one failure that spread. This page covers the patterns that stop the spread (timeouts, retries, circuit breakers, bulkheads, load shedding), the ones that keep data consistent across services (idempotency keys, outbox, sagas), and the ones that shape a whole architecture (cells, static stability, strangler fig). For each: the failure it prevents, how it works, what it costs, what to watch, how it is usually misconfigured, and how to explain it in a meeting.</p>
+  <div class="ch-meta"><span><b>65 min</b> read</span><span><b>1</b> outage traced end to end</span><span><b>16</b> runnable examples</span><span>Prerequisite: <a href="sys-distributed.html">Distributed invariants</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">It is 20:05 on a big sale night. The payment provider’s p99 latency climbs from 300 ms to 8 seconds. By 20:07 your whole order API is returning 503s, including product search and the catalogue, which never call the payment provider. Payments recover at 20:15. Your API does not recover until 20:40.</p>
+  <p>Two questions. Why did endpoints that never touch payments go down? And why did the API stay down for 25 minutes after the provider recovered? Write down your guesses. The <a href="#worked">worked trace</a> answers both, and names the four lines of configuration that would have kept search alive.</p>
+</div>
+
+<h2 id="map">How failures spread, and the map of fixes</h2>
+
+<p>A dependency rarely fails cleanly. Clean failure (connection refused, instant error) is the easy case: callers get an error in a millisecond and move on. The dangerous case is <strong>slowness</strong>. A slow dependency holds on to everything its callers gave it: threads, connections, memory, database locks, Lambda concurrency. Those resources are shared with unrelated work, so the slowness becomes everyone’s problem. Then retries add more load to the thing that is already struggling. This is a <strong>cascading failure</strong>: a local fault that turns into a system-wide outage by consuming shared resources.</p>
+
+<p>Little’s Law (<a href="sys-napkin.html">Napkin math, queues &amp; latency</a>) explains why slowness is so destructive: the number of requests in flight equals arrival rate times time in system, L = λW. If 40 requests per second call payments and each now waits 8 s instead of 0.3 s, in-flight payment calls jump from 12 to 320. If your service has 200 worker threads, payments alone now want more than all of them.</p>
+
+<p>The patterns on this page fall into five groups. Use the groups to orient yourself; the <a href="#decision-table">decision table</a> at the end maps symptoms to patterns.</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Contain a bad call</div><h4>Timeout, retry, circuit breaker, bulkhead, rate limit, load shedding, fallback, backpressure</h4><p>Stop one slow or failing dependency from consuming everything.</p></div>
+  <div class="card"><div class="kicker">Keep data right across services</div><h4>Idempotency key, transactional outbox, saga, CQRS, event sourcing</h4><p>Make retries safe and multi-step changes consistent without distributed transactions.</p></div>
+  <div class="card"><div class="kicker">Messaging</div><h4>Competing consumers, claim check, dead-letter queue</h4><p>Scale and protect asynchronous work.</p></div>
+  <div class="card"><div class="kicker">Caching</div><h4>Cache-aside, read/write-through, write-behind, stampede control</h4><p>Serve reads cheaply without creating new failure modes.</p></div>
+  <div class="card"><div class="kicker">Shape the architecture</div><h4>Health checks, leader election, cells, shuffle sharding, static stability, strangler fig, sidecar, gateway, BFF</h4><p>Limit blast radius and change systems safely.</p></div>
+</div>
+
+<p>Each pattern below gets the same card: <b>Prevents</b> (the failure), <b>Mechanism</b>, <b>Costs</b>, <b>Watch</b> (the metrics that tell you it is working or misbehaving), <b>Misconfigured as</b> (the way teams usually get it wrong), and <b>Say it</b> (one or two sentences for a meeting). In <a href="method.html">SOLVED</a> terms, this page is a catalogue for step E: for every design, ask <em>how does this fail under load, under partial failure and under retry?</em> and check that a pattern answers each.</p>
+
+<h2 id="calls">Containing a bad call</h2>
+
+<h3 id="timeout">Timeout</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>A slow dependency holding your threads, connections and concurrency forever. Without a timeout, the worst-case latency of every call you make is “unbounded”.</dd>
+  <dt>Mechanism</dt><dd>Every remote call gets a connect timeout (how long to establish a connection) and a request or read timeout (how long to wait for the answer). Better still, an overall <strong>deadline</strong> for the whole operation that shrinks as it is passed down the call chain.</dd>
+  <dt>Costs</dt><dd>Too short: you fail requests that would have succeeded, and if you retry them you add load. Too long: you have not really bounded anything.</dd>
+  <dt>Watch</dt><dd>Timeout count per dependency; dependency latency at p99 and p99.9 versus the timeout; in-flight requests (thread pool active count, Lambda <code>ConcurrentExecutions</code>).</dd>
+  <dt>Misconfigured as</dt><dd>No timeout at all (several HTTP clients default to none or to very long values; check yours), or the same 30 s everywhere, or an inner timeout longer than the outer one (below).</dd>
+  <dt>Say it</dt><dd>“Every call to payments has an 800 ms timeout, set from its p99.9 of about 400 ms, so a slow provider costs us at most 800 ms per request instead of every thread we have.”</dd>
+</dl>
+
+<p><strong>How to pick the number.</strong> Start from the dependency’s latency distribution, not from a round number. Marc Brooker’s Amazon Builders’ Library article <em>Timeouts, retries, and backoff with jitter</em> describes choosing a timeout at a high percentile of the downstream latency (such as p99.9), so that only a tiny, acceptable fraction of good requests is cut off. Then check it against the caller’s budget, which is the trap that bites most teams.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: an inner timeout longer than the outer one</p>
+  <p>The mobile app gives up after 10 s. API Gateway REST APIs default to a 29 s integration timeout (AWS has allowed raising it for Regional and private REST APIs since 2024). The Lambda behind it has a 60 s timeout. Its HTTP client calls a partner API with no timeout. When the partner hangs, the user has gone at 10 s, the gateway returns a 504 at 29 s, and the Lambda keeps running, holding a concurrency slot and possibly completing a side effect (a charge) that nobody will ever see a response for. Every layer past the first one to give up is doing <em>wasted work</em>, and wasted work under load is how a slowdown becomes an outage.</p>
+</aside>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="Two timeout configurations on a 0 to 30 second axis. Inverted: the app gives up at 10 s, API Gateway at 29 s, Lambda runs to 60 s, and the HTTP call has no limit, so everything after 10 s is wasted. Shrinking budget: app 10 s, Lambda 9 s, handler deadline 8 s, and two payment attempts of 2 s each with a short backoff, all inside the deadline.">
+      <defs>
+        <marker id="pr-fig1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Inverted timeouts</text>
+      <text x="16" y="48" class="t-small t-muted">each inner layer waits longer than the layer that called it</text>
+
+      <text x="16" y="84" class="t-small">mobile app</text>
+      <rect x="220" y="71" width="213" height="18" rx="3" class="fill-accent"/>
+      <text x="441" y="84" class="t-small">10 s</text>
+      <text x="16" y="114" class="t-small">API Gateway (REST)</text>
+      <rect x="220" y="101" width="619" height="18" rx="3" class="fill-muted"/>
+      <text x="845" y="114" class="t-small">29 s</text>
+      <text x="16" y="144" class="t-small">Lambda timeout</text>
+      <rect x="220" y="131" width="626" height="18" rx="3" class="fill-muted"/>
+      <text x="838" y="144" text-anchor="end" class="t-small">60 s</text>
+      <line x1="846" y1="140" x2="880" y2="140" class="edge-trap" marker-end="url(#pr-fig1-ah)"/>
+      <text x="16" y="174" class="t-small">partner HTTP call</text>
+      <rect x="220" y="161" width="626" height="18" rx="3" class="box-trap dashed"/>
+      <text x="530" y="174" text-anchor="middle" class="t-small t-trap">no timeout set</text>
+
+      <line x1="433" y1="62" x2="433" y2="190" class="edge-trap dashed"/>
+      <text x="441" y="204" class="t-small t-trap">user gave up here: everything to the right is wasted work</text>
+
+      <line x1="16" y1="222" x2="884" y2="222" class="grid-line"/>
+
+      <text x="16" y="252" class="t-title">Shrinking budget</text>
+      <text x="16" y="270" class="t-small t-muted">each layer gets less time than its caller; retries fit inside the deadline</text>
+
+      <text x="16" y="304" class="t-small">mobile app</text>
+      <rect x="220" y="291" width="213" height="18" rx="3" class="fill-accent"/>
+      <text x="441" y="304" class="t-small">10 s</text>
+      <text x="16" y="332" class="t-small">Lambda timeout</text>
+      <rect x="220" y="319" width="192" height="18" rx="3" class="fill-muted"/>
+      <text x="420" y="332" class="t-small">9 s</text>
+      <text x="16" y="360" class="t-small">handler deadline</text>
+      <rect x="220" y="347" width="171" height="18" rx="3" class="fill-muted"/>
+      <text x="399" y="360" class="t-small">8 s</text>
+      <text x="16" y="388" class="t-small">payment: 2 tries</text>
+      <rect x="220" y="375" width="43" height="18" rx="3" class="fill-drill"/>
+      <rect x="271" y="375" width="43" height="18" rx="3" class="fill-drill"/>
+      <text x="322" y="388" class="t-small">2 s each + backoff</text>
+    </svg>
+  </div>
+  <figcaption><b>Deadlines must shrink as they go inward.</b> Both panels use the same 0–30 s scale. In the top panel, every layer after the app keeps working on a request nobody is waiting for. In the bottom panel, the handler computes its remaining budget and passes it down, so the work stops when the caller stops caring. gRPC does this natively with deadline propagation; over HTTP you pass a header such as an absolute deadline and check it before each call.</figcaption>
+</figure>
+
+<p>Two practical rules come out of the figure. First, set timeouts <em>outside-in</em>: start from the user-facing budget and subtract. Second, check the remaining budget before each retry: a retry that cannot finish before the caller’s deadline only adds load. The retry code below does exactly that.</p>
+
+<h3 id="retry">Retry with exponential backoff and jitter</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Failing a request because of a transient fault (a dropped connection, a throttling response, one bad host behind a load balancer).</dd>
+  <dt>Mechanism</dt><dd>Retry only errors that can succeed on a second try (timeouts, 429, 503, throttling), with a delay that grows exponentially per attempt, randomised (<strong>jitter</strong>) so clients do not retry in lockstep, capped in attempts and in total time.</dd>
+  <dt>Costs</dt><dd>Extra load at exactly the moment the dependency is weakest. Higher tail latency for retried requests. Duplicate side effects if the operation is not idempotent.</dd>
+  <dt>Watch</dt><dd>Retry rate (retries ÷ first attempts) per dependency; it should be a few percent at most in normal operation. A spike in retry rate is an early sign of trouble downstream.</dd>
+  <dt>Misconfigured as</dt><dd>Retrying 4xx validation errors; retrying non-idempotent writes; fixed delays without jitter; and retries at every layer of the stack.</dd>
+  <dt>Say it</dt><dd>“We retry only throttling and timeouts, at most twice, with jittered exponential backoff and within the request’s deadline, and the payment call carries an idempotency key so a retry can never charge twice.”</dd>
+</dl>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class Retryable(Exception):
+    """Throttling, timeouts, 5xx: worth another try."""
+
+
+class Fatal(Exception):
+    """Validation errors, 4xx: retrying cannot help."""
+
+
+def full_jitter_delays(base: float, cap: float, attempts: int, rng: random.Random) -&gt; list[float]:
+    """Delay before retry i is uniform in [0, min(cap, base * 2**i)] (Brooker's 'full jitter')."""
+    return [rng.uniform(0, min(cap, base * 2 ** i)) for i in range(attempts - 1)]
+
+
+def retry(op: Callable[[], T], *, attempts: int = 3, base: float = 0.1, cap: float = 2.0,
+          budget: float = 5.0, sleep: Callable[[float], None], rng: random.Random) -&gt; T:
+    """At most `attempts` calls in total, never sleeping past the overall `budget` (seconds)."""
+    spent = 0.0
+    for i in range(attempts):
+        try:
+            return op()
+        except Fatal:
+            raise                                    # do not retry what cannot succeed
+        except Retryable:
+            if i == attempts - 1:
+                raise
+            delay = rng.uniform(0, min(cap, base * 2 ** i))
+            if spent + delay &gt; budget:               # the caller will have given up by then
+                raise
+            sleep(delay)
+            spent += delay
+    raise AssertionError("unreachable")
+
+
+if __name__ == "__main__":
+    rng = random.Random(42)
+    slept: list[float] = []
+
+    calls = {"n": 0}
+    def flaky() -&gt; str:
+        calls["n"] += 1
+        if calls["n"] &lt; 3:
+            raise Retryable("503")
+        return "ok"
+
+    assert retry(flaky, attempts=3, sleep=slept.append, rng=rng) == "ok"
+    assert calls["n"] == 3 and len(slept) == 2
+    assert 0 &lt;= slept[0] &lt;= 0.1 and 0 &lt;= slept[1] &lt;= 0.2       # caps double each attempt
+
+    calls["n"] = 0
+    def bad_request() -&gt; str:
+        calls["n"] += 1
+        raise Fatal("400")
+    try:
+        retry(bad_request, sleep=slept.append, rng=rng)
+        raise AssertionError("expected Fatal")
+    except Fatal:
+        assert calls["n"] == 1                                  # no retries on a 4xx
+
+    def always_down() -&gt; str:
+        raise Retryable("timeout")
+    slept.clear()
+    try:
+        retry(always_down, attempts=10, base=1.0, cap=60.0, budget=3.0, sleep=slept.append, rng=rng)
+        raise AssertionError("expected Retryable")
+    except Retryable:
+        assert sum(slept) &lt;= 3.0                                # budget respected
+
+    # Why jitter: 1,000 clients failing at the same instant. Without jitter, all retry at
+    # exactly t = base; with full jitter they spread across [0, base].
+    first = [full_jitter_delays(0.1, 2.0, 2, random.Random(s))[0] for s in range(1000)]
+    buckets = [0] * 10
+    for d in first:
+        buckets[min(9, int(d / 0.01))] += 1
+    assert max(buckets) &lt; 200                                   # no bucket gets the whole herd
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.function.DoubleConsumer;
+import java.util.function.Supplier;
+
+public class RetryJitter {
+
+    static class RetryableException extends RuntimeException { RetryableException(String m) { super(m); } }
+    static class FatalException extends RuntimeException { FatalException(String m) { super(m); } }
+
+    /** At most `attempts` calls; delay before retry i is uniform in [0, min(cap, base * 2^i)]; total sleep within budget. */
+    static &lt;T&gt; T retry(Supplier&lt;T&gt; op, int attempts, double base, double cap, double budget,
+                       DoubleConsumer sleep, Random rng) {
+        double spent = 0;
+        for (int i = 0; ; i++) {
+            try {
+                return op.get();
+            } catch (FatalException e) {
+                throw e;                                  // retrying cannot fix a bad request
+            } catch (RetryableException e) {
+                if (i == attempts - 1) throw e;
+                double delay = rng.nextDouble() * Math.min(cap, base * Math.pow(2, i));
+                if (spent + delay &gt; budget) throw e;      // the caller will have given up by then
+                sleep.accept(delay);
+                spent += delay;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(42);
+        List&lt;Double&gt; slept = new ArrayList&lt;&gt;();
+        int[] calls = {0};
+
+        String r = retry(() -&gt; {
+            if (++calls[0] &lt; 3) throw new RetryableException("503");
+            return "ok";
+        }, 3, 0.1, 2.0, 5.0, slept::add, rng);
+        check(r.equals("ok") &amp;&amp; calls[0] == 3 &amp;&amp; slept.size() == 2);
+        check(slept.get(0) &lt;= 0.1 &amp;&amp; slept.get(1) &lt;= 0.2);
+
+        calls[0] = 0;
+        try {
+            retry(() -&gt; { calls[0]++; throw new FatalException("400"); }, 3, 0.1, 2.0, 5.0, slept::add, rng);
+            throw new AssertionError("expected FatalException");
+        } catch (FatalException e) {
+            check(calls[0] == 1);
+        }
+
+        slept.clear();
+        try {
+            retry(() -&gt; { throw new RetryableException("timeout"); }, 10, 1.0, 60.0, 3.0, slept::add, rng);
+            throw new AssertionError("expected RetryableException");
+        } catch (RetryableException e) {
+            check(slept.stream().mapToDouble(Double::doubleValue).sum() &lt;= 3.0);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The sleep function and random generator are injected so the test runs instantly and deterministically. “Full jitter” draws each delay uniformly from zero to the exponential cap; Marc Brooker’s 2015 AWS Architecture Blog post <em>Exponential Backoff And Jitter</em> simulated competing clients and found that jittered strategies (full jitter in particular) did far less total work than plain exponential backoff. The budget check means a retry is never started if it would sleep past the caller’s deadline.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: retry amplification</p>
+  <p>The browser retries 3 times, the API gateway client retries 3 times, the service retries 3 times on its database call. When the database is slow, one user click can become 3 × 3 × 3 = 27 database requests. Retries at every layer multiply. Retry at <em>one</em> layer (usually the one closest to the failing dependency, which knows whether the error is retryable), and make the others fail fast. The AWS SDKs add a second defence in their “standard” retry mode: a client-side retry quota (a token bucket) that stops retrying when too many recent retries have failed, so a client cannot keep hammering a dependency that is clearly down.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: metastable failures</p>
+  <p>Bronson, Aghayev, Charapko and Zhu (HotOS 2021, “Metastable Failures in Distributed Systems”) describe outages that <em>outlive their trigger</em>. A brief slowdown causes timeouts; timeouts cause retries; retries keep the load above capacity; so the system stays overloaded after the original cause is gone. That is the second half of the hook: payments recovered at 20:15, but the retry storm, plus a backlog of queued requests, kept the API down until 20:40. <b>Use it:</b> when a system stays down after the trigger is fixed, suspect a feedback loop (retries, queue backlogs, cache misses, cold caches after restart) and break it by shedding load or disabling retries, not by waiting.</p>
+</aside>
+
+<h3 id="circuit-breaker">Circuit breaker</h3>
+
+<p>A timeout limits how long one call can hurt you. But if the payment provider is down, every request still waits the full 800 ms before failing, and still sends load to a service that cannot handle it. A <strong>circuit breaker</strong> notices that a dependency is failing and stops calling it for a while: calls fail <em>immediately</em> (or go to a fallback), and the dependency gets breathing room to recover. Michael Nygard popularised the pattern in <em>Release It!</em> (2007), named after the electrical device that cuts a circuit before the wiring catches fire.</p>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Wasting time and threads on calls that will almost certainly fail, and piling load onto a dependency that is trying to recover.</dd>
+  <dt>Mechanism</dt><dd>A state machine with three states. <b>Closed</b>: calls pass; outcomes are recorded over a window. <b>Open</b>: calls fail fast for a cool-down period. <b>Half-open</b>: a few trial calls pass; success closes the breaker, failure re-opens it.</dd>
+  <dt>Costs</dt><dd>While open, you reject requests that might have succeeded. A breaker tuned on too few calls flaps open on noise. Per-instance breakers see only their own traffic, so 50 instances each need their own evidence before they all open.</dd>
+  <dt>Watch</dt><dd>State transitions per dependency (alert on open), rejected-call count, time spent open, and failure rate in the window.</dd>
+  <dt>Misconfigured as</dt><dd>A minimum-calls threshold so low that two failures open it; a failure definition that counts 4xx client errors (a bad request is not the provider’s fault); one breaker shared across unrelated endpoints of a dependency; no alert when it opens.</dd>
+  <dt>Say it</dt><dd>“If more than half of the last 20 payment calls fail, we stop calling for 10 seconds and show ‘payment processing’, so a dead provider costs us milliseconds per request instead of 800 ms, and it gets room to recover.”</dd>
+</dl>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 370" role="img" aria-label="Circuit breaker state machine. Closed goes to Open when the failure rate over the window crosses the threshold. Open goes to Half-open when the cool-down elapses. Half-open goes to Closed when trial calls succeed, and back to Open if any trial fails.">
+      <defs>
+        <marker id="pr-fig2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="pr-fig2-aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="pr-fig2-ahd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Circuit breaker: three states</text>
+      <text x="16" y="50" class="t-small t-muted">the same State pattern as an order lifecycle, applied to a dependency’s health</text>
+
+      <rect x="40" y="100" width="220" height="80" rx="12" class="box-drill"/>
+      <text x="150" y="134" text-anchor="middle" class="t-body">CLOSED</text>
+      <text x="150" y="158" text-anchor="middle" class="t-small t-muted">calls pass, results counted</text>
+
+      <rect x="640" y="100" width="220" height="80" rx="12" class="box-trap"/>
+      <text x="750" y="134" text-anchor="middle" class="t-body">OPEN</text>
+      <text x="750" y="158" text-anchor="middle" class="t-small t-muted">calls fail fast, no load</text>
+
+      <rect x="340" y="250" width="220" height="80" rx="12" class="box-accent"/>
+      <text x="450" y="284" text-anchor="middle" class="t-body">HALF-OPEN</text>
+      <text x="450" y="308" text-anchor="middle" class="t-small t-muted">a few trial calls pass</text>
+
+      <line x1="260" y1="130" x2="638" y2="130" class="edge-trap" marker-end="url(#pr-fig2-aht)"/>
+      <text x="450" y="120" text-anchor="middle" class="t-small t-trap">failure rate ≥ threshold (and enough calls)</text>
+
+      <line x1="700" y1="180" x2="562" y2="262" class="edge-strong" marker-end="url(#pr-fig2-ah)"/>
+      <text x="616" y="204" text-anchor="end" class="t-small">cool-down elapsed</text>
+
+      <line x1="340" y1="290" x2="192" y2="183" class="edge-drill" marker-end="url(#pr-fig2-ahd)"/>
+      <text x="250" y="266" text-anchor="end" class="t-small t-drill">trial calls succeed</text>
+
+      <path d="M 560 310 C 700 330, 780 300, 780 184" class="edge-trap dashed" fill="none" marker-end="url(#pr-fig2-aht)"/>
+      <text x="676" y="350" text-anchor="middle" class="t-small t-trap">any trial call fails</text>
+    </svg>
+  </div>
+  <figcaption><b>The breaker is a state machine guarding a dependency.</b> Closed is normal operation. Open trades availability of one feature for the health of everything else. Half-open is the probe: let a little traffic through, and decide from evidence. Compare with the <a href="patterns-code.html#state">State pattern</a>: the transitions are the whole design.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+from collections import deque
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class CircuitOpen(Exception):
+    pass
+
+
+class CircuitBreaker:
+    """CLOSED: calls pass; outcomes recorded in a window of the last `window` calls.
+    OPEN: calls fail fast until `open_seconds` have passed.
+    HALF_OPEN: up to `trial_calls` probes pass; all succeed -&gt; CLOSED, any fails -&gt; OPEN."""
+
+    def __init__(self, *, window: int = 10, min_calls: int = 5, failure_rate: float = 0.5,
+                 open_seconds: float = 30.0, trial_calls: int = 2, clock: Callable[[], float]) -&gt; None:
+        self.window, self.min_calls, self.failure_rate = window, min_calls, failure_rate
+        self.open_seconds, self.trial_calls, self.clock = open_seconds, trial_calls, clock
+        self.state = "CLOSED"
+        self._outcomes: deque[bool] = deque(maxlen=window)      # True = failure
+        self._opened_at = 0.0
+        self._trials_started = self._trials_ok = 0
+        self._lock = threading.Lock()
+
+    def _trip(self) -&gt; None:
+        self.state, self._opened_at = "OPEN", self.clock()
+        self._outcomes.clear()
+
+    def _before(self) -&gt; None:
+        with self._lock:
+            if self.state == "OPEN":
+                if self.clock() - self._opened_at &lt; self.open_seconds:
+                    raise CircuitOpen("failing fast")
+                self.state, self._trials_started, self._trials_ok = "HALF_OPEN", 0, 0
+            if self.state == "HALF_OPEN":
+                if self._trials_started &gt;= self.trial_calls:
+                    raise CircuitOpen("trial in progress")
+                self._trials_started += 1
+
+    def _after(self, failed: bool) -&gt; None:
+        with self._lock:
+            if self.state == "HALF_OPEN":
+                if failed:
+                    self._trip()
+                else:
+                    self._trials_ok += 1
+                    if self._trials_ok == self.trial_calls:
+                        self.state = "CLOSED"
+                return
+            self._outcomes.append(failed)
+            n = len(self._outcomes)
+            if n &gt;= self.min_calls and sum(self._outcomes) / n &gt;= self.failure_rate:
+                self._trip()
+
+    def call(self, op: Callable[[], T]) -&gt; T:
+        self._before()
+        try:
+            result = op()
+        except Exception:
+            self._after(failed=True)
+            raise
+        self._after(failed=False)
+        return result
+
+
+if __name__ == "__main__":
+    now = [0.0]
+    cb = CircuitBreaker(window=10, min_calls=5, failure_rate=0.5, open_seconds=30, trial_calls=2,
+                        clock=lambda: now[0])
+    healthy = [True]
+    calls = {"n": 0}
+
+    def dependency() -&gt; str:
+        calls["n"] += 1
+        if not healthy[0]:
+            raise TimeoutError("slow")
+        return "ok"
+
+    def attempt() -&gt; str:
+        try:
+            return cb.call(dependency)
+        except CircuitOpen:
+            return "fast-fail"
+        except TimeoutError:
+            return "error"
+
+    assert [attempt() for _ in range(3)] == ["ok"] * 3
+    healthy[0] = False
+    results = [attempt() for _ in range(4)]
+    assert results == ["error"] * 3 + ["fast-fail"] and cb.state == "OPEN"   # 3 failures in 6 calls = 50%: trips
+    before = calls["n"]
+    assert attempt() == "fast-fail" and calls["n"] == before                   # dependency not called
+
+    now[0] = 31.0                                    # cool-down over: next call is a trial
+    assert attempt() == "error" and cb.state == "OPEN"                         # failed trial re-opens
+    now[0] = 45.0
+    assert attempt() == "fast-fail"                  # 14 s into the new open period
+
+    now[0] = 62.0
+    healthy[0] = True
+    assert attempt() == "ok" and cb.state == "HALF_OPEN"
+    assert attempt() == "ok" and cb.state == "CLOSED"                          # 2 good trials close it
+    assert [attempt() for _ in range(5)] == ["ok"] * 5
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+
+public class CircuitBreakerDemo {
+
+    enum State { CLOSED, OPEN, HALF_OPEN }
+
+    static final class CircuitOpenException extends RuntimeException {
+        CircuitOpenException(String m) { super(m); }
+    }
+
+    /** Count-based window; OPEN fails fast for openMillis; HALF_OPEN lets trialCalls probes through. */
+    static final class CircuitBreaker {
+        private final int window, minCalls, trialCalls;
+        private final double failureRate;
+        private final long openMillis;
+        private final LongSupplier clock;
+        private final Deque&lt;Boolean&gt; outcomes = new ArrayDeque&lt;&gt;();   // true = failure
+        private State state = State.CLOSED;
+        private long openedAt;
+        private int trialsStarted, trialsOk;
+
+        CircuitBreaker(int window, int minCalls, double failureRate, long openMillis, int trialCalls, LongSupplier clock) {
+            this.window = window; this.minCalls = minCalls; this.failureRate = failureRate;
+            this.openMillis = openMillis; this.trialCalls = trialCalls; this.clock = clock;
+        }
+
+        synchronized State state() { return state; }
+
+        private void trip() { state = State.OPEN; openedAt = clock.getAsLong(); outcomes.clear(); }
+
+        private synchronized void before() {
+            if (state == State.OPEN) {
+                if (clock.getAsLong() - openedAt &lt; openMillis) throw new CircuitOpenException("failing fast");
+                state = State.HALF_OPEN; trialsStarted = 0; trialsOk = 0;
+            }
+            if (state == State.HALF_OPEN) {
+                if (trialsStarted &gt;= trialCalls) throw new CircuitOpenException("trial in progress");
+                trialsStarted++;
+            }
+        }
+
+        private synchronized void after(boolean failed) {
+            if (state == State.HALF_OPEN) {
+                if (failed) trip();
+                else if (++trialsOk == trialCalls) state = State.CLOSED;
+                return;
+            }
+            outcomes.addLast(failed);
+            if (outcomes.size() &gt; window) outcomes.removeFirst();
+            long failures = outcomes.stream().filter(b -&gt; b).count();
+            if (outcomes.size() &gt;= minCalls &amp;&amp; (double) failures / outcomes.size() &gt;= failureRate) trip();
+        }
+
+        &lt;T&gt; T call(Supplier&lt;T&gt; op) {
+            before();                           // the slow call itself runs outside the lock
+            T result;
+            try {
+                result = op.get();
+            } catch (RuntimeException e) {
+                after(true);
+                throw e;
+            }
+            after(false);
+            return result;
+        }
+    }
+
+    public static void main(String[] args) {
+        long[] now = {0};
+        boolean[] healthy = {true};
+        int[] calls = {0};
+        CircuitBreaker cb = new CircuitBreaker(10, 5, 0.5, 30_000, 2, () -&gt; now[0]);
+        Supplier&lt;String&gt; dependency = () -&gt; {
+            calls[0]++;
+            if (!healthy[0]) throw new IllegalStateException("timeout");
+            return "ok";
+        };
+        Supplier&lt;String&gt; attempt = () -&gt; {
+            try { return cb.call(dependency); }
+            catch (CircuitOpenException e) { return "fast-fail"; }
+            catch (IllegalStateException e) { return "error"; }
+        };
+
+        List&lt;String&gt; r = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 3; i++) r.add(attempt.get());
+        check(r.equals(List.of("ok", "ok", "ok")));
+        healthy[0] = false;
+        r.clear();
+        for (int i = 0; i &lt; 4; i++) r.add(attempt.get());
+        check(r.equals(List.of("error", "error", "error", "fast-fail")) &amp;&amp; cb.state() == State.OPEN);
+        int before = calls[0];
+        check(attempt.get().equals("fast-fail") &amp;&amp; calls[0] == before);
+
+        now[0] = 31_000;
+        check(attempt.get().equals("error") &amp;&amp; cb.state() == State.OPEN);
+        now[0] = 45_000;
+        check(attempt.get().equals("fast-fail"));
+        now[0] = 62_000;
+        healthy[0] = true;
+        check(attempt.get().equals("ok") &amp;&amp; cb.state() == State.HALF_OPEN);
+        check(attempt.get().equals("ok") &amp;&amp; cb.state() == State.CLOSED);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The clock is injected, so the test moves time forward instead of sleeping. The window is count-based (last N calls); production libraries also offer time-based windows. The lock protects only the bookkeeping: the slow call itself runs outside it, otherwise the breaker would serialise every call through one lock. Note the minimum-calls guard: with <code>min_calls=5</code>, the first two failures after a quiet period cannot open the breaker by themselves.</p>
+
+<p>In Quarkus you would not write this yourself. SmallRye Fault Tolerance implements the MicroProfile Fault Tolerance annotations as interceptors (see <a href="patterns-code.html#proxy">proxies and interceptors</a>), and they compose.</p>
+
+<pre data-norun><code class="language-java">@ApplicationScoped
+public class PaymentGateway {
+
+    @Inject @RestClient PaymentApi api;
+
+    @Timeout(800)                                       // ms; fail the call after 800 ms
+    @Retry(maxRetries = 1, delay = 100, jitter = 100,   // one retry, 100 ms +/- 100 ms
+           retryOn = {TimeoutException.class, ConnectException.class})
+    @CircuitBreaker(requestVolumeThreshold = 20,        // judge over a rolling window of 20 calls
+                    failureRatio = 0.5,                 // open at &gt;= 50% failures in that window
+                    delay = 10_000,                     // stay open 10 s, then half-open
+                    successThreshold = 3)               // 3 good trial calls to close
+    @Bulkhead(10)                                       // at most 10 concurrent calls to payments
+    @Fallback(fallbackMethod = "queueForLater")
+    public PaymentResult charge(ChargeRequest req) {
+        return api.charge(req.idempotencyKey(), req);
+    }
+
+    PaymentResult queueForLater(ChargeRequest req) {     // same signature as charge()
+        return PaymentResult.pending(req.orderId());     // UI shows "payment processing"
+    }
+}
+</code></pre>
+<pre><code class="language-text"># application.properties: tune per environment without recompiling (MicroProfile config keys)
+com.example.PaymentGateway/charge/Timeout/value=600
+com.example.PaymentGateway/charge/CircuitBreaker/delay=20000
+</code></pre>
+
+<p>Read the annotations from the outside in. The MicroProfile specification defines how they nest when combined (fallback outermost, retries around the circuit breaker, the timeout applying to each attempt); check the SmallRye documentation for your version before relying on exact ordering. Two details to notice: the retry is limited to exceptions that make sense to retry, and the idempotency key travels with the request, so the retry is safe. The defaults in the specification are reasonable starting points (for example, <code>@Timeout</code> defaults to 1,000 ms and <code>@CircuitBreaker</code> to a 20-call window with a 0.5 failure ratio), but set them explicitly so reviewers can see them.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: a breaker that never sees the failure</p>
+  <p>If the timeout is 30 s and the breaker needs 20 failures to open, then with a hung dependency the breaker opens only after 20 requests have each waited 30 s, and those requests held 20 threads for half a minute. Timeouts make failures <em>visible</em> quickly; the breaker acts on what it sees. A breaker without a tight timeout is a smoke alarm installed in the next building.</p>
+</aside>
+
+<h3 id="bulkhead">Bulkhead</h3>
+
+<p>Ships are divided into watertight compartments called bulkheads, so a hole floods one compartment instead of sinking the ship. In software, a <strong>bulkhead</strong> gives each dependency (or each class of work) its own limited pool of a shared resource, so one slow dependency can exhaust only its own compartment.</p>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Exactly the hook’s outage: a slow dependency consuming every worker thread, connection or concurrency slot, starving unrelated work.</dd>
+  <dt>Mechanism</dt><dd>A semaphore or dedicated thread pool per dependency, sized for that dependency’s normal concurrency. When full, reject immediately (or wait very briefly) instead of queueing without limit.</dd>
+  <dt>Costs</dt><dd>Capacity is partitioned, so total throughput at peak can be lower than with one shared pool. Sizing needs data. More pools to monitor.</dd>
+  <dt>Watch</dt><dd>Active permits versus limit per bulkhead; rejection count; the latency of the protected dependency (rising latency fills the bulkhead before errors appear).</dd>
+  <dt>Misconfigured as</dt><dd>A bulkhead with an unbounded wait queue (it just moves the pile-up); limits set by guess and never revisited; a bulkhead around the only dependency, which protects nothing.</dd>
+  <dt>Say it</dt><dd>“Payments may use at most 10 of our 200 workers, so if the provider hangs we lose payments and keep search, browse and cart.”</dd>
+</dl>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class BulkheadFull(Exception):
+    pass
+
+
+class Bulkhead:
+    """Caps concurrent calls to one dependency. When full, reject at once (shed load)
+    instead of queueing: a queue in front of a hung dependency only grows."""
+
+    def __init__(self, name: str, max_concurrent: int) -&gt; None:
+        self.name = name
+        self._slots = threading.Semaphore(max_concurrent)
+        self.rejected = 0
+
+    def call(self, op: Callable[[], T]) -&gt; T:
+        if not self._slots.acquire(blocking=False):
+            self.rejected += 1
+            raise BulkheadFull(f"{self.name}: at capacity")
+        try:
+            return op()
+        finally:
+            self._slots.release()
+
+
+if __name__ == "__main__":
+    payment_hung = threading.Event()             # set() = the payment provider recovers
+
+    def call_payment() -&gt; str:
+        payment_hung.wait(timeout=5)
+        return "charged"
+
+    def call_catalog() -&gt; str:
+        return "catalog ok"
+
+    # 1) One shared pool of 4 workers: four hung payment calls starve the catalog.
+    with ThreadPoolExecutor(max_workers=4) as shared:
+        stuck = [shared.submit(call_payment) for _ in range(4)]
+        catalog = shared.submit(call_catalog)
+        try:
+            catalog.result(timeout=0.3)
+            raise AssertionError("catalog should be starved")
+        except FutureTimeout:
+            pass                                 # this is the outage in the hook
+        payment_hung.set()
+        assert catalog.result(timeout=5) == "catalog ok"
+
+    # 2) Same 4 workers, but payments may hold at most 2 of them.
+    payment_hung.clear()
+    payments = Bulkhead("payments", max_concurrent=2)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        entered = threading.Semaphore(0)
+        def guarded_payment() -&gt; str:
+            def op() -&gt; str:
+                entered.release()
+                return call_payment()
+            return payments.call(op)
+        hung = [pool.submit(guarded_payment) for _ in range(2)]
+        assert entered.acquire(timeout=5) and entered.acquire(timeout=5)   # both slots now held
+        third = pool.submit(guarded_payment)
+        try:
+            third.result(timeout=5)
+            raise AssertionError("expected BulkheadFull")
+        except BulkheadFull:
+            pass                                 # rejected in microseconds, worker freed at once
+        assert pool.submit(call_catalog).result(timeout=1) == "catalog ok"   # catalog unaffected
+        payment_hung.set()
+        assert [f.result(timeout=5) for f in hung] == ["charged", "charged"]
+    assert payments.rejected == 1
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
+
+public class BulkheadDemo {
+
+    static final class BulkheadFullException extends RuntimeException {
+        BulkheadFullException(String m) { super(m); }
+    }
+
+    /** Caps concurrent calls to one dependency; rejects immediately when full (load shedding). */
+    static final class Bulkhead {
+        private final String name;
+        private final Semaphore slots;
+        Bulkhead(String name, int maxConcurrent) { this.name = name; this.slots = new Semaphore(maxConcurrent); }
+
+        &lt;T&gt; T call(Supplier&lt;T&gt; op) {
+            if (!slots.tryAcquire()) throw new BulkheadFullException(name + ": at capacity");
+            try { return op.get(); } finally { slots.release(); }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        CountDownLatch recovered = new CountDownLatch(1);
+        Supplier&lt;String&gt; payment = () -&gt; {
+            try { recovered.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return "charged";
+        };
+
+        // 1) Shared pool of 4: four hung payment calls starve the catalog.
+        ExecutorService shared = Executors.newFixedThreadPool(4);
+        for (int i = 0; i &lt; 4; i++) shared.submit(payment::get);
+        Future&lt;String&gt; catalog = shared.submit(() -&gt; "catalog ok");
+        try {
+            catalog.get(300, TimeUnit.MILLISECONDS);
+            throw new AssertionError("catalog should be starved");
+        } catch (TimeoutException expected) { }
+        recovered.countDown();
+        check(catalog.get(5, TimeUnit.SECONDS).equals("catalog ok"));
+        shared.shutdown();
+
+        // 2) Same pool size, but payments may hold at most 2 workers.
+        CountDownLatch recovered2 = new CountDownLatch(1);
+        CountDownLatch bothInside = new CountDownLatch(2);
+        Bulkhead payments = new Bulkhead("payments", 2);
+        Supplier&lt;String&gt; guarded = () -&gt; payments.call(() -&gt; {
+            bothInside.countDown();
+            try { recovered2.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return "charged";
+        });
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            Future&lt;String&gt; h1 = pool.submit(guarded::get), h2 = pool.submit(guarded::get);
+            check(bothInside.await(5, TimeUnit.SECONDS));
+            try {
+                pool.submit(guarded::get).get(5, TimeUnit.SECONDS);
+                throw new AssertionError("expected rejection");
+            } catch (ExecutionException e) {
+                check(e.getCause() instanceof BulkheadFullException);   // shed in microseconds
+            }
+            check(pool.submit(() -&gt; "catalog ok").get(1, TimeUnit.SECONDS).equals("catalog ok"));
+            recovered2.countDown();
+            check(h1.get(5, TimeUnit.SECONDS).equals("charged") &amp;&amp; h2.get(5, TimeUnit.SECONDS).equals("charged"));
+        } finally {
+            pool.shutdownNow();
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The first half reproduces the outage: four hung payment calls fill a shared four-worker pool and the catalogue request cannot even start. The second half caps payments at two workers; the third payment call is rejected in microseconds and the catalogue is served. Events and latches make the test deterministic: nothing depends on how fast threads happen to run.</p>
+
+<p><strong>Size it with Little’s Law.</strong> If payments normally handle 40 requests per second at 300 ms, average concurrency is 40 × 0.3 = 12. Allow headroom for bursts (say 2×) and you get about 25 permits. If the provider slows to 8 s, the bulkhead fills, excess calls are rejected, and the other 175 workers carry on.</p>
+
+<p><strong>At AWS scale.</strong> Lambda <em>reserved concurrency</em> on a function is a bulkhead: it guarantees that function a share of the account’s concurrency and also caps it, so one runaway function cannot starve the others. The <em>maximum concurrency</em> setting on an SQS event source mapping caps how many concurrent invocations one queue can drive, which protects the database behind the consumer. Separate connection pools per downstream database, and separate SQS queues per priority, are bulkheads too.</p>
+
+<h3 id="rate-limiting">Rate limiting and load shedding</h3>
+
+<p>Both limit work, from different sides. A <strong>rate limiter</strong> enforces a <em>policy</em> on callers: tenant A may make 100 requests per second. <strong>Load shedding</strong> protects the <em>server’s own capacity</em>: when I am at the edge of what I can serve well, I reject the excess quickly and cheaply, so the requests I do accept still succeed within their deadlines.</p>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>One noisy client using everyone’s capacity (rate limit). Overload collapse, where a server accepts everything, gets slow, and then fails <em>all</em> requests because each one times out (load shedding).</dd>
+  <dt>Mechanism</dt><dd>Rate limit: a token bucket, fixed window or sliding window per key (algorithms and code in <a href="lld.html#rate-limiter">the rate limiter design</a>). Load shedding: a concurrency limit or queue-time check at the front door; reject with 429 or 503 before doing expensive work, ideally by priority (shed analytics before checkout).</dd>
+  <dt>Costs</dt><dd>Rejected requests. Clients must handle 429 correctly (back off, honour <code>Retry-After</code>). Limits need tuning per tenant.</dd>
+  <dt>Watch</dt><dd>429/503 counts by tenant and by priority; goodput (successful requests within deadline) versus throughput; queue time before processing.</dd>
+  <dt>Misconfigured as</dt><dd>Shedding after the expensive work (authentication, deserialisation, a database read) has already been done; per-instance limits that silently multiply when the fleet scales out; returning 500 instead of 429, so clients retry immediately.</dd>
+  <dt>Say it</dt><dd>“Above 80% of tested capacity we reject low-priority traffic with a 503 in under a millisecond, so checkout keeps its latency during a spike instead of everything timing out together.”</dd>
+</dl>
+
+<p>API Gateway throttling uses a token bucket (a steady rate plus a burst size) at account, stage and usage-plan levels and returns 429 when the bucket is empty. David Yanacek’s Builders’ Library article <em>Using load shedding to avoid overload</em> explains the core idea well: the goal is to keep <em>goodput</em> high, and a server that tries to do everything ends up doing nothing useful.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: under overload, serve the newest request first</p>
+  <p>In <em>Fail at Scale</em> (ACM Queue, 2015), Ben Maurer described techniques Facebook used for overloaded queues: <em>adaptive LIFO</em> (when a queue is backed up, serve the newest requests first, because the oldest ones have probably already timed out at the client) and <em>controlled delay</em> (cap how long requests may sit in a queue, based on the CoDel algorithm). FIFO is fair when you can keep up and perverse when you cannot: you spend all your capacity on requests whose callers have gone. <b>Use it:</b> for any queue in front of a request-response service, set a maximum queue time and drop requests that exceed it before processing them. Check the deadline header if you have one.</p>
+</aside>
+
+<h3 id="fallback">Fallback and graceful degradation</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>A missing non-essential feature taking down an essential page.</dd>
+  <dt>Mechanism</dt><dd>When a call fails (or the breaker is open), return something useful: a cached value, a default, a reduced feature, or an honest “pending” state. Recommendations fail: show bestsellers. Payment provider down: accept the order as “payment pending” and retry asynchronously.</dd>
+  <dt>Costs</dt><dd>A second code path that rarely runs, so it is rarely tested. Stale or reduced data that users may act on.</dd>
+  <dt>Watch</dt><dd>Fallback invocation rate per feature; alert when it is non-zero for long, because a silently degraded system looks healthy on dashboards.</dd>
+  <dt>Misconfigured as</dt><dd>A fallback that calls <em>another</em> remote service with the same failure mode; a fallback that is heavier than the primary (falling back from a cache to the database during a database incident); fallbacks for things that must not degrade, like authorisation.</dd>
+  <dt>Say it</dt><dd>“If recommendations are slow we show bestsellers from a static file, so the product page never waits on the ML service; the fallback rate is on the dashboard and pages us after 10 minutes.”</dd>
+</dl>
+
+<p>Fallbacks deserve suspicion. Jacob Gabrielson’s Builders’ Library article <em>Avoiding fallback in distributed systems</em> explains why Amazon is wary of them: fallback paths are exercised rarely, so they hide bugs; they often put load on a different system at the worst moment; and they can turn a partial failure into a strange, hard-to-diagnose one. The article prefers making the primary path more reliable, or <em>proactively pushing</em> the data a service needs so it never has to fetch it at request time. Good fallbacks are cheap, local and boring: a static default, a value already in memory. If a fallback needs a network call, treat it as a second dependency with its own timeout and breaker, and test it regularly by forcing it on.</p>
+
+<h3 id="backpressure">Backpressure</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>A fast producer burying a slow consumer: unbounded queues, out-of-memory crashes, and lag that grows until the data is useless.</dd>
+  <dt>Mechanism</dt><dd>The consumer’s capacity limits the producer’s rate. Bounded queues that block or reject when full; pull-based consumption (the consumer asks for the next N, as in Reactive Streams’ <code>request(n)</code>); HTTP 429 with <code>Retry-After</code>; TCP flow control at the lowest level.</dd>
+  <dt>Costs</dt><dd>Producers slow down or get errors, so the pressure moves upstream; something upstream must be able to wait, buffer durably, or drop.</dd>
+  <dt>Watch</dt><dd>Queue depth and, more usefully, <em>age of the oldest item</em>: SQS <code>ApproximateAgeOfOldestMessage</code>, Kinesis <code>GetRecords.IteratorAgeMilliseconds</code>, Kafka consumer lag.</dd>
+  <dt>Misconfigured as</dt><dd>“Just add a queue”: an unbounded in-memory queue that hides the problem until the process dies; scaling consumers up until the database they write to falls over (the bottleneck moves, it does not disappear).</dd>
+  <dt>Say it</dt><dd>“The consumer pulls at the rate the database can absorb, capped by maximum concurrency on the event source mapping; if producers outpace it, the backlog sits durably in SQS and we alert on message age, not on queue depth.”</dd>
+</dl>
+
+<p>The Builders’ Library article <em>Avoiding insurmountable queue backlogs</em> (David Yanacek) makes a point that changes how you read queue metrics: a queue that is growing faster than it drains will <em>never</em> catch up without intervention, and old messages may be worthless by the time they are processed. Plan in advance what you will do with a backlog: drain old messages to a separate queue, process newest first, or drop messages past their usefulness.</p>
+
+<h2 id="worked">Worked trace: the sale-night outage</h2>
+
+<p>Back to the hook. Here is the outage reasoned through with SOLVED, the way you would on the incident call and in the postmortem.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Two facts to explain: (1) endpoints that never call payments failed, (2) the API stayed down 25 minutes after payments recovered. The question is not “why did payments get slow” (that is the provider’s problem) but “why did our system amplify it”.</li>
+  <li><span class="tag">O</span> Model the resources. The order API runs on instances with a pool of 200 worker threads, shared by every endpoint. Checkout calls payments synchronously. The HTTP client to payments has a 30 s read timeout. The mobile app retries a failed checkout up to 3 times. Search and catalogue need a worker thread for about 20 ms each.</li>
+  <li><span class="tag">L</span> Napkin numbers, using Little’s Law. Normal: 40 payment calls per second × 0.3 s = 12 threads busy on payments. Incident: 40/s × 8 s = 320 threads wanted. The pool has 200. Within seconds, every thread is waiting on payments.</li>
+  <li class="wrong"><span class="tag">V</span> First hypothesis on the call: “Search must have a hidden dependency on payments.” Someone spends ten minutes reading search code.</li>
+  <li class="wrong"><span class="tag">E</span> Search has no such dependency. But the thread-pool metric shows <code>active = 200, queue growing</code> on every instance from 20:06. The dependency is not in the code; it is in the <em>shared resource</em>. <b>The model was missing the pool.</b></li>
+  <li class="aha"><span class="tag">O</span> Slowness in one dependency became an outage of all endpoints through the shared thread pool (no bulkhead). It lasted past recovery because of a feedback loop: timed-out checkouts were retried by the app (×3), and requests queued in front of the exhausted pool were processed long after their callers had given up (no queue-time limit). That is a metastable failure: the retry load and the backlog kept the system overloaded with the trigger gone.</li>
+  <li><span class="tag">V</span> The fix, in order of impact: (1) a bulkhead of 25 permits on payment calls; (2) an 800 ms timeout on the payment client (it is p99.9 normally); (3) a circuit breaker with a “payment pending” fallback; (4) a maximum queue time on the server so stale requests are dropped instead of processed. Plus: the app’s retries get jittered backoff and the checkout call carries an idempotency key.</li>
+  <li><span class="tag">E</span> Re-run the numbers. With the bulkhead, payments can hold at most 25 threads; 175 remain for everything else, so search survives. With the 800 ms timeout and the breaker, after about 20 failed calls the breaker opens and checkout returns “pending” in milliseconds. When payments recover, the half-open probes succeed and the breaker closes: no retry storm, no backlog.</li>
+  <li><span class="tag">D</span> “The provider got slow; we went down because payment calls could take every worker thread and had a 30-second timeout. A bulkhead, an 800 ms timeout and a breaker with a pending-payment fallback would have limited the impact to checkout, and checkout would have degraded instead of failing.”</li>
+</ol>
+
+<p>Those are the four configuration lines the hook promised: a bulkhead limit, a timeout, a breaker threshold, and a maximum queue time. None of them is clever. All of them are the difference between a degraded feature and an outage.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On the incident call</p>
+  <p>When unrelated endpoints fail together, say early: “Endpoints with no shared code are failing together, so look for a shared <em>resource</em>: thread pool, connection pool, database, Lambda concurrency, a shared cache.” Then ask for the one metric that confirms it (active threads, pool wait time, <code>ConcurrentExecutions</code>). It turns a hunt through code into one dashboard check. See <a href="incidents.html">Thinking during incidents</a>.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">The team proposes “just increase the thread pool to 1,000”. Using Little’s Law, what happens during the next incident?</span></summary>
+  <div class="a">
+    <p>At 40 calls per second and 8 s each, payments want 320 threads; with 1,000 threads, this particular incident would have been absorbed. But the next one may be slower (30 s timeout: 1,200 threads wanted), and 1,000 threads cost memory (each platform thread reserves stack space; commonly configured around 1 MB per thread on 64-bit JVMs) and context-switching. More importantly, the database and other dependencies now face up to 1,000 concurrent requests instead of 200. A bigger pool moves the pile-up downstream. It also does not stop the retry storm. Bounding the payment concurrency (bulkhead) and the payment wait (timeout) addresses the cause; a bigger pool only raises the threshold at which the same failure happens. (Java 21 virtual threads make threads cheap, which removes the memory argument but not the downstream one: you still need a bulkhead to protect what the threads call.)</p>
+  </div>
+</details>
+
+<h2 id="data">Keeping data right across services</h2>
+
+<p>The patterns above make calls safe to <em>fail</em>. The next group makes them safe to <em>repeat</em> and safe to <em>split</em>: when a single business action touches several services or several systems, and any step can fail or be retried.</p>
+
+<h3 id="idempotency">Idempotency key</h3>
+
+<p>A user taps “Pay”. The request reaches your server, the charge succeeds, and the response is lost to a mobile network blip. The app retries. Without protection, the customer is charged twice. An operation is <strong>idempotent</strong> if doing it twice has the same effect as doing it once. Reads usually are; “set status to SHIPPED” is; “charge ₹500” is not. An <strong>idempotency key</strong> makes a non-idempotent operation safe to retry: the client generates a unique key per logical operation and sends it with every attempt; the server remembers the key and the result, and replays the result for repeats.</p>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Duplicate side effects from retries, double-clicks, at-least-once message delivery and redelivered webhooks.</dd>
+  <dt>Mechanism</dt><dd>Atomically claim the key (a conditional write: DynamoDB <code>attribute_not_exists</code>, or a SQL unique constraint) before doing the work; store the response when done; on repeat, return the stored response. Also store a fingerprint of the request: same key with a different body is a client bug and must be rejected.</dd>
+  <dt>Costs</dt><dd>A write per operation, storage with a TTL, and careful handling of the in-progress window and crashes.</dd>
+  <dt>Watch</dt><dd>Replay rate (how often keys repeat), conflict count (same key, different body), in-progress collisions.</dd>
+  <dt>Misconfigured as</dt><dd>Check-then-act without atomicity (two concurrent requests both see “no record” and both charge); keys generated on the server per attempt (useless); a TTL shorter than the client’s retry window; not passing the key on to the downstream provider.</dd>
+  <dt>Say it</dt><dd>“The app generates one key per checkout and sends it on every retry; the first request claims it with a conditional write and the rest get the stored response, so retries can never double-charge.”</dd>
+</dl>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import json
+import threading
+from dataclasses import dataclass
+from typing import Callable
+
+
+class Conflict(Exception):      # same key, different request body: a client bug (HTTP 422)
+    pass
+
+
+class InProgress(Exception):    # same key, first attempt still running: retry later (HTTP 409)
+    pass
+
+
+def fingerprint(body: dict) -&gt; str:
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass
+class Record:
+    fingerprint: str
+    status: str                 # "IN_PROGRESS" or "DONE"
+    response: dict | None
+    lease_until: float
+
+
+class IdempotencyStore:
+    """In production this is a table with a conditional put (DynamoDB attribute_not_exists,
+    or a unique key in SQL) and a TTL. The lock here plays the role of that atomic write."""
+
+    def __init__(self, clock: Callable[[], float], lease_s: float = 30.0) -&gt; None:
+        self._rows: dict[str, Record] = {}
+        self._lock = threading.Lock()
+        self.clock, self.lease_s = clock, lease_s
+
+    def run(self, key: str, body: dict, handler: Callable[[dict], dict]) -&gt; dict:
+        fp = fingerprint(body)
+        with self._lock:
+            rec = self._rows.get(key)
+            if rec is not None:
+                if rec.fingerprint != fp:
+                    raise Conflict(key)
+                if rec.status == "DONE":
+                    return rec.response                     # replay the stored response
+                if self.clock() &lt; rec.lease_until:
+                    raise InProgress(key)
+                # lease expired: the first attempt crashed mid-way; this caller takes over
+            self._rows[key] = Record(fp, "IN_PROGRESS", None, self.clock() + self.lease_s)
+        try:
+            response = handler(body)
+        except Exception:
+            with self._lock:
+                del self._rows[key]                         # failed cleanly: allow a retry
+            raise
+        with self._lock:
+            self._rows[key] = Record(fp, "DONE", response, 0.0)
+        return response
+
+
+if __name__ == "__main__":
+    now = [0.0]
+    store = IdempotencyStore(clock=lambda: now[0])
+    charges: list[dict] = []
+
+    def charge(body: dict) -&gt; dict:
+        charges.append(body)
+        return {"payment_id": f"pay-{len(charges)}", "amount": body["amount"]}
+
+    r1 = store.run("key-1", {"amount": 500, "to": "m1"}, charge)
+    r2 = store.run("key-1", {"to": "m1", "amount": 500}, charge)      # retry after a timeout
+    assert r1 == r2 and len(charges) == 1                            # charged once, same answer
+    try:
+        store.run("key-1", {"amount": 900, "to": "m1"}, charge)
+        raise AssertionError("expected Conflict")
+    except Conflict:
+        pass
+
+    # Ten concurrent duplicates (a double-click plus client retries): exactly one charge.
+    rejected = []
+    gate = threading.Event()
+    def slow_charge(body: dict) -&gt; dict:
+        gate.wait(timeout=5)                     # hold the first attempt open
+        return charge(body)
+    def client() -&gt; None:
+        try:
+            store.run("key-2", {"amount": 100}, slow_charge)
+        except InProgress:
+            rejected.append(1)
+            if len(rejected) == 9:
+                gate.set()                       # the other nine have bounced off: let it finish
+    threads = [threading.Thread(target=client) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert len(rejected) == 9 and len(charges) == 2
+
+    # A crashed first attempt: lease expires, the retry is allowed through.
+    store._rows["key-3"] = Record(fingerprint({"amount": 7}), "IN_PROGRESS", None, lease_until=10.0)
+    try:
+        store.run("key-3", {"amount": 7}, charge)
+        raise AssertionError("expected InProgress")
+    except InProgress:
+        pass
+    now[0] = 11.0
+    assert store.run("key-3", {"amount": 7}, charge)["payment_id"] == "pay-3"
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+
+public class IdempotencyDemo {
+
+    static final class ConflictException extends RuntimeException { ConflictException(String k) { super(k); } }
+    static final class InProgressException extends RuntimeException { InProgressException(String k) { super(k); } }
+
+    record Rec(String fingerprint, boolean done, String response) {}
+
+    /** putIfAbsent stands in for the conditional write (DynamoDB attribute_not_exists, SQL unique key). */
+    static final class IdempotencyStore {
+        final ConcurrentHashMap&lt;String, Rec&gt; rows = new ConcurrentHashMap&lt;&gt;();
+
+        static String fingerprint(Map&lt;String, Object&gt; body) { return new TreeMap&lt;&gt;(body).toString(); }
+
+        String run(String key, Map&lt;String, Object&gt; body, Function&lt;Map&lt;String, Object&gt;, String&gt; handler) {
+            String fp = fingerprint(body);
+            Rec claim = new Rec(fp, false, null);
+            Rec existing = rows.putIfAbsent(key, claim);
+            if (existing != null) {
+                if (!existing.fingerprint().equals(fp)) throw new ConflictException(key);
+                if (existing.done()) return existing.response();          // replay stored response
+                throw new InProgressException(key);                     // (lease expiry omitted here)
+            }
+            String response;
+            try {
+                response = handler.apply(body);
+            } catch (RuntimeException e) {
+                rows.remove(key, claim);                                // clean failure: allow retry
+                throw e;
+            }
+            rows.put(key, new Rec(fp, true, response));
+            return response;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        IdempotencyStore store = new IdempotencyStore();
+        List&lt;Map&lt;String, Object&gt;&gt; charges = new ArrayList&lt;&gt;();
+        Function&lt;Map&lt;String, Object&gt;, String&gt; charge = body -&gt; {
+            synchronized (charges) { charges.add(body); return "pay-" + charges.size(); }
+        };
+
+        String r1 = store.run("key-1", Map.of("amount", 500, "to", "m1"), charge);
+        String r2 = store.run("key-1", Map.of("to", "m1", "amount", 500), charge);   // client retry
+        check(r1.equals(r2) &amp;&amp; charges.size() == 1);
+        try {
+            store.run("key-1", Map.of("amount", 900, "to", "m1"), charge);
+            throw new AssertionError("expected conflict");
+        } catch (ConflictException expected) { }
+
+        // Ten concurrent duplicates: exactly one charge.
+        CountDownLatch nineRejected = new CountDownLatch(9);
+        AtomicInteger rejected = new AtomicInteger();
+        Function&lt;Map&lt;String, Object&gt;, String&gt; slowCharge = body -&gt; {
+            try { nineRejected.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return charge.apply(body);
+        };
+        List&lt;Thread&gt; threads = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 10; i++) {
+            Thread t = new Thread(() -&gt; {
+                try { store.run("key-2", Map.of("amount", 100), slowCharge); }
+                catch (InProgressException e) { rejected.incrementAndGet(); nineRejected.countDown(); }
+            });
+            threads.add(t);
+            t.start();
+        }
+        for (Thread t : threads) t.join(10_000);
+        check(rejected.get() == 9 &amp;&amp; charges.size() == 2);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The ten-thread test is the one that matters: concurrent duplicates arrive while the first attempt is still running, nine are told “in progress” (HTTP 409, retry later), and exactly one charge happens. The Python version also handles a crash mid-operation with a lease: an in-progress record older than the lease may be taken over. That takeover is only safe if the downstream call is idempotent too, so pass the same key to the payment provider (Stripe and most payment APIs accept one). Otherwise a merely <em>slow</em> first attempt plus a takeover is a double charge.</p>
+
+<p>Malcolm Featonby’s Builders’ Library article <em>Making retries safe with idempotent APIs</em> describes how AWS APIs handle this with client tokens (EC2’s <code>ClientToken</code> parameter is the familiar example), including the rule that a repeated request with the same token but different parameters is an error. For Lambda, Powertools for AWS Lambda ships an idempotency utility backed by DynamoDB that implements this pattern with a decorator. For a deeper treatment of why at-least-once plus idempotency is the practical form of “exactly once”, see <a href="sys-distributed.html">Distributed invariants</a>.</p>
+
+<h3 id="outbox">Transactional outbox</h3>
+
+<p>When an order is placed, you save it to the database and publish an <code>OrderPlaced</code> event so that inventory, email and analytics can react. That is two writes to two different systems. There is no transaction that spans your database and SNS or Kafka. Whatever order you do them in, a crash between the two leaves them inconsistent: the order exists but the event was never sent, or the event was sent for an order that was rolled back. This is the <strong>dual-write problem</strong>, and it is one of the most common sources of silent data loss in event-driven systems.</p>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Lost or phantom events when a state change and its notification go to different systems.</dd>
+  <dt>Mechanism</dt><dd>Write the event as a row in an <em>outbox table</em> in the same database transaction as the state change. A separate relay reads unsent outbox rows and publishes them, marking them sent afterwards. The relay can poll the table, or use <strong>change data capture</strong> (CDC): read the database’s change log (Debezium on Postgres or MySQL, DynamoDB Streams on DynamoDB).</dd>
+  <dt>Costs</dt><dd>Delivery becomes asynchronous (milliseconds to seconds of lag) and at-least-once (the relay can crash after publishing but before marking), so consumers must deduplicate by event ID. One more moving part to operate.</dd>
+  <dt>Watch</dt><dd>Outbox lag (age of the oldest unsent row), relay errors, rows published more than once.</dd>
+  <dt>Misconfigured as</dt><dd>Publishing from application code “after commit” (still a dual write); a relay that does not preserve per-entity order; no cleanup, so the outbox table grows forever.</dd>
+  <dt>Say it</dt><dd>“The order and its event are committed in one transaction, and a relay publishes from the outbox table, so we can never have an order without an event; consumers dedupe by event ID because the relay is at-least-once.”</dd>
+</dl>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="Top: dual write. The service commits the order to the database, then publishes the event to the broker; a crash between the two loses the event. Bottom: transactional outbox. The service writes the order and an outbox row in one transaction. A relay reads unsent outbox rows, publishes them to the broker and marks them sent. Consumers receive at-least-once and deduplicate by event ID.">
+      <defs>
+        <marker id="pr-fig3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="pr-fig3-aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="pr-fig3-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Dual write: two systems, no shared transaction</text>
+
+      <rect x="16" y="78" width="150" height="60" rx="10" class="box"/>
+      <text x="91" y="113" text-anchor="middle" class="t-body">order service</text>
+      <rect x="330" y="60" width="170" height="44" rx="8" class="box-2"/>
+      <text x="415" y="87" text-anchor="middle">database</text>
+      <rect x="330" y="122" width="170" height="44" rx="8" class="box-2"/>
+      <text x="415" y="149" text-anchor="middle">broker</text>
+      <line x1="166" y1="98" x2="328" y2="84" class="edge-strong" marker-end="url(#pr-fig3-ah)"/>
+      <text x="247" y="80" text-anchor="middle" class="t-small">1. commit order</text>
+      <line x1="166" y1="120" x2="328" y2="142" class="edge-trap dashed" marker-end="url(#pr-fig3-aht)"/>
+      <text x="247" y="158" text-anchor="middle" class="t-small t-trap">2. publish event</text>
+      <text x="530" y="86" class="t-small t-trap">crash or broker error between 1 and 2:</text>
+      <text x="530" y="104" class="t-small t-trap">the order exists, the event never leaves.</text>
+      <text x="530" y="122" class="t-small t-muted">publish first instead, and a rollback</text>
+      <text x="530" y="140" class="t-small t-muted">leaves an event for an order that never was.</text>
+
+      <line x1="16" y1="186" x2="884" y2="186" class="grid-line"/>
+      <text x="16" y="214" class="t-title">Transactional outbox</text>
+
+      <rect x="16" y="262" width="150" height="60" rx="10" class="box"/>
+      <text x="91" y="297" text-anchor="middle" class="t-body">order service</text>
+
+      <rect x="260" y="230" width="220" height="124" rx="10" class="box-2"/>
+      <text x="370" y="250" text-anchor="middle" class="t-small t-muted">one database</text>
+      <rect x="276" y="262" width="188" height="32" rx="6" class="box"/>
+      <text x="370" y="283" text-anchor="middle">orders</text>
+      <rect x="276" y="306" width="188" height="32" rx="6" class="box-accent"/>
+      <text x="370" y="327" text-anchor="middle">outbox</text>
+
+      <line x1="166" y1="292" x2="258" y2="292" class="edge-strong" marker-end="url(#pr-fig3-ah)"/>
+      <text x="212" y="282" text-anchor="middle" class="t-small">one tx</text>
+
+      <rect x="540" y="296" width="130" height="50" rx="10" class="box-accent"/>
+      <text x="605" y="317" text-anchor="middle" class="t-body">relay</text>
+      <text x="605" y="335" text-anchor="middle" class="t-small t-muted">poll or CDC</text>
+      <line x1="464" y1="321" x2="538" y2="321" class="edge-accent" marker-end="url(#pr-fig3-aha)"/>
+      <text x="501" y="312" text-anchor="middle" class="t-small t-accent">reads</text>
+
+      <rect x="720" y="230" width="160" height="50" rx="10" class="box-2"/>
+      <text x="800" y="251" text-anchor="middle" class="t-body">broker</text>
+      <text x="800" y="269" text-anchor="middle" class="t-small t-muted">SNS / Kafka</text>
+      <line x1="670" y1="310" x2="718" y2="268" class="edge-strong" marker-end="url(#pr-fig3-ah)"/>
+      <text x="676" y="276" text-anchor="end" class="t-small">publish</text>
+
+      <rect x="720" y="340" width="160" height="56" rx="10" class="box-drill"/>
+      <text x="800" y="363" text-anchor="middle" class="t-body">consumer</text>
+      <text x="800" y="383" text-anchor="middle" class="t-small t-muted">dedupes by event_id</text>
+      <line x1="800" y1="280" x2="800" y2="338" class="edge-strong" marker-end="url(#pr-fig3-ah)"/>
+      <text x="792" y="314" text-anchor="end" class="t-small">at-least-once</text>
+
+      <path d="M 590 346 C 590 386, 420 390, 420 340" class="edge-accent dashed" fill="none" marker-end="url(#pr-fig3-aha)"/>
+      <text x="505" y="404" text-anchor="middle" class="t-small t-accent">mark sent (after publish)</text>
+    </svg>
+  </div>
+  <figcaption><b>Turn two writes into one write plus a retryable copy.</b> The database transaction is the only atomic boundary you have, so put both facts inside it. Everything after the commit can fail and be retried, which makes delivery at-least-once: the relay may publish a row twice if it crashes before marking it, so consumers deduplicate by the event’s ID.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import json
+import sqlite3
+import uuid
+
+
+def connect() -&gt; sqlite3.Connection:
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        CREATE TABLE orders (id TEXT PRIMARY KEY, amount INTEGER NOT NULL);
+        CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
+                             payload TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0);
+    """)
+    return db
+
+
+class Broker:
+    def __init__(self) -&gt; None:
+        self.messages: list[dict] = []
+        self.down = False
+    def publish(self, msg: dict) -&gt; None:
+        if self.down:
+            raise ConnectionError("broker unavailable")
+        self.messages.append(msg)
+
+
+def place_order_dual_write(db: sqlite3.Connection, broker: Broker, order_id: str, amount: int) -&gt; None:
+    """The bug: two writes to two systems, no shared transaction."""
+    with db:
+        db.execute("INSERT INTO orders VALUES (?, ?)", (order_id, amount))
+    broker.publish({"type": "OrderPlaced", "order_id": order_id})     # crash or error here = lost event
+
+
+def place_order_outbox(db: sqlite3.Connection, order_id: str, amount: int) -&gt; None:
+    """The fix: the event is a row in the SAME transaction as the state change."""
+    with db:                                                          # one commit, or neither
+        db.execute("INSERT INTO orders VALUES (?, ?)", (order_id, amount))
+        event = {"event_id": str(uuid.uuid4()), "type": "OrderPlaced", "order_id": order_id}
+        db.execute("INSERT INTO outbox (event_id, payload) VALUES (?, ?)", (event["event_id"], json.dumps(event)))
+
+
+def relay_once(db: sqlite3.Connection, broker: Broker, crash_before_mark: bool = False) -&gt; int:
+    """Polls unpublished rows in order, publishes, then marks them. At-least-once by design."""
+    sent = 0
+    rows = db.execute("SELECT seq, payload FROM outbox WHERE published = 0 ORDER BY seq").fetchall()
+    for seq, payload in rows:
+        try:
+            broker.publish(json.loads(payload))
+        except ConnectionError:
+            break                                   # stop; keep order; try again next poll
+        if crash_before_mark:
+            raise RuntimeError("relay crashed after publish, before marking")
+        with db:
+            db.execute("UPDATE outbox SET published = 1 WHERE seq = ?", (seq,))
+        sent += 1
+    return sent
+
+
+if __name__ == "__main__":
+    # 1) Dual write: the order commits, the event is lost.
+    db, broker = connect(), Broker()
+    broker.down = True
+    try:
+        place_order_dual_write(db, broker, "o-1", 500)
+    except ConnectionError:
+        pass
+    assert db.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1 and broker.messages == []
+
+    # 2) Outbox: broker down at order time does not matter; the relay catches up later.
+    db, broker = connect(), Broker()
+    place_order_outbox(db, "o-1", 500)
+    place_order_outbox(db, "o-2", 900)
+    broker.down = True
+    assert relay_once(db, broker) == 0
+    broker.down = False
+    assert relay_once(db, broker) == 2
+    assert [m["order_id"] for m in broker.messages] == ["o-1", "o-2"]          # order preserved
+
+    # 3) Atomicity: if the order insert fails, no event exists either.
+    try:
+        place_order_outbox(db, "o-1", 1)            # duplicate primary key
+    except sqlite3.IntegrityError:
+        pass
+    assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 2
+
+    # 4) Relay crash between publish and mark: the event is sent twice. Consumers dedupe by event_id.
+    place_order_outbox(db, "o-3", 300)
+    try:
+        relay_once(db, broker, crash_before_mark=True)
+    except RuntimeError:
+        pass
+    relay_once(db, broker)
+    o3 = [m for m in broker.messages if m["order_id"] == "o-3"]
+    assert len(o3) == 2 and o3[0]["event_id"] == o3[1]["event_id"]
+    processed = {m["event_id"] for m in broker.messages}                       # idempotent consumer
+    assert len(processed) == 3
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+public class OutboxDemo {
+
+    record Event(String eventId, String type, String orderId) {}
+
+    /** A toy database with real all-or-nothing transactions (stand-in for Postgres or DynamoDB TransactWriteItems). */
+    static final class Database {
+        final Map&lt;String, Long&gt; orders = new LinkedHashMap&lt;&gt;();
+        final List&lt;Event&gt; outbox = new ArrayList&lt;&gt;();
+        final List&lt;Boolean&gt; published = new ArrayList&lt;&gt;();
+
+        final class Tx {
+            final Map&lt;String, Long&gt; newOrders = new LinkedHashMap&lt;&gt;();
+            final List&lt;Event&gt; newEvents = new ArrayList&lt;&gt;();
+            void insertOrder(String id, long amount) {
+                if (orders.containsKey(id) || newOrders.containsKey(id)) throw new IllegalStateException("duplicate key " + id);
+                newOrders.put(id, amount);
+            }
+            void insertOutbox(Event e) { newEvents.add(e); }
+        }
+
+        synchronized void transaction(Consumer&lt;Tx&gt; work) {
+            Tx tx = new Tx();
+            work.accept(tx);                         // throws =&gt; nothing below runs =&gt; nothing applied
+            orders.putAll(tx.newOrders);
+            for (Event e : tx.newEvents) { outbox.add(e); published.add(false); }
+        }
+    }
+
+    static final class Broker {
+        final List&lt;Event&gt; messages = new ArrayList&lt;&gt;();
+        boolean down;
+        void publish(Event e) {
+            if (down) throw new IllegalStateException("broker unavailable");
+            messages.add(e);
+        }
+    }
+
+    static void placeOrder(Database db, String orderId, long amount) {
+        db.transaction(tx -&gt; {                       // state change and event: one commit, or neither
+            tx.insertOrder(orderId, amount);
+            tx.insertOutbox(new Event(UUID.randomUUID().toString(), "OrderPlaced", orderId));
+        });
+    }
+
+    /** Publishes unpublished rows in order, then marks them. At-least-once by design. */
+    static int relayOnce(Database db, Broker broker, boolean crashBeforeMark) {
+        int sent = 0;
+        for (int i = 0; i &lt; db.outbox.size(); i++) {
+            if (db.published.get(i)) continue;
+            try {
+                broker.publish(db.outbox.get(i));
+            } catch (IllegalStateException e) {
+                break;                               // keep order; retry on the next poll
+            }
+            if (crashBeforeMark) throw new RuntimeException("relay crashed after publish");
+            db.published.set(i, true);
+            sent++;
+        }
+        return sent;
+    }
+
+    public static void main(String[] args) {
+        Database db = new Database();
+        Broker broker = new Broker();
+        placeOrder(db, "o-1", 500);
+        placeOrder(db, "o-2", 900);
+        broker.down = true;
+        check(relayOnce(db, broker, false) == 0);
+        broker.down = false;
+        check(relayOnce(db, broker, false) == 2);
+        check(broker.messages.stream().map(Event::orderId).toList().equals(List.of("o-1", "o-2")));
+
+        try { placeOrder(db, "o-1", 1); } catch (IllegalStateException expected) { }
+        check(db.outbox.size() == 2 &amp;&amp; db.orders.size() == 2);      // failed tx left no event behind
+
+        placeOrder(db, "o-3", 300);
+        try { relayOnce(db, broker, true); } catch (RuntimeException expected) { }
+        relayOnce(db, broker, false);
+        List&lt;Event&gt; o3 = broker.messages.stream().filter(e -&gt; e.orderId().equals("o-3")).toList();
+        check(o3.size() == 2 &amp;&amp; o3.get(0).eventId().equals(o3.get(1).eventId()));   // duplicate, same id
+        check(broker.messages.stream().map(Event::eventId).distinct().count() == 3);  // consumer dedupes
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The Python version uses <code>sqlite3</code> from the standard library, so the transaction is real: when the duplicate order insert fails, the outbox insert in the same <code>with db:</code> block is rolled back too. Scenario 4 shows the at-least-once window: the relay publishes, crashes before marking, and publishes again on restart, with the same <code>event_id</code>. The Java version simulates the database with an all-or-nothing <code>transaction</code> method, since the JDK has no embedded database.</p>
+
+<p><strong>On AWS.</strong> With DynamoDB you can write the order item and an outbox item in one <code>TransactWriteItems</code> call (up to 100 items per transaction), or skip the outbox table entirely and treat the table’s <strong>DynamoDB Stream</strong> as the outbox: every committed change appears in the stream, and a Lambda turns relevant changes into events. That is CDC, and it removes the dual write because the event is <em>derived from</em> the commit. For relational databases, Debezium reads the write-ahead log or binlog and has a dedicated outbox event router. Polling is simpler to run and fine at moderate volumes; CDC has lower latency and no polling load but more infrastructure.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: “I’ll publish in an after-commit hook”</p>
+  <p>Publishing from <code>@TransactionalEventListener(phase = AFTER_COMMIT)</code> or a JTA synchronization feels safe because it runs after the commit. It is still a dual write: if the process dies between the commit and the publish, or the broker rejects the message, the event is gone and nothing will ever retry it. The outbox works because the intent to publish is <em>itself</em> committed. Ask of any design: “if the process is killed with <code>kill -9</code> at this exact line, what is lost?”</p>
+</aside>
+
+<h3 id="saga">Saga</h3>
+
+<p>Placing a food order touches three services: reserve the items at the restaurant, charge the customer, book a delivery partner. If no delivery partner is available, the order must be undone: refund the charge and release the items. You cannot use a database transaction across three services, and two-phase commit (2PC) across services is rarely available and holds locks across network calls. A <strong>saga</strong> (Garcia-Molina and Salem, 1987) is a sequence of local transactions, one per service, where each step has a <strong>compensating action</strong> that semantically undoes it. If step 3 fails, run the compensations for steps 2 and 1, in reverse order.</p>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Half-finished multi-service operations (charged but not delivered) without distributed locking.</dd>
+  <dt>Mechanism</dt><dd>Forward steps T1…Tn, each a local transaction; compensations C1…Cn−1. On failure at step k, run Ck−1…C1. Coordinated either by an <strong>orchestrator</strong> (a central workflow that tells each service what to do, such as AWS Step Functions) or by <strong>choreography</strong> (each service reacts to the previous service’s event).</dd>
+  <dt>Costs</dt><dd>No isolation: other requests can see intermediate states (stock reserved for an order that will be cancelled). Compensations must be idempotent and retryable, and some actions cannot be undone (an email was sent; compensate with an apology email). Much more code and testing than a local transaction.</dd>
+  <dt>Watch</dt><dd>Sagas stuck in a non-terminal state beyond a time limit; compensation failure count; the rate of each failure path.</dd>
+  <dt>Misconfigured as</dt><dd>Compensations that are not idempotent (a retried refund pays twice); no handling for a failed compensation; choreography across so many services that nobody can say what the whole flow is.</dd>
+  <dt>Say it</dt><dd>“Order placement is an orchestrated saga in Step Functions: reserve, charge, book courier; if booking fails we refund and release, each compensation idempotent and retried, and anything still stuck after 15 minutes pages a human.”</dd>
+</dl>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 430" role="img" aria-label="Top: a saga's forward steps reserve stock, charge card and book courier. Booking fails, so compensations run in reverse: refund card, then release stock. Bottom left: orchestration, where one orchestrator sends commands to each service. Bottom right: choreography, where each service reacts to the previous service's event.">
+      <defs>
+        <marker id="pr-fig4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="pr-fig4-aht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="pr-fig4-ahd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">A saga that fails at step 3</text>
+      <text x="16" y="48" class="t-small t-muted">forward steps on top; compensations below, in reverse order</text>
+
+      <rect x="60" y="66" width="200" height="56" rx="10" class="box"/>
+      <text x="160" y="90" text-anchor="middle" class="t-body">reserve stock</text>
+      <text x="160" y="110" text-anchor="middle" class="t-small t-muted">T1</text>
+      <rect x="350" y="66" width="200" height="56" rx="10" class="box"/>
+      <text x="450" y="90" text-anchor="middle" class="t-body">charge card</text>
+      <text x="450" y="110" text-anchor="middle" class="t-small t-muted">T2</text>
+      <rect x="640" y="66" width="200" height="56" rx="10" class="box-trap"/>
+      <text x="740" y="90" text-anchor="middle" class="t-body">book courier</text>
+      <text x="740" y="110" text-anchor="middle" class="t-small t-trap">T3 fails</text>
+      <line x1="260" y1="94" x2="348" y2="94" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+      <line x1="550" y1="94" x2="638" y2="94" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+
+      <rect x="60" y="178" width="200" height="56" rx="10" class="box-drill"/>
+      <text x="160" y="202" text-anchor="middle" class="t-body">release stock</text>
+      <text x="160" y="222" text-anchor="middle" class="t-small t-muted">C1 (runs second)</text>
+      <rect x="350" y="178" width="200" height="56" rx="10" class="box-drill"/>
+      <text x="450" y="202" text-anchor="middle" class="t-body">refund card</text>
+      <text x="450" y="222" text-anchor="middle" class="t-small t-muted">C2 (runs first)</text>
+      <line x1="680" y1="122" x2="552" y2="200" class="edge-trap" marker-end="url(#pr-fig4-aht)"/>
+      <line x1="350" y1="206" x2="262" y2="206" class="edge-drill" marker-end="url(#pr-fig4-ahd)"/>
+      <text x="306" y="198" text-anchor="middle" class="t-small">then</text>
+      <text x="610" y="214" class="t-small t-muted">each compensation must be</text>
+      <text x="610" y="232" class="t-small t-muted">idempotent and retryable</text>
+
+      <line x1="16" y1="258" x2="884" y2="258" class="grid-line"/>
+      <line x1="450" y1="268" x2="450" y2="420" class="grid-line"/>
+
+      <text x="16" y="286" class="t-body">Orchestration</text>
+      <rect x="24" y="320" width="150" height="56" rx="10" class="box-accent"/>
+      <text x="99" y="344" text-anchor="middle" class="t-body">orchestrator</text>
+      <text x="99" y="364" text-anchor="middle" class="t-small t-muted">Step Functions</text>
+      <rect x="270" y="296" width="150" height="32" rx="6" class="box-2"/>
+      <text x="345" y="317" text-anchor="middle">inventory</text>
+      <rect x="270" y="342" width="150" height="32" rx="6" class="box-2"/>
+      <text x="345" y="363" text-anchor="middle">payments</text>
+      <rect x="270" y="388" width="150" height="32" rx="6" class="box-2"/>
+      <text x="345" y="409" text-anchor="middle">courier</text>
+      <line x1="174" y1="336" x2="268" y2="312" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+      <line x1="174" y1="348" x2="268" y2="358" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+      <line x1="174" y1="360" x2="268" y2="404" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+      <text x="99" y="404" text-anchor="middle" class="t-small t-muted">sends commands</text>
+
+      <text x="470" y="286" class="t-body">Choreography</text>
+      <rect x="470" y="330" width="120" height="44" rx="8" class="box-2"/>
+      <text x="530" y="357" text-anchor="middle">inventory</text>
+      <rect x="620" y="330" width="120" height="44" rx="8" class="box-2"/>
+      <text x="680" y="357" text-anchor="middle">payments</text>
+      <rect x="770" y="330" width="110" height="44" rx="8" class="box-2"/>
+      <text x="825" y="357" text-anchor="middle">courier</text>
+      <line x1="590" y1="352" x2="618" y2="352" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+      <line x1="740" y1="352" x2="768" y2="352" class="edge-strong" marker-end="url(#pr-fig4-ah)"/>
+      <text x="605" y="320" text-anchor="middle" class="t-small">StockReserved</text>
+      <text x="755" y="320" text-anchor="middle" class="t-small">PaymentTaken</text>
+      <text x="470" y="404" class="t-small t-muted">each service reacts to the previous event</text>
+    </svg>
+  </div>
+  <figcaption><b>Compensate in reverse, and choose who holds the plan.</b> Orchestration puts the whole flow in one readable place (and one place to monitor), at the cost of a central component. Choreography has no central brain, which suits two or three services and becomes hard to follow beyond that: the flow exists only as a chain of subscriptions spread across repositories.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">from dataclasses import dataclass, field
+from typing import Callable
+
+
+@dataclass
+class Step:
+    name: str
+    action: Callable[[dict], None]
+    compensate: Callable[[dict], None]       # must be idempotent: it may run more than once
+
+
+@dataclass
+class SagaLog:
+    entries: list[str] = field(default_factory=list)
+
+
+def run_saga(steps: list[Step], ctx: dict, log: SagaLog, compensation_attempts: int = 3) -&gt; str:
+    """Orchestration: run steps in order; on failure, compensate completed steps in reverse.
+    In production the log is durable (a table, or Step Functions history) so a crashed
+    orchestrator can resume where it stopped."""
+    done: list[Step] = []
+    for step in steps:
+        try:
+            step.action(ctx)
+            done.append(step)
+            log.entries.append(f"done:{step.name}")
+        except Exception as e:
+            log.entries.append(f"failed:{step.name}:{e}")
+            for prev in reversed(done):
+                for attempt in range(compensation_attempts):
+                    try:
+                        prev.compensate(ctx)
+                        log.entries.append(f"compensated:{prev.name}")
+                        break
+                    except Exception:
+                        if attempt == compensation_attempts - 1:
+                            log.entries.append(f"stuck:{prev.name}")
+                            return "NEEDS_HUMAN"         # alert; never silently give up
+            return "ROLLED_BACK"
+    return "COMPLETED"
+
+
+if __name__ == "__main__":
+    def make_world():
+        return {"stock": 5, "wallet": 1_000, "reserved": set(), "charged": set(), "courier": None}
+
+    def steps(courier_ok: bool = True, refund_flaky: int = 0) -&gt; list[Step]:
+        flaky = {"left": refund_flaky}
+        def reserve(c): c["stock"] -= 1; c["reserved"].add("o-1")
+        def release(c):
+            if "o-1" in c["reserved"]:                 # idempotent: only release what we reserved
+                c["reserved"].discard("o-1"); c["stock"] += 1
+        def charge(c): c["wallet"] -= 500; c["charged"].add("o-1")
+        def refund(c):
+            if flaky["left"] &gt; 0:
+                flaky["left"] -= 1
+                raise ConnectionError("payments timeout")
+            if "o-1" in c["charged"]:
+                c["charged"].discard("o-1"); c["wallet"] += 500
+        def book(c):
+            if not courier_ok:
+                raise RuntimeError("no courier")
+            c["courier"] = "rider-9"
+        def cancel_booking(c): c["courier"] = None
+        return [Step("reserve", reserve, release), Step("charge", charge, refund), Step("courier", book, cancel_booking)]
+
+    w, log = make_world(), SagaLog()
+    assert run_saga(steps(), w, log) == "COMPLETED" and w["courier"] == "rider-9" and w["wallet"] == 500
+
+    w, log = make_world(), SagaLog()
+    assert run_saga(steps(courier_ok=False), w, log) == "ROLLED_BACK"
+    assert w["stock"] == 5 and w["wallet"] == 1_000                              # back to the start
+    assert log.entries == ["done:reserve", "done:charge", "failed:courier:no courier",
+                           "compensated:charge", "compensated:reserve"]          # reverse order
+
+    w, log = make_world(), SagaLog()
+    assert run_saga(steps(courier_ok=False, refund_flaky=2), w, log) == "ROLLED_BACK"   # retried
+    assert w["wallet"] == 1_000
+
+    w, log = make_world(), SagaLog()
+    assert run_saga(steps(courier_ok=False, refund_flaky=5), w, log) == "NEEDS_HUMAN"
+    assert log.entries[-1] == "stuck:charge"
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
+public class SagaDemo {
+
+    record Step(String name, Consumer&lt;Map&lt;String, Object&gt;&gt; action, Consumer&lt;Map&lt;String, Object&gt;&gt; compensate) {}
+
+    /** Orchestrated saga: steps in order; on failure, compensations of completed steps in reverse. */
+    static String run(List&lt;Step&gt; steps, Map&lt;String, Object&gt; ctx, List&lt;String&gt; log, int compensationAttempts) {
+        Deque&lt;Step&gt; done = new ArrayDeque&lt;&gt;();
+        for (Step s : steps) {
+            try {
+                s.action().accept(ctx);
+                done.push(s);
+                log.add("done:" + s.name());
+            } catch (RuntimeException e) {
+                log.add("failed:" + s.name() + ":" + e.getMessage());
+                while (!done.isEmpty()) {
+                    Step prev = done.pop();                          // reverse order
+                    boolean ok = false;
+                    for (int a = 0; a &lt; compensationAttempts &amp;&amp; !ok; a++) {
+                        try { prev.compensate().accept(ctx); ok = true; }
+                        catch (RuntimeException retry) { /* compensations must be idempotent, so retry */ }
+                    }
+                    if (!ok) { log.add("stuck:" + prev.name()); return "NEEDS_HUMAN"; }
+                    log.add("compensated:" + prev.name());
+                }
+                return "ROLLED_BACK";
+            }
+        }
+        return "COMPLETED";
+    }
+
+    static Map&lt;String, Object&gt; world() {
+        Map&lt;String, Object&gt; w = new HashMap&lt;&gt;();
+        w.put("stock", 5); w.put("wallet", 1_000); w.put("reserved", false); w.put("charged", false);
+        return w;
+    }
+
+    static List&lt;Step&gt; steps(boolean courierOk, int[] refundFailures) {
+        return List.of(
+            new Step("reserve",
+                c -&gt; { c.put("stock", (int) c.get("stock") - 1); c.put("reserved", true); },
+                c -&gt; { if ((boolean) c.get("reserved")) { c.put("stock", (int) c.get("stock") + 1); c.put("reserved", false); } }),
+            new Step("charge",
+                c -&gt; { c.put("wallet", (int) c.get("wallet") - 500); c.put("charged", true); },
+                c -&gt; {
+                    if (refundFailures[0]-- &gt; 0) throw new IllegalStateException("payments timeout");
+                    if ((boolean) c.get("charged")) { c.put("wallet", (int) c.get("wallet") + 500); c.put("charged", false); }
+                }),
+            new Step("courier",
+                c -&gt; { if (!courierOk) throw new IllegalStateException("no courier"); c.put("courier", "rider-9"); },
+                c -&gt; c.remove("courier")));
+    }
+
+    public static void main(String[] args) {
+        Map&lt;String, Object&gt; w = world();
+        List&lt;String&gt; log = new ArrayList&lt;&gt;();
+        check(run(steps(true, new int[]{0}), w, log, 3).equals("COMPLETED") &amp;&amp; "rider-9".equals(w.get("courier")));
+
+        w = world(); log = new ArrayList&lt;&gt;();
+        check(run(steps(false, new int[]{0}), w, log, 3).equals("ROLLED_BACK"));
+        check((int) w.get("stock") == 5 &amp;&amp; (int) w.get("wallet") == 1_000);
+        check(log.equals(List.of("done:reserve", "done:charge", "failed:courier:no courier",
+                                 "compensated:charge", "compensated:reserve")));
+
+        w = world(); log = new ArrayList&lt;&gt;();
+        check(run(steps(false, new int[]{2}), w, log, 3).equals("ROLLED_BACK") &amp;&amp; (int) w.get("wallet") == 1_000);
+
+        w = world(); log = new ArrayList&lt;&gt;();
+        check(run(steps(false, new int[]{5}), w, log, 3).equals("NEEDS_HUMAN"));
+        check(log.get(log.size() - 1).equals("stuck:charge"));
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The log assertion checks the reverse order exactly. Compensations guard themselves (“only refund what we charged”), which makes them idempotent, so the orchestrator can retry them after a timeout. When a compensation keeps failing, the saga stops in <code>NEEDS_HUMAN</code> instead of pretending: some failures need a person, and the honest design says so and alerts. In production, the saga log is durable, so a crashed orchestrator resumes where it stopped; Step Functions gives you that durability and per-step retry configuration.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: forgetting that sagas are not isolated</p>
+  <p>Between T1 and C1, the reserved stock is visible to everyone. Another customer sees “out of stock” for an item that will be released in two seconds. Worse, a report run mid-saga counts a charge that will be refunded. Countermeasures: semantic locks (mark the stock as <code>RESERVED_PENDING</code> rather than gone), ordering steps so the most likely to fail runs first, and making the final, irreversible step (send to the restaurant) the last one. Ask in review: “what can another request observe while this saga is halfway done?”</p>
+</aside>
+
+<h3 id="cqrs">CQRS</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>One data model serving two masters badly: writes need normalised, validated, transactional updates; reads need denormalised, pre-joined, fast queries shaped for each screen.</dd>
+  <dt>Mechanism</dt><dd><strong>Command Query Responsibility Segregation</strong> (named by Greg Young around 2010, building on Bertrand Meyer’s command-query separation): separate the write model from one or more read models. Writes go to the write store; changes flow (often through events or CDC) into read stores optimised for queries: a search index, a denormalised DynamoDB table per access pattern, a cache.</dd>
+  <dt>Costs</dt><dd>Read models are eventually consistent with writes, so a user may not see their own update immediately. More stores, more pipelines, more ways for them to drift apart. Rebuilding a read model needs a replayable source of changes.</dd>
+  <dt>Watch</dt><dd>Projection lag (time from write to visible in the read model); projection error count; periodic reconciliation between write and read stores.</dd>
+  <dt>Misconfigured as</dt><dd>Applied to a simple CRUD screen, doubling the code for no benefit; read-your-own-writes ignored, so users think their save failed.</dd>
+  <dt>Say it</dt><dd>“Orders are written to a normalised table and projected into an OpenSearch index for the support dashboard; the index lags by a second or two, so the confirmation page reads from the write side.”</dd>
+</dl>
+
+<p>Much of CQRS is something you already do in DynamoDB: you design one table per access pattern, or a global secondary index per query, and keep them updated from the write path or from a stream. The pattern name helps you be deliberate about it: which store is the source of truth, how read models are updated, and what happens when they lag.</p>
+
+<h3 id="event-sourcing">Event sourcing</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Losing history. A normal table stores the current balance; an event-sourced store keeps every change (<code>Deposited 500</code>, <code>Withdrew 200</code>) and derives the balance by replaying them.</dd>
+  <dt>Mechanism</dt><dd>The append-only event log is the source of truth. Current state is a projection (a fold over events), usually cached as snapshots. New read models can be built later by replaying the log.</dd>
+  <dt>Costs (real ones)</dt><dd>Event schemas live forever: you must handle every version of every event ever written, so schema evolution and upcasting become permanent work. Rebuilding projections from a long log is slow without snapshots. Deleting personal data (GDPR’s right to erasure, India’s DPDP Act) is awkward in an immutable log; teams use crypto-shredding (encrypt per-user fields and delete the key). Queries across entities need projections. Most developers have not worked this way, so onboarding is slower.</dd>
+  <dt>Watch</dt><dd>Projection lag, snapshot age, replay time, event store growth.</dd>
+  <dt>Misconfigured as</dt><dd>Using it for a whole system when only one area (a ledger, an audit-heavy workflow) needs it; events that are really CRUD diffs (<code>OrderUpdated {all fields}</code>), which keep the cost and lose the meaning.</dd>
+  <dt>Say it</dt><dd>“The wallet ledger is event-sourced because regulators and support need every change with its reason; the rest of the system is plain tables, and the ledger publishes events other services project from.”</dd>
+</dl>
+
+<p>Event sourcing is the <a href="patterns-code.html#command">Command pattern</a>’s history log made permanent, and it is how accounting has worked for centuries: you never erase a ledger line, you add a correcting entry. It earns its keep where the history <em>is</em> the product (ledgers, audit trails, workflows whose past decisions must be explainable). It is expensive everywhere else.</p>
+
+<details class="think">
+  <summary><span class="q">A colleague proposes event sourcing for the whole order platform “so we get audit for free”. What would you ask before agreeing?</span></summary>
+  <div class="a">
+    <p>Ask what the audit requirement actually is. If it is “who changed what, when”, an append-only audit table written in the same transaction (or a CDC stream into S3) gives that at a fraction of the cost, without making the event log the source of truth. Then ask about the permanent costs: who owns event schema evolution for every event type forever, how personal data will be erased, how long replays take, and how many of the team have run an event-sourced system in production. If the answers are vague, propose event sourcing for the one bounded area that needs full history (payments ledger) and CRUD plus an audit log elsewhere. That is a reversible step; going all-in is not.</p>
+  </div>
+</details>
+
+<h2 id="messaging">Messaging patterns</h2>
+
+<h3 id="competing-consumers">Competing consumers</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>One consumer becoming the throughput bottleneck, or its crash stopping all processing.</dd>
+  <dt>Mechanism</dt><dd>Several consumers read from the same queue; each message goes to exactly one of them (at a time). Throughput scales with consumer count, and a dead consumer’s in-flight messages become visible again for another to take. SQS plus Lambda does this for you: Lambda’s pollers scale the number of concurrent batches with queue depth.</dd>
+  <dt>Costs</dt><dd>No ordering across messages (unless you partition: SQS FIFO message groups, Kafka partitions, Kinesis shards). At-least-once delivery, so handlers must be idempotent. More consumers means more load on whatever the consumers write to.</dd>
+  <dt>Watch</dt><dd>Queue age of oldest message, messages in flight, consumer error rate, and the downstream database’s load as consumers scale.</dd>
+  <dt>Misconfigured as</dt><dd>An SQS visibility timeout shorter than the processing time, so a message reappears and a second consumer processes it while the first is still working (AWS recommends a source-queue visibility timeout of at least six times the Lambda function timeout); unlimited consumer scaling that overwhelms a database.</dd>
+  <dt>Say it</dt><dd>“Image resizing is a queue with competing Lambda consumers capped at 50 concurrent, so throughput scales with the backlog but never past what S3 and the metadata table can take.”</dd>
+</dl>
+
+<p><strong>Ordering versus parallelism</strong> is the real design decision. Kinesis and Kafka give you ordering per shard or partition, and parallelism equals the number of partitions (Lambda’s parallelisation factor can process up to 10 batches per Kinesis shard concurrently while preserving order per partition key). SQS FIFO gives ordering per message group ID. Choose the partition key so that things that must be ordered (events for one order) share a key, and everything else spreads out. A hot key (one celebrity user, one giant tenant) puts all its traffic on one partition, which no amount of consumers can fix. See <a href="sys-aws.html">Your stack</a> for how this plays out on Kinesis and SQS.</p>
+
+<h3 id="claim-check">Claim check</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Hitting message size limits, and paying to push large payloads through a broker that does not need to inspect them.</dd>
+  <dt>Mechanism</dt><dd>Store the large payload in object storage (S3), send a small message containing a reference (the “claim check”: bucket, key, maybe a checksum), and let the consumer fetch the payload. The Amazon SQS Extended Client Library for Java does this transparently for large SQS messages.</dd>
+  <dt>Costs</dt><dd>Two systems instead of one: the payload must exist before the message is sent and must outlive every consumer’s retry window; lifecycle rules must not delete it too early. Consumers need read access to the bucket.</dd>
+  <dt>Watch</dt><dd>“Payload not found” errors at consumers; orphaned objects with no message; bucket growth.</dd>
+  <dt>Misconfigured as</dt><dd>A lifecycle rule that expires payloads before a message sitting in a DLQ is redriven; a mutable object key, so a retry reads a newer payload than the original message referred to (use immutable keys, such as content hashes or UUIDs).</dd>
+  <dt>Say it</dt><dd>“Invoices go to S3 under an immutable key and the queue message carries only the key, so message size never matters and payloads are kept for 30 days, longer than our DLQ retention.”</dd>
+</dl>
+
+<p>Queues and event buses cap message size. SQS messages were capped at 256 KiB for many years before AWS raised the limit to 1 MiB in 2025, and event buses such as EventBridge have their own per-event caps (check the current quota). Even well under the limit, a claim check is often cheaper and faster for anything large, because the broker only moves a pointer.</p>
+
+<h3 id="dlq">Dead-letter queue</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>A <strong>poison message</strong> (one that fails every time, because of bad data or a bug) being retried forever, blocking the queue or burning money, and hiding good messages behind it.</dd>
+  <dt>Mechanism</dt><dd>After a message fails N times, move it to a separate queue for inspection. In SQS, a redrive policy with <code>maxReceiveCount</code>; for Lambda asynchronous invocations, an on-failure destination or DLQ; for Kinesis and DynamoDB Streams event sources, an on-failure destination plus <code>BisectBatchOnFunctionError</code> to isolate the bad record in a batch. Then fix and <em>redrive</em> messages back to the source.</dd>
+  <dt>Costs</dt><dd>A DLQ is a promise to look. Without an alarm and an owner, it is a place where data goes to be forgotten.</dd>
+  <dt>Watch</dt><dd>DLQ depth above zero is an alert, not a metric to glance at. Also the age of the oldest DLQ message against the DLQ’s retention period.</dd>
+  <dt>Misconfigured as</dt><dd>No alarm; a DLQ retention period shorter than the time it takes anyone to notice (messages expire unseen); <code>maxReceiveCount = 1</code>, so a single transient timeout sends a good message to the DLQ; redriving without fixing the bug, which sends the poison straight back.</dd>
+  <dt>Say it</dt><dd>“After five failed attempts a message goes to the DLQ, which alarms immediately and keeps messages for 14 days; we redrive after the fix with the console’s redrive, and handlers are idempotent so redrive is safe.”</dd>
+</dl>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: batch failures and the stuck shard</p>
+  <p>With Kinesis or DynamoDB Streams, Lambda processes records in order per shard. If one record throws, the default behaviour is to retry the whole batch until it succeeds or the records expire from the stream, and the shard makes no progress meanwhile: iterator age climbs while every other record waits. Configure <code>MaximumRetryAttempts</code>, <code>MaximumRecordAgeInSeconds</code>, an on-failure destination and batch bisection, or use partial batch responses (<code>ReportBatchItemFailures</code>) so only the failed record is retried. SQS has the same partial-batch feature. The general rule: one bad message must not hold good ones hostage.</p>
+</aside>
+
+<h2 id="caching">Caching patterns</h2>
+
+<p>A cache trades freshness and complexity for speed and load reduction. The four classic patterns differ in who loads the cache and when writes reach the database.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Pattern</th><th>Read path</th><th>Write path</th><th>Good for</th><th>Main risk</th></tr></thead>
+  <tbody>
+    <tr><td><b>Cache-aside</b> (lazy loading)</td><td>App checks cache; on miss, reads DB and fills cache</td><td>App writes DB, then deletes (invalidates) the cache entry</td><td>Most read-heavy workloads; the default</td><td>Stale reads in the write/invalidate race; stampede on a hot key miss</td></tr>
+    <tr><td><b>Read-through</b></td><td>Cache itself loads from DB on miss (a loader function)</td><td>As cache-aside, or write-through</td><td>Centralising load logic (Caffeine <code>LoadingCache</code>, DAX for DynamoDB)</td><td>Same as cache-aside, hidden in a library</td></tr>
+    <tr><td><b>Write-through</b></td><td>Cache always has latest written value</td><td>Write goes to cache and DB synchronously</td><td>Data that is read soon after being written</td><td>Slower writes; caches data nobody reads</td></tr>
+    <tr><td><b>Write-behind</b> (write-back)</td><td>Cache serves reads</td><td>Write goes to cache; DB updated asynchronously, often batched</td><td>Write-heavy counters, metrics</td><td>Data loss if the cache dies before flushing; ordering bugs</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><strong>Invalidate, do not update.</strong> In cache-aside, after writing the database, <em>delete</em> the cache entry rather than writing the new value into it. If two writers race, “update cache” can leave the older value in the cache permanently; “delete” at worst causes one extra miss. Even delete has a race (a reader loads the old value just before the write and stores it just after the delete), which is why every cached entry should also have a TTL: the TTL bounds how long any staleness can last. Choose the TTL from the business question “how stale may this be?”, not from a round number.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">What every cache review should ask</p>
+  <p>(1) What is the source of truth, and how stale may the cache be? (2) What happens on a cold start, when the cache is empty and every request misses? (3) What happens when the cache itself is down: does the database survive full traffic? If not, the cache is not an optimisation; it is a load-bearing dependency, and needs to be treated like one. The third question catches more outages than the first two.</p>
+</aside>
+
+<h3 id="stampede">Cache stampede and request coalescing</h3>
+
+<p>A product page’s price is cached for 60 seconds. It is requested 2,000 times a second. At the instant the entry expires, every request in the next ~100 ms (the time it takes to recompute) misses, and 200 identical queries hit the database at once. On a busy key, every expiry is a small denial-of-service attack you scheduled yourself. This is a <strong>cache stampede</strong> (also called dog-piling, a form of the thundering herd). Two complementary fixes:</p>
+
+<ul>
+  <li><strong>Request coalescing</strong> (single-flight): the first miss for a key starts the load; concurrent misses for the same key wait for that one load and share its result. 200 queries become 1. Go’s <code>singleflight</code> package made the name popular; Caffeine’s and Guava’s loading caches do this per key; CDNs call it request collapsing.</li>
+  <li><strong>Probabilistic early expiration</strong>: refresh <em>before</em> expiry, at a random moment that gets more likely as expiry approaches, so one request refreshes early while others still get the cached value. The XFetch algorithm (Vattani, Chierichetti and Lowenstein, VLDB 2015) does this with one line of arithmetic and no coordination.</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Callable, Generic, Hashable, TypeVar
+
+V = TypeVar("V")
+
+
+class SingleFlight(Generic[V]):
+    """Concurrent calls for the same key share one in-flight load instead of each hitting the backend."""
+
+    def __init__(self) -&gt; None:
+        self._lock = threading.Lock()
+        self._inflight: dict[Hashable, Future] = {}
+        self._followers: dict[Hashable, int] = {}      # for observability (and the test below)
+
+    def do(self, key: Hashable, load: Callable[[], V]) -&gt; V:
+        with self._lock:
+            fut = self._inflight.get(key)
+            leader = fut is None
+            if leader:
+                fut = Future()
+                self._inflight[key] = fut
+                self._followers[key] = 0
+            else:
+                self._followers[key] += 1
+        if leader:
+            try:
+                fut.set_result(load())
+            except BaseException as e:                 # followers must see the failure too
+                fut.set_exception(e)
+            finally:
+                with self._lock:
+                    del self._inflight[key]            # the next miss starts a fresh load
+        return fut.result(timeout=5)
+
+    def followers(self, key: Hashable) -&gt; int:
+        with self._lock:
+            return self._followers.get(key, 0)
+
+
+if __name__ == "__main__":
+    sf: SingleFlight[str] = SingleFlight()
+    loads = {"n": 0}
+    n_callers = 50
+
+    def slow_db_read() -&gt; str:
+        loads["n"] += 1
+        deadline = time.monotonic() + 5
+        while sf.followers("sku-42") &lt; n_callers - 1:  # stay in flight until all others joined
+            if time.monotonic() &gt; deadline:
+                raise TimeoutError("callers never arrived")
+            time.sleep(0.001)
+        return "price=499"
+
+    with ThreadPoolExecutor(max_workers=n_callers) as pool:
+        futures = [pool.submit(sf.do, "sku-42", slow_db_read) for _ in range(n_callers)]
+        results = [f.result(timeout=10) for f in futures]
+
+    assert results == ["price=499"] * n_callers
+    assert loads["n"] == 1, loads                      # one backend read for 50 concurrent misses
+
+    # Errors reach every waiter, and the key is cleared so the next call tries again.
+    def broken() -&gt; str:
+        raise ConnectionError("db down")
+    try:
+        sf.do("sku-7", broken)
+        raise AssertionError("expected ConnectionError")
+    except ConnectionError:
+        pass
+    assert sf.do("sku-7", lambda: "recovered") == "recovered"
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.Supplier;
+
+public class SingleFlightDemo {
+
+    /** Concurrent calls for the same key share one in-flight load. */
+    static final class SingleFlight&lt;K, V&gt; {
+        private final ConcurrentHashMap&lt;K, CompletableFuture&lt;V&gt;&gt; inflight = new ConcurrentHashMap&lt;&gt;();
+        final Map&lt;K, AtomicInteger&gt; followers = new ConcurrentHashMap&lt;&gt;();
+
+        V get(K key, Supplier&lt;V&gt; load) throws Exception {
+            CompletableFuture&lt;V&gt; mine = new CompletableFuture&lt;&gt;();
+            CompletableFuture&lt;V&gt; existing = inflight.putIfAbsent(key, mine);   // atomic: one leader wins
+            if (existing != null) {
+                followers.computeIfAbsent(key, k -&gt; new AtomicInteger()).incrementAndGet();
+                return unwrap(existing);
+            }
+            try {
+                mine.complete(load.get());
+            } catch (RuntimeException e) {
+                mine.completeExceptionally(e);                 // followers see the failure too
+            } finally {
+                inflight.remove(key, mine);                    // next miss starts a fresh load
+            }
+            return unwrap(mine);
+        }
+
+        private static &lt;V&gt; V unwrap(CompletableFuture&lt;V&gt; f) throws Exception {
+            try {
+                return f.get(5, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                throw (Exception) e.getCause();
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        SingleFlight&lt;String, String&gt; sf = new SingleFlight&lt;&gt;();
+        AtomicInteger loads = new AtomicInteger();
+        int n = 50;
+        Supplier&lt;String&gt; slowDbRead = () -&gt; {
+            loads.incrementAndGet();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            // stay in flight until every other caller has joined as a follower
+            while (sf.followers.getOrDefault("sku-42", new AtomicInteger()).get() &lt; n - 1) {
+                if (System.nanoTime() &gt; deadline) throw new IllegalStateException("callers never arrived");
+                LockSupport.parkNanos(1_000_000);   // 1 ms
+            }
+            return "price=499";
+        };
+
+        ExecutorService pool = Executors.newFixedThreadPool(n);
+        try {
+            List&lt;Future&lt;String&gt;&gt; fs = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; n; i++) fs.add(pool.submit(() -&gt; sf.get("sku-42", slowDbRead)));
+            for (Future&lt;String&gt; f : fs) check(f.get(10, TimeUnit.SECONDS).equals("price=499"));
+        } finally {
+            pool.shutdownNow();
+        }
+        check(loads.get() == 1);                               // 50 concurrent misses, one backend read
+
+        try {
+            sf.get("sku-7", () -&gt; { throw new IllegalStateException("db down"); });
+            throw new AssertionError("expected failure");
+        } catch (IllegalStateException expected) { }
+        check(sf.get("sku-7", () -&gt; "recovered").equals("recovered"));
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">Fifty threads miss on the same key at once; the loader runs exactly once and every caller gets its result. The test is deterministic: the loader deliberately stays in flight until all 49 followers have registered, instead of relying on a sleep. Failures propagate to every waiter, and the key is cleared afterwards so the next request tries again. In Java, <code>putIfAbsent</code> on a <code>ConcurrentHashMap</code> is the atomic “first one becomes the leader” step. Single-flight is per process; across a fleet of 50 instances you still get up to 50 loads, which is usually fine (50 is not 2,000). If not, add a short distributed lock or rely on early expiration.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import math
+import random
+
+
+def should_refresh_early(now: float, expiry: float, delta: float, beta: float, rng: random.Random) -&gt; bool:
+    """XFetch (Vattani, Chierichetti &amp; Lowenstein, VLDB 2015).
+    delta: how long the last recomputation took. beta: eagerness (1.0 is the paper's default).
+    -log(U) is an Exponential(1) sample, so each request refreshes early with probability
+    exp(-(expiry - now) / (delta * beta)): tiny far from expiry, rising to 1 at expiry."""
+    u = 1.0 - rng.random()                       # in (0, 1], so log(u) is defined
+    return now - delta * beta * math.log(u) &gt;= expiry
+
+
+if __name__ == "__main__":
+    rng = random.Random(7)
+    expiry, delta = 60.0, 0.5                    # value expires at t=60 s; recompute takes 0.5 s
+
+    def empirical(gap: float, trials: int = 20_000) -&gt; float:
+        hits = sum(should_refresh_early(expiry - gap, expiry, delta, 1.0, rng) for _ in range(trials))
+        return hits / trials
+
+    for gap in (0.0, 0.25, 0.5, 1.0, 2.5):
+        expected = math.exp(-gap / delta)
+        assert abs(empirical(gap) - expected) &lt; 0.02, (gap, empirical(gap), expected)
+    assert empirical(-0.1) == 1.0                # already expired: always refresh
+
+    # Traffic: 200 requests/second. Who triggers the first refresh, and how early?
+    first_refresh = []
+    for seed in range(200):
+        r = random.Random(seed)
+        t = 50.0
+        while not should_refresh_early(t, expiry, delta, 1.0, r):
+            t += 1 / 200
+        first_refresh.append(expiry - t)
+    first_refresh.sort()
+    median_lead = first_refresh[len(first_refresh) // 2]
+    # The first early refresh lands about 2.5 s before expiry here (theory: delta * ln(rate * delta / ln 2)),
+    # so the herd that would all miss at t = 60 finds a fresh value instead.
+    assert all(lead &gt; 0 for lead in first_refresh) and 2.0 &lt; median_lead &lt; 3.0, median_lead
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Random;
+
+public class XFetchDemo {
+
+    /**
+     * XFetch (Vattani, Chierichetti &amp; Lowenstein, VLDB 2015). delta = last recompute time,
+     * beta = eagerness (1.0 default). Each request refreshes early with probability
+     * exp(-(expiry - now) / (delta * beta)).
+     */
+    static boolean shouldRefreshEarly(double now, double expiry, double delta, double beta, Random rng) {
+        double u = 1.0 - rng.nextDouble();                // (0, 1]
+        return now - delta * beta * Math.log(u) &gt;= expiry;
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(7);
+        double expiry = 60.0, delta = 0.5;
+        for (double gap : new double[]{0.0, 0.25, 0.5, 1.0, 2.5}) {
+            int hits = 0, trials = 20_000;
+            for (int i = 0; i &lt; trials; i++) if (shouldRefreshEarly(expiry - gap, expiry, delta, 1.0, rng)) hits++;
+            double expected = Math.exp(-gap / delta);
+            if (Math.abs((double) hits / trials - expected) &gt; 0.02)
+                throw new AssertionError("gap " + gap + ": " + (double) hits / trials + " vs " + expected);
+        }
+        // Median lead of the first early refresh at 200 req/s: about delta * ln(200 * delta / ln 2) = 2.5 s
+        double[] leads = new double[201];
+        for (int seed = 0; seed &lt; leads.length; seed++) {
+            Random r = new Random(seed);
+            double t = 50.0;
+            while (!shouldRefreshEarly(t, expiry, delta, 1.0, r)) t += 1.0 / 200;
+            leads[seed] = expiry - t;
+        }
+        java.util.Arrays.sort(leads);
+        double median = leads[100];
+        if (!(leads[0] &gt; 0 &amp;&amp; median &gt; 2.0 &amp;&amp; median &lt; 3.0)) throw new AssertionError("median " + median);
+        System.out.println("all checks passed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Each request refreshes early with probability exp(−(time to expiry) / (δ·β)), where δ is how long the last recomputation took and β tunes eagerness (1.0 is the default suggested in the paper). Far from expiry the probability is negligible; as expiry approaches it rises to 1. The empirical check confirms the formula, and the traffic simulation shows that at 200 requests per second the first early refresh typically happens about 2.5 s before expiry, so nobody sees a miss at all. Combine it with single-flight so the few early refreshers on one instance do not overlap.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: synchronised expiry</p>
+  <p>You warm the cache at deploy time, or after a cache cluster restart, with the same 60-minute TTL for every key. Exactly 60 minutes later, every key expires together. Add random jitter to TTLs (for example 60 minutes ± 10%), for the same reason you add jitter to retries: anything that happens to many clients at the same time will happen to your database at the same time.</p>
+</aside>
+
+<h2 id="topology">Shaping the architecture</h2>
+
+<h3 id="health-checks">Health checks: liveness vs readiness</h3>
+
+<p>A load balancer or orchestrator needs to know two different things about each instance, and conflating them causes some of the most spectacular self-inflicted outages.</p>
+
+<ul>
+  <li><strong>Liveness</strong>: “Is this process broken in a way that only a restart will fix?” (deadlocked, out of memory, stuck event loop). Failing liveness gets the container <em>killed and restarted</em>.</li>
+  <li><strong>Readiness</strong>: “Should this instance receive traffic right now?” (still warming up, draining for shutdown, temporarily overloaded). Failing readiness <em>removes it from the load balancer</em> but leaves it running.</li>
+  <li>Kubernetes adds a <strong>startup</strong> probe for slow starters, so liveness does not kill a JVM that is still booting. Quarkus SmallRye Health exposes all three: <code>/q/health/live</code>, <code>/q/health/ready</code>, <code>/q/health/started</code>, filled by beans annotated <code>@Liveness</code>, <code>@Readiness</code> and <code>@Startup</code>.</li>
+</ul>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Traffic going to instances that cannot serve it; broken instances lingering forever.</dd>
+  <dt>Mechanism</dt><dd>Liveness: cheap, local, checks only this process. Readiness: local readiness (warm-up done, not shutting down) and, cautiously, critical dependencies.</dd>
+  <dt>Costs</dt><dd>Each check is a design decision about what “healthy” means; a wrong one either hides failures or causes them.</dd>
+  <dt>Watch</dt><dd>Restart counts, readiness flapping, the number of healthy targets per target group.</dd>
+  <dt>Misconfigured as</dt><dd>A liveness check that calls the database (see the trap); a readiness check that depends on a shared dependency, so a dependency blip removes every instance at once.</dd>
+  <dt>Say it</dt><dd>“Liveness checks only that the process can answer; readiness checks warm-up and local capacity. Neither calls the database, because a database blip must not make the load balancer or Kubernetes take out the whole fleet.”</dd>
+</dl>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: a health check that depends on a shared dependency</p>
+  <p>Someone makes the liveness check run <code>SELECT 1</code> against the database, “to be thorough”. The database has a 20-second hiccup. Every pod fails liveness at the same moment, and Kubernetes restarts the whole fleet. The pods come back cold (JIT not warm, caches empty, connection pools re-establishing), all at once, and hammer the recovering database. A 20-second blip has become a 10-minute outage. The same failure with readiness is milder but still bad: every instance leaves the load balancer together and the service returns 503 everywhere, when it could have served cached or degraded responses. Rule: <em>a check that every instance shares the answer to cannot tell instances apart, so it must not be used to remove instances</em>. Report dependency health in metrics and alerts instead.</p>
+</aside>
+
+<p>AWS load balancers have a built-in safety net worth knowing: when every target in a target group is unhealthy, the load balancer “fails open” and sends traffic to all of them anyway, on the reasoning that an all-unhealthy fleet more likely means a bad health check than a fleet that is truly all dead. David Yanacek’s Builders’ Library article <em>Implementing health checks</em> discusses this trade-off between shallow and deep checks in detail.</p>
+
+<h3 id="leader-election">Leader election</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Duplicate work or conflicting decisions when exactly one instance should do something: run a scheduled job, own a partition, assign work.</dd>
+  <dt>Mechanism</dt><dd>Instances compete for a <strong>lease</strong>: a lock with an expiry, stored in a strongly consistent system (a DynamoDB item with a conditional write, ZooKeeper, etcd, Kubernetes Lease objects). The holder renews it periodically; if it stops renewing, the lease expires and another instance takes over.</dd>
+  <dt>Costs</dt><dd>Failover takes up to one lease duration. And the hard part: an old leader that was paused (a long GC, a frozen VM) may not know its lease has expired, and may keep acting as leader alongside the new one.</dd>
+  <dt>Watch</dt><dd>Leadership changes per hour (frequent changes mean leases too short or instances unhealthy); time without a leader.</dd>
+  <dt>Misconfigured as</dt><dd>A lease with no fencing, so a zombie leader’s writes are accepted; leases so short that a GC pause causes flapping.</dd>
+  <dt>Say it</dt><dd>“The nightly job runs on whichever instance holds a 30-second lease in DynamoDB; every write carries the lease’s version as a fencing token, so a paused ex-leader’s writes are rejected.”</dd>
+</dl>
+
+<p>The fix for zombie leaders is a <strong>fencing token</strong>: a number that increases every time the lease changes hands, sent with every write, and checked by the storage (“reject writes with a token lower than the highest I have seen”). Martin Kleppmann’s <em>Designing Data-Intensive Applications</em> explains this clearly, and Marc Brooker’s Builders’ Library article <em>Leader election in distributed systems</em> covers the AWS perspective. A related lesson: if you can design so that no leader is needed (idempotent work that any instance may do, partitioned ownership), you avoid the whole problem. Leader election is a tool of last resort, not a default.</p>
+
+<h3 id="cells">Cell-based architecture and shuffle sharding</h3>
+
+<p>Every pattern so far limits the damage of a <em>failing dependency</em>. Cells and shuffle sharding limit the damage of a <em>bad input or a bad deployment</em>: a poison request, a noisy tenant, a buggy release. The question they answer is: when something goes wrong, what fraction of customers is affected? That fraction is the <strong>blast radius</strong>.</p>
+
+<dl class="terms">
+  <dt>Cell-based architecture</dt><dd>Run many complete, independent copies of the service (cells), each serving a subset of customers, with a thin routing layer that maps each customer to one cell. A failure or bad deploy in one cell affects only that cell’s customers. Deploy to one cell first, watch, then the rest. AWS describes the approach in its whitepaper <em>Reducing the Scope of Impact with Cell-Based Architecture</em>.</dd>
+  <dt>Shuffle sharding</dt><dd>Instead of putting each customer on one fixed group of workers, give each customer a random <em>combination</em> of a few workers. Two customers rarely share their entire combination, so a customer whose requests crash workers takes down only their own combination, and almost everyone else still has a healthy worker.</dd>
+  <dt>Costs</dt><dd>Cells: duplicated infrastructure, a routing layer that must be extremely simple and reliable, cross-cell operations (reporting, migrating a customer) become harder. Shuffle sharding: clients must retry across their workers; assignment must be stable.</dd>
+  <dt>Watch</dt><dd>Per-cell error rates and latency (a fleet-wide average hides a dead cell); cell size and balance.</dd>
+  <dt>Say it</dt><dd>“We run eight cells of the order service, each with about an eighth of merchants, and deploy one cell at a time, so a bad release or a poison merchant can affect at most an eighth of merchants, and usually far fewer.”</dd>
+</dl>
+
+<p><strong>The arithmetic of shuffle sharding.</strong> Take 8 workers. With plain sharding into 4 shards of 2 workers, a poison customer kills its shard and takes 1 in 4 of all customers down with it. With shuffle sharding, each customer gets 2 of the 8 workers, and there are C(8, 2) = 28 different pairs. A poison customer kills its own pair. Any other customer with a different pair shares at most one worker with it: of the other 27 pairs, 12 share one worker and 15 share none. Every one of them still has at least one healthy worker, so with a retry to the second worker, nobody else sees an outage. Larger numbers make it dramatic: 100 workers in combinations of 5 give C(100, 5) = 75,287,520 possible shards. Colm MacCárthaigh’s Builders’ Library article <em>Workload isolation using shuffle-sharding</em> uses this kind of example and describes how Route 53 uses the technique.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: blast radius is a design input</p>
+  <p>Most teams discuss availability as a single number (“three nines”). Amazon’s builders often discuss it as <em>what fraction of customers can one failure touch</em>, and design for that number explicitly with cells, shuffle sharding, one-cell-at-a-time deployment and per-cell dashboards. A 1-hour outage for 1% of customers and a 36-second outage for everyone have the same aggregate downtime and very different consequences. <b>Use it:</b> in a design review, ask “what is the blast radius of a bad deploy? of a poison request? of one tenant’s traffic spike?” If every answer is “everyone”, that is the most important finding of the review.</p>
+</aside>
+
+<h3 id="static-stability">Static stability</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>A failure that is survivable only if some control-plane action succeeds during the failure (launching instances, updating DNS, fetching config), exactly when those actions are most likely to fail or be slow.</dd>
+  <dt>Mechanism</dt><dd>Design so the system keeps working <em>without changing anything</em> when a component fails. Pre-provision enough capacity in each Availability Zone to absorb the loss of another (rather than relying on auto scaling to launch it during the event). Cache configuration and credentials locally and keep using the last known good values if the source is unreachable.</dd>
+  <dt>Costs</dt><dd>Paying for idle headroom (for example, running three AZs at a utilisation that lets any two carry the full load). Staleness when running on cached config.</dd>
+  <dt>Watch</dt><dd>Headroom per AZ against the loss-of-one-AZ load; the age of cached config; dependency on control planes in your recovery runbooks.</dd>
+  <dt>Say it</dt><dd>“We run three AZs at no more than 66% of capacity each, so losing a whole AZ needs no scaling action at all; recovery does not depend on the EC2 control plane during an AZ event.”</dd>
+</dl>
+
+<p>Becky Weiss and Mike Furr’s Builders’ Library article <em>Static stability using Availability Zones</em> explains the idea with EC2 itself as the example, including the distinction AWS draws between the <strong>control plane</strong> (APIs that create and change resources, which are more complex and can fail during events) and the <strong>data plane</strong> (the running resources that serve traffic). Statically stable designs depend only on the data plane during failure. The same thinking applies to Lambda functions that fetch secrets on every invocation (cache them, with a refresh), and to feature-flag clients (fall back to the last known good flags, not to defaults that may enable everything).</p>
+
+<details class="think">
+  <summary><span class="q">Your Lambda reads its configuration from SSM Parameter Store on every cold start, with no caching beyond the execution environment. SSM has an elevated error rate for 20 minutes. What happens, and what is the statically stable version?</span></summary>
+  <div class="a">
+    <p>Warm execution environments keep working with the config they already loaded. But every <em>new</em> environment (scale-out during a spike, replacement of recycled environments, a deploy) fails its init because it cannot read config. As traffic rises or environments recycle, more invocations fail, so the function’s capacity effectively shrinks during the SSM event. The statically stable version: package a last-known-good copy of the config with the deployment (or in a cache layer such as the Parameters and Secrets Lambda extension with a sensible TTL), read the live value when available, and fall back to the packaged copy if not, with a metric when it does. New environments can then start during the event. The deeper point is to list every dependency your <em>startup</em> path has: startup paths run most during incidents, when scaling and restarts happen.</p>
+  </div>
+</details>
+
+<h3 id="strangler">Strangler fig migration</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>The big-bang rewrite: years of building a replacement that must reach feature parity before it ships, while the old system keeps changing.</dd>
+  <dt>Mechanism</dt><dd>Put a routing layer (a proxy, API gateway or facade) in front of the legacy system. Move one capability at a time to the new system and switch its routes. The new system grows around the old one until the old one can be removed. Martin Fowler named it in 2004 after strangler fig vines, which grow around a host tree.</dd>
+  <dt>Costs</dt><dd>Running two systems for a long time; data synchronisation between them; the routing layer becomes critical. The last 20% of the legacy system is often the hardest to move.</dd>
+  <dt>Watch</dt><dd>Percentage of traffic and of capabilities migrated; error rates per route, old versus new; data divergence (run shadow comparisons).</dd>
+  <dt>Misconfigured as</dt><dd>Two systems writing the same data with no single owner per entity; migrations that stall at 80% forever, leaving two systems to maintain.</dd>
+  <dt>Say it</dt><dd>“We put API Gateway in front of the monolith and move one route at a time to the new service, starting with read-only endpoints; each route can be switched back in minutes, so no single step is a big bet.”</dd>
+</dl>
+
+<p>Two techniques make the strangler safer. <strong>Shadow traffic</strong> (send a copy of real requests to the new system and compare responses without returning them) finds behavioural differences before any user sees them. <strong>Branch by abstraction</strong> does the same thing inside one codebase: introduce an interface in front of the old implementation, build the new implementation behind it, and switch with a flag. Both are the <a href="patterns-code.html#adapter">Adapter</a> and <a href="patterns-code.html#facade">Facade</a> ideas applied to migration.</p>
+
+<h3 id="sidecar">Sidecar and ambassador</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Re-implementing cross-cutting infrastructure (TLS, retries, metrics, log shipping, service discovery) in every service and every language.</dd>
+  <dt>Mechanism</dt><dd>A <strong>sidecar</strong> is a helper process deployed alongside each service instance (in the same pod or task) that adds a capability: an Envoy proxy for mTLS and retries, a log or metrics agent. An <strong>ambassador</strong> is a sidecar that specifically proxies the service’s <em>outbound</em> calls, handling retries, circuit breaking and routing on its behalf. Burns and Oppenheimer described these as container design patterns (HotCloud 2016). A service mesh is a fleet of sidecars with a control plane.</dd>
+  <dt>Costs</dt><dd>Extra latency per hop, extra memory and CPU per instance, and another layer whose retries and timeouts interact with the application’s own (retry amplification again).</dd>
+  <dt>Watch</dt><dd>Sidecar resource usage and added latency; the effective timeout and retry policy (application plus sidecar).</dd>
+  <dt>Say it</dt><dd>“mTLS and outbound retries live in the Envoy sidecar so every service gets them identically; the application itself does not retry, to avoid multiplying retries.”</dd>
+</dl>
+
+<p>In Lambda-based systems the closest equivalents are Lambda extensions (which run alongside the function, for example to ship telemetry or cache secrets) and Lambda layers for shared code. The design question is the same: which concerns belong in a shared, language-agnostic layer, and which in application code where they can see business context.</p>
+
+<h3 id="gateway">API gateway and backend-for-frontend (BFF)</h3>
+
+<dl class="terms">
+  <dt>Prevents</dt><dd>Every client talking to every service directly: duplicated auth, rate limiting and TLS in each service, and mobile apps making 12 calls to render one screen over a slow network.</dd>
+  <dt>Mechanism</dt><dd>An <strong>API gateway</strong> is a single entry point that handles cross-cutting concerns (authentication, throttling, routing, request validation, TLS) before requests reach services. A <strong>backend-for-frontend</strong> (BFF, described by Sam Newman in 2015 from SoundCloud’s experience) is a separate backend per client type (web, iOS, Android, partner API), owned by the team that owns that client, which aggregates and shapes data for exactly that client’s screens.</dd>
+  <dt>Costs</dt><dd>The gateway is a shared, critical component (configuration mistakes affect everyone). BFFs duplicate some logic across clients and can grow business logic that belongs in services.</dd>
+  <dt>Watch</dt><dd>Gateway latency added per request; 4xx/5xx by route; per-BFF fan-out (calls made per client request).</dd>
+  <dt>Misconfigured as</dt><dd>A gateway that accumulates business logic (it becomes the new monolith); a BFF that fans out to 15 services synchronously, one slow service making every screen slow.</dd>
+  <dt>Say it</dt><dd>“API Gateway handles auth and throttling for everything; the mobile app talks to its own BFF, which turns six service calls into one response shaped for the home screen, with per-call timeouts and partial results.”</dd>
+</dl>
+
+<p>A BFF is a <a href="patterns-code.html#facade">Facade</a> at network level. The resilience lesson from earlier applies directly: a BFF that aggregates many services must treat each as optional where possible (timeout, fallback, partial response) or the screen is only as available as the least available service it touches. With five independent services at 99.9% each, the chance that all five are up at a given moment is 0.999<sup>5</sup> ≈ 99.5%.</p>
+
+<h2 id="anti-patterns">Anti-patterns: how architectures fail on purpose</h2>
+
+<p>Each anti-pattern below is a design that looks reasonable in a diagram and fails predictably in production. Learn to recognise them in a review the way you recognise code smells.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Anti-pattern</th><th>What it looks like</th><th>Why it fails</th><th>The way out</th></tr></thead>
+  <tbody>
+    <tr><td><b>Distributed monolith</b></td><td>Twelve microservices that must be deployed together, share a library of domain classes, and break when any one changes its API.</td><td>You pay the costs of distribution (network failures, latency, eventual consistency) and keep the coupling of a monolith. Nothing can ship alone.</td><td>Draw boundaries around business capabilities that change together; version APIs; or merge services back. A modular monolith is a fine destination.</td></tr>
+    <tr><td><b>Chatty services</b></td><td>Rendering one page makes 40 synchronous calls between services, often in loops (an N+1 over the network).</td><td>Latencies add up, tail latency multiplies with fan-out (with 40 calls, a 1-in-100 slow call hits about a third of requests: 1 − 0.99<sup>40</sup> ≈ 33%), every hop is a failure point.</td><td>Batch APIs, coarser-grained endpoints, a read model (CQRS) or a BFF that aggregates once.</td></tr>
+    <tr><td><b>Shared database</b></td><td>Several services read and write the same tables.</td><td>Schema changes need every team’s agreement; one service’s heavy query slows all; no service owns the invariants of its data.</td><td>One owner per table; others use the owner’s API or subscribe to its events. Migrate with the strangler pattern.</td></tr>
+    <tr><td><b>Retry without idempotency</b></td><td>Retries (client, SDK, queue redelivery) around operations that create or charge.</td><td>Every timeout becomes a potential duplicate; at-least-once delivery guarantees duplicates eventually.</td><td>Idempotency keys for creates and charges; conditional writes; dedupe by event ID in consumers.</td></tr>
+    <tr><td><b>Synchronous chain of six services</b></td><td>A → B → C → D → E → F, each waiting on the next, to serve one request.</td><td>Availability multiplies down (six services at 99.9% give about 99.4%), latency adds up, and any one slow service exhausts threads in all the services above it.</td><td>Make steps asynchronous where the user need not wait; collapse services that always change together; give every hop a shrinking deadline.</td></tr>
+    <tr><td><b>Unbounded anything</b></td><td>Queues, pools, retries, caches, batch sizes with no limit.</td><td>Unbounded resources do not fail gracefully; they fail all at once, when memory or time runs out.</td><td>Every queue, pool, retry loop and cache gets an explicit bound and a metric showing how close it is.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">In a design review: three questions that find most of these</p>
+  <p>“If service X is down for five minutes, what does the user see?” “If X is <em>slow</em> (10× normal latency), what does the user see?” “If this request is delivered twice, what happens?” Ask them for every arrow in the diagram. The second question is the one teams have rarely thought about, and the first two have different answers more often than people expect.</p>
+</aside>
+
+<h2 id="decision-table">Decision table: symptom to pattern</h2>
+
+<p>When you see the symptom on the left (in an incident, a postmortem, a design review), the patterns on the right are where to look first.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Symptom</th><th>Likely missing</th><th>First patterns to reach for</th></tr></thead>
+  <tbody>
+    <tr><td>Unrelated endpoints fail together when one dependency is slow</td><td>Isolation of a shared resource</td><td><a href="#bulkhead">Bulkhead</a>, <a href="#timeout">timeout</a></td></tr>
+    <tr><td>Requests take exactly 30 s (or another round number) before failing</td><td>A sensible timeout</td><td><a href="#timeout">Timeout</a> from p99.9, shrinking deadlines</td></tr>
+    <tr><td>System stays down after the original cause is fixed</td><td>Feedback-loop breaking</td><td><a href="#retry">Jittered, bounded retries</a>, <a href="#rate-limiting">load shedding</a>, max queue time</td></tr>
+    <tr><td>Dependency errors at 100% but you keep calling it</td><td>Fail fast</td><td><a href="#circuit-breaker">Circuit breaker</a> + <a href="#fallback">fallback</a></td></tr>
+    <tr><td>Duplicate orders or charges after timeouts</td><td>Safe retries</td><td><a href="#idempotency">Idempotency key</a>, conditional writes</td></tr>
+    <tr><td>Database says the order exists; downstream never heard of it</td><td>Atomic state change + event</td><td><a href="#outbox">Transactional outbox</a> or CDC</td></tr>
+    <tr><td>Customer charged, order never fulfilled, nobody notices</td><td>Multi-step consistency with undo</td><td><a href="#saga">Saga</a> with alerts on stuck instances</td></tr>
+    <tr><td>Database CPU spikes at regular intervals</td><td>Expiry or job synchronisation</td><td><a href="#stampede">Single-flight, early expiration, TTL jitter</a></td></tr>
+    <tr><td>One tenant’s traffic slows everyone</td><td>Per-tenant limits and isolation</td><td><a href="#rate-limiting">Rate limiting</a>, <a href="#cells">shuffle sharding, cells</a></td></tr>
+    <tr><td>One bad message stops a whole queue or shard</td><td>Poison isolation</td><td><a href="#dlq">DLQ</a>, partial batch responses, bisection</td></tr>
+    <tr><td>Queue grows all day, consumers busy, data hours old</td><td>Flow control and backlog plan</td><td><a href="#backpressure">Backpressure</a>, <a href="#competing-consumers">competing consumers</a> (bounded)</td></tr>
+    <tr><td>Messages fail with “payload too large”</td><td>Payload offload</td><td><a href="#claim-check">Claim check</a></td></tr>
+    <tr><td>A dependency blip restarts the whole fleet</td><td>Correct health semantics</td><td><a href="#health-checks">Liveness vs readiness</a> without shared dependencies</td></tr>
+    <tr><td>Scheduled job runs twice, or not at all, after a failover</td><td>Single ownership with fencing</td><td><a href="#leader-election">Leader election</a> with fencing tokens, or idempotent jobs</td></tr>
+    <tr><td>A bad deploy takes out every customer at once</td><td>Blast-radius limits</td><td><a href="#cells">Cells</a>, one-cell-at-a-time deploys</td></tr>
+    <tr><td>Recovery runbook starts with “scale up” or “launch instances”</td><td>Pre-provisioned capacity</td><td><a href="#static-stability">Static stability</a></td></tr>
+    <tr><td>Read queries are slow because of joins the write model needs</td><td>Separate read model</td><td><a href="#cqrs">CQRS</a>, <a href="#caching">cache-aside</a></td></tr>
+    <tr><td>A rewrite has been “six months away” for two years</td><td>Incremental migration</td><td><a href="#strangler">Strangler fig</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<details class="think">
+  <summary><span class="q">A team adds a circuit breaker, retries, a bulkhead and a fallback to every call in a new service “to be safe”. What could go wrong?</span></summary>
+  <div class="a">
+    <p>Several things. Retries in the service plus retries in the SDK plus retries in the sidecar multiply load. Breakers on low-traffic calls never get enough samples to make good decisions, or flap on two errors. Fallbacks on calls that should fail loudly (authorisation, payment confirmation) hide real problems. Bulkheads sized by guess may reject normal traffic at peak. And every pattern is configuration someone must tune and understand at 3 a.m. Resilience patterns are like the code patterns on the <a href="patterns-code.html#fever">previous page</a>: each should answer a failure mode you can name. The minimum for every remote call is a timeout; the rest goes where the failure analysis says it is needed.</p>
+  </div>
+</details>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the arrow walk (20 minutes per design)</p>
+  <p>Take an architecture diagram from your team. For every arrow, write one line each: the timeout, the retry policy (and who retries), what happens if the call is duplicated, what happens if the target is down, and what happens if it is slow. Mark any arrow where you do not know the answer. Those arrows are your next incident. Do this for one diagram a week for a month.</p>
+</aside>
+
+<ul class="checklist" data-key="patterns-resilience-practice">
+  <li data-id="timeouts">List every outbound call in one of your services with its actual configured connect and read timeouts (check the client defaults). <span class="ci-meta">Real world</span></li>
+  <li data-id="budget">Draw the timeout chain for one user request end to end. Find any inner timeout longer than an outer one. <span class="ci-meta">Real world</span></li>
+  <li data-id="breaker">Extend the circuit breaker code with a time-based window and a metric callback on state changes. <span class="ci-meta">Code</span></li>
+  <li data-id="mpft">In a Quarkus service, add <code>@Timeout</code>, <code>@CircuitBreaker</code> and <code>@Fallback</code> to one client call and prove each one fires with a test that injects slowness. <span class="ci-meta">Quarkus</span></li>
+  <li data-id="idem">Add an idempotency key to one create or charge endpoint using a DynamoDB conditional put (or Powertools idempotency). <span class="ci-meta">AWS</span></li>
+  <li data-id="outbox">Find one dual write in your codebase (save then publish). Sketch the outbox or DynamoDB Streams fix. <span class="ci-meta">Design</span></li>
+  <li data-id="dlq">Check every SQS queue you own: redrive policy, <code>maxReceiveCount</code>, DLQ alarm, DLQ retention. <span class="ci-meta">AWS</span></li>
+  <li data-id="health">Read your services’ liveness and readiness checks. Remove any shared dependency from liveness. <span class="ci-meta">Real world</span></li>
+  <li data-id="builders">Read three Builders’ Library articles: timeouts and retries, load shedding, static stability. Write one sentence each on what you will change. <span class="ci-meta">Reading</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">Search and catalogue fail while only the payment provider is slow. Search does not call payments. What is the most likely mechanism?</p>
+    <ol class="quiz-options">
+      <li>A hidden code dependency from search to payments.</li>
+      <li data-correct>Payment calls exhaust a shared resource (worker threads, connections) that search also needs.</li>
+      <li>The load balancer is misrouting search requests.</li>
+      <li>Payments and search share a cache key.</li>
+    </ol>
+    <p class="quiz-explain">When unrelated paths fail together, look for a shared resource. By Little’s Law, slow calls multiply in-flight requests; without a bulkhead and a timeout they can occupy every worker. This is the hook’s outage.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">The mobile app times out at 10 s, API Gateway at 29 s, the Lambda at 60 s. What is the problem?</p>
+    <ol class="quiz-options">
+      <li>The Lambda timeout should be at least 15 minutes.</li>
+      <li>API Gateway should have the shortest timeout.</li>
+      <li data-correct>Inner layers keep working after the outer caller has given up, wasting capacity and possibly completing side effects nobody sees.</li>
+      <li>Nothing; longer inner timeouts give requests the best chance to succeed.</li>
+    </ol>
+    <p class="quiz-explain">Deadlines should shrink as they go inward. Work done after the caller has given up is pure cost, and under load that cost is what turns slowness into an outage.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why add jitter to exponential backoff?</p>
+    <ol class="quiz-options">
+      <li>It makes retries faster on average.</li>
+      <li data-correct>Clients that failed at the same moment would otherwise retry at the same moments, producing synchronised load spikes.</li>
+      <li>It is required by HTTP.</li>
+      <li>It reduces the number of retries.</li>
+    </ol>
+    <p class="quiz-explain">Without jitter, a burst of failures turns into a burst of retries at t + base, then t + 2·base, and so on. Randomising spreads them out. The same reasoning applies to cache TTLs and scheduled jobs.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A service commits an order to Postgres, then publishes <code>OrderPlaced</code> to Kafka in an after-commit hook. What failure remains?</p>
+    <ol class="quiz-options">
+      <li>None; after-commit hooks are transactional.</li>
+      <li>The order might be committed twice.</li>
+      <li data-correct>If the process dies or Kafka rejects the message after the commit, the event is lost and nothing retries it.</li>
+      <li>Kafka will reorder the events.</li>
+    </ol>
+    <p class="quiz-explain">It is still a dual write. The transactional outbox (or CDC from the database log) commits the intent to publish atomically with the order, so a relay can always deliver it later, at least once.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In a saga, booking a courier fails after the card was charged and stock reserved. What runs, in what order?</p>
+    <ol class="quiz-options">
+      <li>A database rollback across all three services.</li>
+      <li>Release stock, then refund.</li>
+      <li data-correct>Refund the card, then release the stock: compensations of completed steps in reverse order.</li>
+      <li>Nothing; the saga retries booking forever.</li>
+    </ol>
+    <p class="quiz-explain">Sagas have no cross-service rollback; they run compensating actions for the completed steps, most recent first. Each compensation must be idempotent because it may be retried.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A liveness probe runs <code>SELECT 1</code> against the shared database. The database has a 20-second blip. What happens?</p>
+    <ol class="quiz-options">
+      <li>Nothing; probes tolerate short failures.</li>
+      <li>Only the unhealthy pods restart.</li>
+      <li data-correct>Every pod may fail liveness together and be restarted, coming back cold and stampeding the recovering database.</li>
+      <li>The database gets fewer queries, which helps it recover.</li>
+    </ol>
+    <p class="quiz-explain">A check whose answer is shared by every instance cannot distinguish instances, so it should not be used to restart or remove them. Liveness should check only the local process. Exact behaviour depends on probe thresholds, but the risk is real and common.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">With 8 workers and each customer assigned a random pair (shuffle sharding), a poison customer crashes its two workers. How many other customers lose <em>both</em> of their workers, assuming every customer has a distinct pair?</p>
+    <ol class="quiz-options">
+      <li>About a quarter of them.</li>
+      <li>12 out of 27 pair-holders.</li>
+      <li data-correct>None: any other pair shares at most one worker with the poison pair.</li>
+      <li>All of them, briefly.</li>
+    </ol>
+    <p class="quiz-explain">Two distinct pairs can share at most one element. Of the other 27 pairs, 12 share one worker and 15 share none, so with one retry to the healthy worker, nobody else is down. Plain sharding into 4 groups of 2 would take down a quarter of customers.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">200 requests per second hit a hot cache key the instant it expires; recomputation takes 100 ms. What does single-flight change?</p>
+    <ol class="quiz-options">
+      <li>It makes the recomputation faster.</li>
+      <li data-correct>About 20 concurrent misses on each instance share one load instead of each querying the database.</li>
+      <li>It prevents the key from ever expiring.</li>
+      <li>It removes the need for a TTL.</li>
+    </ol>
+    <p class="quiz-explain">During the 100 ms recompute, 200/s × 0.1 s ≈ 20 requests miss. Single-flight makes the first one the leader and the rest wait for its result. Probabilistic early expiration goes further, refreshing before expiry so the misses never happen.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Slowness, not failure, is what spreads. Little’s Law turns latency into occupied resources.</li>
+    <li>Every remote call gets a timeout, chosen from the dependency’s latency and shrinking inward from the user’s budget.</li>
+    <li>Retry only retryable errors, at one layer, with jittered exponential backoff, within the deadline, and only for idempotent operations (or with an idempotency key).</li>
+    <li>Bulkheads stop one dependency from taking everything; circuit breakers stop you calling what is down; load shedding keeps goodput up under overload.</li>
+    <li>Two systems, two writes, no transaction: use an outbox or CDC. Multi-service changes: saga with idempotent compensations and an alert for stuck instances.</li>
+    <li>Health checks must not depend on anything all instances share.</li>
+    <li>Design blast radius on purpose: cells, shuffle sharding, one-cell-at-a-time deploys. Design recovery to need no control-plane actions.</li>
+    <li>Walk every arrow: down, slow, duplicated. Each answer should name a pattern or an accepted risk.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>The Amazon Builders’ Library (aws.amazon.com/builders-library). Start with <em>Timeouts, retries, and backoff with jitter</em>; <em>Using load shedding to avoid overload</em>; <em>Avoiding fallback in distributed systems</em>; <em>Static stability using Availability Zones</em>; <em>Workload isolation using shuffle-sharding</em>; <em>Making retries safe with idempotent APIs</em>; <em>Implementing health checks</em>.</li>
+  <li>Michael Nygard, <em>Release It!</em> (2nd ed., 2018). Stability patterns and anti-patterns from real outages; the origin of circuit breakers and bulkheads as software terms for most engineers.</li>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017). Chapters on replication, transactions and “the trouble with distributed systems” (fencing tokens, process pauses).</li>
+  <li>Chris Richardson, <em>Microservices Patterns</em> (2018). Sagas, outbox, CQRS and event sourcing in depth, with Java examples.</li>
+  <li>Betsy Beyer et al. (eds.), <em>Site Reliability Engineering</em> (Google, 2016), chapters “Handling Overload” and “Addressing Cascading Failures”. Free to read online.</li>
+  <li>Next in this guide: <a href="lld.html">Low-level design &amp; machine coding</a>, where the rate limiter and LRU cache are built under a 90-minute clock.</li>
+</ul>
+
+</article>
+</body>
+</html>

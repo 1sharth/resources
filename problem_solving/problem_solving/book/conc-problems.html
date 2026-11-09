@@ -1,0 +1,3331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Concurrency problems, solved · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="conc-problems">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 3 · Concurrency</p>
+  <h1>Concurrency problems, solved</h1>
+  <p class="lede">Twelve classic concurrency problems, each solved the same way: state the invariant, find the interleaving that breaks the naive answer, fix it with the smallest primitive that fits, and test it so the bad interleaving is forced rather than hoped for. Every solution runs, in Python and Java, with deterministic tests.</p>
+  <div class="ch-meta"><span><b>75 min</b> read</span><span><b>12</b> worked problems</span><span>Prerequisite: <a href="conc-foundations.html">Races, visibility &amp; deadlock</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">An interviewer says: "Build a scheduler. <code>schedule(task, delayMs)</code> runs the task once, after the delay. It must be thread safe, it must not burn CPU while idle, and <code>cancel</code> must work. You have 35 minutes."</p>
+  <p>Before reading on, sketch the design: what data structure holds the tasks, what does the worker thread do while it waits, and what must happen when someone schedules a task that is due <em>sooner</em> than the one the worker is sleeping on? That last question is where most candidates fail. We solve it in <a href="#p11">problem 11</a>.</p>
+</div>
+
+<h2 id="approach">One approach for every concurrency problem</h2>
+
+<p>Concurrency problems look like a zoo of puzzles: philosophers, molecules, foo and bar. Underneath, almost all of them are one of four <strong>shapes</strong>, and each shape has a natural primitive. Recognising the shape is most of the work, exactly as recognising "prefix sums" or "monotonic stack" is most of the work in DSA.</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Mutual exclusion</div><h4>Only one at a time</h4><p>Shared state with an invariant that is briefly broken during an update. Primitive: a lock, an atomic, or a concurrent collection.</p></div>
+  <div class="card"><div class="kicker">Ordering / signalling</div><h4>B waits for A</h4><p>Something must happen before something else. Primitive: a semaphore starting at 0, a latch, an event, or a condition variable with a state predicate.</p></div>
+  <div class="card"><div class="kicker">Capacity limiting</div><h4>At most N at once</h4><p>A pool, a buffer, a rate limit. Primitive: a counting semaphore, a bounded queue, a token bucket.</p></div>
+  <div class="card"><div class="kicker">Rendezvous</div><h4>All K must meet</h4><p>A group proceeds together, or not at all. Primitive: a barrier, or a latch counted down K times.</p></div>
+</div>
+
+<p>Then run <a href="method.html">SOLVED</a> with a concurrency twist on each step:</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> What is shared? What must always be true (safety invariant)? What must eventually happen (liveness: no deadlock, no starvation, terminates)? What is the API?</li>
+  <li><span class="tag">O</span> Name the shape. Draw threads as lanes. Mark every read and write of shared state, and every point where a thread might wait.</li>
+  <li><span class="tag">L</span> Two threads, smallest inputs. Hand-run the nastiest interleaving: both read before either writes; one thread pauses for an hour at the worst spot; a signal arrives before anyone waits.</li>
+  <li><span class="tag">V</span> State the naive answer, then the interleaving that breaks it. Pick the smallest primitive for the shape.</li>
+  <li><span class="tag">E</span> Write the guard statement ("L guards x; I holds whenever L is free"), the liveness argument (lock order, fuel gauge, who signals whom), and a test that <em>forces</em> the dangerous interleaving.</li>
+  <li><span class="tag">D</span> Say the invariant first, then the code. In an interview, name the library class you would use in production; it shows judgement.</li>
+</ol>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">How the tests on this page work</p>
+  <p>Every test joins its threads with a timeout and fails if any thread is still alive, so a deadlock fails fast instead of hanging. Ordering problems start threads in a random (seeded) order, hundreds of times. Where a bug needs a specific interleaving, a barrier forces it on every run. Each block was run repeatedly to check it is not flaky. Run them yourself; then break the solution on purpose and watch the test catch it. That second step is where the learning happens.</p>
+</aside>
+
+<h2 id="p1">1. A thread-safe counter, three ways</h2>
+
+<p><strong>Problem.</strong> Many threads increment a shared counter; one thread occasionally reads the total. Make it correct, then make it fast. (This is the warm-up interviewers use to see whether you know the difference between atomicity and visibility.)</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Shared: one number. Invariant: after all increments complete, value = number of increments. Reads during writes may see any value between the start and end totals.</li>
+  <li><span class="tag">O</span> Shape: mutual exclusion. <code>count++</code> is read, add, write.</li>
+  <li><span class="tag">L</span> Two threads, one increment each, both read 0 before either writes: final 1. (The full lost-update timeline is on the <a href="conc-foundations.html#lost-update">foundations page</a>.)</li>
+  <li class="wrong"><span class="tag">V</span> "Make the field <code>volatile</code>." Fixes visibility, not atomicity. Same interleaving, same lost update.</li>
+  <li class="aha"><span class="tag">V</span> Three correct options, each a different strategy: (1) <b>lock</b> the read-modify-write; (2) <b>atomic</b> hardware increment (<code>AtomicLong</code>; <code>LongAdder</code> under contention); (3) <b>confine</b>: each thread counts privately, sum at the end.</li>
+  <li><span class="tag">E</span> Lock: "the counter's lock guards value; every access holds it". Atomic: a single hardware operation, nothing to guard. Confinement: slot i is written only by thread i; <code>join()</code> creates the happens-before edge that makes every slot visible to the summing thread.</li>
+  <li><span class="tag">D</span> "For a metric, <code>LongAdder</code>. For a value I make decisions on, <code>AtomicLong</code>. For a batch job, per-thread counts summed at the end."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+from typing import Callable
+
+
+class LockedCounter:
+    """Way 1. Lock guards _value. Invariant: _value == number of completed increments."""
+
+    def __init__(self) -&gt; None:
+        self._lock = threading.Lock()
+        self._value = 0
+
+    def increment(self) -&gt; None:
+        with self._lock:
+            self._value += 1
+
+    def get(self) -&gt; int:
+        with self._lock:
+            return self._value
+
+
+class StripedCounter:
+    """Way 2 (the LongAdder idea). N cells, each with its own lock; a thread picks a
+    cell by its id, so threads rarely contend. get() sums the cells: exact once
+    writers have stopped, approximate while they are running."""
+
+    def __init__(self, stripes: int = 16) -&gt; None:
+        self._locks = [threading.Lock() for _ in range(stripes)]
+        self._cells = [0] * stripes            # cell i guarded by _locks[i]
+
+    def increment(self) -&gt; None:
+        i = threading.get_ident() % len(self._cells)
+        with self._locks[i]:
+            self._cells[i] += 1
+
+    def get(self) -&gt; int:
+        total = 0
+        for i, lock in enumerate(self._locks):
+            with lock:
+                total += self._cells[i]
+        return total
+
+
+def confined_count(threads: int, per_thread: int) -&gt; int:
+    """Way 3. Each thread counts in a private slot; sum after join(). No sharing, no lock."""
+    partial = [0] * threads                     # slot i written only by thread i
+
+    def work(i: int) -&gt; None:
+        n = 0
+        for _ in range(per_thread):
+            n += 1
+        partial[i] = n
+
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    return sum(partial)                         # join() makes every slot visible
+
+
+def hammer(inc: Callable[[], None], threads: int, per_thread: int) -&gt; None:
+    gate = threading.Barrier(threads)
+
+    def work() -&gt; None:
+        gate.wait()
+        for _ in range(per_thread):
+            inc()
+
+    ts = [threading.Thread(target=work) for _ in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive(), "worker hung"
+
+
+if __name__ == "__main__":
+    for threads, per in [(1, 0), (1, 1000), (8, 20_000)]:
+        a, b = LockedCounter(), StripedCounter()
+        hammer(a.increment, threads, per)
+        hammer(b.increment, threads, per)
+        assert a.get() == threads * per
+        assert b.get() == threads * per
+        assert confined_count(threads, per) == threads * per
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
+public class P01Counters {
+
+    // Way 1: a lock. `this` guards value. Invariant: value == completed increments.
+    static final class SyncCounter {
+        private long value;
+        synchronized void increment() { value++; }
+        synchronized long get() { return value; }
+    }
+
+    // Way 2: atomics. AtomicLong for an exact current value; LongAdder when many
+    // threads write and reads are rare (metrics).
+    static final AtomicLong atomic = new AtomicLong();
+    static final LongAdder adder = new LongAdder();
+
+    // Way 3: confinement. Each thread counts privately; publish once via join().
+    static long confinedCount(int threads, int perThread) throws InterruptedException {
+        long[] partial = new long[threads];               // slot i written only by thread i
+        Thread[] ts = new Thread[threads];
+        for (int i = 0; i &lt; threads; i++) {
+            final int id = i;
+            ts[i] = new Thread(() -&gt; {
+                long n = 0;
+                for (int k = 0; k &lt; perThread; k++) n++;
+                partial[id] = n;
+            });
+            ts[i].start();
+        }
+        long sum = 0;
+        for (int i = 0; i &lt; threads; i++) {
+            ts[i].join(10_000);
+            check(!ts[i].isAlive(), "hung");
+            sum += partial[i];                           // join() happens-before this read
+        }
+        return sum;
+    }
+
+    static void hammer(Runnable inc, int threads, int perThread) throws InterruptedException {
+        CountDownLatch go = new CountDownLatch(1);
+        Thread[] ts = new Thread[threads];
+        for (int i = 0; i &lt; threads; i++) {
+            ts[i] = new Thread(() -&gt; {
+                try { go.await(); } catch (InterruptedException e) { return; }
+                for (int k = 0; k &lt; perThread; k++) inc.run();
+            });
+            ts[i].start();
+        }
+        go.countDown();
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "hung"); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        int[][] cases = {{1, 0}, {1, 1000}, {8, 200_000}};
+        for (int[] c : cases) {
+            int threads = c[0], per = c[1];
+            long expected = (long) threads * per;
+            SyncCounter s = new SyncCounter();
+            atomic.set(0);
+            adder.reset();
+            hammer(s::increment, threads, per);
+            hammer(atomic::incrementAndGet, threads, per);
+            hammer(adder::increment, threads, per);
+            check(s.get() == expected, "synchronized");
+            check(atomic.get() == expected, "AtomicLong");
+            check(adder.sum() == expected, "LongAdder");
+            check(confinedCount(threads, per) == expected, "confined");
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Python has no atomic integer in the standard library, so its second way is a <em>striped</em> counter: the <code>LongAdder</code> idea built by hand, with one lock per cell so threads rarely meet. Under the GIL it will not be faster than one lock; on a free-threaded build it can be. All three are O(1) per increment; the striped and confined versions trade an O(stripes) or O(threads) read for less contention on writes.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Approach</th><th>Write cost under contention</th><th>Read</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td>Lock</td><td>Threads queue on one lock</td><td>Exact, cheap</td><td>The counter is part of a bigger invariant guarded by the same lock</td></tr>
+    <tr><td><code>AtomicLong</code></td><td>CAS retries on one cache line</td><td>Exact, cheap</td><td>Sequence numbers, decisions based on the current value</td></tr>
+    <tr><td><code>LongAdder</code> / striped</td><td>Spread across cells</td><td>Sum of cells, not an atomic snapshot</td><td>Metrics, statistics, hot counters</td></tr>
+    <tr><td>Confined, sum at end</td><td>None</td><td>Only after the threads finish</td><td>Batch jobs, map-reduce, per-shard aggregation</td></tr>
+  </tbody>
+</table>
+</div>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Why is <code>LongAdder.sum()</code> not exact?"</b> It adds cells one by one while other threads may still be incrementing cells it has already read. Exact once writers stop; otherwise a value that was true at no single instant, but within the range.</li>
+    <li><b>"Make <code>getAndReset()</code> atomic."</b> With a lock, trivial. With <code>AtomicLong</code>, <code>getAndSet(0)</code>. With <code>LongAdder</code>, <code>sumThenReset()</code> is not atomic under concurrent writes; say so.</li>
+    <li><b>"Count across 50 Lambda invocations."</b> In-memory counters are per environment. Use DynamoDB <code>ADD</code> (atomic) plus idempotency, or write-sharded counter items summed on read when one item gets too hot (problem 12).</li>
+  </ul>
+</div></details>
+
+<h2 id="p2">2. Bounded blocking queue (producer–consumer)</h2>
+
+<p><strong>Problem.</strong> Implement a queue with a fixed capacity. <code>put</code> blocks while the queue is full; <code>take</code> blocks while it is empty. Multiple producers and consumers. (LeetCode 1188, <em>Design Bounded Blocking Queue</em>, is the premium version; this is also the canonical pipeline stage in every backend.)</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Shared: a deque. Safety: 0 ≤ size ≤ capacity, every item taken exactly once, FIFO. Liveness: a blocked producer wakes when space appears; a blocked consumer wakes when an item appears; nobody spins.</li>
+  <li><span class="tag">O</span> Two shapes at once: mutual exclusion (the deque) and signalling (two conditions: "not full", "not empty"). Also capacity limiting, which is why a semaphore version exists.</li>
+  <li><span class="tag">L</span> Capacity 1, two consumers waiting, one producer. Then: capacity 1, two producers and two consumers all waiting on <em>one</em> condition variable.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: one condition, <code>if (items.isEmpty()) wait();</code> and <code>notify()</code>. Two bugs. The <code>if</code> lets a stolen wakeup through: consumer C1 is signalled, consumer C2 grabs the item first, C1 wakes and takes from an empty deque. And single <code>notify()</code> on a shared condition can wake a producer when only a consumer could make progress, leaving everyone asleep (the hang is traced on the <a href="conc-foundations.html#conditions">foundations page</a>).</li>
+  <li class="aha"><span class="tag">V</span> One lock, <b>two</b> conditions on it, <code>while</code> loops around both waits. A put signals <code>notEmpty</code> (only takers wait there); a take signals <code>notFull</code>. Because each condition has only one kind of waiter and each signal enables exactly one unit of progress, single <code>signal()</code> is now safe.</li>
+  <li><span class="tag">E</span> Guard: "lock guards items; 0 ≤ size ≤ capacity whenever the lock is free". Liveness: every state change that could make a predicate true signals the matching condition. Test: pipeline with several producers and consumers, check every item arrives exactly once and the peak size never exceeded capacity; then capacity 1 (maximum contention); then timeouts.</li>
+  <li><span class="tag">D</span> "In production, <code>ArrayBlockingQueue</code> or <code>queue.Queue(maxsize=n)</code>. Here is what they do inside."</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 325" role="img" aria-label="Producers call put into a bounded queue of capacity 4 holding 3 items; consumers call take. Producers wait on the not_full condition while the queue is full and are signalled by take. Consumers wait on not_empty while it is empty and are signalled by put.">
+      <defs>
+        <marker id="cf-p1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Bounded buffer: one lock, two conditions</text>
+      <text x="16" y="50" class="t-small t-muted">each side waits on its own condition and is woken only by the other side</text>
+
+      <rect x="30" y="86" width="140" height="164" rx="10" class="box"/>
+      <text x="100" y="112" text-anchor="middle" class="t-body">producers</text>
+      <text x="100" y="146" text-anchor="middle">P1</text>
+      <text x="100" y="176" text-anchor="middle">P2</text>
+      <text x="100" y="206" text-anchor="middle">P3</text>
+
+      <line x1="172" y1="168" x2="324" y2="168" class="edge-strong" marker-end="url(#cf-p1-ah)"/>
+      <text x="248" y="158" text-anchor="middle" class="t-small">put(x)</text>
+
+      <text x="454" y="122" text-anchor="middle" class="t-small t-muted">lock guards items · 0 ≤ size ≤ 4</text>
+      <rect x="330" y="140" width="56" height="56" rx="6" class="box-accent"/>
+      <text x="358" y="173" text-anchor="middle" class="t-small">item</text>
+      <rect x="394" y="140" width="56" height="56" rx="6" class="box-accent"/>
+      <text x="422" y="173" text-anchor="middle" class="t-small">item</text>
+      <rect x="458" y="140" width="56" height="56" rx="6" class="box-accent"/>
+      <text x="486" y="173" text-anchor="middle" class="t-small">item</text>
+      <rect x="522" y="140" width="56" height="56" rx="6" class="box-2"/>
+      <text x="550" y="173" text-anchor="middle" class="t-small t-muted">free</text>
+      <text x="358" y="216" text-anchor="middle" class="t-small t-muted">head</text>
+
+      <line x1="580" y1="168" x2="726" y2="168" class="edge-strong" marker-end="url(#cf-p1-ah)"/>
+      <text x="653" y="158" text-anchor="middle" class="t-small">take()</text>
+
+      <rect x="730" y="86" width="140" height="164" rx="10" class="box"/>
+      <text x="800" y="112" text-anchor="middle" class="t-body">consumers</text>
+      <text x="800" y="146" text-anchor="middle">C1</text>
+      <text x="800" y="176" text-anchor="middle">C2</text>
+      <text x="800" y="206" text-anchor="middle">C3</text>
+
+      <rect x="20" y="266" width="290" height="48" rx="8" class="box-2 dashed"/>
+      <text x="165" y="286" text-anchor="middle" class="t-small">waits on not_full while size == 4</text>
+      <text x="165" y="304" text-anchor="middle" class="t-small t-muted">signalled by every take()</text>
+
+      <rect x="590" y="266" width="290" height="48" rx="8" class="box-2 dashed"/>
+      <text x="735" y="286" text-anchor="middle" class="t-small">waits on not_empty while size == 0</text>
+      <text x="735" y="304" text-anchor="middle" class="t-small t-muted">signalled by every put()</text>
+    </svg>
+  </div>
+  <figcaption><b>Two conditions on one lock make each signal reach the right kind of waiter.</b> A <code>put</code> can only help consumers, so it signals <code>not_empty</code>; a <code>take</code> can only help producers, so it signals <code>not_full</code>. With a single shared condition, a signal can land on a thread that cannot use it, which is how single-<code>notify</code> designs hang.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+from collections import deque
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class BoundedQueue(Generic[T]):
+    """Lock guards _items. Invariant whenever the lock is free: 0 &lt;= len(_items) &lt;= capacity.
+    not_full and not_empty are two conditions on the SAME lock, so a put wakes only
+    takers and a take wakes only putters."""
+
+    def __init__(self, capacity: int) -&gt; None:
+        if capacity &lt; 1:
+            raise ValueError("capacity must be &gt;= 1")
+        self._capacity = capacity
+        self._items: deque[T] = deque()
+        self._lock = threading.Lock()
+        self._not_full = threading.Condition(self._lock)
+        self._not_empty = threading.Condition(self._lock)
+        self.max_seen = 0                              # for the test: peak size, guarded by _lock
+
+    def put(self, item: T, timeout: float | None = None) -&gt; bool:
+        with self._not_full:
+            if not self._not_full.wait_for(lambda: len(self._items) &lt; self._capacity, timeout):
+                return False                           # timed out, nothing changed
+            self._items.append(item)
+            self.max_seen = max(self.max_seen, len(self._items))
+            self._not_empty.notify()                   # one item -&gt; at most one taker can use it
+            return True
+
+    def take(self, timeout: float | None = None) -&gt; T:
+        with self._not_empty:
+            if not self._not_empty.wait_for(lambda: len(self._items) &gt; 0, timeout):
+                raise TimeoutError("queue empty")
+            item = self._items.popleft()
+            self._not_full.notify()                    # one free slot -&gt; at most one putter
+            return item
+
+
+class SemaphoreQueue(Generic[T]):
+    """Variant: semaphores count free slots and filled slots; a lock guards the deque.
+    Invariant: free.count + filled.count + (operations in flight) == capacity."""
+
+    def __init__(self, capacity: int) -&gt; None:
+        self._free = threading.Semaphore(capacity)
+        self._filled = threading.Semaphore(0)
+        self._lock = threading.Lock()
+        self._items: deque[T] = deque()
+
+    def put(self, item: T) -&gt; None:
+        self._free.acquire()                           # reserve a slot (blocks when full)
+        with self._lock:                               # never wait on a semaphore while holding this
+            self._items.append(item)
+        self._filled.release()
+
+    def take(self) -&gt; T:
+        self._filled.acquire()                         # claim an item (blocks when empty)
+        with self._lock:
+            item = self._items.popleft()
+        self._free.release()
+        return item
+
+
+STOP = object()                                        # poison pill
+
+
+def run_pipeline(q, producers: int, consumers: int, per_producer: int) -&gt; list[tuple[int, int]]:
+    got: list[tuple[int, int]] = []
+    got_lock = threading.Lock()
+
+    def produce(pid: int) -&gt; None:
+        for seq in range(per_producer):
+            q.put((pid, seq))
+
+    def consume() -&gt; None:
+        while True:
+            item = q.take()
+            if item is STOP:
+                return
+            with got_lock:
+                got.append(item)
+
+    ps = [threading.Thread(target=produce, args=(i,)) for i in range(producers)]
+    cs = [threading.Thread(target=consume) for _ in range(consumers)]
+    for t in ps + cs:
+        t.start()
+    for t in ps:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    for _ in cs:
+        q.put(STOP)                                    # one pill per consumer, after all real items
+    for t in cs:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    return got
+
+
+def check_pipeline(got: list[tuple[int, int]], producers: int, per: int) -&gt; None:
+    assert sorted(got) == [(p, s) for p in range(producers) for s in range(per)]  # exactly once
+
+
+if __name__ == "__main__":
+    q: BoundedQueue = BoundedQueue(3)
+    check_pipeline(run_pipeline(q, 4, 3, 2_000), 4, 2_000)
+    assert q.max_seen &lt;= 3                            # capacity never exceeded
+
+    one: BoundedQueue = BoundedQueue(1)              # capacity 1: strict hand-off
+    check_pipeline(run_pipeline(one, 2, 2, 500), 2, 500)
+
+    check_pipeline(run_pipeline(SemaphoreQueue(2), 3, 3, 1_000), 3, 1_000)
+
+    # Timeouts: full queue refuses a put; empty queue refuses a take.
+    full: BoundedQueue = BoundedQueue(1)
+    assert full.put("a", timeout=0.01) and not full.put("b", timeout=0.05)
+    assert full.take(timeout=0.01) == "a"
+    try:
+        full.take(timeout=0.05)
+        raise AssertionError("expected TimeoutError")
+    except TimeoutError:
+        pass
+
+    # FIFO with a single producer and single consumer.
+    fifo: BoundedQueue = BoundedQueue(2)
+    out: list[int] = []
+    c = threading.Thread(target=lambda: out.extend(fifo.take(timeout=5) for _ in range(100)))
+    c.start()
+    for i in range(100):
+        fifo.put(i)
+    c.join(timeout=10)
+    assert out == list(range(100))
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class P02BoundedQueue {
+
+    interface Q&lt;T&gt; { void put(T t) throws InterruptedException; T take() throws InterruptedException; }
+
+    // lock guards items. Invariant whenever lock is free: 0 &lt;= items.size() &lt;= capacity.
+    static final class ConditionQueue&lt;T&gt; implements Q&lt;T&gt; {
+        private final ArrayDeque&lt;T&gt; items = new ArrayDeque&lt;&gt;();
+        private final int capacity;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition notFull = lock.newCondition();
+        private final Condition notEmpty = lock.newCondition();
+        int maxSeen;                                         // guarded by lock; for the test
+
+        ConditionQueue(int capacity) {
+            if (capacity &lt; 1) throw new IllegalArgumentException("capacity must be &gt;= 1");
+            this.capacity = capacity;
+        }
+
+        public void put(T t) throws InterruptedException {
+            lock.lock();
+            try {
+                while (items.size() == capacity) notFull.await();   // while, never if
+                items.addLast(t);
+                maxSeen = Math.max(maxSeen, items.size());
+                notEmpty.signal();                   // separate conditions make signal() safe
+            } finally { lock.unlock(); }
+        }
+
+        public T take() throws InterruptedException {
+            lock.lock();
+            try {
+                while (items.isEmpty()) notEmpty.await();
+                T t = items.removeFirst();
+                notFull.signal();
+                return t;
+            } finally { lock.unlock(); }
+        }
+
+        boolean offer(T t, long timeout, TimeUnit unit) throws InterruptedException {
+            long nanos = unit.toNanos(timeout);
+            lock.lock();
+            try {
+                while (items.size() == capacity) {
+                    if (nanos &lt;= 0) return false;
+                    nanos = notFull.awaitNanos(nanos);
+                }
+                items.addLast(t);
+                notEmpty.signal();
+                return true;
+            } finally { lock.unlock(); }
+        }
+    }
+
+    // Variant: semaphores count free and filled slots; a short lock guards the deque.
+    static final class SemaphoreQueue&lt;T&gt; implements Q&lt;T&gt; {
+        private final Semaphore free, filled = new Semaphore(0);
+        private final ArrayDeque&lt;T&gt; items = new ArrayDeque&lt;&gt;();
+        SemaphoreQueue(int capacity) { free = new Semaphore(capacity); }
+
+        public void put(T t) throws InterruptedException {
+            free.acquire();                          // never block on a semaphore inside the lock
+            synchronized (items) { items.addLast(t); }
+            filled.release();
+        }
+
+        public T take() throws InterruptedException {
+            filled.acquire();
+            T t;
+            synchronized (items) { t = items.removeFirst(); }
+            free.release();
+            return t;
+        }
+    }
+
+    // "Use the library" answer: ArrayBlockingQueue already is this class.
+    static final class LibraryQueue&lt;T&gt; implements Q&lt;T&gt; {
+        private final BlockingQueue&lt;T&gt; q;
+        LibraryQueue(int capacity) { q = new ArrayBlockingQueue&lt;&gt;(capacity); }
+        public void put(T t) throws InterruptedException { q.put(t); }
+        public T take() throws InterruptedException { return q.take(); }
+    }
+
+    static final long STOP = -1;                     // poison pill
+
+    static List&lt;Long&gt; pipeline(Q&lt;Long&gt; q, int producers, int consumers, int per) throws Exception {
+        List&lt;Long&gt; got = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        List&lt;Thread&gt; ps = new ArrayList&lt;&gt;(), cs = new ArrayList&lt;&gt;();
+        for (int p = 0; p &lt; producers; p++) {
+            final long base = (long) p * per;
+            ps.add(new Thread(() -&gt; {
+                try { for (int s = 0; s &lt; per; s++) q.put(base + s); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }));
+        }
+        for (int c = 0; c &lt; consumers; c++) {
+            cs.add(new Thread(() -&gt; {
+                try {
+                    while (true) { long v = q.take(); if (v == STOP) return; got.add(v); }
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }));
+        }
+        for (Thread t : ps) t.start();
+        for (Thread t : cs) t.start();
+        for (Thread t : ps) { t.join(10_000); check(!t.isAlive(), "producer hung"); }
+        for (int c = 0; c &lt; consumers; c++) q.put(STOP);   // one pill per consumer
+        for (Thread t : cs) { t.join(10_000); check(!t.isAlive(), "consumer hung"); }
+        return got;
+    }
+
+    static void checkExactlyOnce(List&lt;Long&gt; got, int producers, int per) {
+        List&lt;Long&gt; sorted = new ArrayList&lt;&gt;(got);
+        Collections.sort(sorted);
+        check(sorted.size() == producers * per, "count " + sorted.size());
+        for (int i = 0; i &lt; sorted.size(); i++) check(sorted.get(i) == i, "item " + i);
+    }
+
+    public static void main(String[] args) throws Exception {
+        ConditionQueue&lt;Long&gt; cq = new ConditionQueue&lt;&gt;(3);
+        checkExactlyOnce(pipeline(cq, 4, 3, 20_000), 4, 20_000);
+        check(cq.maxSeen &lt;= 3, "capacity exceeded");
+        checkExactlyOnce(pipeline(new ConditionQueue&lt;&gt;(1), 2, 2, 5_000), 2, 5_000);
+        checkExactlyOnce(pipeline(new SemaphoreQueue&lt;&gt;(2), 3, 3, 20_000), 3, 20_000);
+        checkExactlyOnce(pipeline(new LibraryQueue&lt;&gt;(2), 3, 3, 20_000), 3, 20_000);
+
+        ConditionQueue&lt;Long&gt; full = new ConditionQueue&lt;&gt;(1);
+        check(full.offer(1L, 10, TimeUnit.MILLISECONDS), "first offer");
+        check(!full.offer(2L, 50, TimeUnit.MILLISECONDS), "offer to a full queue times out");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">The consumers stop on a <strong>poison pill</strong>: a sentinel value, one per consumer, enqueued after all real items. Because the queue is FIFO, every real item is taken before any pill. In the semaphore variant, notice the order: acquire the semaphore <em>before</em> taking the lock, never while holding it. Blocking on a semaphore while holding the lock would stop the other side from ever releasing it: a deadlock. All operations are O(1).</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Variant</th><th>Strength</th><th>Weakness</th></tr></thead>
+  <tbody>
+    <tr><td>Lock + two conditions</td><td>Supports timeouts, <code>offer</code>/<code>poll</code>, draining, size checks under one lock</td><td>Most code; easy to get the <code>while</code>/signal discipline wrong</td></tr>
+    <tr><td>Two semaphores + short lock</td><td>Very little code; counts are the invariant</td><td>Harder to add timeouts or "close" semantics cleanly</td></tr>
+    <tr><td><code>ArrayBlockingQueue</code> / <code>queue.Queue</code></td><td>Correct, tested, documented; <code>LinkedBlockingQueue</code> uses separate put and take locks for more throughput</td><td>None worth writing your own for, outside an interview</td></tr>
+  </tbody>
+</table>
+</div>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Why not <code>notifyAll</code> everywhere?"</b> It is correct but wakes every waiter on each operation (a thundering herd); with separate conditions, <code>signal</code> wakes exactly one thread that can use it.</li>
+    <li><b>"How would you shut the queue down?"</b> Poison pills (one per consumer), or a <code>closed</code> flag under the lock that makes <code>take</code> return "closed" once the queue is empty and makes <code>put</code> throw. Interrupts are the Java-native option for cancelling blocked threads.</li>
+    <li><b>"Where is this in your stack?"</b> SQS is a bounded-ish distributed queue with at-least-once delivery; a Lambda event source mapping is the consumer pool; <code>MaximumConcurrency</code> on the SQS event source is the capacity limit. The poison pill's distributed cousin is a "drain" mode that stops polling.</li>
+  </ul>
+</div></details>
+
+<h2 id="p3">3. Ordering: Print in Order, FooBar, Zero-Even-Odd</h2>
+
+<p><strong>Problems.</strong> Three LeetCode classics with the same shape. <a href="https://leetcode.com/problems/print-in-order/">1114, Print in Order</a>: three threads call <code>first()</code>, <code>second()</code>, <code>third()</code> in any order; output must be first, second, third. <a href="https://leetcode.com/problems/print-foobar-alternately/">1115, Print FooBar Alternately</a>: two threads print "foo" and "bar" n times each; output must alternate, starting with foo. <a href="https://leetcode.com/problems/print-zero-even-odd/">1116, Print Zero Even Odd</a>: three threads print 0, odd numbers and even numbers so the output is 0 1 0 2 0 3 ... 0 n.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> No shared data to protect, only an <em>order</em> to enforce. Safety: the output sequence is exactly the required one. Liveness: no thread waits forever; no busy-waiting.</li>
+  <li><span class="tag">O</span> Shape: ordering / signalling. Think of a <strong>baton</strong>: only the thread holding it may print, and printing ends by handing the baton to whoever is next.</li>
+  <li><span class="tag">L</span> The nasty case for 1114: <code>third()</code> starts first, then <code>first()</code> finishes before <code>second()</code> has even started. The signal "first is done" arrives before anyone waits for it.</li>
+  <li class="wrong"><span class="tag">V</span> Naive 1: a <code>volatile int stage</code> and <code>while (stage != 2) {}</code>. Correct in Java (volatile gives visibility), but it burns a full core per waiting thread. Naive 2: a condition variable with <code>notify()</code> and no state variable. If <code>first()</code> signals before <code>second()</code> waits, the signal is lost and <code>second()</code> sleeps forever, because condition variables have no memory.</li>
+  <li class="aha"><span class="tag">V</span> A <b>semaphore initialised to 0</b> is a signal with memory. <code>release()</code> before <code>acquire()</code> leaves a permit waiting. One semaphore per hand-off: 1114 needs two; 1115 needs two (foo's turn starts at 1, bar's at 0); 1116 needs three, with <code>zero()</code> deciding who gets the baton next.</li>
+  <li><span class="tag">E</span> Invariant for 1115: the total number of permits across the two semaphores is exactly 1 whenever no thread is between its acquire and its release. So at most one thread can print at a time, and the one that can is determined by who printed last. Liveness: each print is followed by exactly one release to the other side, so the baton never disappears.</li>
+  <li><span class="tag">D</span> "Semaphores starting at 0 for hand-offs. A condition variable works too, but only with an explicit state variable it can re-check."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import threading
+from typing import Callable
+
+Out = Callable[[str], None]
+
+
+class Foo:
+    """LC 1114. A semaphore starting at 0 is a 'not yet' signal that remembers a
+    release even if it happens before anyone waits."""
+
+    def __init__(self) -&gt; None:
+        self._first_done = threading.Semaphore(0)
+        self._second_done = threading.Semaphore(0)
+
+    def first(self, out: Out) -&gt; None:
+        out("first")
+        self._first_done.release()
+
+    def second(self, out: Out) -&gt; None:
+        self._first_done.acquire()
+        out("second")
+        self._second_done.release()
+
+    def third(self, out: Out) -&gt; None:
+        self._second_done.acquire()
+        out("third")
+
+
+class FooBar:
+    """LC 1115. Invariant: foo_turn + bar_turn permits == 1 at all times outside the
+    critical prints, so exactly one of the two threads may print next."""
+
+    def __init__(self, n: int) -&gt; None:
+        self.n = n
+        self._foo_turn = threading.Semaphore(1)
+        self._bar_turn = threading.Semaphore(0)
+
+    def foo(self, out: Out) -&gt; None:
+        for _ in range(self.n):
+            self._foo_turn.acquire()
+            out("foo")
+            self._bar_turn.release()            # hand the baton to bar
+
+    def bar(self, out: Out) -&gt; None:
+        for _ in range(self.n):
+            self._bar_turn.acquire()
+            out("bar")
+            self._foo_turn.release()
+
+
+class FooBarCondition:
+    """Same problem with one condition and an explicit state variable (turn)."""
+
+    def __init__(self, n: int) -&gt; None:
+        self.n = n
+        self._cond = threading.Condition()
+        self._turn = "foo"                       # guarded by _cond
+
+    def _run(self, me: str, other: str, out: Out) -&gt; None:
+        for _ in range(self.n):
+            with self._cond:
+                self._cond.wait_for(lambda: self._turn == me)
+                out(me)
+                self._turn = other
+                self._cond.notify_all()
+
+    def foo(self, out: Out) -&gt; None:
+        self._run("foo", "bar", out)
+
+    def bar(self, out: Out) -&gt; None:
+        self._run("bar", "foo", out)
+
+
+class ZeroEvenOdd:
+    """LC 1116: print 0 1 0 2 0 3 ... 0 n. zero() owns the baton and decides who
+    gets it next; odd() and even() always hand it back to zero()."""
+
+    def __init__(self, n: int) -&gt; None:
+        self.n = n
+        self._zero = threading.Semaphore(1)
+        self._odd = threading.Semaphore(0)
+        self._even = threading.Semaphore(0)
+
+    def zero(self, out: Out) -&gt; None:
+        for i in range(1, self.n + 1):
+            self._zero.acquire()
+            out("0")
+            (self._odd if i % 2 else self._even).release()
+
+    def odd(self, out: Out) -&gt; None:
+        for i in range(1, self.n + 1, 2):
+            self._odd.acquire()
+            out(str(i))
+            self._zero.release()
+
+    def even(self, out: Out) -&gt; None:
+        for i in range(2, self.n + 1, 2):
+            self._even.acquire()
+            out(str(i))
+            self._zero.release()
+
+
+def run_shuffled(targets: list[Callable[[Out], None]], rng: random.Random) -&gt; list[str]:
+    """Start the threads in a random order; collect output under a lock."""
+    out: list[str] = []
+    lock = threading.Lock()
+
+    def emit(s: str) -&gt; None:
+        with lock:
+            out.append(s)
+
+    threads = [threading.Thread(target=t, args=(emit,)) for t in targets]
+    rng.shuffle(threads)
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive(), "hung: a signal was lost"
+    return out
+
+
+if __name__ == "__main__":
+    rng = random.Random(1114)
+    for _ in range(200):
+        f = Foo()
+        assert run_shuffled([f.first, f.second, f.third], rng) == ["first", "second", "third"]
+    for n in (1, 2, 50):
+        for cls in (FooBar, FooBarCondition):
+            fb = cls(n)
+            assert run_shuffled([fb.foo, fb.bar], rng) == ["foo", "bar"] * n
+    for n in (1, 2, 5, 30):
+        z = ZeroEvenOdd(n)
+        expected = [s for i in range(1, n + 1) for s in ("0", str(i))]
+        assert run_shuffled([z.zero, z.even, z.odd], rng) == expected
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.Semaphore;
+import java.util.function.Consumer;
+
+public class P03Ordering {
+
+    // LC 1114. Semaphores at 0 remember a release that happens before the acquire.
+    static final class Foo {
+        private final Semaphore firstDone = new Semaphore(0), secondDone = new Semaphore(0);
+        void first(Consumer&lt;String&gt; out) { out.accept("first"); firstDone.release(); }
+        void second(Consumer&lt;String&gt; out) throws InterruptedException {
+            firstDone.acquire(); out.accept("second"); secondDone.release();
+        }
+        void third(Consumer&lt;String&gt; out) throws InterruptedException {
+            secondDone.acquire(); out.accept("third");
+        }
+    }
+
+    // LC 1115. Exactly one permit exists between the two semaphores: the baton.
+    static final class FooBar {
+        private final int n;
+        private final Semaphore fooTurn = new Semaphore(1), barTurn = new Semaphore(0);
+        FooBar(int n) { this.n = n; }
+        void foo(Consumer&lt;String&gt; out) throws InterruptedException {
+            for (int i = 0; i &lt; n; i++) { fooTurn.acquire(); out.accept("foo"); barTurn.release(); }
+        }
+        void bar(Consumer&lt;String&gt; out) throws InterruptedException {
+            for (int i = 0; i &lt; n; i++) { barTurn.acquire(); out.accept("bar"); fooTurn.release(); }
+        }
+    }
+
+    // LC 1116. zero() holds the baton and chooses odd or even; they hand it back.
+    static final class ZeroEvenOdd {
+        private final int n;
+        private final Semaphore zero = new Semaphore(1), odd = new Semaphore(0), even = new Semaphore(0);
+        ZeroEvenOdd(int n) { this.n = n; }
+        void zero(Consumer&lt;String&gt; out) throws InterruptedException {
+            for (int i = 1; i &lt;= n; i++) {
+                zero.acquire();
+                out.accept("0");
+                (i % 2 == 1 ? odd : even).release();
+            }
+        }
+        void odd(Consumer&lt;String&gt; out) throws InterruptedException {
+            for (int i = 1; i &lt;= n; i += 2) { odd.acquire(); out.accept(String.valueOf(i)); zero.release(); }
+        }
+        void even(Consumer&lt;String&gt; out) throws InterruptedException {
+            for (int i = 2; i &lt;= n; i += 2) { even.acquire(); out.accept(String.valueOf(i)); zero.release(); }
+        }
+    }
+
+    interface Task { void run(Consumer&lt;String&gt; out) throws InterruptedException; }
+
+    static List&lt;String&gt; runShuffled(List&lt;Task&gt; tasks, Random rng) throws InterruptedException {
+        List&lt;String&gt; out = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        List&lt;Thread&gt; ts = new ArrayList&lt;&gt;();
+        for (Task t : tasks) ts.add(new Thread(() -&gt; {
+            try { t.run(out::add); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }));
+        Collections.shuffle(ts, rng);
+        for (Thread t : ts) t.start();
+        for (Thread t : ts) { t.join(5_000); check(!t.isAlive(), "hung: a signal was lost"); }
+        return out;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Random rng = new Random(1114);
+        for (int k = 0; k &lt; 200; k++) {
+            Foo f = new Foo();
+            check(runShuffled(List.of(f::first, f::second, f::third), rng)
+                    .equals(List.of("first", "second", "third")), "print in order");
+        }
+        for (int n : new int[]{1, 2, 50}) {
+            FooBar fb = new FooBar(n);
+            List&lt;String&gt; want = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; n; i++) { want.add("foo"); want.add("bar"); }
+            check(runShuffled(List.of(fb::foo, fb::bar), rng).equals(want), "foobar " + n);
+        }
+        for (int n : new int[]{1, 2, 5, 30}) {
+            ZeroEvenOdd z = new ZeroEvenOdd(n);
+            List&lt;String&gt; want = new ArrayList&lt;&gt;();
+            for (int i = 1; i &lt;= n; i++) { want.add("0"); want.add(String.valueOf(i)); }
+            check(runShuffled(List.of(z::zero, z::even, z::odd), rng).equals(want), "zero-even-odd " + n);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">The tests start the threads in a shuffled order, 200 times for 1114, and every join has a timeout so a lost signal fails instead of hanging. The Python file also shows FooBar with a condition variable and an explicit <code>turn</code> variable: more code than semaphores, but it generalises to any number of parties and any turn rule (that is how you would do LeetCode 1195, <a href="https://leetcode.com/problems/fizz-buzz-multithreaded/">Fizz Buzz Multithreaded</a>).</p>
+
+<details class="think">
+  <summary><span class="q">In FooBar, what goes wrong if both semaphores start at 1?</span></summary>
+  <div class="a"><p>The total number of permits becomes 2, so both threads can be "allowed" at once. Bar may print first. After that, one side can get two turns in a row: start (foo 1, bar 1); bar prints and releases foo (foo 2, bar 0); foo prints twice in a row, each time releasing bar. Output: bar, foo, foo. The invariant "total permits = 1" is what pins the order down; break it and the order is no longer determined. This is the Invariant move: the quantity you conserve <em>is</em> the design.</p></div>
+</details>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Do it with <code>CountDownLatch</code>."</b> For 1114, yes: two latches of 1. For 1115, no: latches are one-shot and the hand-off repeats.</li>
+    <li><b>"Do it without any library primitive."</b> <code>synchronized</code> + <code>wait</code>/<code>notifyAll</code> + a state field, with <code>while</code> loops. Expect to be asked why <code>notifyAll</code>.</li>
+    <li><b>"Where do you meet this at work?"</b> Ordered hand-offs between stages, "do not start consumers until the schema migration finishes", and tests that need step A in thread 1 to happen before step B in thread 2 (exactly what the forced-interleaving tests on this page do).</li>
+  </ul>
+</div></details>
+
+<h2 id="p4">4. Building H<sub>2</sub>O</h2>
+
+<p><strong>Problem.</strong> <a href="https://leetcode.com/problems/building-h2o/">LeetCode 1117</a>. Hydrogen and oxygen threads arrive in any order. Each calls <code>releaseHydrogen()</code> or <code>releaseOxygen()</code>. Output must be grouped into molecules: every consecutive group of three outputs contains two H and one O. A thread must wait until it can form a molecule; threads from one molecule must all be released before any thread of the next.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Safety: output splits into groups of three, each {H, H, O}. Liveness: if 2k H and k O threads arrive, all of them eventually print.</li>
+  <li><span class="tag">O</span> Two shapes combined: <b>capacity limiting</b> (at most 2 H and 1 O "inside" at a time) and <b>rendezvous</b> (the three must meet before any proceeds).</li>
+  <li><span class="tag">L</span> Arrival order H H H O O H. The third H must not join the first molecule. And: molecule 1's O is slow to print while molecule 2's atoms are already arriving.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: <code>Semaphore(2)</code> for H, <code>Semaphore(1)</code> for O, release the permit right after acquiring it ("I'm in"). Then a fast H from the next molecule can print before the slow O of this one: output "H H H O" breaks the grouping.</li>
+  <li class="aha"><span class="tag">V</span> Admission semaphores (2 for H, 1 for O) plus a <b>barrier of 3</b>, and release your admission permit only <em>after</em> printing. The barrier makes the three admitted atoms wait for each other.</li>
+  <li><span class="tag">E</span> Why molecules cannot interleave: for molecule k+1 to pass the barrier it needs two H permits and one O permit. Molecule k's atoms return their permits only after printing. There are exactly two H permits and one O permit, so every permit molecule k+1 uses was returned by an atom of molecule k after that atom printed. Hence all three outputs of molecule k precede any output of molecule k+1.</li>
+  <li><span class="tag">D</span> "Semaphores for how many of each, a barrier for meeting, permits returned after the work."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import threading
+from typing import Callable
+
+Out = Callable[[str], None]
+
+
+class H2O:
+    """LC 1117. Output must come in groups of three, each with two H and one O.
+
+    - h_slots (2 permits) and o_slots (1 permit) admit at most one molecule's worth
+      of atoms at a time.
+    - The barrier (3 parties) makes the three admitted atoms wait for each other.
+    - Each atom returns its slot only AFTER printing, so the next molecule cannot
+      pass the barrier until all three atoms of this one have printed.
+    """
+
+    def __init__(self) -&gt; None:
+        self._h_slots = threading.Semaphore(2)
+        self._o_slots = threading.Semaphore(1)
+        self._bond = threading.Barrier(3)
+
+    def hydrogen(self, out: Out) -&gt; None:
+        with self._h_slots:                  # acquire ... release after printing
+            self._bond.wait(timeout=5)
+            out("H")
+
+    def oxygen(self, out: Out) -&gt; None:
+        with self._o_slots:
+            self._bond.wait(timeout=5)
+            out("O")
+
+
+def run(water: str, rng: random.Random) -&gt; str:
+    h2o = H2O()
+    out: list[str] = []
+    lock = threading.Lock()
+
+    def emit(s: str) -&gt; None:
+        with lock:
+            out.append(s)
+
+    atoms = list(water)
+    rng.shuffle(atoms)                       # arrival order is arbitrary
+    ts = [threading.Thread(target=h2o.hydrogen if a == "H" else h2o.oxygen, args=(emit,))
+          for a in atoms]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive(), "hung"
+    return "".join(out)
+
+
+def valid(s: str) -&gt; bool:
+    return len(s) % 3 == 0 and all(sorted(s[i:i + 3]) == ["H", "H", "O"] for i in range(0, len(s), 3))
+
+
+if __name__ == "__main__":
+    rng = random.Random(1117)
+    assert valid("HHO") and valid("HOHOHH") and not valid("HHHOOH")
+    for molecules in (1, 2, 5, 20):
+        for _ in range(20):
+            s = run("HHO" * molecules, rng)
+            assert valid(s), s
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
+
+public class P04H2O {
+
+    // LC 1117. Slots admit one molecule's atoms; the barrier makes them meet;
+    // slots are returned only after printing, so molecules never interleave.
+    static final class H2O {
+        private final Semaphore hSlots = new Semaphore(2), oSlots = new Semaphore(1);
+        private final CyclicBarrier bond = new CyclicBarrier(3);
+
+        void hydrogen(Consumer&lt;String&gt; out) throws Exception { atom(hSlots, "H", out); }
+        void oxygen(Consumer&lt;String&gt; out) throws Exception { atom(oSlots, "O", out); }
+
+        private void atom(Semaphore slots, String name, Consumer&lt;String&gt; out)
+                throws InterruptedException, BrokenBarrierException, TimeoutException {
+            slots.acquire();
+            try {
+                bond.await(5, TimeUnit.SECONDS);
+                out.accept(name);
+            } finally {
+                slots.release();
+            }
+        }
+    }
+
+    static String run(String water, Random rng) throws InterruptedException {
+        H2O h2o = new H2O();
+        StringBuffer out = new StringBuffer();               // StringBuffer: synchronized appends
+        List&lt;Character&gt; atoms = new ArrayList&lt;&gt;();
+        for (char c : water.toCharArray()) atoms.add(c);
+        Collections.shuffle(atoms, rng);
+        List&lt;Thread&gt; ts = new ArrayList&lt;&gt;();
+        for (char a : atoms) {
+            ts.add(new Thread(() -&gt; {
+                try {
+                    if (a == 'H') h2o.hydrogen(out::append); else h2o.oxygen(out::append);
+                } catch (Exception e) { throw new RuntimeException(e); }
+            }));
+        }
+        for (Thread t : ts) t.start();
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "hung"); }
+        return out.toString();
+    }
+
+    static boolean valid(String s) {
+        if (s.length() % 3 != 0) return false;
+        for (int i = 0; i &lt; s.length(); i += 3) {
+            int h = 0;
+            for (int j = i; j &lt; i + 3; j++) if (s.charAt(j) == 'H') h++;
+            if (h != 2) return false;
+        }
+        return true;
+    }
+
+    public static void main(String[] args) throws Exception {
+        check(valid("HHO") &amp;&amp; valid("HOHOHH") &amp;&amp; !valid("HHHOOH"), "validator");
+        Random rng = new Random(1117);
+        for (int molecules : new int[]{1, 2, 5, 20}) {
+            for (int k = 0; k &lt; 20; k++) {
+                String s = run("HHO".repeat(molecules), rng);
+                check(valid(s), s);
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">The validator checks every block of three, and each size is run 20 times with shuffled arrival. Try the naive variant (release the semaphore before <code>bond.wait()</code>) and run the test a few times: it fails, though not on every run. That "sometimes" is the signature of a concurrency bug, and why the argument in step E matters more than the green test.</p>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Without a barrier?"</b> A lock-protected count of waiting H and O, with a condition; when a molecule is complete, the completing thread releases exactly two H and one O permits. More code, same invariant.</li>
+    <li><b>"Generalise to C<sub>2</sub>H<sub>6</sub>."</b> Admission semaphores of 2 and 6, a barrier of 8. The structure does not change, which is the point of naming the shapes.</li>
+  </ul>
+</div></details>
+
+<h2 id="p5">5. Dining Philosophers</h2>
+
+<p><strong>Problem.</strong> <a href="https://leetcode.com/problems/the-dining-philosophers/">LeetCode 1226</a>, from Dijkstra's classic exercise. Five philosophers sit at a round table with one fork between each pair. To eat, a philosopher needs both adjacent forks. Design the protocol so that nobody deadlocks and (ideally) nobody starves.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Resources: forks (locks). Safety: two neighbours never eat at once (they share a fork). Liveness: no deadlock; every philosopher eventually eats.</li>
+  <li><span class="tag">O</span> Philosopher i needs fork i (left) and fork (i + 1) mod 5 (right). Shape: mutual exclusion over multiple resources, which means lock ordering matters.</li>
+  <li><span class="tag">L</span> All five pick up their left fork at the same moment.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: everyone takes left, then right. In the case above, each holds one fork and waits for the next: a perfect cycle. The tests force exactly this with a barrier and show all five <code>tryLock</code> calls timing out.</li>
+  <li class="aha"><span class="tag">V</span> <b>Fix 1, lock ordering:</b> always pick up the lower-numbered fork first. For philosophers 0 to 3 that is still "left first". For philosopher 4, whose forks are 4 and 0, it means fork 0 first: one philosopher is left-handed, and that breaks the cycle. <b>Fix 2, the waiter:</b> a <code>Semaphore(4)</code> lets at most four philosophers try to eat at once.</li>
+  <li><span class="tag">E</span> Proof for fix 1 is the <a href="moves-proof.html">Contradiction</a> argument: a deadlock needs a cycle of waits, each philosopher holding a lower-numbered fork and waiting for a higher one; going round the cycle gives a fork numbered lower than itself. Proof for fix 2 is <a href="moves-proof.html">Pigeonhole</a>: four philosophers share five forks, so at least one of them can hold both of their forks, eat, and release.</li>
+  <li><span class="tag">D</span> "Order the locks globally. If the order is unnatural, cap concurrency at n − 1."</li>
+</ol>
+
+<figure>
+  <div class="fig-frame narrow">
+    <svg class="dg" viewBox="0 0 560 450" role="img" aria-label="Five philosophers P0 to P4 around a table with forks F0 to F4 between them. Solid arrows show which fork each philosopher picks up first: the lower-numbered one. P0 to P3 take their left fork first; P4 takes F0 first, the opposite side, which breaks the cycle.">
+      <defs>
+        <marker id="cf-p2-ahacc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+        <marker id="cf-p2-ahdrill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Lower-numbered fork first</text>
+      <line x1="252" y1="89" x2="220" y2="100" class="edge-accent" marker-end="url(#cf-p2-ahacc)"/>
+      <line x1="308" y1="89" x2="340" y2="100" class="edge dashed"/>
+      <line x1="390" y1="149" x2="371" y2="122" class="edge-accent" marker-end="url(#cf-p2-ahacc)"/>
+      <line x1="408" y1="203" x2="408" y2="237" class="edge dashed"/>
+      <line x1="377" y1="300" x2="396" y2="273" class="edge-accent" marker-end="url(#cf-p2-ahacc)"/>
+      <line x1="331" y1="333" x2="299" y2="344" class="edge dashed"/>
+      <line x1="229" y1="333" x2="261" y2="344" class="edge-accent" marker-end="url(#cf-p2-ahacc)"/>
+      <line x1="183" y1="300" x2="164" y2="273" class="edge dashed"/>
+      <line x1="170" y1="149" x2="189" y2="122" class="edge-drill" marker-end="url(#cf-p2-ahdrill)"/>
+      <line x1="152" y1="203" x2="152" y2="237" class="edge dashed"/>
+      <circle cx="280" cy="80" r="26" class="box"/>
+      <text x="280" y="85" text-anchor="middle">P0</text>
+      <circle cx="408" cy="173" r="26" class="box"/>
+      <text x="408" y="178" text-anchor="middle">P1</text>
+      <circle cx="359" cy="324" r="26" class="box"/>
+      <text x="359" y="329" text-anchor="middle">P2</text>
+      <circle cx="201" cy="324" r="26" class="box"/>
+      <text x="201" y="329" text-anchor="middle">P3</text>
+      <circle cx="152" cy="173" r="26" class="box-drill"/>
+      <text x="152" y="178" text-anchor="middle">P4</text>
+      <rect x="183" y="94" width="36" height="24" rx="5" class="box-2"/>
+      <text x="201" y="111" text-anchor="middle" class="t-small">F0</text>
+      <rect x="341" y="94" width="36" height="24" rx="5" class="box-2"/>
+      <text x="359" y="111" text-anchor="middle" class="t-small">F1</text>
+      <rect x="390" y="245" width="36" height="24" rx="5" class="box-2"/>
+      <text x="408" y="262" text-anchor="middle" class="t-small">F2</text>
+      <rect x="262" y="338" width="36" height="24" rx="5" class="box-2"/>
+      <text x="280" y="355" text-anchor="middle" class="t-small">F3</text>
+      <rect x="134" y="245" width="36" height="24" rx="5" class="box-2"/>
+      <text x="152" y="262" text-anchor="middle" class="t-small">F4</text>
+      <line x1="40" y1="396" x2="80" y2="396" class="edge-accent" marker-end="url(#cf-p2-ahacc)"/>
+      <text x="90" y="400" class="t-small">first fork (lower number)</text>
+      <line x1="300" y1="396" x2="340" y2="396" class="edge dashed"/>
+      <text x="350" y="400" class="t-small">second fork</text>
+      <line x1="40" y1="426" x2="80" y2="426" class="edge-drill" marker-end="url(#cf-p2-ahdrill)"/>
+      <text x="90" y="430" class="t-small t-drill">P4 reaches the other way: no cycle can close</text>
+    </svg>
+  </div>
+  <figcaption><b>One philosopher reaching the "wrong" way is enough.</b> Every arrow goes from a philosopher to the lower-numbered of their two forks. If all five arrows pointed clockwise, the waits could close into a ring. P4's arrow points to F0, so the ring of waits has a break.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+
+
+class Table:
+    """n philosophers, n forks. Philosopher i needs fork i (left) and fork (i+1) % n (right).
+    Safety invariant: two neighbours never eat at once (they share a fork).
+    The monitor below checks the invariant on every meal."""
+
+    def __init__(self, n: int) -&gt; None:
+        self.n = n
+        self.forks = [threading.Lock() for _ in range(n)]
+        self._monitor = threading.Lock()            # guards eating and meals (test bookkeeping)
+        self.eating = [False] * n
+        self.meals = [0] * n
+
+    def eat(self, i: int) -&gt; None:
+        with self._monitor:
+            left, right = (i - 1) % self.n, (i + 1) % self.n
+            assert not self.eating[left] and not self.eating[right], "neighbours eating together"
+            self.eating[i] = True
+        with self._monitor:
+            self.eating[i] = False
+            self.meals[i] += 1
+
+
+def dine_ordered(table: Table, i: int, meals: int) -&gt; None:
+    """Fix 1: global order. Always pick up the lower-numbered fork first.
+    For philosopher n-1 that means the RIGHT fork (fork 0) first, which breaks the cycle."""
+    a, b = i, (i + 1) % table.n
+    first, second = table.forks[min(a, b)], table.forks[max(a, b)]
+    for _ in range(meals):
+        with first:
+            with second:
+                table.eat(i)
+
+
+def dine_with_waiter(table: Table, seats: threading.Semaphore, i: int, meals: int) -&gt; None:
+    """Fix 2: at most n-1 philosophers may try at once. Pigeonhole: n-1 people, n forks,
+    so someone can always get both forks. Everyone picks left then right."""
+    left, right = table.forks[i], table.forks[(i + 1) % table.n]
+    for _ in range(meals):
+        with seats:
+            with left:
+                with right:
+                    table.eat(i)
+
+
+def naive_deadlocks(n: int) -&gt; bool:
+    """Everyone takes the left fork, waits until all hold one, then tries the right fork.
+    With plain acquire() this would hang forever; timeouts make the deadlock observable."""
+    forks = [threading.Lock() for _ in range(n)]
+    all_hold_left = threading.Barrier(n)
+    all_decided = threading.Barrier(n)
+    failed: list[int] = []
+    failed_lock = threading.Lock()
+
+    def philosopher(i: int) -&gt; None:
+        with forks[i]:
+            all_hold_left.wait(timeout=5)
+            got = forks[(i + 1) % n].acquire(timeout=0.2)
+            if got:
+                forks[(i + 1) % n].release()
+            else:
+                with failed_lock:
+                    failed.append(i)
+            all_decided.wait(timeout=5)
+
+    ts = [threading.Thread(target=philosopher, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=5)
+    return len(failed) == n                          # every philosopher stuck: a full cycle
+
+
+def run_all(n: int, meals: int, waiter: bool) -&gt; Table:
+    table = Table(n)
+    seats = threading.Semaphore(n - 1)
+    target = (lambda i: dine_with_waiter(table, seats, i, meals)) if waiter else \
+             (lambda i: dine_ordered(table, i, meals))
+    ts = [threading.Thread(target=target, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive(), "deadlock"
+    return table
+
+
+if __name__ == "__main__":
+    assert naive_deadlocks(5)
+    for n in (2, 3, 5):
+        for waiter in (False, True):
+            t = run_all(n, 2_000, waiter)
+            assert t.meals == [2_000] * n
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class P05Philosophers {
+
+    // Philosopher i needs fork i and fork (i+1) % n. Invariant: neighbours never eat together.
+    static final class Table {
+        final int n;
+        final ReentrantLock[] forks;
+        private final boolean[] eating;          // guarded by this (test bookkeeping)
+        final int[] meals;                       // guarded by this
+
+        Table(int n) {
+            this.n = n;
+            forks = new ReentrantLock[n];
+            for (int i = 0; i &lt; n; i++) forks[i] = new ReentrantLock();
+            eating = new boolean[n];
+            meals = new int[n];
+        }
+
+        void eat(int i) {
+            synchronized (this) {
+                if (eating[(i + n - 1) % n] || eating[(i + 1) % n])
+                    throw new AssertionError("neighbours eating together");
+                eating[i] = true;
+            }
+            synchronized (this) { eating[i] = false; meals[i]++; }
+        }
+    }
+
+    // Fix 1: lower-numbered fork first. Philosopher n-1 therefore starts with fork 0.
+    static void dineOrdered(Table t, int i, int meals) {
+        int a = i, b = (i + 1) % t.n;
+        ReentrantLock first = t.forks[Math.min(a, b)], second = t.forks[Math.max(a, b)];
+        for (int m = 0; m &lt; meals; m++) {
+            first.lock();
+            try {
+                second.lock();
+                try { t.eat(i); } finally { second.unlock(); }
+            } finally { first.unlock(); }
+        }
+    }
+
+    // Fix 2: a waiter seats at most n-1. Pigeonhole: someone can always get both forks.
+    static void dineWithWaiter(Table t, Semaphore seats, int i, int meals) throws InterruptedException {
+        ReentrantLock left = t.forks[i], right = t.forks[(i + 1) % t.n];
+        for (int m = 0; m &lt; meals; m++) {
+            seats.acquire();
+            try {
+                left.lock();
+                try {
+                    right.lock();
+                    try { t.eat(i); } finally { right.unlock(); }
+                } finally { left.unlock(); }
+            } finally { seats.release(); }
+        }
+    }
+
+    static boolean naiveDeadlocks(int n) throws Exception {
+        ReentrantLock[] forks = new ReentrantLock[n];
+        for (int i = 0; i &lt; n; i++) forks[i] = new ReentrantLock();
+        CyclicBarrier allHoldLeft = new CyclicBarrier(n), allDecided = new CyclicBarrier(n);
+        AtomicInteger failed = new AtomicInteger();
+        Thread[] ts = new Thread[n];
+        for (int i = 0; i &lt; n; i++) {
+            final int id = i;
+            ts[i] = new Thread(() -&gt; {
+                forks[id].lock();
+                try {
+                    allHoldLeft.await(5, TimeUnit.SECONDS);
+                    ReentrantLock right = forks[(id + 1) % n];
+                    if (right.tryLock(200, TimeUnit.MILLISECONDS)) right.unlock();
+                    else failed.incrementAndGet();
+                    allDecided.await(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                } finally { forks[id].unlock(); }
+            });
+            ts[i].start();
+        }
+        for (Thread t : ts) t.join(5_000);
+        return failed.get() == n;
+    }
+
+    static Table runAll(int n, int meals, boolean waiter) throws InterruptedException {
+        Table table = new Table(n);
+        Semaphore seats = new Semaphore(n - 1);
+        Thread[] ts = new Thread[n];
+        for (int i = 0; i &lt; n; i++) {
+            final int id = i;
+            ts[i] = new Thread(() -&gt; {
+                try {
+                    if (waiter) dineWithWaiter(table, seats, id, meals); else dineOrdered(table, id, meals);
+                } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            ts[i].start();
+        }
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "deadlock"); }
+        return table;
+    }
+
+    public static void main(String[] args) throws Exception {
+        check(naiveDeadlocks(5), "naive version should deadlock when all hold the left fork");
+        for (int n : new int[]{2, 3, 5}) {
+            for (boolean waiter : new boolean[]{false, true}) {
+                Table t = runAll(n, 20_000, waiter);
+                for (int i = 0; i &lt; n; i++) check(t.meals[i] == 20_000, "meals");
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">The <code>Table.eat</code> check asserts the safety invariant on every meal: neither neighbour is eating. Both fixes are tested with 2, 3 and 5 philosophers. Neither fix guarantees fairness under every scheduler: with plain locks, a fast philosopher can in principle keep winning. A fair lock (<code>new ReentrantLock(true)</code>) or a waiter that serves requests in arrival order bounds the wait, at a throughput cost.</p>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Use <code>tryLock</code> instead."</b> Take left, <code>tryLock</code> right with a timeout; on failure release left, sleep a random interval, retry. Breaks "no preemption". Without the randomness, all five can retry in lockstep forever: livelock.</li>
+    <li><b>"Where is this in real systems?"</b> Any operation that needs two locks: transfers between accounts, moving an item between two caches, two database rows updated in one transaction. The fix is the same: a global order by key.</li>
+    <li><b>"Chandy and Misra?"</b> A 1984 distributed solution where forks are clean or dirty and requests flow as messages; it is fair and needs no central waiter. Worth knowing the name; rarely asked in detail.</li>
+  </ul>
+</div></details>
+
+<h2 id="p6">6. Readers–writers, and writer starvation</h2>
+
+<p><strong>Problem.</strong> Shared data is read far more often than it is written (a routing table, a feature-flag map, a config snapshot). Allow many readers at once, but give a writer exclusive access. Do not let writers starve.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Safety: a writer is never active at the same time as any reader or another writer. Readers never see a half-applied update. Liveness: a waiting writer eventually gets in, even while readers keep arriving.</li>
+  <li><span class="tag">O</span> State: number of active readers, whether a writer is active, number of waiting writers. Shape: mutual exclusion with two classes of participant.</li>
+  <li><span class="tag">L</span> Reader R1 holds the lock. Writer W arrives and waits. Reader R2 arrives. Should R2 go in?</li>
+  <li class="wrong"><span class="tag">V</span> Naive "reader-preferring": R2 goes in, because a reader is already inside and readers do not conflict with each other. Under steady read traffic there is always some reader inside, so W waits forever. That is <strong>writer starvation</strong>, and it happens in production precisely when the system is busiest.</li>
+  <li class="aha"><span class="tag">V</span> Writer-preferring: a new reader also waits while any writer is <em>waiting</em>. Current readers drain, the writer goes, then the queued readers go together.</li>
+  <li><span class="tag">E</span> Guard: "the monitor guards readers, writer and waiting_writers; whenever it is free, writer implies readers == 0". The test shows starvation deterministically: with reader preference R2 gets in while W waits; with writer preference R2 times out. A stress test checks readers never see the two fields differ.</li>
+  <li><span class="tag">D</span> "Java: <code>ReentrantReadWriteLock</code>, fair mode if writers must not wait behind a stream of readers. But first ask whether readers could use an immutable snapshot instead, with no lock at all."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+import time
+from contextlib import contextmanager
+
+
+class RWLock:
+    """Many readers OR one writer.
+
+    _cond's lock guards: _readers (active readers), _writer (a writer is active),
+    _waiting_writers. Invariant whenever the lock is free:
+        _writer implies _readers == 0, and _readers &gt;= 0.
+    prefer_writers=True: a new reader also waits while any writer is WAITING,
+    which prevents writer starvation (at the cost of reader throughput).
+    """
+
+    def __init__(self, prefer_writers: bool = True) -&gt; None:
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+        self._prefer_writers = prefer_writers
+
+    def _reader_may_enter(self) -&gt; bool:
+        if self._writer:
+            return False
+        return not (self._prefer_writers and self._waiting_writers &gt; 0)
+
+    @contextmanager
+    def read(self, timeout: float | None = None):
+        with self._cond:
+            if not self._cond.wait_for(self._reader_may_enter, timeout):
+                raise TimeoutError("read lock")
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()          # a writer may be waiting for zero readers
+
+    @contextmanager
+    def write(self, timeout: float | None = None):
+        with self._cond:
+            self._waiting_writers += 1
+            ok = self._cond.wait_for(lambda: not self._writer and self._readers == 0, timeout)
+            self._waiting_writers -= 1
+            if not ok:
+                self._cond.notify_all()              # readers held back for this writer may go
+                raise TimeoutError("write lock")
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()              # readers and writers re-check
+
+    def waiting_writers(self) -&gt; int:
+        with self._cond:
+            return self._waiting_writers
+
+
+def new_reader_gets_in_while_writer_waits(prefer_writers: bool) -&gt; bool:
+    """R1 holds the read lock. W arrives and waits. R2 arrives. Does R2 get in?"""
+    rw = RWLock(prefer_writers)
+    r1_in, release_r1 = threading.Event(), threading.Event()
+
+    def r1() -&gt; None:
+        with rw.read():
+            r1_in.set()
+            release_r1.wait(timeout=5)
+
+    def w() -&gt; None:
+        with rw.write(timeout=5):
+            pass
+
+    t1 = threading.Thread(target=r1); t1.start(); r1_in.wait(timeout=5)
+    tw = threading.Thread(target=w); tw.start()
+    while rw.waiting_writers() == 0:                 # wait until W is really queued
+        time.sleep(0.001)
+    try:
+        with rw.read(timeout=0.1):
+            r2_got_in = True
+    except TimeoutError:
+        r2_got_in = False
+    release_r1.set()
+    t1.join(5); tw.join(5)
+    assert not t1.is_alive() and not tw.is_alive()
+    return r2_got_in
+
+
+if __name__ == "__main__":
+    # Writer starvation, shown deterministically:
+    assert new_reader_gets_in_while_writer_waits(prefer_writers=False) is True    # W overtaken
+    assert new_reader_gets_in_while_writer_waits(prefer_writers=True) is False    # W protected
+
+    # Safety under load: writers keep a == b; readers must never see them differ.
+    rw = RWLock()
+    state = {"a": 0, "b": 0}
+    torn: list[tuple[int, int]] = []
+
+    def writer() -&gt; None:
+        for _ in range(500):
+            with rw.write():
+                state["a"] += 1
+                time.sleep(0)                        # widen the window between the two writes
+                state["b"] += 1
+
+    def reader() -&gt; None:
+        for _ in range(500):
+            with rw.read():
+                a, b = state["a"], state["b"]
+                if a != b:
+                    torn.append((a, b))
+
+    ts = [threading.Thread(target=writer) for _ in range(2)] + \
+         [threading.Thread(target=reader) for _ in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    assert torn == [] and state == {"a": 1000, "b": 1000}
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+public class P06ReadWrite {
+
+    // rw guards a and b. Invariant whenever no writer holds rw: a == b.
+    static final class Pair {
+        private final ReadWriteLock rw;
+        private long a, b;
+        Pair(boolean fair) { rw = new ReentrantReadWriteLock(fair); }
+
+        void bump() {
+            rw.writeLock().lock();
+            try { a++; Thread.yield(); b++; } finally { rw.writeLock().unlock(); }
+        }
+
+        boolean consistent() {
+            rw.readLock().lock();
+            try { return a == b; } finally { rw.readLock().unlock(); }
+        }
+
+        long a() { rw.readLock().lock(); try { return a; } finally { rw.readLock().unlock(); } }
+    }
+
+    // R1 holds the read lock, W is queued, R2 tries tryLock(100 ms). In FAIR mode
+    // R2 must queue behind W, so the writer cannot be starved by a stream of readers.
+    static boolean newReaderGetsIn(boolean fair) throws Exception {
+        ReentrantReadWriteLock rw = new ReentrantReadWriteLock(fair);
+        CountDownLatch r1In = new CountDownLatch(1), releaseR1 = new CountDownLatch(1);
+        Thread r1 = new Thread(() -&gt; {
+            rw.readLock().lock();
+            try { r1In.countDown(); releaseR1.await(5, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            finally { rw.readLock().unlock(); }
+        });
+        r1.start();
+        r1In.await(5, TimeUnit.SECONDS);
+        Thread w = new Thread(() -&gt; { rw.writeLock().lock(); rw.writeLock().unlock(); });
+        w.start();
+        while (!rw.hasQueuedThread(w)) Thread.sleep(1);     // W is really waiting
+        boolean got = rw.readLock().tryLock(100, TimeUnit.MILLISECONDS);
+        if (got) rw.readLock().unlock();
+        releaseR1.countDown();
+        r1.join(5_000); w.join(5_000);
+        check(!r1.isAlive() &amp;&amp; !w.isAlive(), "hung");
+        return got;
+    }
+
+    public static void main(String[] args) throws Exception {
+        check(!newReaderGetsIn(true), "fair mode: a new reader must wait behind a queued writer");
+
+        Pair p = new Pair(false);
+        AtomicInteger torn = new AtomicInteger();
+        Thread[] ts = new Thread[8];
+        for (int i = 0; i &lt; ts.length; i++) {
+            boolean isWriter = i &lt; 2;
+            ts[i] = new Thread(() -&gt; {
+                for (int k = 0; k &lt; 20_000; k++) {
+                    if (isWriter) p.bump();
+                    else if (!p.consistent()) torn.incrementAndGet();
+                }
+            });
+            ts[i].start();
+        }
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "hung"); }
+        check(torn.get() == 0, "reader saw a != b");
+        check(p.a() == 40_000, "lost a write");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Python's standard library has no read-write lock, so the Python block builds one with a condition variable (and makes the preference switchable to demonstrate starvation). Java's <code>ReentrantReadWriteLock</code> in fair mode queues a new reader behind a waiting writer, which the test checks; in the default non-fair mode it uses a heuristic (a new reader blocks if the first queued thread appears to be a writer) that avoids most starvation but is not a guarantee. Read locks cannot be upgraded to write locks in <code>ReentrantReadWriteLock</code>: a thread that tries will deadlock with itself.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the best read-write lock is often no lock</p>
+  <p>If writes are rare, keep the data in an immutable object behind a <code>volatile</code> reference (or an <code>AtomicReference</code>). Readers read the reference and use the snapshot with no locking at all. A writer builds a new immutable object and swaps the reference in one write; with several writers, use <code>compareAndSet</code> or a writer-only lock. Readers never block, never see half an update, and the code is shorter. Java's <code>StampedLock</code> offers optimistic reads for the cases where copying is too expensive, but the snapshot pattern covers most config, routing and feature-flag data. <b>Use it:</b> before reaching for a read-write lock, ask "can a write be a swap of an immutable snapshot?".</p>
+</aside>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"When is a read-write lock slower than a plain lock?"</b> When critical sections are short. A read lock still writes to shared state (the reader count), so readers on many cores contend on that cache line. RW locks pay off when reads are long and frequent and writes are rare.</li>
+    <li><b>"How would you prevent reader starvation in the writer-preferring version?"</b> Alternate phases: after a writer finishes, admit all readers that were waiting before letting the next writer in. Fair queues do this naturally.</li>
+  </ul>
+</div></details>
+
+<h2 id="p7">7. Thread-safe LRU cache</h2>
+
+<p><strong>Problem.</strong> Make an LRU cache (LeetCode 146 semantics: <code>get</code> and <code>put</code>, evict the least recently used entry when over capacity) safe for concurrent use.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Safety: size ≤ capacity; the eviction order matches recency of use; a <code>get</code> never returns another key's value. Liveness: no operation blocks indefinitely.</li>
+  <li><span class="tag">O</span> State: a hash map for lookup and a doubly linked list for recency (Python's <code>OrderedDict</code>, Java's <code>LinkedHashMap</code> in access order). The invariant spans both: every map entry is in the list exactly once.</li>
+  <li><span class="tag">L</span> Two threads call <code>get(k)</code> at once. Both move k's node to the front of the list. Interleave the four pointer writes of two "unlink and relink" operations and the list can lose a node or form a cycle.</li>
+  <li class="wrong"><span class="tag">V</span> "Gets are reads, so use a read-write lock and let gets run in parallel." Wrong: in an LRU cache, <code>get</code> <strong>reorders</strong> the list, which is a write. <code>LinkedHashMap</code>'s Javadoc says so explicitly: in access-ordered mode, merely querying with <code>get</code> is a structural modification.</li>
+  <li class="aha"><span class="tag">V</span> Start with one coarse lock around every operation, including <code>get</code>. It is obviously correct, and every operation is O(1), so the lock is held only briefly.</li>
+  <li><span class="tag">E</span> Guard: "one lock guards the map and the list together; the map-list invariant and size ≤ capacity hold whenever the lock is free". The stress test runs eight threads of mixed gets and puts and checks values never cross keys and the size bound always holds.</li>
+  <li><span class="tag">D</span> "Coarse lock first. If profiling shows contention, stripe it or switch to a concurrent cache library, and accept approximate LRU."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import threading
+from collections import OrderedDict
+from typing import Generic, Hashable, TypeVar
+
+K = TypeVar("K", bound=Hashable)
+V = TypeVar("V")
+
+
+class LRUCache(Generic[K, V]):
+    """Coarse lock: _lock guards _data (keys in recency order, oldest first).
+    Invariant whenever _lock is free: len(_data) &lt;= capacity, and the order of keys
+    is the order of their most recent get/put.
+    Note: get() MUTATES the order (move_to_end), so it needs the same exclusive lock
+    as put(). A read-write lock would not help here."""
+
+    def __init__(self, capacity: int) -&gt; None:
+        if capacity &lt; 1:
+            raise ValueError("capacity must be &gt;= 1")
+        self._capacity = capacity
+        self._data: OrderedDict[K, V] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: K) -&gt; V | None:
+        with self._lock:
+            if key not in self._data:
+                return None
+            self._data.move_to_end(key)          # a "read" that writes
+            return self._data[key]
+
+    def put(self, key: K, value: V) -&gt; None:
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+            self._data[key] = value
+            if len(self._data) &gt; self._capacity:
+                self._data.popitem(last=False)   # evict least recently used
+
+    def snapshot(self) -&gt; list[tuple[K, V]]:
+        with self._lock:
+            return list(self._data.items())
+
+
+if __name__ == "__main__":
+    # Sequential semantics first (LeetCode 146 behaviour).
+    c: LRUCache[int, int] = LRUCache(2)
+    c.put(1, 1); c.put(2, 2)
+    assert c.get(1) == 1                         # 1 becomes most recent
+    c.put(3, 3)                                  # evicts 2
+    assert c.get(2) is None and c.get(3) == 3
+    c.put(1, 10)                                 # update moves 1 to most recent
+    c.put(4, 4)                                  # evicts 3
+    assert c.get(3) is None and c.get(1) == 10 and c.get(4) == 4
+
+    # Concurrent: every value stored for key k is k * 1000 + something; readers check
+    # they never see another key's value, and the size bound always holds.
+    cache: LRUCache[int, int] = LRUCache(50)
+    bad: list[str] = []
+
+    def worker(seed: int) -&gt; None:
+        rng = random.Random(seed)
+        for _ in range(5_000):
+            k = rng.randrange(200)
+            if rng.random() &lt; 0.5:
+                cache.put(k, k * 1000 + rng.randrange(1000))
+            else:
+                v = cache.get(k)
+                if v is not None and v // 1000 != k:
+                    bad.append(f"key {k} -&gt; {v}")
+            if len(cache.snapshot()) &gt; 50:
+                bad.append("over capacity")
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=15)
+        assert not t.is_alive()
+    assert bad == [], bad[:3]
+    assert len(cache.snapshot()) == 50
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class P07LruCache {
+
+    // Coarse lock: `this` guards map. LinkedHashMap with accessOrder=true reorders on
+    // get(), so get() is a structural modification: it needs the exclusive lock too.
+    static final class LruCache&lt;K, V&gt; {
+        private final int capacity;
+        private final LinkedHashMap&lt;K, V&gt; map;
+
+        LruCache(int capacity) {
+            if (capacity &lt; 1) throw new IllegalArgumentException("capacity must be &gt;= 1");
+            this.capacity = capacity;
+            this.map = new LinkedHashMap&lt;&gt;(16, 0.75f, true) {     // true = access order
+                @Override protected boolean removeEldestEntry(Map.Entry&lt;K, V&gt; eldest) {
+                    return size() &gt; LruCache.this.capacity;
+                }
+            };
+        }
+
+        synchronized V get(K key) { return map.get(key); }       // moves key to the end
+        synchronized void put(K key, V value) { map.put(key, value); }
+        synchronized int size() { return map.size(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        LruCache&lt;Integer, Integer&gt; c = new LruCache&lt;&gt;(2);
+        c.put(1, 1); c.put(2, 2);
+        check(c.get(1) == 1, "get 1");
+        c.put(3, 3);                                             // evicts 2
+        check(c.get(2) == null &amp;&amp; c.get(3) == 3, "evict 2");
+        c.put(1, 10); c.put(4, 4);                               // evicts 3
+        check(c.get(3) == null &amp;&amp; c.get(1) == 10 &amp;&amp; c.get(4) == 4, "evict 3");
+
+        LruCache&lt;Integer, Integer&gt; cache = new LruCache&lt;&gt;(50);
+        AtomicInteger bad = new AtomicInteger();
+        Thread[] ts = new Thread[8];
+        for (int i = 0; i &lt; ts.length; i++) {
+            final long seed = i;
+            ts[i] = new Thread(() -&gt; {
+                Random rng = new Random(seed);
+                for (int k = 0; k &lt; 50_000; k++) {
+                    int key = rng.nextInt(200);
+                    if (rng.nextBoolean()) cache.put(key, key * 1000 + rng.nextInt(1000));
+                    else {
+                        Integer v = cache.get(key);
+                        if (v != null &amp;&amp; v / 1000 != key) bad.incrementAndGet();
+                    }
+                    if (cache.size() &gt; 50) bad.incrementAndGet();
+                }
+            });
+            ts[i].start();
+        }
+        for (Thread t : ts) { t.join(15_000); check(!t.isAlive(), "hung"); }
+        check(bad.get() == 0, "inconsistency seen");
+        check(cache.size() == 50, "size");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">All operations are O(1) under the lock. In Java the <code>removeEldestEntry</code> hook evicts inside <code>put</code>, so eviction is covered by the same lock with no extra code. Never expose the internal map or an iterator over it to callers: iteration would happen outside the lock.</p>
+
+<h3 id="p7-scale">When one lock is not enough</h3>
+
+<p>If many threads hit the cache and profiling shows them queueing on its lock, there are three standard moves, each with a cost:</p>
+<ul>
+  <li><b>Striping.</b> N independent LRU caches (segments), each with its own lock; a key goes to segment <code>hash(key) mod N</code>. Contention drops by about N. Cost: eviction is LRU <em>per segment</em>, not global, so a hot segment can evict an entry that is more recent than everything in a cold segment. Capacity is split, too.</li>
+  <li><b>Buffered recency.</b> Record accesses in a cheap concurrent buffer and apply them to the LRU list in batches, under the lock, later. Reads stop contending, and the recency order becomes slightly stale. This is roughly how Caffeine works (it also uses a smarter eviction policy, W-TinyLFU, that usually beats plain LRU on hit rate).</li>
+  <li><b>Approximate LRU by sampling.</b> Store a last-access timestamp per entry with no ordering; to evict, sample a few entries and drop the oldest. Redis documents that its LRU eviction is an approximation of this kind. No list, no global lock, good enough hit rates.</li>
+</ul>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Add TTL expiry."</b> Store an expiry time per entry; check on <code>get</code> (lazy expiry) and optionally sweep in a background thread that takes the same lock briefly. The background sweeper must not hold the lock for the whole sweep.</li>
+    <li><b>"Two threads miss on the same key and both call the database."</b> Cache stampede. Store an in-flight future per key so the second caller waits on the first one's load (see <code>computeIfAbsent</code> with a <code>CompletableFuture</code> on the <a href="conc-foundations.html#collections">foundations page</a>).</li>
+    <li><b>"In Lambda?"</b> A module-level LRU cache is per execution environment and lost on cold start. That is fine for caching immutable reference data, wrong for anything that must be consistent across invocations.</li>
+  </ul>
+</div></details>
+
+<h2 id="p8">8. Thread-safe token-bucket rate limiter</h2>
+
+<p><strong>Problem.</strong> Allow bursts up to C requests, and a sustained rate of R requests per second. <code>tryAcquire()</code> returns immediately with yes or no. Many threads call it.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Safety: over any interval of length t, at most C + R·t requests are granted. Tokens never exceed C or go negative.</li>
+  <li><span class="tag">O</span> State: token count and the time it was last updated. A background thread adding tokens every few milliseconds would work but wastes a thread per limiter. <strong>Lazy refill</strong>: on each call, add R × (now − last) tokens, cap at C, then try to take one.</li>
+  <li><span class="tag">L</span> Bucket holds 1 token. Two threads call at once. Both refill, both see 1 token, both take it: two grants, tokens = −1.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: refill under the lock, release, then check-and-take under the lock again. That is check-then-act split across two acquisitions; the interleaving above still breaks it.</li>
+  <li class="aha"><span class="tag">V</span> Refill, check and take in <b>one</b> critical section. The whole method is the atomic step.</li>
+  <li><span class="tag">E</span> Guard: "the lock guards tokens and last; 0 ≤ tokens ≤ C, and tokens is exact as of last, whenever the lock is free". Test with an <strong>injected fake clock</strong>: freeze time, let 8 threads hammer the bucket, and exactly C requests must succeed. Then advance the clock by known amounts and check the exact number of grants.</li>
+  <li><span class="tag">D</span> "One lock, lazy refill, injected clock. Across instances, the same algorithm runs in Redis with a Lua script, or in DynamoDB with a conditional update."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+import time
+from typing import Callable
+
+
+class TokenBucket:
+    """Capacity C tokens, refilled at R tokens/second, refilled lazily on each call.
+
+    _lock guards _tokens and _last. Invariant whenever _lock is free:
+        0 &lt;= _tokens &lt;= capacity, and _tokens is correct as of time _last.
+    Refill and take happen under ONE acquisition: refill-then-check-then-take is a
+    check-then-act sequence and must be atomic.
+    """
+
+    def __init__(self, capacity: float, rate_per_sec: float,
+                 clock: Callable[[], int] = time.monotonic_ns) -&gt; None:
+        self.capacity = capacity
+        self.rate = rate_per_sec
+        self._clock = clock                      # integer nanoseconds; injected so tests control time
+        self._lock = threading.Lock()
+        self._tokens = capacity
+        self._last = clock()
+
+    def try_acquire(self, n: float = 1) -&gt; bool:
+        with self._lock:
+            now = self._clock()
+            elapsed_ns = max(0, now - self._last)  # never refill negatively
+            self._tokens = min(self.capacity, self._tokens + elapsed_ns * self.rate / 1e9)
+            self._last = now
+            if self._tokens &gt;= n:
+                self._tokens -= n
+                return True
+            return False
+
+
+class FakeClock:
+    def __init__(self) -&gt; None:
+        self._ns = 10**12
+        self._lock = threading.Lock()
+
+    def __call__(self) -&gt; int:
+        with self._lock:
+            return self._ns
+
+    def advance(self, seconds: float) -&gt; None:
+        with self._lock:
+            self._ns += round(seconds * 1e9)
+
+
+def burst(bucket: TokenBucket, threads: int, attempts: int) -&gt; int:
+    granted = [0] * threads
+    gate = threading.Barrier(threads)
+
+    def work(i: int) -&gt; None:
+        gate.wait()
+        for _ in range(attempts):
+            if bucket.try_acquire():
+                granted[i] += 1                  # slot i is confined to thread i
+
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    return sum(granted)
+
+
+if __name__ == "__main__":
+    clock = FakeClock()
+    b = TokenBucket(capacity=10, rate_per_sec=5, clock=clock)
+    # Time frozen: 8 threads x 100 attempts, exactly the 10 stored tokens are granted.
+    assert burst(b, 8, 100) == 10
+    clock.advance(1.0)                           # 1 s at 5 tokens/s -&gt; 5 tokens
+    assert burst(b, 8, 100) == 5
+    clock.advance(100.0)                         # long idle: refill caps at capacity
+    assert burst(b, 8, 100) == 10
+    clock.advance(0.1)                           # 0.5 token: not enough for one
+    assert not b.try_acquire()
+    clock.advance(0.1)                           # now 1.0 token
+    assert b.try_acquire() and not b.try_acquire()
+    assert not TokenBucket(1, 1, clock).try_acquire(2)   # request bigger than capacity
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+
+public class P08TokenBucket {
+
+    // `this` guards tokens and lastNanos. Invariant: 0 &lt;= tokens &lt;= capacity, and
+    // tokens is exact as of lastNanos. Refill + check + take is one atomic step.
+    static final class TokenBucket {
+        private final double capacity, perNano;
+        private final LongSupplier nanoClock;
+        private double tokens;
+        private long lastNanos;
+
+        TokenBucket(double capacity, double perSecond, LongSupplier nanoClock) {
+            this.capacity = capacity;
+            this.perNano = perSecond / 1e9;
+            this.nanoClock = nanoClock;
+            this.tokens = capacity;
+            this.lastNanos = nanoClock.getAsLong();
+        }
+
+        synchronized boolean tryAcquire(double n) {
+            long now = nanoClock.getAsLong();
+            long elapsed = Math.max(0, now - lastNanos);
+            tokens = Math.min(capacity, tokens + elapsed * perNano);
+            lastNanos = now;
+            if (tokens &gt;= n) { tokens -= n; return true; }
+            return false;
+        }
+    }
+
+    static int burst(TokenBucket b, int threads, int attempts) throws InterruptedException {
+        AtomicInteger granted = new AtomicInteger();
+        CountDownLatch go = new CountDownLatch(1);
+        Thread[] ts = new Thread[threads];
+        for (int i = 0; i &lt; threads; i++) {
+            ts[i] = new Thread(() -&gt; {
+                try { go.await(); } catch (InterruptedException e) { return; }
+                for (int k = 0; k &lt; attempts; k++) if (b.tryAcquire(1)) granted.incrementAndGet();
+            });
+            ts[i].start();
+        }
+        go.countDown();
+        for (Thread t : ts) { t.join(10_000); check(!t.isAlive(), "hung"); }
+        return granted.get();
+    }
+
+    public static void main(String[] args) throws Exception {
+        AtomicLong now = new AtomicLong(1_000_000_000L);      // fake clock, in nanoseconds
+        TokenBucket b = new TokenBucket(10, 5, now::get);
+        check(burst(b, 8, 1000) == 10, "frozen time: exactly capacity");
+        now.addAndGet(1_000_000_000L);                        // +1 s -&gt; 5 tokens
+        check(burst(b, 8, 1000) == 5, "refill after 1 s");
+        now.addAndGet(100_000_000_000L);                      // long idle
+        check(burst(b, 8, 1000) == 10, "refill capped at capacity");
+        now.addAndGet(100_000_000L);                          // +0.1 s -&gt; 0.5 token
+        check(!b.tryAcquire(1), "half a token is not enough");
+        now.addAndGet(100_000_000L);
+        check(b.tryAcquire(1) &amp;&amp; !b.tryAcquire(1), "exactly one more");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Both versions use an integer nanosecond clock. The first Python version of this test used float seconds and failed: 1101.2 − 1101.1 is not exactly 0.1 in floating point, so two "half-token" refills summed to 0.99999 tokens and a request that should have passed was refused. Monotonic integer clocks avoid that drift (and wall-clock jumps). The <code>max(0, elapsed)</code> guard protects against a clock that goes backwards, which wall clocks can.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: a rate limiter in a Lambda global</p>
+  <p>A token bucket stored in a module-level variable limits each execution environment separately. With 50 concurrent environments, your "10 requests per second" limit is really 500, and it resets on every cold start. For a global limit, keep the bucket in a shared store and update it atomically (a DynamoDB item with a conditional update on the token count and timestamp, or Redis). For "protect the downstream from my own Lambda", the simpler tool is reserved concurrency on the function, or <code>MaximumConcurrency</code> on the SQS event source.</p>
+</aside>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Make it lock-free."</b> Pack tokens and timestamp into one immutable object behind an <code>AtomicReference</code> and CAS a new state in a loop. Under heavy contention the lock is often just as fast.</li>
+    <li><b>"Blocking <code>acquire()</code>?"</b> Compute how long until a token is available, sleep that long outside the lock, retry. Do not sleep while holding the lock.</li>
+    <li><b>"Token bucket vs leaky bucket vs sliding window?"</b> Token bucket allows bursts up to C; leaky bucket smooths output to a constant rate; sliding-window counters are easier to make distributed with simple increments.</li>
+  </ul>
+</div></details>
+
+<h2 id="p9">9. A minimal thread pool with graceful shutdown</h2>
+
+<p><strong>Problem.</strong> Implement <code>submit(task)</code> returning a future, using N worker threads, and <code>shutdown()</code> that lets every already-submitted task finish, rejects new submissions, and returns once the workers have exited.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Safety: every task submitted before shutdown runs exactly once; no task submitted after shutdown runs; a failing task does not kill its worker. Liveness: shutdown returns, and the workers exit.</li>
+  <li><span class="tag">O</span> A blocking queue of tasks (problem 2) and N workers looping on <code>take()</code>. Shutdown needs to wake workers that are blocked in <code>take()</code>.</li>
+  <li><span class="tag">L</span> One thread calls <code>submit</code> at the same moment another calls <code>shutdown</code>.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: <code>if (shutdown) reject; queue.add(task);</code> with the flag check and the enqueue as separate steps. Interleaving: submitter checks (not shut down); shutdown sets the flag and enqueues the pills; submitter enqueues its task <em>behind</em> the pills. Workers exit on the pills; the task is never run and its future never completes. A caller waiting on that future hangs.</li>
+  <li class="aha"><span class="tag">V</span> Make "check the flag and enqueue" atomic with respect to "set the flag and enqueue the pills": both under one lock. Then every task is either ahead of all pills (and runs) or rejected. <strong>Poison pills</strong>, one per worker, wake each blocked worker and tell it to exit.</li>
+  <li><span class="tag">E</span> Invariant: in the FIFO queue, every task precedes every pill. It holds because tasks are only enqueued while the flag is false, pills only after it becomes true, and both happen under the same lock. Each worker consumes exactly one pill and exits, so N pills stop N workers.</li>
+  <li><span class="tag">D</span> "In production: <code>ExecutorService.shutdown()</code> then <code>awaitTermination</code>, and <code>shutdownNow()</code> as the escalation. Here is the mechanism."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import queue
+import threading
+from concurrent.futures import Future
+from typing import Any, Callable
+
+_PILL = object()                                 # poison pill: "no more work, exit"
+
+
+class MiniPool:
+    """N workers take tasks from one FIFO queue.
+
+    Shutdown protocol (graceful): set _shutdown under _lock so no new task can be
+    enqueued after it, then enqueue one pill per worker. FIFO order means every task
+    submitted before shutdown sits ahead of every pill, so all of them run.
+    """
+
+    def __init__(self, workers: int) -&gt; None:
+        self._q: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()            # guards _shutdown together with the enqueue
+        self._shutdown = False
+        self._workers = [threading.Thread(target=self._loop, name=f"mini-{i}") for i in range(workers)]
+        for w in self._workers:
+            w.start()
+
+    def _loop(self) -&gt; None:
+        while True:
+            item = self._q.get()
+            if item is _PILL:
+                return
+            fn, args, fut = item
+            if not fut.set_running_or_notify_cancel():
+                continue                          # cancelled while queued
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as e:            # a failing task must not kill the worker
+                fut.set_exception(e)
+
+    def submit(self, fn: Callable[..., Any], *args: Any) -&gt; Future:
+        fut: Future = Future()
+        with self._lock:                          # check-then-act on _shutdown: hold the lock
+            if self._shutdown:
+                raise RuntimeError("pool is shut down")
+            self._q.put((fn, args, fut))
+        return fut
+
+    def shutdown(self, timeout: float = 5.0) -&gt; None:
+        with self._lock:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            for _ in self._workers:
+                self._q.put(_PILL)
+        for w in self._workers:
+            w.join(timeout)
+            if w.is_alive():
+                raise TimeoutError(f"{w.name} did not stop")
+
+
+if __name__ == "__main__":
+    pool = MiniPool(4)
+    ran: list[int] = []
+    ran_lock = threading.Lock()
+
+    def task(i: int) -&gt; int:
+        with ran_lock:
+            ran.append(i)
+        return i * i
+
+    futs = [pool.submit(task, i) for i in range(1_000)]
+    boom = pool.submit(lambda: 1 // 0)
+    pool.shutdown()                               # returns only after queued tasks ran
+    assert sorted(ran) == list(range(1_000))      # every task ran exactly once
+    assert [f.result(timeout=0) for f in futs] == [i * i for i in range(1_000)]
+    assert isinstance(boom.exception(timeout=0), ZeroDivisionError)
+    try:
+        pool.submit(task, 1)
+        raise AssertionError("submit after shutdown must fail")
+    except RuntimeError:
+        pass
+    pool.shutdown()                               # idempotent
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+
+public class P09MiniPool {
+
+    static final class MiniPool {
+        private static final Runnable PILL = () -&gt; {};       // poison pill (identity-compared)
+        private final BlockingQueue&lt;Runnable&gt; q = new LinkedBlockingQueue&lt;&gt;();
+        private final List&lt;Thread&gt; workers = new ArrayList&lt;&gt;();
+        private boolean shutdown;                            // guarded by this
+
+        MiniPool(int n) {
+            for (int i = 0; i &lt; n; i++) {
+                Thread t = new Thread(this::loop, "mini-" + i);
+                workers.add(t);
+                t.start();
+            }
+        }
+
+        private void loop() {
+            try {
+                while (true) {
+                    Runnable r = q.take();
+                    if (r == PILL) return;
+                    r.run();                                 // tasks capture their own exceptions
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        &lt;T&gt; CompletableFuture&lt;T&gt; submit(Callable&lt;T&gt; task) {
+            CompletableFuture&lt;T&gt; f = new CompletableFuture&lt;&gt;();
+            Runnable r = () -&gt; {
+                try { f.complete(task.call()); } catch (Throwable e) { f.completeExceptionally(e); }
+            };
+            synchronized (this) {                            // check shutdown and enqueue atomically
+                if (shutdown) throw new RejectedExecutionException("pool is shut down");
+                q.add(r);
+            }
+            return f;
+        }
+
+        void shutdownAndWait(long timeoutMs) throws InterruptedException {
+            synchronized (this) {
+                if (shutdown) return;
+                shutdown = true;
+                for (int i = 0; i &lt; workers.size(); i++) q.add(PILL);  // behind every real task
+            }
+            for (Thread t : workers) {
+                t.join(timeoutMs);
+                if (t.isAlive()) throw new IllegalStateException(t.getName() + " did not stop");
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        MiniPool pool = new MiniPool(4);
+        ConcurrentHashMap&lt;Integer, Integer&gt; ranCount = new ConcurrentHashMap&lt;&gt;();
+        List&lt;CompletableFuture&lt;Integer&gt;&gt; fs = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 10_000; i++) {
+            final int id = i;
+            fs.add(pool.submit(() -&gt; { ranCount.merge(id, 1, Integer::sum); return id * 2; }));
+        }
+        CompletableFuture&lt;Integer&gt; boom = pool.submit(() -&gt; 1 / 0);
+        pool.shutdownAndWait(5_000);
+        check(ranCount.size() == 10_000, "every task ran");
+        for (int v : ranCount.values()) check(v == 1, "exactly once");
+        for (int i = 0; i &lt; fs.size(); i++) check(fs.get(i).get(0, TimeUnit.SECONDS) == i * 2, "result");
+        try { boom.get(0, TimeUnit.SECONDS); check(false, "expected failure"); }
+        catch (ExecutionException e) { check(e.getCause() instanceof ArithmeticException, "cause"); }
+        boolean rejected = false;
+        try { pool.submit(() -&gt; 1); } catch (RejectedExecutionException e) { rejected = true; }
+        check(rejected, "submit after shutdown must fail");
+        pool.shutdownAndWait(1_000);                         // idempotent
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Exceptions are captured into the task's future, so a failing task cannot kill a worker thread (a pool that silently loses workers to exceptions slowly stops processing). The test submits 10,000 tasks in Java (1,000 in Python), shuts down, and checks every task ran exactly once and every future completed.</p>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"<code>shutdownNow()</code>?"</b> Drain the queue, return the unstarted tasks, and interrupt the workers so tasks blocked in I/O or <code>sleep</code> can stop. Tasks must respond to interruption for this to work.</li>
+    <li><b>"Bound the queue."</b> Use a bounded queue and decide the rejection policy: block the submitter (back-pressure), throw, drop, or run the task in the submitter's thread (Java's <code>CallerRunsPolicy</code>, a neat form of back-pressure).</li>
+    <li><b>"A task submits a sub-task to the same pool and waits for it."</b> With a bounded pool, all workers can end up waiting on sub-tasks that cannot start: thread-starvation deadlock. Use a separate pool for sub-tasks, or a fork-join pool designed for it, or restructure so tasks do not block on each other.</li>
+    <li><b>"Lambda's version?"</b> The SQS event source is the queue and pollers; the function's concurrency is the pool size. Graceful shutdown is visibility timeouts: a message whose processing did not finish reappears for another consumer.</li>
+  </ul>
+</div></details>
+
+<h2 id="p10">10. Multithreaded web crawler</h2>
+
+<p><strong>Problem.</strong> <a href="https://leetcode.com/problems/web-crawler-multithreaded/">LeetCode 1242</a> (Premium). Given a start URL and an <code>HtmlParser</code> whose <code>getUrls(url)</code> is a slow blocking call, return every URL reachable from the start that has the same hostname. Fetch in parallel; fetch each URL at most once. The tests here use an in-memory fake parser with simulated latency, so they run offline.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Output: the set of reachable same-host URLs. Safety: each URL fetched at most once. Liveness: the crawl terminates, and the caller learns <em>when</em> it is done.</li>
+  <li><span class="tag">O</span> A graph traversal (BFS or DFS) where expanding a node is a slow I/O call. Shared state: the visited set. Work items: URLs to fetch, run on a pool.</li>
+  <li><span class="tag">L</span> Two workers discover the same URL at the same moment. And: the queue is momentarily empty while one worker is still fetching a page that will produce ten more URLs. Is the crawl finished?</li>
+  <li class="wrong"><span class="tag">V</span> Naive dedupe: <code>if (!seen.contains(u)) { seen.add(u); submit(u); }</code>. Check-then-act: both workers pass the check and the page is fetched twice. Naive termination: "stop when the queue is empty". The second case in step L shows the queue can be empty while work is still in flight.</li>
+  <li class="aha"><span class="tag">V</span> Dedupe with an atomic <b>test-and-add</b>: <code>seen.add(u)</code> on a concurrent set returns <code>true</code> for exactly one caller. Terminate with a <b>pending counter</b>: the number of tasks submitted but not yet finished. A task increments the counter for each child <em>before</em> submitting it, and decrements for itself only at the very end.</li>
+  <li><span class="tag">E</span> Termination invariant: pending equals the number of tasks that are queued or running. Because a parent counts its children before decrementing itself, pending cannot touch zero while any task can still create work. So pending reaches zero exactly once, after the last task finishes. That is a <a href="moves-proof.html">fuel gauge</a> in reverse: you prove it hits zero only at the end. Test: compare against a sequential BFS, count fetches per URL (each exactly once), and check the crawl is faster than sequential.</li>
+  <li><span class="tag">D</span> "Concurrent set for dedupe, a pending counter for termination, a bounded pool for politeness."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+
+def hostname(url: str) -&gt; str:
+    return url.split("/")[2]                      # "http://news.yahoo.com/a" -&gt; "news.yahoo.com"
+
+
+class FakeHtmlParser:
+    """Offline stand-in for LC 1242's HtmlParser: a dict of links plus simulated latency."""
+
+    def __init__(self, links: dict[str, list[str]], latency: float = 0.01) -&gt; None:
+        self._links = links
+        self._latency = latency
+        self.calls: dict[str, int] = {}
+        self._lock = threading.Lock()             # guards calls
+
+    def get_urls(self, url: str) -&gt; list[str]:
+        with self._lock:
+            self.calls[url] = self.calls.get(url, 0) + 1
+        time.sleep(self._latency)                 # the network call, outside any lock
+        return self._links.get(url, [])
+
+
+def crawl(start: str, parser: FakeHtmlParser, workers: int = 8) -&gt; set[str]:
+    """Workers submit their own children.
+
+    seen: claim-before-submit, so each URL is fetched at most once (atomic test-and-add).
+    pending: number of submitted tasks not yet finished. A task increments pending for
+    each child BEFORE it decrements for itself, so pending &gt; 0 while any work remains
+    and hits 0 exactly once, after the last task. That is the termination signal.
+    """
+    host = hostname(start)
+    seen = {start}
+    lock = threading.Lock()                       # guards seen and pending
+    pending = 1
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        def visit(url: str) -&gt; None:
+            nonlocal pending
+            try:
+                for nxt in parser.get_urls(url):
+                    if hostname(nxt) != host:
+                        continue
+                    with lock:
+                        if nxt in seen:
+                            continue
+                        seen.add(nxt)             # claim it: no other worker will fetch it
+                        pending += 1              # count the child before submitting it
+                    pool.submit(visit, nxt)
+            except BaseException as e:            # record, do not hang the crawl
+                errors.append(e)
+            finally:
+                with lock:
+                    pending -= 1
+                    if pending == 0:
+                        done.set()
+
+        pool.submit(visit, start)
+        assert done.wait(timeout=10), "crawl did not finish"
+    if errors:
+        raise errors[0]
+    return seen
+
+
+def bfs(start: str, links: dict[str, list[str]]) -&gt; set[str]:
+    host, seen, stack = hostname(start), {start}, [start]
+    while stack:
+        for nxt in links.get(stack.pop(), []):
+            if hostname(nxt) == host and nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+if __name__ == "__main__":
+    links = {
+        "http://news.yahoo.com/news/topics/": ["http://news.yahoo.com/news", "http://news.google.com"],
+        "http://news.yahoo.com/news": ["http://news.yahoo.com", "http://news.yahoo.com/news/topics/"],
+        "http://news.yahoo.com": ["http://news.yahoo.com/us"],
+        "http://news.google.com": ["http://news.yahoo.com/never"],
+    }
+    p = FakeHtmlParser(links)
+    got = crawl("http://news.yahoo.com/news/topics/", p)
+    assert got == bfs("http://news.yahoo.com/news/topics/", links) == {
+        "http://news.yahoo.com/news/topics/", "http://news.yahoo.com/news",
+        "http://news.yahoo.com", "http://news.yahoo.com/us"}
+    assert "http://news.google.com" not in p.calls          # other host never fetched
+
+    # A bigger graph: 300 pages on one host, each linking to 5 others (lots of duplicates).
+    big = {f"http://a.com/{i}": [f"http://a.com/{(i * 7 + k) % 300}" for k in range(5)] for i in range(300)}
+    p2 = FakeHtmlParser(big, latency=0.005)
+    t0 = time.perf_counter()
+    got2 = crawl("http://a.com/0", p2, workers=16)
+    elapsed = time.perf_counter() - t0
+    assert got2 == bfs("http://a.com/0", big)
+    assert all(c == 1 for c in p2.calls.values())            # each page fetched exactly once
+    assert len(p2.calls) == len(got2)
+    assert elapsed &lt; 300 * 0.005, elapsed                    # faster than sequential
+    assert crawl("http://solo.com/", FakeHtmlParser({})) == {"http://solo.com/"}
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class P10WebCrawler {
+
+    interface HtmlParser { List&lt;String&gt; getUrls(String url); }
+
+    // Offline fake: a map of links, simulated latency, and a per-URL call counter.
+    static final class FakeParser implements HtmlParser {
+        final Map&lt;String, List&lt;String&gt;&gt; links;
+        final ConcurrentHashMap&lt;String, Integer&gt; calls = new ConcurrentHashMap&lt;&gt;();
+        final long latencyMs;
+        FakeParser(Map&lt;String, List&lt;String&gt;&gt; links, long latencyMs) { this.links = links; this.latencyMs = latencyMs; }
+        public List&lt;String&gt; getUrls(String url) {
+            calls.merge(url, 1, Integer::sum);
+            try { Thread.sleep(latencyMs); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return links.getOrDefault(url, List.of());
+        }
+    }
+
+    static String host(String url) { return url.split("/")[2]; }
+
+    // seen.add() is an atomic test-and-set: exactly one worker claims each URL.
+    // pending = submitted-but-unfinished tasks; children are counted before the parent
+    // finishes, so pending reaches 0 exactly once, after the last task.
+    static Set&lt;String&gt; crawl(String start, HtmlParser parser, int workers) throws InterruptedException {
+        String h = host(start);
+        Set&lt;String&gt; seen = ConcurrentHashMap.newKeySet();
+        seen.add(start);
+        AtomicInteger pending = new AtomicInteger(1);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference&lt;Throwable&gt; error = new AtomicReference&lt;&gt;();
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try {
+            class Visit implements Runnable {
+                final String url;
+                Visit(String url) { this.url = url; }
+                public void run() {
+                    try {
+                        for (String next : parser.getUrls(url)) {
+                            if (host(next).equals(h) &amp;&amp; seen.add(next)) {
+                                pending.incrementAndGet();      // count the child first
+                                pool.execute(new Visit(next));
+                            }
+                        }
+                    } catch (Throwable t) {
+                        error.compareAndSet(null, t);
+                    } finally {
+                        if (pending.decrementAndGet() == 0) done.countDown();
+                    }
+                }
+            }
+            pool.execute(new Visit(start));
+            if (!done.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("crawl did not finish");
+        } finally {
+            pool.shutdown();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+        }
+        if (error.get() != null) throw new RuntimeException(error.get());
+        return new HashSet&lt;&gt;(seen);
+    }
+
+    static Set&lt;String&gt; bfs(String start, Map&lt;String, List&lt;String&gt;&gt; links) {
+        Set&lt;String&gt; seen = new HashSet&lt;&gt;(List.of(start));
+        ArrayDeque&lt;String&gt; dq = new ArrayDeque&lt;&gt;(List.of(start));
+        while (!dq.isEmpty())
+            for (String n : links.getOrDefault(dq.poll(), List.of()))
+                if (host(n).equals(host(start)) &amp;&amp; seen.add(n)) dq.add(n);
+        return seen;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Map&lt;String, List&lt;String&gt;&gt; links = Map.of(
+            "http://news.yahoo.com/news/topics/", List.of("http://news.yahoo.com/news", "http://news.google.com"),
+            "http://news.yahoo.com/news", List.of("http://news.yahoo.com", "http://news.yahoo.com/news/topics/"),
+            "http://news.yahoo.com", List.of("http://news.yahoo.com/us"),
+            "http://news.google.com", List.of("http://news.yahoo.com/never"));
+        FakeParser p = new FakeParser(links, 10);
+        Set&lt;String&gt; got = crawl("http://news.yahoo.com/news/topics/", p, 8);
+        check(got.equals(bfs("http://news.yahoo.com/news/topics/", links)) &amp;&amp; got.size() == 4, "small graph");
+        check(!p.calls.containsKey("http://news.google.com"), "other host never fetched");
+
+        Map&lt;String, List&lt;String&gt;&gt; big = new HashMap&lt;&gt;();
+        for (int i = 0; i &lt; 300; i++) {
+            List&lt;String&gt; out = new java.util.ArrayList&lt;&gt;();
+            for (int k = 0; k &lt; 5; k++) out.add("http://a.com/" + ((i * 7 + k) % 300));
+            big.put("http://a.com/" + i, out);
+        }
+        FakeParser p2 = new FakeParser(big, 5);
+        long t0 = System.nanoTime();
+        Set&lt;String&gt; got2 = crawl("http://a.com/0", p2, 16);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        check(got2.equals(bfs("http://a.com/0", big)), "big graph");
+        for (int c : p2.calls.values()) check(c == 1, "each page fetched once");
+        check(ms &lt; 300 * 5, "faster than sequential: " + ms + " ms");
+        check(crawl("http://solo.com/", new FakeParser(Map.of(), 1), 2).equals(Set.of("http://solo.com/")), "single page");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Python's <code>set.add</code> does not report whether the element was new, so the Python version claims URLs under a lock (check and add in one critical section); Java's <code>ConcurrentHashMap.newKeySet().add</code> does the test-and-add atomically. Both make the network call outside any lock. Errors inside a task are recorded and re-raised, and the pending counter is decremented in a <code>finally</code> block: if a failed task skipped its decrement, the crawl would wait forever.</p>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Why not BFS level by level with <code>invokeAll</code>?"</b> It works and is simpler, but each level waits for its slowest page before the next starts; the free-running version keeps all workers busy.</li>
+    <li><b>"Politeness and limits?"</b> A per-host semaphore or token bucket (problem 8), a depth limit, a cap on total pages. Real crawlers also respect <code>robots.txt</code>.</li>
+    <li><b>"Distribute it across machines."</b> The visited set becomes a shared store with an atomic put-if-absent (DynamoDB <code>attribute_not_exists</code>), the work queue becomes SQS, and termination becomes the hard part: you need a distributed pending count or a "no new work for T minutes" heuristic.</li>
+  </ul>
+</div></details>
+
+<h2 id="p11">11. Delayed task scheduler</h2>
+
+<p><strong>Problem.</strong> The hook. <code>schedule(task, delay)</code> runs a task once after a delay; <code>cancel(handle)</code> prevents a pending task from running; <code>shutdown()</code> stops the scheduler. One worker thread, no busy-waiting. This is a favourite in machine-coding and senior interviews because it combines a heap, a condition variable with a timeout, and a subtle wake-up rule.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Safety: no task runs before its deadline; a cancelled task never runs; each task runs at most once. Liveness: a task runs promptly after its deadline; the idle worker uses no CPU; shutdown returns.</li>
+  <li><span class="tag">O</span> A <b>min-heap</b> keyed by deadline gives the next task in O(log n). The worker loop: look at the earliest task; if it is due, pop it and run it; otherwise sleep until its deadline. Sleep how? With a <b>condition wait with a timeout</b>, so the worker can be woken early.</li>
+  <li><span class="tag">L</span> The worker is sleeping until a task due in 10 minutes. Someone schedules a task due in 1 second.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: the worker calls <code>sleep(earliest.deadline − now)</code>. It cannot be woken, so the 1-second task runs after 10 minutes. Slightly less naive: <code>wait(timeout)</code> on a condition but nobody signals on insert. Same bug.</li>
+  <li class="aha"><span class="tag">V</span> On every insert, if the new task became the <em>head of the heap</em>, signal the condition. The worker wakes, re-reads the head, and re-plans its sleep. Cancellation is <b>lazy deletion</b>: mark the task cancelled under the lock and let the worker discard it when it reaches the top (removing an arbitrary element from a binary heap is O(n)).</li>
+  <li><span class="tag">E</span> Invariant: the worker never sleeps past the earliest deadline in the heap, because any insert that changes the earliest deadline signals it. Waits are in a <code>while</code> loop that re-reads the head and the clock, so spurious and early wake-ups are harmless. The task runs <em>outside</em> the lock, so a slow task does not block <code>schedule</code> or <code>cancel</code>. States (pending, running, done, cancelled) change only under the lock, so <code>cancel</code> and "start running" cannot both succeed.</li>
+  <li><span class="tag">D</span> "Heap plus a condition wait with timeout, signal when the head changes, lazy cancellation. In production, <code>ScheduledThreadPoolExecutor</code>; in Python, <code>asyncio</code>'s <code>loop.call_later</code> if you are already async."</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import itertools
+import threading
+import time
+from typing import Callable
+
+PENDING, RUNNING, DONE, CANCELLED = "pending", "running", "done", "cancelled"
+
+
+class Task:
+    def __init__(self, fn: Callable[[], None], deadline: float) -&gt; None:
+        self.fn = fn
+        self.deadline = deadline
+        self.state = PENDING                      # guarded by the scheduler's _cond
+        self.done = threading.Event()             # set when it ran or was cancelled
+
+
+class DelayScheduler:
+    """One worker thread runs tasks at (or after) their deadlines.
+
+    _cond guards _heap, task states and _shutdown.
+    Invariant: the heap holds every PENDING task (plus cancelled ones, removed lazily);
+    the worker never runs a task before its deadline, and it sleeps no longer than
+    until the earliest deadline currently in the heap, because schedule() notifies
+    whenever it inserts a new earliest task.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -&gt; None:
+        self._clock = clock
+        self._cond = threading.Condition()
+        self._heap: list[tuple[float, int, Task]] = []
+        self._seq = itertools.count()             # tie-breaker: equal deadlines run FIFO
+        self._shutdown = False
+        self._worker = threading.Thread(target=self._run, name="delay-scheduler", daemon=True)
+        self._worker.start()
+
+    def schedule(self, fn: Callable[[], None], delay: float) -&gt; Task:
+        with self._cond:
+            if self._shutdown:
+                raise RuntimeError("scheduler is shut down")
+            task = Task(fn, self._clock() + max(0.0, delay))
+            heapq.heappush(self._heap, (task.deadline, next(self._seq), task))
+            if self._heap[0][2] is task:
+                self._cond.notify()               # new earliest deadline: worker must re-plan
+            return task
+
+    def cancel(self, task: Task) -&gt; bool:
+        with self._cond:
+            if task.state != PENDING:
+                return False                      # already running, done or cancelled
+            task.state = CANCELLED                # lazy deletion: worker skips it later
+            task.done.set()
+            self._cond.notify()
+            return True
+
+    def _next_due(self) -&gt; Task | None:
+        """Called with _cond held. Blocks until a task is due; None means shut down."""
+        while True:
+            if self._shutdown:
+                return None
+            while self._heap and self._heap[0][2].state == CANCELLED:
+                heapq.heappop(self._heap)
+            if not self._heap:
+                self._cond.wait()
+                continue
+            deadline, _, task = self._heap[0]
+            remaining = deadline - self._clock()
+            if remaining &lt;= 0:
+                heapq.heappop(self._heap)
+                task.state = RUNNING
+                return task
+            self._cond.wait(timeout=remaining)    # early wake-ups just loop and re-check
+
+    def _run(self) -&gt; None:
+        while True:
+            with self._cond:
+                task = self._next_due()
+            if task is None:
+                return
+            try:
+                task.fn()                          # run OUTSIDE the lock
+            except Exception:
+                pass                               # a real scheduler would log this
+            with self._cond:
+                task.state = DONE
+            task.done.set()
+
+    def shutdown(self, timeout: float = 5.0) -&gt; None:
+        with self._cond:
+            self._shutdown = True
+            for _, _, t in self._heap:
+                if t.state == PENDING:
+                    t.state = CANCELLED
+                    t.done.set()
+            self._heap.clear()
+            self._cond.notify_all()
+        self._worker.join(timeout)
+        assert not self._worker.is_alive()
+
+
+if __name__ == "__main__":
+    s = DelayScheduler()
+    log: list[tuple[str, float]] = []             # appended only by the worker thread
+    start = time.monotonic()
+
+    def rec(name: str) -&gt; Callable[[], None]:
+        return lambda: log.append((name, time.monotonic() - start))
+
+    # 1. Deadline order, not insertion order.
+    a = s.schedule(rec("A"), 0.15)
+    b = s.schedule(rec("B"), 0.05)
+    c = s.schedule(rec("C"), 0.10)
+    for t in (a, b, c):
+        assert t.done.wait(timeout=2)
+    assert [n for n, _ in log] == ["B", "C", "A"]
+    ran_at = dict(log)
+    for name, t in (("A", a), ("B", b), ("C", c)):  # never early
+        assert ran_at[name] &gt;= t.deadline - start
+
+    # 2. A later insertion with an earlier deadline must wake the sleeping worker.
+    log.clear()
+    start = time.monotonic()
+    d = s.schedule(rec("D"), 0.60)
+    time.sleep(0.02)                              # worker is now sleeping until D's deadline
+    e = s.schedule(rec("E"), 0.03)
+    assert e.done.wait(timeout=2)
+    assert log[0][0] == "E" and log[0][1] &lt; 0.40, log   # ran near 0.05 s, not after D
+
+    # 3. Cancellation: a cancelled task never runs; cancelling a finished task fails.
+    f = s.schedule(rec("F"), 0.05)
+    assert s.cancel(f) and not s.cancel(f)
+    assert d.done.wait(timeout=2)
+    assert [n for n, _ in log] == ["E", "D"]
+    assert not s.cancel(d)
+
+    # 4. Shutdown cancels what is pending and stops the worker promptly.
+    g = s.schedule(rec("G"), 10.0)
+    s.shutdown()
+    assert g.state == CANCELLED and g.done.is_set()
+    try:
+        s.schedule(rec("H"), 0.0)
+        raise AssertionError("schedule after shutdown must fail")
+    except RuntimeError:
+        pass
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class P11DelayScheduler {
+
+    enum State { PENDING, RUNNING, DONE, CANCELLED }
+
+    static final class Task implements Comparable&lt;Task&gt; {
+        final Runnable body;
+        final long deadline, seq;
+        State state = State.PENDING;                 // guarded by the scheduler's lock
+        final CountDownLatch done = new CountDownLatch(1);
+        Task(Runnable body, long deadline, long seq) { this.body = body; this.deadline = deadline; this.seq = seq; }
+        public int compareTo(Task o) {
+            int c = Long.compare(deadline, o.deadline);
+            return c != 0 ? c : Long.compare(seq, o.seq);    // FIFO among equal deadlines
+        }
+    }
+
+    // lock guards heap, task states and shutdown. The worker sleeps at most until the
+    // earliest deadline in the heap; schedule() signals when it inserts a new earliest.
+    static final class DelayScheduler {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition changed = lock.newCondition();
+        private final PriorityQueue&lt;Task&gt; heap = new PriorityQueue&lt;&gt;();
+        private final AtomicLong seq = new AtomicLong();
+        private boolean shutdown;
+        private final Thread worker = new Thread(this::run, "delay-scheduler");
+
+        DelayScheduler() { worker.setDaemon(true); worker.start(); }
+
+        Task schedule(Runnable r, long delayMs) {
+            lock.lock();
+            try {
+                if (shutdown) throw new IllegalStateException("scheduler is shut down");
+                Task t = new Task(r, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, delayMs)),
+                                  seq.getAndIncrement());
+                heap.add(t);
+                if (heap.peek() == t) changed.signal();          // new earliest: re-plan the sleep
+                return t;
+            } finally { lock.unlock(); }
+        }
+
+        boolean cancel(Task t) {
+            lock.lock();
+            try {
+                if (t.state != State.PENDING) return false;
+                t.state = State.CANCELLED;                       // lazy deletion
+                t.done.countDown();
+                changed.signal();
+                return true;
+            } finally { lock.unlock(); }
+        }
+
+        private Task nextDue() throws InterruptedException {     // called with lock held
+            while (true) {
+                if (shutdown) return null;
+                while (!heap.isEmpty() &amp;&amp; heap.peek().state == State.CANCELLED) heap.poll();
+                if (heap.isEmpty()) { changed.await(); continue; }
+                long remaining = heap.peek().deadline - System.nanoTime();
+                if (remaining &lt;= 0) {
+                    Task t = heap.poll();
+                    t.state = State.RUNNING;
+                    return t;
+                }
+                changed.awaitNanos(remaining);                   // early wake-ups loop and re-check
+            }
+        }
+
+        private void run() {
+            try {
+                while (true) {
+                    Task t;
+                    lock.lock();
+                    try { t = nextDue(); } finally { lock.unlock(); }
+                    if (t == null) return;
+                    try { t.body.run(); } catch (RuntimeException e) { /* log in real code */ }
+                    lock.lock();
+                    try { t.state = State.DONE; } finally { lock.unlock(); }
+                    t.done.countDown();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        void shutdown() throws InterruptedException {
+            lock.lock();
+            try {
+                shutdown = true;
+                for (Task t : heap) if (t.state == State.PENDING) { t.state = State.CANCELLED; t.done.countDown(); }
+                heap.clear();
+                changed.signalAll();
+            } finally { lock.unlock(); }
+            worker.join(5_000);
+            check(!worker.isAlive(), "worker did not stop");
+        }
+
+        State stateOf(Task t) { lock.lock(); try { return t.state; } finally { lock.unlock(); } }
+    }
+
+    public static void main(String[] args) throws Exception {
+        DelayScheduler s = new DelayScheduler();
+        List&lt;String&gt; log = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        List&lt;Long&gt; at = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        long[] start = {System.nanoTime()};
+        java.util.function.Function&lt;String, Runnable&gt; rec = name -&gt; () -&gt; { log.add(name); at.add(System.nanoTime()); };
+
+        Task a = s.schedule(rec.apply("A"), 150), b = s.schedule(rec.apply("B"), 50), c = s.schedule(rec.apply("C"), 100);
+        for (Task t : List.of(a, b, c)) check(t.done.await(2, TimeUnit.SECONDS), "ran");
+        check(log.equals(List.of("B", "C", "A")), "deadline order: " + log);
+        check(at.get(0) &gt;= b.deadline &amp;&amp; at.get(1) &gt;= c.deadline &amp;&amp; at.get(2) &gt;= a.deadline, "never early");
+
+        log.clear(); at.clear(); start[0] = System.nanoTime();
+        Task d = s.schedule(rec.apply("D"), 600);
+        Thread.sleep(20);                                         // worker now sleeps until D
+        Task e = s.schedule(rec.apply("E"), 30);
+        check(e.done.await(2, TimeUnit.SECONDS), "E ran");
+        check(log.get(0).equals("E") &amp;&amp; at.get(0) - start[0] &lt; TimeUnit.MILLISECONDS.toNanos(400),
+              "earlier insertion woke the worker");
+
+        Task f = s.schedule(rec.apply("F"), 50);
+        check(s.cancel(f) &amp;&amp; !s.cancel(f), "cancel once");
+        check(d.done.await(2, TimeUnit.SECONDS), "D ran");
+        check(log.equals(List.of("E", "D")), "F never ran: " + log);
+        check(!s.cancel(d), "cannot cancel a finished task");
+
+        Task g = s.schedule(rec.apply("G"), 10_000);
+        s.shutdown();
+        check(s.stateOf(g) == State.CANCELLED, "shutdown cancels pending");
+        boolean rejected = false;
+        try { s.schedule(rec.apply("H"), 0); } catch (IllegalStateException ex) { rejected = true; }
+        check(rejected, "schedule after shutdown must fail");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Test 2 is the one that matters: the worker is asleep until a task 600 ms away; a task due in 30 ms is inserted; it must run well before 400 ms. Remove the <code>notify()</code>/<code>signal()</code> in <code>schedule</code> and this test fails every time. A sequence number breaks ties so equal deadlines run in insertion order (and Python never has to compare two <code>Task</code> objects). Deadlines use the monotonic clock, never wall-clock time, which can jump.</p>
+
+<details class="think">
+  <summary><span class="q">The worker pops a task, releases the lock, and is about to run it. At that instant another thread calls cancel on it. What happens, and is that correct?</span></summary>
+  <div class="a"><p>The worker set the state to <code>RUNNING</code> while still holding the lock, before releasing it. So <code>cancel</code> sees <code>RUNNING</code> and returns <code>False</code>: "too late, it has started". That is the correct, linearisable answer: every cancel either happens entirely before the start (task never runs, cancel returns true) or entirely after (cancel returns false). If the state change happened after releasing the lock, both could "succeed": cancel returns true and the task runs anyway. The state transition and the pop must be one atomic step.</p></div>
+</details>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Recurring tasks?"</b> After running, re-insert with deadline = previous deadline + period (fixed rate) or now + period (fixed delay). Java's <code>scheduleAtFixedRate</code> and <code>scheduleWithFixedDelay</code> are exactly these two choices.</li>
+    <li><b>"Millions of timers?"</b> A <strong>hierarchical timing wheel</strong> (Varghese and Lauck, 1987) gives O(1) insert and cancel, at the cost of timer granularity. Kafka and Netty use timing wheels for request timeouts.</li>
+    <li><b>"Survive restarts?"</b> Then it is a persistent scheduler: tasks in a database keyed by due time, workers claim due tasks with a conditional update (problem 12). On AWS, EventBridge Scheduler or SQS delay queues (up to 15 minutes) cover many cases without building anything.</li>
+    <li><b>"Several worker threads?"</b> Only one thread should wait on the head at a time; the others wait indefinitely. Java's <code>DelayQueue</code> calls this the leader-follower pattern.</li>
+  </ul>
+</div></details>
+
+<h2 id="p12">12. Distributed: idempotent increment with optimistic concurrency</h2>
+
+<p><strong>Problem.</strong> Many Lambda invocations process events and increment a total on one DynamoDB item (points in a match, orders today). Events can be delivered more than once. Make the total exact: no lost updates under concurrency, no double counts under redelivery. Simulate it in-process, then map it to DynamoDB.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Shared: one item with a value. Two separate invariants. Concurrency: every applied event increments the value exactly once even when writers overlap. Idempotency: an event delivered twice is applied once.</li>
+  <li><span class="tag">O</span> The "lock" is gone: invocations share nothing but the database. Each single-item write is atomic; nothing spans a read and a later write unless you make it.</li>
+  <li><span class="tag">L</span> Two invocations read the item (value 40, version 7) before either writes. And separately: one invocation applies event e, times out before acknowledging, and e is redelivered.</li>
+  <li class="wrong"><span class="tag">V</span> Naive: <code>GetItem</code>, add in code, <code>PutItem</code>. The first case is the lost update from the <a href="conc-foundations.html#lost-update">foundations page</a>, with DynamoDB as the shared memory. The second case double-counts.</li>
+  <li class="aha"><span class="tag">V</span> <b>Optimistic concurrency</b>: write only if the version is still the one you read (compare-and-swap), else re-read and retry. <b>Idempotency</b>: record applied event ids in the same atomic write, and skip events already recorded.</li>
+  <li><span class="tag">E</span> CAS argument: a write succeeds only if no other write happened since our read, so every successful write is based on the latest state: no lost updates. Fuel gauge: every failed attempt means another writer succeeded, so the system as a whole progresses. Fairness is <em>not</em> guaranteed: one unlucky writer can lose many rounds in a row, which is why retries need jittered backoff and a cap. Idempotency argument: the event id and the increment are written in the same conditional write, so they cannot be separated by a crash.</li>
+  <li><span class="tag">D</span> "Conditional write on a version attribute, retry with jittered backoff, and an idempotency record written atomically with the update."</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 345" role="img" aria-label="Optimistic concurrency timeline. Client A reads version 7, client B reads version 7. A writes if version is 7 and succeeds, the item becomes version 8. B writes if version is 7 and is rejected. B re-reads version 8 and writes if version is 8, which succeeds, producing version 9. No update is lost.">
+      <defs>
+        <marker id="cf-p3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="cf-p3-ahtrap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="cf-p3-ahdrill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Optimistic concurrency: the loser retries instead of overwriting</text>
+      <text x="16" y="50" class="t-small t-muted">same interleaving as the lost update · the write carries a condition: version = what I read</text>
+
+      <text x="16" y="106" class="t-body">Client A</text>
+      <text x="16" y="185" class="t-body">item version</text>
+      <text x="16" y="266" class="t-body">Client B</text>
+      <line x1="120" y1="101" x2="880" y2="101" class="grid-line"/>
+      <line x1="120" y1="180" x2="880" y2="180" class="grid-line"/>
+      <line x1="120" y1="261" x2="880" y2="261" class="grid-line"/>
+
+      <!-- c1 A reads -->
+      <rect x="117" y="80" width="116" height="42" rx="8" class="box"/>
+      <text x="175" y="106" text-anchor="middle">read v=7</text>
+      <rect x="150" y="162" width="50" height="36" rx="6" class="box-2"/>
+      <text x="175" y="185" text-anchor="middle">7</text>
+      <line x1="175" y1="160" x2="175" y2="125" class="edge-strong" marker-end="url(#cf-p3-ah)"/>
+
+      <!-- c2 B reads -->
+      <rect x="242" y="240" width="116" height="42" rx="8" class="box"/>
+      <text x="300" y="266" text-anchor="middle">read v=7</text>
+      <rect x="275" y="162" width="50" height="36" rx="6" class="box-2"/>
+      <text x="300" y="185" text-anchor="middle">7</text>
+      <line x1="300" y1="200" x2="300" y2="237" class="edge-strong" marker-end="url(#cf-p3-ah)"/>
+
+      <!-- c3 A writes ok -->
+      <rect x="367" y="80" width="116" height="42" rx="8" class="box-accent"/>
+      <text x="425" y="106" text-anchor="middle">if v=7: ok</text>
+      <rect x="400" y="162" width="50" height="36" rx="6" class="box-accent"/>
+      <text x="425" y="185" text-anchor="middle">8</text>
+      <line x1="425" y1="124" x2="425" y2="159" class="edge-strong" marker-end="url(#cf-p3-ah)"/>
+
+      <!-- c4 B write rejected -->
+      <rect x="492" y="240" width="116" height="42" rx="8" class="box-trap"/>
+      <text x="550" y="266" text-anchor="middle">if v=7: fails</text>
+      <rect x="525" y="162" width="50" height="36" rx="6" class="box-2"/>
+      <text x="550" y="185" text-anchor="middle">8</text>
+      <line x1="550" y1="238" x2="550" y2="201" class="edge-trap" marker-end="url(#cf-p3-ahtrap)"/>
+      <text x="558" y="226" class="t-small t-trap">rejected</text>
+
+      <!-- c5 B re-reads -->
+      <rect x="617" y="240" width="116" height="42" rx="8" class="box"/>
+      <text x="675" y="266" text-anchor="middle">re-read v=8</text>
+      <rect x="650" y="162" width="50" height="36" rx="6" class="box-2"/>
+      <text x="675" y="185" text-anchor="middle">8</text>
+      <line x1="675" y1="200" x2="675" y2="237" class="edge-strong" marker-end="url(#cf-p3-ah)"/>
+
+      <!-- c6 B writes ok -->
+      <rect x="742" y="240" width="116" height="42" rx="8" class="box-drill"/>
+      <text x="800" y="266" text-anchor="middle">if v=8: ok</text>
+      <rect x="775" y="162" width="50" height="36" rx="6" class="box-drill"/>
+      <text x="800" y="185" text-anchor="middle">9</text>
+      <line x1="800" y1="238" x2="800" y2="201" class="edge-drill" marker-end="url(#cf-p3-ahdrill)"/>
+
+      <line x1="120" y1="312" x2="870" y2="312" class="edge" marker-end="url(#cf-p3-ah)"/>
+      <text x="175" y="332" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="300" y="332" text-anchor="middle" class="t-small t-muted">2</text>
+      <text x="425" y="332" text-anchor="middle" class="t-small t-muted">3</text>
+      <text x="550" y="332" text-anchor="middle" class="t-small t-muted">4</text>
+      <text x="675" y="332" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="800" y="332" text-anchor="middle" class="t-small t-muted">6</text>
+    </svg>
+  </div>
+  <figcaption><b>The condition turns a silent overwrite into a visible conflict.</b> Steps 1 to 3 are identical to the lost update. At step 4, B's write carries "only if version is still 7"; it is not, so DynamoDB rejects it with <code>ConditionalCheckFailedException</code> instead of erasing A's work. B re-reads and retries on top of A's result.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+
+class ConditionalCheckFailed(Exception):
+    """Same role as DynamoDB's ConditionalCheckFailedException."""
+
+
+@dataclass(frozen=True)
+class Item:
+    value: int = 0
+    version: int = 0
+    applied: frozenset[str] = field(default_factory=frozenset)   # recent request ids
+
+
+class FakeTable:
+    """In-process stand-in for one DynamoDB table. Each call is atomic (internal lock),
+    like a single-item DynamoDB operation. Items are immutable, so get() can hand out
+    the stored object without copying."""
+
+    def __init__(self) -&gt; None:
+        self._lock = threading.Lock()
+        self._items: dict[str, Item] = {}
+        self.conflicts = 0                                           # guarded by _lock
+
+    def get(self, key: str) -&gt; Item:
+        with self._lock:
+            return self._items.get(key, Item())
+
+    def put(self, key: str, item: Item) -&gt; None:                    # unconditional write
+        with self._lock:
+            self._items[key] = item
+
+    def put_if_version(self, key: str, item: Item, expected_version: int) -&gt; None:
+        """Write only if the stored version still equals expected_version
+        (ConditionExpression: version = :expected, or attribute_not_exists for 0)."""
+        with self._lock:
+            current = self._items.get(key, Item())
+            if current.version != expected_version:
+                self.conflicts += 1
+                raise ConditionalCheckFailed(key)
+            self._items[key] = item
+
+
+Hook = Callable[[int], None]
+NO_HOOK: Hook = lambda attempt: None
+
+
+def naive_increment(table: FakeTable, key: str, amount: int, between: Hook = NO_HOOK) -&gt; None:
+    item = table.get(key)                                            # read
+    between(0)
+    table.put(key, Item(item.value + amount, item.version + 1))      # write: may erase another's work
+
+
+def increment(table: FakeTable, key: str, request_id: str, amount: int,
+              between: Hook = NO_HOOK, max_attempts: int = 1_000) -&gt; bool:
+    """Optimistic concurrency + idempotency.
+    Returns True if this call applied the increment, False if request_id was already applied.
+    Fuel gauge: every failed attempt means another writer committed, so the system as a
+    whole always progresses. Individual callers can still lose many rounds in a row on a
+    hot key (optimistic retries are not fair), so max_attempts turns pathological
+    contention into an error instead of an endless loop."""
+    for attempt in range(max_attempts):
+        item = table.get(key)
+        if request_id in item.applied:
+            return False                                             # a retry of a delivered event
+        between(attempt)
+        new = Item(item.value + amount, item.version + 1, item.applied | {request_id})
+        try:
+            table.put_if_version(key, new, expected_version=item.version)
+            return True
+        except ConditionalCheckFailed:
+            # exponential backoff with full jitter: up to 0.1 ms, 0.2 ms, ... capped at 6.4 ms
+            time.sleep(random.uniform(0, 0.0001 * 2 ** min(attempt, 6)))
+    raise RuntimeError("too much contention")
+
+
+def two_clients_race(fn: Callable[[Hook], None]) -&gt; None:
+    """Run fn in two threads, forcing both reads to happen before either write."""
+    both_read = threading.Barrier(2)
+
+    def hook(attempt: int) -&gt; None:
+        if attempt == 0:
+            both_read.wait(timeout=5)
+
+    ts = [threading.Thread(target=fn, args=(hook,)) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=5)
+        assert not t.is_alive()
+
+
+if __name__ == "__main__":
+    # 1. Naive read-modify-write loses an update under the forced interleaving.
+    t1 = FakeTable()
+    two_clients_race(lambda hook: naive_increment(t1, "match#1", 1, hook))
+    assert t1.get("match#1").value == 1                             # two increments, one survived
+
+    # 2. Version check: the same interleaving now produces one conflict and one retry.
+    t2 = FakeTable()
+    ids = iter(["req-a", "req-b"])
+    id_lock = threading.Lock()
+
+    def client(hook: Hook) -&gt; None:
+        with id_lock:
+            rid = next(ids)
+        increment(t2, "match#1", rid, 1, hook)
+
+    two_clients_race(client)
+    assert t2.get("match#1").value == 2 and t2.conflicts == 1
+
+    # 3. Idempotency: redelivery of the same event is a no-op.
+    t3 = FakeTable()
+    assert increment(t3, "k", "evt-1", 5) is True
+    assert increment(t3, "k", "evt-1", 5) is False
+    assert t3.get("k").value == 5
+
+    # 4. Stress: 8 workers, 300 events each, and EVERY event delivered twice (at-least-once).
+    t4 = FakeTable()
+
+    def worker(w: int) -&gt; None:
+        events = [f"w{w}-e{i}" for i in range(300)] * 2
+        random.Random(w).shuffle(events)
+        for rid in events:
+            increment(t4, "match#1", rid, 1)
+
+    ws = [threading.Thread(target=worker, args=(w,)) for w in range(8)]
+    for w in ws:
+        w.start()
+    for w in ws:
+        w.join(timeout=20)
+        assert not w.is_alive()
+    final = t4.get("match#1")
+    assert final.value == 8 * 300 and final.version == 8 * 300
+    print(f"stress: {t4.conflicts} conflicts retried, final value {final.value}")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.IntConsumer;
+
+public class P12OptimisticConcurrency {
+
+    static final class ConditionalCheckFailedException extends RuntimeException {
+        ConditionalCheckFailedException(String key) { super(key); }
+    }
+
+    // Immutable item: value, version, ids of requests already applied.
+    record Item(long value, long version, Set&lt;String&gt; applied) {
+        Item { applied = Set.copyOf(applied); }
+        static final Item EMPTY = new Item(0, 0, Set.of());
+    }
+
+    // Each method is atomic, like one single-item DynamoDB call.
+    static final class FakeTable {
+        private final Map&lt;String, Item&gt; items = new HashMap&lt;&gt;();   // guarded by this
+        private long conflicts;                                      // guarded by this
+
+        synchronized Item get(String k) { return items.getOrDefault(k, Item.EMPTY); }
+        synchronized void put(String k, Item it) { items.put(k, it); }
+        synchronized void putIfVersion(String k, Item it, long expected) {
+            if (items.getOrDefault(k, Item.EMPTY).version() != expected) {
+                conflicts++;
+                throw new ConditionalCheckFailedException(k);
+            }
+            items.put(k, it);
+        }
+        synchronized long conflicts() { return conflicts; }
+    }
+
+    static final IntConsumer NO_HOOK = attempt -&gt; {};
+
+    static void naiveIncrement(FakeTable t, String key, long amount, IntConsumer between) {
+        Item it = t.get(key);
+        between.accept(0);
+        t.put(key, new Item(it.value() + amount, it.version() + 1, it.applied()));
+    }
+
+    // Version check = compare-and-swap; request-id set = idempotency.
+    // Retries are not fair: one caller can lose many rounds in a row on a hot key,
+    // so the cap is generous and turns pathological contention into an error.
+    static boolean increment(FakeTable t, String key, String requestId, long amount, IntConsumer between) {
+        for (int attempt = 0; attempt &lt; 1_000; attempt++) {
+            Item it = t.get(key);
+            if (it.applied().contains(requestId)) return false;      // redelivered event
+            between.accept(attempt);
+            Set&lt;String&gt; applied = new HashSet&lt;&gt;(it.applied());
+            applied.add(requestId);
+            try {
+                t.putIfVersion(key, new Item(it.value() + amount, it.version() + 1, applied), it.version());
+                return true;
+            } catch (ConditionalCheckFailedException e) {
+                // Exponential backoff with full jitter: up to 0.1 ms, 0.2 ms, ... capped at 6.4 ms.
+                long cap = 100_000L &lt;&lt; Math.min(attempt, 6);
+                LockSupport.parkNanos(ThreadLocalRandom.current().nextLong(1, cap + 1));
+            }
+        }
+        throw new IllegalStateException("too much contention");
+    }
+
+    interface Client { void run(IntConsumer hook); }
+
+    static void twoClientsRace(Client c) throws Exception {
+        CyclicBarrier bothRead = new CyclicBarrier(2);
+        IntConsumer hook = attempt -&gt; {
+            if (attempt == 0) {
+                try { bothRead.await(5, TimeUnit.SECONDS); } catch (Exception e) { throw new RuntimeException(e); }
+            }
+        };
+        Thread a = new Thread(() -&gt; c.run(hook)), b = new Thread(() -&gt; c.run(hook));
+        a.start(); b.start(); a.join(5_000); b.join(5_000);
+        check(!a.isAlive() &amp;&amp; !b.isAlive(), "hung");
+    }
+
+    public static void main(String[] args) throws Exception {
+        FakeTable t1 = new FakeTable();
+        twoClientsRace(hook -&gt; naiveIncrement(t1, "match#1", 1, hook));
+        check(t1.get("match#1").value() == 1, "naive: one update lost");
+
+        FakeTable t2 = new FakeTable();
+        List&lt;String&gt; ids = Collections.synchronizedList(new ArrayList&lt;&gt;(List.of("req-a", "req-b")));
+        twoClientsRace(hook -&gt; increment(t2, "match#1", ids.remove(0), 1, hook));
+        check(t2.get("match#1").value() == 2 &amp;&amp; t2.conflicts() == 1, "one conflict, one retry");
+
+        FakeTable t3 = new FakeTable();
+        check(increment(t3, "k", "evt-1", 5, NO_HOOK) &amp;&amp; !increment(t3, "k", "evt-1", 5, NO_HOOK), "idempotent");
+        check(t3.get("k").value() == 5, "applied once");
+
+        FakeTable t4 = new FakeTable();
+        Thread[] ws = new Thread[8];
+        for (int w = 0; w &lt; ws.length; w++) {
+            final int id = w;
+            ws[w] = new Thread(() -&gt; {
+                List&lt;String&gt; events = new ArrayList&lt;&gt;();
+                for (int i = 0; i &lt; 300; i++) { events.add("w" + id + "-e" + i); events.add("w" + id + "-e" + i); }
+                Collections.shuffle(events, new Random(id));          // every event delivered twice
+                for (String rid : events) increment(t4, "match#1", rid, 1, NO_HOOK);
+            });
+            ws[w].start();
+        }
+        for (Thread w : ws) { w.join(20_000); check(!w.isAlive(), "hung"); }
+        Item fin = t4.get("match#1");
+        check(fin.value() == 2_400 &amp;&amp; fin.version() == 2_400, "exactly once per event: " + fin.value());
+        System.out.println("stress: " + t4.conflicts() + " conflicts retried; all checks passed");
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+}
+</code></pre>
+</div>
+<p class="code-note">Test 1 forces the bad interleaving against the naive version and shows the lost update; test 2 forces the same interleaving against the versioned version and shows exactly one conflict and one retry; test 4 runs 8 writers on one key with every event delivered twice. A lesson from writing it: the first Java version backed off for well under a millisecond and capped retries at 50, and it failed on every run, with several threads exhausting all 50 attempts. In later runs with proper backoff, a few hundred conflicts were spread over 4,800 calls, yet the unluckiest single call needed over 50 attempts. Hot keys and optimistic concurrency do not mix well, and averages hide the starving caller.</p>
+
+<h3 id="p12-dynamo">The same thing in DynamoDB</h3>
+
+<pre data-norun><code class="language-python"># Version check + idempotency in ONE conditional write (boto3, low-level client).
+# Assumes the item already exists with points = 0 and version = 0.
+client.update_item(
+    TableName="match_totals",
+    Key={"pk": {"S": "match#1"}},
+    UpdateExpression="SET points = points + :n, version = version + :one ADD applied :rid",
+    ConditionExpression="version = :v AND NOT contains(applied, :rid_str)",
+    ExpressionAttributeValues={
+        ":n": {"N": "1"}, ":one": {"N": "1"}, ":v": {"N": str(version_read)},
+        ":rid": {"SS": [event_id]}, ":rid_str": {"S": event_id},
+    },
+)
+# On ConditionalCheckFailedException: re-read; if event_id is already in `applied`, stop
+# (duplicate); otherwise retry with jittered backoff.
+</code></pre>
+
+<p>This mirrors the simulation closely, and it has the same weakness: the <code>applied</code> set grows forever, and a DynamoDB item is limited to 400 KB. Production designs usually choose one of these instead:</p>
+
+<ul>
+  <li><b>Separate idempotency record.</b> <code>TransactWriteItems</code> with two actions: a <code>Put</code> of an item keyed by the event id with <code>attribute_not_exists(pk)</code> (and a TTL attribute so old ids expire), plus an <code>Update</code> of the total with <code>ADD points :n</code>. The transaction is all-or-nothing: a duplicate event fails the condition and the total is untouched. No version check is needed, because <code>ADD</code> is already atomic.</li>
+  <li><b>Recompute instead of increment.</b> If the total can be derived (count of rows for the match), write the events idempotently (put by event id) and compute the total on read or in a stream consumer. Increments are fragile; sets of facts are not.</li>
+  <li><b>Partition so there is one writer per key.</b> Route all events for a match to one Kinesis shard (partition key = match id) and keep <code>ParallelizationFactor</code> at 1: only one invocation updates that item at a time. Concurrency conflicts disappear; idempotency is still needed for redelivery.</li>
+  <li><b>Write sharding for hot counters.</b> Split one hot counter into N items (<code>match#1#shard3</code>), increment a random shard, sum the shards on read. That is <code>LongAdder</code> (problem 1), in DynamoDB.</li>
+</ul>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone proposes "just add a version check", ask two follow-up questions out loud: "How hot is the key?" (if hundreds of writers hit one item per second, optimistic retries will thrash; shard the counter or partition the writers) and "What happens on redelivery?" (a version check stops concurrent lost updates, not duplicates). Two questions, and the design discussion is now about the real risks.</p>
+</aside>
+
+<details class="more"><summary>Interview follow-ups</summary><div>
+  <ul>
+    <li><b>"Pessimistic instead?"</b> A lock item with a lease: conditional put of <code>lock#match#1</code> with an owner and an expiry, release by conditional delete. Needs fencing tokens if a paused holder can wake after its lease expired (see <a href="sys-distributed.html">Distributed invariants</a>). Optimistic wins when conflicts are rare; pessimistic when they are common and retries are expensive.</li>
+    <li><b>"SQL version?"</b> <code>UPDATE totals SET points = points + 1, version = version + 1 WHERE id = ? AND version = ?</code>; zero rows updated means conflict. Or skip the version and use the atomic <code>points = points + 1</code> with a unique constraint on processed event ids, in one transaction.</li>
+  </ul>
+</div></details>
+
+<h2 id="map">Which primitive solves which shape</h2>
+
+<p>Twelve problems, four shapes. Most problems combine two: the bounded buffer is mutual exclusion plus signalling; H<sub>2</sub>O is capacity limiting plus rendezvous; the scheduler is mutual exclusion plus a timed signal. When a new problem arrives, name its shapes first, then pick primitives from the matching columns.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 410" role="img" aria-label="Four columns. Mutual exclusion: only one at a time; use a lock, atomic or concurrent collection; problems: counter, LRU, token bucket, readers-writers. Ordering and signalling: B waits for A; use semaphore at 0, latch, condition with while loop, event or future; problems: print in order, FooBar, zero-even-odd, scheduler. Capacity limiting: at most N at once; use semaphore N, bounded queue, pool size, token bucket; problems: bounded buffer, waiter, rate limiter, pool. Rendezvous: K parties meet; use barrier, latch of K, join; problems: H2O, phased jobs, forced-interleaving tests.">
+      <text x="16" y="30" class="t-title">Name the shape, then pick the primitive</text>
+      <text x="16" y="50" class="t-small t-muted">most problems combine two shapes · prefer the library class in production</text>
+
+      <rect x="16" y="66" width="206" height="282" rx="10" class="box"/>
+      <rect x="16" y="66" width="206" height="40" rx="10" class="box-accent"/>
+      <text x="119" y="91" text-anchor="middle" class="t-body">Mutual exclusion</text>
+      <text x="30" y="130" class="t-small t-muted">Question</text>
+      <text x="30" y="150" class="t-small">Only one at a time may</text>
+      <text x="30" y="168" class="t-small">touch this state?</text>
+      <text x="30" y="198" class="t-small t-muted">Reach for</text>
+      <text x="30" y="218" class="t-small">lock / synchronized</text>
+      <text x="30" y="236" class="t-small">atomic variable, CAS</text>
+      <text x="30" y="254" class="t-small">concurrent collection</text>
+      <text x="30" y="284" class="t-small t-muted">On this page</text>
+      <text x="30" y="304" class="t-small">1 counter, 6 RW lock,</text>
+      <text x="30" y="322" class="t-small">7 LRU, 8 token bucket</text>
+
+      <rect x="240" y="66" width="206" height="282" rx="10" class="box"/>
+      <rect x="240" y="66" width="206" height="40" rx="10" class="box-accent"/>
+      <text x="343" y="91" text-anchor="middle" class="t-body">Ordering / signalling</text>
+      <text x="254" y="130" class="t-small t-muted">Question</text>
+      <text x="254" y="150" class="t-small">Must B wait until A</text>
+      <text x="254" y="168" class="t-small">has done something?</text>
+      <text x="254" y="198" class="t-small t-muted">Reach for</text>
+      <text x="254" y="218" class="t-small">semaphore(0), latch</text>
+      <text x="254" y="236" class="t-small">condition + while loop</text>
+      <text x="254" y="254" class="t-small">Event, Future, join</text>
+      <text x="254" y="284" class="t-small t-muted">On this page</text>
+      <text x="254" y="304" class="t-small">3 ordering puzzles,</text>
+      <text x="254" y="322" class="t-small">2 buffer, 11 scheduler</text>
+
+      <rect x="464" y="66" width="206" height="282" rx="10" class="box"/>
+      <rect x="464" y="66" width="206" height="40" rx="10" class="box-accent"/>
+      <text x="567" y="91" text-anchor="middle" class="t-body">Capacity limiting</text>
+      <text x="478" y="130" class="t-small t-muted">Question</text>
+      <text x="478" y="150" class="t-small">At most N at once,</text>
+      <text x="478" y="168" class="t-small">or N per second?</text>
+      <text x="478" y="198" class="t-small t-muted">Reach for</text>
+      <text x="478" y="218" class="t-small">semaphore(N)</text>
+      <text x="478" y="236" class="t-small">bounded queue, pool size</text>
+      <text x="478" y="254" class="t-small">token bucket</text>
+      <text x="478" y="284" class="t-small t-muted">On this page</text>
+      <text x="478" y="304" class="t-small">2 buffer, 5 waiter,</text>
+      <text x="478" y="322" class="t-small">8 limiter, 9 pool</text>
+
+      <rect x="688" y="66" width="196" height="282" rx="10" class="box"/>
+      <rect x="688" y="66" width="196" height="40" rx="10" class="box-accent"/>
+      <text x="786" y="91" text-anchor="middle" class="t-body">Rendezvous</text>
+      <text x="702" y="130" class="t-small t-muted">Question</text>
+      <text x="702" y="150" class="t-small">Must K parties meet</text>
+      <text x="702" y="168" class="t-small">before any proceeds?</text>
+      <text x="702" y="198" class="t-small t-muted">Reach for</text>
+      <text x="702" y="218" class="t-small">barrier</text>
+      <text x="702" y="236" class="t-small">latch counted to K</text>
+      <text x="702" y="254" class="t-small">invokeAll, join all</text>
+      <text x="702" y="284" class="t-small t-muted">On this page</text>
+      <text x="702" y="304" class="t-small">4 H2O, every</text>
+      <text x="702" y="322" class="t-small">forced-interleaving test</text>
+
+      <text x="16" y="376" class="t-small t-muted">Across processes:</text>
+      <text x="140" y="376" class="t-small">conditional write = CAS · row lock or lease = mutex · queue + visibility timeout = hand-off</text>
+      <text x="140" y="396" class="t-small">reserved concurrency, MaximumConcurrency = semaphore(N) · Step Functions Map / join = rendezvous</text>
+    </svg>
+  </div>
+  <figcaption><b>Four questions route almost every concurrency problem to its primitive.</b> Ask them in order: is there state to protect, an order to enforce, a limit to keep, a meeting to arrange? The bottom line maps each shape to its distributed equivalent in an AWS stack, where the same reasoning applies with different nouns.</figcaption>
+</figure>
+
+<h2 id="checklist">The concurrency interview checklist</h2>
+
+<p>Use this in order. It is SOLVED, specialised. Saying the first three items out loud before writing code already puts you ahead of most candidates.</p>
+
+<ol>
+  <li><b>Clarify the API and the guarantees.</b> Blocking or non-blocking? Timeouts? Fairness? What happens on shutdown? How many producers and consumers? (S)</li>
+  <li><b>State the invariant and the liveness goal</b> in one sentence each. "Size stays between 0 and capacity; no thread waits while it could proceed." (S)</li>
+  <li><b>Name the shape(s)</b>: mutual exclusion, ordering, capacity, rendezvous. (O)</li>
+  <li><b>Give the naive solution and the interleaving that breaks it.</b> Interviewers love this: it shows you reason about schedules rather than hope. (L, V)</li>
+  <li><b>Choose the smallest primitive per shape</b>, and say which library class you would use in production. (V)</li>
+  <li><b>Write the guard statement</b> for each lock: what it guards and what holds when it is free. (E)</li>
+  <li><b>Check liveness</b>: lock order if more than one lock; every wait has a matching signal; <code>while</code> not <code>if</code>; no blocking or callbacks while holding a lock; a fuel gauge for every retry loop. (E)</li>
+  <li><b>Handle the edges</b>: capacity 1, zero items, one thread, shutdown while blocked, exceptions inside a task, interruption. (L, E)</li>
+  <li><b>Describe the test</b>: join with timeouts; random start order; a barrier to force the dangerous interleaving; invariant checked at the end. (E)</li>
+  <li><b>Close with trade-offs and scale</b>: contention, fairness, what changes across processes (conditional writes, leases, idempotency). (D)</li>
+</ol>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The five bugs interviewers look for</p>
+  <p>(1) <code>if</code> instead of <code>while</code> around a wait. (2) A check and an act in separate critical sections. (3) Two locks taken in different orders on different paths. (4) A blocking call, I/O or callback made while holding a lock. (5) No way to stop: no shutdown, no poison pill, no timeout, threads that cannot be joined. Scan your own code for these five before saying "done".</p>
+</aside>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">In a design discussion</p>
+  <p>The same checklist works when a colleague proposes a concurrent design on a call. "What's the invariant?" and "What's the interleaving you're worried about?" are polite, precise questions that move the conversation from opinions to cases. If nobody can name the interleaving, propose the cheapest test that would force it.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: break it, then catch it</p>
+  <p>For each problem on this page, make one deliberate mistake (replace <code>while</code> with <code>if</code>, release a permit early, swap the lock order, drop the <code>notify</code> in <code>schedule</code>, check the shutdown flag outside the lock) and run the test. Does it fail? Every time, or sometimes? If it passes, write the forced-interleaving test that would catch it. Twenty minutes per problem; this teaches more than solving new ones.</p>
+</aside>
+
+<ul class="checklist" data-key="conc-problems-practice">
+  <li data-id="lc1114"><a href="https://leetcode.com/problems/print-in-order/">1114. Print in Order</a> <span class="diff e">Easy</span> <span class="ci-meta">Semaphores at 0</span></li>
+  <li data-id="lc1115"><a href="https://leetcode.com/problems/print-foobar-alternately/">1115. Print FooBar Alternately</a> <span class="diff m">Medium</span> <span class="ci-meta">The baton</span></li>
+  <li data-id="lc1116"><a href="https://leetcode.com/problems/print-zero-even-odd/">1116. Print Zero Even Odd</a> <span class="diff m">Medium</span> <span class="ci-meta">One coordinator</span></li>
+  <li data-id="lc1117"><a href="https://leetcode.com/problems/building-h2o/">1117. Building H2O</a> <span class="diff m">Medium</span> <span class="ci-meta">Capacity + rendezvous</span></li>
+  <li data-id="lc1195"><a href="https://leetcode.com/problems/fizz-buzz-multithreaded/">1195. Fizz Buzz Multithreaded</a> <span class="diff m">Medium</span> <span class="ci-meta">Condition + turn rule</span></li>
+  <li data-id="lc1226"><a href="https://leetcode.com/problems/the-dining-philosophers/">1226. The Dining Philosophers</a> <span class="diff m">Medium</span> <span class="ci-meta">Lock ordering</span></li>
+  <li data-id="lc1242"><a href="https://leetcode.com/problems/web-crawler-multithreaded/">1242. Web Crawler Multithreaded</a> <span class="diff m">Medium</span> <span class="ci-meta">Premium · Pending counter</span></li>
+  <li data-id="lc146"><a href="https://leetcode.com/problems/lru-cache/">146. LRU Cache</a>, then make it thread safe <span class="diff m">Medium</span> <span class="ci-meta">Coarse lock</span></li>
+  <li data-id="scheduler">Write the delayed scheduler from a blank file in 35 minutes, in your weaker language. <span class="ci-meta">Machine coding</span></li>
+  <li data-id="dynamo-ocv">Find a read-modify-write on a DynamoDB item in your codebase and decide: <code>ADD</code>, version condition, transaction, or partitioning. <span class="ci-meta">Real world</span></li>
+  <li data-id="break-it">Do the break-it drill for at least four problems. <span class="ci-meta">Habit</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">In Print in Order, why does a semaphore starting at 0 work where a bare <code>notify()</code> does not?</p>
+    <ol class="quiz-options">
+      <li>Semaphores are faster.</li>
+      <li data-correct>A semaphore remembers a release that happens before anyone waits; a notify with no waiter is lost.</li>
+      <li>Semaphores cannot have spurious wakeups.</li>
+      <li><code>notify()</code> only works inside <code>synchronized</code>.</li>
+    </ol>
+    <p class="quiz-explain">If <code>first()</code> finishes before <code>second()</code> starts waiting, the semaphore's count is already 1 and <code>second()</code> passes straight through. A condition variable needs an explicit state variable to get the same effect.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A bounded buffer uses one condition for both producers and consumers. Which change makes single <code>signal()</code> safe?</p>
+    <ol class="quiz-options">
+      <li>Making the buffer larger.</li>
+      <li>Using a fair lock.</li>
+      <li data-correct>Using two conditions, "not full" and "not empty", so each signal reaches only threads that can use it.</li>
+      <li>Replacing <code>while</code> with <code>if</code>.</li>
+    </ol>
+    <p class="quiz-explain">With one shared condition, a signal can wake the wrong kind of thread and everyone ends up waiting. Separate conditions mean every waiter on a condition waits for the same predicate.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why is the "lower-numbered fork first" rule enough to prevent deadlock among the philosophers?</p>
+    <ol class="quiz-options">
+      <li>It makes the philosophers eat in turn.</li>
+      <li>It reduces the number of forks needed.</li>
+      <li data-correct>A cycle of waits would need each philosopher to wait for a fork numbered higher than one they hold, all the way round, which is impossible.</li>
+      <li>It guarantees fairness.</li>
+    </ol>
+    <p class="quiz-explain">It breaks the circular-wait condition. It does not guarantee fairness; that needs fair locks or a queue.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why can't an LRU cache's <code>get</code> use the read side of a read-write lock?</p>
+    <ol class="quiz-options">
+      <li>Read locks are slower than write locks.</li>
+      <li data-correct>A <code>get</code> moves the entry to the most-recent position, which modifies the shared list.</li>
+      <li>Java does not allow it.</li>
+      <li>Because <code>get</code> can return null.</li>
+    </ol>
+    <p class="quiz-explain">Access-ordered <code>LinkedHashMap</code> documents that <code>get</code> is a structural modification. Parallel gets would corrupt the list.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">The delayed scheduler's worker is sleeping until a task due in 10 minutes. A task due in 1 second is scheduled. What must <code>schedule</code> do?</p>
+    <ol class="quiz-options">
+      <li>Nothing; the worker checks every 10 minutes.</li>
+      <li>Start a second worker thread.</li>
+      <li data-correct>Signal the condition when the new task becomes the head of the heap, so the worker wakes and re-plans its sleep.</li>
+      <li>Interrupt the task that is due in 10 minutes.</li>
+    </ol>
+    <p class="quiz-explain">The invariant is "the worker never sleeps past the earliest deadline". Any insert that changes the earliest deadline must wake it.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the web crawler, why must a task increment the pending counter for a child <em>before</em> decrementing for itself?</p>
+    <ol class="quiz-options">
+      <li>To keep the counter positive for performance.</li>
+      <li data-correct>Otherwise the counter could briefly reach zero while work remains, and the crawl would be reported finished too early.</li>
+      <li>To avoid fetching a URL twice.</li>
+      <li>Because <code>AtomicInteger</code> requires it.</li>
+    </ol>
+    <p class="quiz-explain">Pending counts tasks queued or running. Counting children first means zero is reachable only when no task exists that could create more work.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Lambda increments a DynamoDB counter with a version-checked conditional write and retries on conflict. Kinesis redelivers a batch after a timeout. What happens?</p>
+    <ol class="quiz-options">
+      <li>Nothing; the version check prevents duplicates.</li>
+      <li data-correct>The redelivered events are counted again: the version check prevents lost updates between concurrent writers, not repeated application of the same event.</li>
+      <li>DynamoDB rejects the duplicate automatically.</li>
+      <li>The Lambda fails permanently.</li>
+    </ol>
+    <p class="quiz-explain">Concurrency control and idempotency are separate invariants. You need an idempotency record (the event id) written atomically with the update.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which shape is Building H<sub>2</sub>O?</p>
+    <ol class="quiz-options">
+      <li>Mutual exclusion only.</li>
+      <li>Ordering only.</li>
+      <li data-correct>Capacity limiting (two H, one O admitted) plus rendezvous (the three meet at a barrier).</li>
+      <li>Producer–consumer.</li>
+    </ol>
+    <p class="quiz-explain">Naming both shapes gives both primitives: semaphores of 2 and 1, and a barrier of 3. Releasing the semaphores only after printing keeps molecules from interleaving.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Four shapes: mutual exclusion, ordering, capacity limiting, rendezvous. Name them before choosing primitives.</li>
+    <li>For every problem: invariant, naive answer, breaking interleaving, smallest fix, forced-interleaving test.</li>
+    <li>Semaphores remember; condition variables do not. Conditions need a state variable and a <code>while</code> loop.</li>
+    <li>Two conditions on one lock make single signals safe. Release permits after the work, not before.</li>
+    <li>Global lock order prevents deadlock; capping at n − 1 also works (pigeonhole). Neither guarantees fairness.</li>
+    <li>In an LRU cache, <code>get</code> is a write. Start with one coarse lock.</li>
+    <li>Atomic sections must cover the whole check-then-act: refill-check-take, flag-check-enqueue, pop-mark-running.</li>
+    <li>Termination of dynamic work needs an invariant too: count children before finishing the parent.</li>
+    <li>Wake the sleeper whenever its plan becomes wrong (the scheduler's head changed).</li>
+    <li>At distributed scale: conditional writes are CAS, retries need jitter and a cap, and idempotency is a separate invariant.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Allen B. Downey, <em>The Little Book of Semaphores</em> (free from Green Tea Press). Dozens of synchronisation puzzles, including H<sub>2</sub>O and many variants, with solutions.</li>
+  <li>Brian Goetz et al., <em>Java Concurrency in Practice</em>, chapters 5 (building blocks), 8 (thread pools) and 14 (building custom synchronisers, the bounded buffer done properly).</li>
+  <li>The Javadoc for <code>ArrayBlockingQueue</code>, <code>DelayQueue</code>, <code>ScheduledThreadPoolExecutor</code> and <code>ReentrantReadWriteLock</code>: short, precise, and the source of most interview follow-ups.</li>
+  <li>AWS documentation on DynamoDB condition expressions, optimistic locking with version numbers, and <code>TransactWriteItems</code>.</li>
+  <li>Previous: <a href="conc-foundations.html">Races, visibility &amp; deadlock</a>. Next in the guide: <a href="sys-distributed.html">Distributed invariants</a>, where these ideas meet retries, ordering and consensus.</li>
+</ul>
+
+</article>
+</body>
+</html>

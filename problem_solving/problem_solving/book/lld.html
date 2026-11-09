@@ -1,0 +1,2232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Low-level design &amp; machine coding · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="lld">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 5 · Design &amp; code structure</p>
+  <h1>Low-level design &amp; machine coding</h1>
+  <p class="lede">A 90-minute method for building a small, working, extensible system from a one-page problem statement, the way Indian product companies test it in machine-coding rounds. Five complete designs in Python and Java (parking lot, LRU cache with TTL, rate limiter library, expense sharing, transactional key-value store), one design discussion (elevators), and the habits that let you absorb a surprise requirement at minute 60 without rewriting.</p>
+  <div class="ch-meta"><span><b>70 min</b> read</span><span><b>5</b> full designs + 1 discussion</span><span><b>10</b> runnable programs</span><span>Prerequisite: <a href="patterns-code.html">Design patterns that earn their keep</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Minute 55 of a 90-minute round. Your parking lot works: cars, bikes and trucks park, tickets are issued, fees are charged. The interviewer leans in: “Nice. Now add EV charging spots. Only electric vehicles may use them, and they pay per kWh on top of the parking fee.”</p>
+  <p>How many of your files change? If the honest answer is “most of them”, the round is in trouble, because this question was the real test all along. Keep your answer. The <a href="#surprise">surprise requirement</a> section replays this moment with two different codebases.</p>
+</div>
+
+<h2 id="round">What the round actually tests</h2>
+
+<p>A <strong>machine-coding round</strong> gives you a problem statement (a parking lot, a cab-booking service, a snake-and-ladder game, an in-memory cache) and 90 to 120 minutes to produce <em>working, runnable code</em>, usually in your own IDE and language, with no database and no web framework. Afterwards you demo it and walk the interviewer through the design, and they probe it with changes. Candidate reports describe this format at several Indian product companies (Flipkart, Swiggy, PhonePe and Razorpay come up often), typically for SDE-2 and senior roles. Details vary by company and change over time, so ask your recruiter: duration, whether you share your screen throughout, whether tests are expected, and which languages are allowed.</p>
+
+<p>It is a different test from a DSA round and from a system design round:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>DSA round</th><th>Machine coding (LLD)</th><th>System design (HLD)</th></tr></thead>
+  <tbody>
+    <tr><td>Output</td><td>One correct, efficient function</td><td>A small runnable program with several classes</td><td>A diagram and a defended set of trade-offs</td></tr>
+    <tr><td>Main skill</td><td>Algorithmic insight</td><td>Modelling, modularity, clean code under time pressure</td><td>Distributed-systems judgement</td></tr>
+    <tr><td>Typical failure</td><td>Wrong or slow algorithm</td><td>Code that works once but cannot absorb a change; or no working code at all</td><td>Hand-waving at scale, ignoring failure</td></tr>
+    <tr><td>The probe</td><td>“Can you do better than O(n²)?”</td><td>“Now add X.” “What if two users do this at once?”</td><td>“What happens when this component fails?”</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The probe column is the important one. Machine coding is <a href="patterns-code.html">design patterns</a> under a clock: the interviewer wants to see whether your structure follows the <em>axes of change</em> in the problem. In <a href="method.html">SOLVED</a> terms, the round is mostly about <b>S</b> (asking the questions that reveal what will vary), <b>O</b> (the entity model), and <b>E</b> (tests and concurrency), with <b>D</b> as the demo and walkthrough.</p>
+
+<h2 id="method">The 90-minute method</h2>
+
+<p>Five time boxes. The numbers are for a 90-minute round; scale them for 120. The single most important rule: <strong>have something that runs end to end by minute 60</strong>. A working core with a clean structure beats a beautiful, half-finished architecture every time.</p>
+
+<div class="steps">
+  <div class="step"><div class="letter">10</div><div class="name">Clarify</div><p>Restate, ask, list the operations, agree on scope and what is out. Write it as comments.</p></div>
+  <div class="step"><div class="letter">15</div><div class="name">Entities &amp; interfaces</div><p>Nouns become classes, verbs become methods; find what varies and put it behind an interface.</p></div>
+  <div class="step"><div class="letter">35</div><div class="name">Core flow</div><p>Implement the main use cases end to end with in-memory storage. A demo in <code>main</code> runs early.</p></div>
+  <div class="step"><div class="letter">15</div><div class="name">Extend &amp; harden</div><p>Concurrency where state is shared, validation, edge cases, one extension to prove the structure.</p></div>
+  <div class="step"><div class="letter">15</div><div class="name">Tests &amp; demo</div><p>Assert-based tests for the invariants, a scripted demo, and your two-minute walkthrough.</p></div>
+</div>
+
+<h3 id="m-clarify">Minutes 0–10: clarify</h3>
+
+<p>Read the statement twice. Then restate it in three lines and ask questions that change the design. Good questions are about <em>variation</em> and <em>scale</em>, not trivia:</p>
+<ul>
+  <li><b>What varies?</b> “Will there be other vehicle types later? Other pricing models? Is the allocation rule fixed?” Every “yes” is an interface.</li>
+  <li><b>What are the operations?</b> List them as method signatures: <code>park(vehicle) → ticket</code>, <code>unpark(ticket) → fee</code>, <code>availability(type) → count</code>. This list becomes your public API.</li>
+  <li><b>Concurrency?</b> “Can two entry gates issue tickets at the same time?” If yes, you must show thread safety.</li>
+  <li><b>Persistence and I/O?</b> Almost always in-memory, driven from <code>main</code> or a command parser. Confirm it; do not build a REST API unless asked.</li>
+  <li><b>What is out of scope?</b> Payments, auth, UI. Saying it out loud protects your time.</li>
+</ul>
+
+<p>Write the agreed scope as a comment block at the top of your main file. It anchors you when the clock is tight, and it shows the interviewer you heard them.</p>
+
+<h3 id="m-entities">Minutes 10–25: entities and interfaces</h3>
+
+<p>Underline the nouns in the statement (vehicle, spot, floor, ticket, gate) and the verbs (park, unpark, charge, allocate). Nouns with state become classes or records. Verbs become methods on the class that owns the data they change. Then ask, for each verb: <em>is there more than one way to do this, now or likely soon?</em> If yes, it is a strategy behind an interface (allocation, pricing, splitting, eviction, scheduling). Draw a five-box class diagram on paper or in a comment. Do not write bodies yet.</p>
+
+<p>Three decisions to make explicitly here, because they are expensive to change later:</p>
+<ol>
+  <li><b>Which object owns which state?</b> One owner per piece of mutable state. That owner is also where its lock goes.</li>
+  <li><b>What are the invariants?</b> “A spot is free or on exactly one active ticket.” “Balances sum to zero.” Write them down; they become your tests.</li>
+  <li><b>Money and time types.</b> Money as integer minor units (paise). Time from an injected clock so tests can move it.</li>
+</ol>
+
+<h3 id="m-core">Minutes 25–60: core flow</h3>
+
+<p>Implement the happy path for every operation, end to end, with in-memory maps. Write the demo in <code>main</code> as soon as the first operation works and run it after every step. Use <code>enum</code>s for fixed sets (vehicle types, statuses), records or dataclasses for value objects, and one service class that coordinates. Throw specific exceptions for business errors (<code>ParkingFull</code>, <code>InvalidSplit</code>) rather than returning <code>null</code> or magic codes.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: perfecting one class while the rest does not exist</p>
+  <p>At minute 50 you have an elegant <code>Spot</code> hierarchy with six subclasses and no <code>ParkingLot</code>. The interviewer cannot run anything, cannot see the flow, and has to imagine your design. Build thin vertical slices: one operation working end to end, then the next. Breadth first, then depth.</p>
+</aside>
+
+<h3 id="m-extend">Minutes 60–75: extend and harden</h3>
+
+<p>Now add what makes it senior-level: thread safety where state is shared (one lock around the invariant is fine; explain why), input validation, edge cases (full lot, unknown ticket, ticket used twice), and one extension the interviewer mentioned, which proves that the structure absorbs change. If you have time for one thing only, make the concurrency correct; it is the most commonly probed area after extensibility.</p>
+
+<h3 id="m-tests">Minutes 75–90: tests and demo</h3>
+
+<p>You do not need a test framework. A <code>main</code> (or a test method) with assertions that check the invariants is enough and runs in one keystroke. Cover: the happy path, each error path, one boundary (exactly full, exactly one hour), and one concurrency test if you claimed thread safety (many threads, check that the invariant holds). Then rehearse the walkthrough: entities, the interfaces and why, the invariant and how it is protected, what you would do next.</p>
+
+<h2 id="evaluators">What evaluators look for</h2>
+
+<p>Rubrics differ by company, but the criteria in candidate reports and interviewer guides are consistent. Here they are, with what good looks like and the most common deduction.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Criterion</th><th>What good looks like</th><th>Common deduction</th></tr></thead>
+  <tbody>
+    <tr><td><b>Working code</b></td><td>The demo runs and covers every required operation, including error cases.</td><td>“It would work if I had five more minutes.” Non-running code is often a fail regardless of design.</td></tr>
+    <tr><td><b>Modularity</b></td><td>Each class has one job; the coordinating service is thin; no 300-line <code>main</code>.</td><td>A god class that holds all state and all logic.</td></tr>
+    <tr><td><b>Extensibility</b></td><td>What varies is behind interfaces; adding a type or rule touches one or two files.</td><td><code>if/else</code> on type strings scattered through the code; interfaces with one implementation “for the future” in places that will never change.</td></tr>
+    <tr><td><b>Naming and readability</b></td><td>Domain names (<code>Ticket</code>, <code>allocate</code>, <code>settleUp</code>), small methods, no abbreviations the reader must decode.</td><td><code>Manager</code>, <code>Helper</code>, <code>data</code>, <code>process()</code>, <code>temp2</code>.</td></tr>
+    <tr><td><b>Correctness of edge cases</b></td><td>Full capacity, duplicates, invalid input and reuse are handled with clear errors.</td><td>Double-unpark returns a second fee; negative amounts accepted.</td></tr>
+    <tr><td><b>Concurrency (where relevant)</b></td><td>Shared state identified; atomic check-and-act; a test that races threads.</td><td><code>synchronized</code> sprinkled on random methods; check-then-act races (“if free, then take”) across two calls.</td></tr>
+    <tr><td><b>Tests</b></td><td>Assertions on invariants and edge cases, runnable in one go.</td><td>Only a happy-path print statement.</td></tr>
+    <tr><td><b>Communication</b></td><td>Scope agreed up front; decisions explained briefly while coding; honest about shortcuts.</td><td>Silent coding for an hour; or arguing about requirements instead of asking.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The hidden criterion: judgement about what not to build</p>
+  <p>Interviewers notice both under- and over-engineering. A <code>VehicleFactory</code>, <code>SpotFactory</code>, <code>TicketFactory</code> and an abstract <code>Entity</code> base class in a 90-minute round signal that you cannot prioritise. The right amount of structure is: interfaces exactly on the axes the interviewer told you will vary (or that obviously will), and plain classes everywhere else. Saying “I kept this concrete because nothing suggests it varies; it is a one-step refactor if it does” earns more credit than the abstraction would.</p>
+</aside>
+
+<h2 id="mistakes">Common mistakes</h2>
+
+<ul>
+  <li><b>Skipping clarification</b> and building the wrong thing, or building a REST API and a database layer nobody asked for.</li>
+  <li><b>No running code until minute 80.</b> Then a bug at minute 85 means nothing to demo.</li>
+  <li><b>Inheritance hierarchies for data.</b> <code>Car extends Vehicle</code>, <code>Bike extends Vehicle</code>, each with no behaviour of its own. An enum field is simpler and easier to extend. Use inheritance (or better, interfaces) where <em>behaviour</em> differs.</li>
+  <li><b>Type checks instead of polymorphism.</b> <code>if (vehicle instanceof Truck)</code> in five places means a new type touches five places.</li>
+  <li><b>Floating-point money</b>, or time read from the system clock inside business logic (untestable).</li>
+  <li><b>Claiming thread safety without showing it.</b> If you say “thread-safe”, an interviewer will ask how. Have a one-sentence answer and a test.</li>
+  <li><b>Lock everything with one global lock without saying so.</b> A single lock is often the right call in 90 minutes, but name the trade-off (simple and correct, limits throughput) and the next step (finer-grained locks or lock-free structures if profiling shows contention).</li>
+  <li><b>Not leaving time for the walkthrough.</b> Your design only counts if the interviewer understands it.</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">At minute 70 you realise your design has a real flaw (say, allocation logic lives inside Spot and cannot see other spots). Rewrite, or ship and explain?</span></summary>
+  <div class="a">
+    <p>Usually: ship the working version, then fix the smallest part you can in the remaining time, and explain the rest. Say it plainly: “Allocation belongs in the lot, which can see all free spots; I put it in <code>Spot</code> early and would move it to an <code>AllocationStrategy</code> injected into <code>ParkingLot</code>. Here is the signature.” Recognising and articulating your own design flaw is a strong signal; a half-finished rewrite with nothing running is a weak one. The exception is when the flaw makes a required feature impossible; then fix it first, because working code is the baseline.</p>
+  </div>
+</details>
+
+<h2 id="designs">Worked designs</h2>
+
+<p>Each design follows the method: requirements as agreed after clarification, the class diagram, the decisions that matter, compact runnable code in both languages with a demo and checks, and how it extends. The code is deliberately the size you can write in a round: complete, but without the ceremony a production codebase would add.</p>
+
+<h3 id="parking-lot">(a) Parking lot</h3>
+
+<p><strong>Requirements (after clarifying).</strong> A lot has several floors; each floor has spots of three types: bike, car, truck. A vehicle parks in a spot of its own type. <code>park(plate, type)</code> returns a ticket or fails if full; <code>unpark(ticketId)</code> frees the spot and returns the fee. Pricing: a flat first-hour rate, then a rate per started hour, both per spot type. Allocation: nearest spot first (lowest floor, lowest number) for now, but the operator wants to experiment. Multiple entry gates operate concurrently. Out of scope: payments, displays, reservations.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 440" role="img" aria-label="Class diagram. ParkingLot has many Spots, issues Tickets, and uses an AllocationStrategy and a PricingStrategy. NearestFirst and HighestFloorFirst implement AllocationStrategy; HourlyPricing implements PricingStrategy.">
+      <defs>
+        <marker id="lld-fig1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="lld-fig1-ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="lld-fig1-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Parking lot: classes and responsibilities</text>
+      <text x="16" y="48" class="t-small t-muted">what varies (allocation, pricing) sits behind interfaces; the lot owns state and the lock</text>
+      <rect x="24" y="80" width="170" height="94" rx="8" class="box"/>
+      <text x="109" y="101" text-anchor="middle" class="t-body">Spot</text>
+      <line x1="24" y1="110" x2="194" y2="110" class="grid-line"/>
+      <text x="36" y="128" class="t-small">floor: int</text>
+      <text x="36" y="146" class="t-small">number: int</text>
+      <text x="36" y="164" class="t-small">type: SpotType</text>
+      <rect x="24" y="250" width="170" height="94" rx="8" class="box"/>
+      <text x="109" y="271" text-anchor="middle" class="t-body">Ticket</text>
+      <line x1="24" y1="280" x2="194" y2="280" class="grid-line"/>
+      <text x="36" y="298" class="t-small">id, plate</text>
+      <text x="36" y="316" class="t-small">spot: Spot</text>
+      <text x="36" y="334" class="t-small">entryTime</text>
+      <rect x="280" y="140" width="240" height="112" rx="8" class="box-accent"/>
+      <text x="400" y="161" text-anchor="middle" class="t-body">ParkingLot</text>
+      <line x1="280" y1="170" x2="520" y2="170" class="grid-line"/>
+      <text x="292" y="188" class="t-small">park(plate, type): Ticket</text>
+      <text x="292" y="206" class="t-small">unpark(ticketId): fee</text>
+      <text x="292" y="224" class="t-small">free: SpotType → Set&lt;Spot&gt;</text>
+      <text x="292" y="242" class="t-small">one lock guards all state</text>
+      <rect x="620" y="64" width="230" height="72" rx="8" class="box"/>
+      <text x="735" y="80" text-anchor="middle" class="t-small t-muted">«interface»</text>
+      <text x="735" y="98" text-anchor="middle" class="t-body">AllocationStrategy</text>
+      <line x1="620" y1="108" x2="850" y2="108" class="grid-line"/>
+      <text x="632" y="126" class="t-small">choose(free): Spot</text>
+      <rect x="590" y="182" width="130" height="36" rx="8" class="box-2"/>
+      <text x="655" y="203" text-anchor="middle" class="t-body">NearestFirst</text>
+      <rect x="735" y="182" width="150" height="36" rx="8" class="box-2"/>
+      <text x="810" y="203" text-anchor="middle" class="t-body">HighestFloorFirst</text>
+      <rect x="620" y="270" width="230" height="72" rx="8" class="box"/>
+      <text x="735" y="286" text-anchor="middle" class="t-small t-muted">«interface»</text>
+      <text x="735" y="304" text-anchor="middle" class="t-body">PricingStrategy</text>
+      <line x1="620" y1="314" x2="850" y2="314" class="grid-line"/>
+      <text x="632" y="332" class="t-small">fee(type, duration): int</text>
+      <rect x="660" y="388" width="150" height="36" rx="8" class="box-2"/>
+      <text x="735" y="409" text-anchor="middle" class="t-body">HourlyPricing</text>
+      <line x1="280" y1="170" x2="196" y2="125" class="edge-strong" marker-end="url(#lld-fig1-ah)"/>
+      <text x="252" y="126" text-anchor="middle" class="t-small">has many</text>
+      <line x1="280" y1="230" x2="196" y2="290" class="edge-strong" marker-end="url(#lld-fig1-ah)"/>
+      <text x="238" y="278" text-anchor="middle" class="t-small">issues</text>
+      <line x1="520" y1="170" x2="618" y2="112" class="edge-strong" marker-end="url(#lld-fig1-ah)"/>
+      <text x="575" y="130" text-anchor="end" class="t-small">uses</text>
+      <line x1="520" y1="225" x2="618" y2="300" class="edge-strong" marker-end="url(#lld-fig1-ah)"/>
+      <text x="556" y="282" text-anchor="end" class="t-small">uses</text>
+      <line x1="655" y1="182" x2="690" y2="138" class="edge dashed" marker-end="url(#lld-fig1-ahm)"/>
+      <line x1="810" y1="182" x2="780" y2="138" class="edge dashed" marker-end="url(#lld-fig1-ahm)"/>
+      <text x="735" y="156" text-anchor="middle" class="t-small t-muted">implements</text>
+      <line x1="735" y1="388" x2="735" y2="344" class="edge dashed" marker-end="url(#lld-fig1-ahm)"/>
+      <text x="745" y="364" text-anchor="start" class="t-small t-muted">implements</text>
+    </svg>
+  </div>
+  <figcaption><b>Put the lock where the invariant lives.</b> The invariant is “a spot is either free or on exactly one active ticket”. Free sets, active tickets and parked plates change together, so one lock in <code>ParkingLot</code> guards all three. Strategies are stateless and need no locking. A clock is injected too (not drawn), so tests can move time.</figcaption>
+</figure>
+
+
+<p><strong>Key decisions.</strong></p>
+<ul>
+  <li><b>Vehicle type is an enum, not a class hierarchy.</b> Car, bike and truck have no different <em>behaviour</em> here, only a different spot type. An enum with a “fits” mapping is one line per type. If types later differ in behaviour (an EV that charges), that behaviour goes behind an interface, not into a subclass of <code>Vehicle</code>.</li>
+  <li><b>Allocation and pricing are strategies</b>, because the operator told you they vary. Both are stateless, so they need no locking and are trivial to test alone.</li>
+  <li><b>One lock, around the invariant.</b> “Check that a spot is free, then take it” must be atomic; otherwise two gates can both see spot 7 free and both issue tickets for it. The free sets, the active tickets and the set of parked plates change together, so one lock guards all three. It serialises <code>park</code> calls, which is fine at gate speeds (a few per second); say so.</li>
+  <li><b>Integer money, injected clock.</b> Fees are whole rupees here; the clock is a function so the test can “wait” 2.5 hours instantly.</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-python">import math
+import threading
+import uuid
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Protocol
+
+
+class SpotType(Enum):
+    BIKE = "bike"
+    CAR = "car"
+    TRUCK = "truck"
+
+
+VEHICLE_FITS = {"bike": SpotType.BIKE, "car": SpotType.CAR, "truck": SpotType.TRUCK}
+
+
+@dataclass(frozen=True, order=True)
+class Spot:
+    floor: int
+    number: int
+    type: SpotType
+
+
+@dataclass(frozen=True)
+class Ticket:
+    ticket_id: str
+    plate: str
+    spot: Spot
+    entry_time: float
+
+
+class AllocationStrategy(Protocol):
+    def choose(self, free: list[Spot]) -&gt; Spot: ...
+
+
+class NearestFirst:
+    """Lowest floor, then lowest spot number."""
+    def choose(self, free: list[Spot]) -&gt; Spot:
+        return min(free)
+
+
+class HighestFloorFirst:
+    """Fill from the top, keeping ground-floor spots free for short stays."""
+    def choose(self, free: list[Spot]) -&gt; Spot:
+        return max(free, key=lambda s: (s.floor, -s.number))
+
+
+class PricingStrategy(Protocol):
+    def fee(self, spot_type: SpotType, seconds: float) -&gt; int: ...
+
+
+class HourlyPricing:
+    """First hour flat, then per started hour. Amounts in rupees."""
+    def __init__(self, first_hour: dict[SpotType, int], per_hour: dict[SpotType, int]) -&gt; None:
+        self.first_hour, self.per_hour = first_hour, per_hour
+    def fee(self, spot_type: SpotType, seconds: float) -&gt; int:
+        hours = max(1, math.ceil(seconds / 3600))
+        return self.first_hour[spot_type] + (hours - 1) * self.per_hour[spot_type]
+
+
+class ParkingFull(Exception):
+    pass
+
+
+class ParkingLot:
+    def __init__(self, spots: list[Spot], allocation: AllocationStrategy, pricing: PricingStrategy,
+                 clock: Callable[[], float]) -&gt; None:
+        self._free: dict[SpotType, set[Spot]] = {t: set() for t in SpotType}
+        for s in spots:
+            self._free[s.type].add(s)
+        self._active: dict[str, Ticket] = {}            # ticket_id -&gt; ticket
+        self._parked_plates: set[str] = set()
+        self._lock = threading.Lock()                   # guards _free, _active, _parked_plates together
+        self.allocation, self.pricing, self.clock = allocation, pricing, clock
+
+    def park(self, plate: str, vehicle_type: str) -&gt; Ticket:
+        spot_type = VEHICLE_FITS[vehicle_type]
+        with self._lock:                                # check-and-take must be one atomic step
+            if plate in self._parked_plates:
+                raise ValueError(f"{plate} is already parked")
+            free = self._free[spot_type]
+            if not free:
+                raise ParkingFull(spot_type.value)
+            spot = self.allocation.choose(list(free))
+            free.remove(spot)
+            ticket = Ticket(uuid.uuid4().hex[:8], plate, spot, self.clock())
+            self._active[ticket.ticket_id] = ticket
+            self._parked_plates.add(plate)
+            return ticket
+
+    def unpark(self, ticket_id: str) -&gt; int:
+        with self._lock:
+            ticket = self._active.pop(ticket_id, None)
+            if ticket is None:
+                raise KeyError(f"unknown or already used ticket {ticket_id}")
+            self._free[ticket.spot.type].add(ticket.spot)
+            self._parked_plates.discard(ticket.plate)
+        return self.pricing.fee(ticket.spot.type, self.clock() - ticket.entry_time)
+
+    def free_count(self, spot_type: SpotType) -&gt; int:
+        with self._lock:
+            return len(self._free[spot_type])
+
+
+def build_lot(floors: int, per_floor: dict[SpotType, int], allocation: AllocationStrategy,
+              clock: Callable[[], float]) -&gt; ParkingLot:
+    spots, n = [], 0
+    for f in range(floors):
+        for t, count in per_floor.items():
+            for _ in range(count):
+                n += 1
+                spots.append(Spot(f, n, t))
+    pricing = HourlyPricing({SpotType.BIKE: 20, SpotType.CAR: 50, SpotType.TRUCK: 100},
+                            {SpotType.BIKE: 10, SpotType.CAR: 30, SpotType.TRUCK: 80})
+    return ParkingLot(spots, allocation, pricing, clock)
+
+
+if __name__ == "__main__":
+    from concurrent.futures import ThreadPoolExecutor
+    now = [0.0]
+    lot = build_lot(2, {SpotType.BIKE: 1, SpotType.CAR: 2, SpotType.TRUCK: 1}, NearestFirst(), lambda: now[0])
+
+    t1 = lot.park("KA01AB1234", "car")
+    assert t1.spot.floor == 0                                    # nearest first
+    t2 = lot.park("KA01AB9999", "car")
+    t3 = lot.park("KA05XY0001", "car")
+    assert t3.spot.floor == 1
+    try:
+        lot.park("KA01AB1234", "car")
+        raise AssertionError("same plate parked twice")
+    except ValueError:
+        pass
+    now[0] = 2.5 * 3600                                          # 2 h 30 m -&gt; 3 started hours
+    assert lot.unpark(t1.ticket_id) == 50 + 2 * 30
+    try:
+        lot.unpark(t1.ticket_id)
+        raise AssertionError("ticket reused")
+    except KeyError:
+        pass
+    assert lot.unpark(t2.ticket_id) == 110 and lot.unpark(t3.ticket_id) == 110
+    now[0] += 60
+    tb = lot.park("KA02BK0001", "bike")
+    now[0] += 59
+    assert lot.unpark(tb.ticket_id) == 20                         # under an hour: first-hour price
+
+    top = build_lot(3, {SpotType.CAR: 2}, HighestFloorFirst(), lambda: 0.0)
+    assert top.park("X", "car").spot.floor == 2                  # strategy swapped, nothing else changed
+
+    # Concurrency: 200 threads race for 40 car spots. Exactly 40 win; no spot is given out twice.
+    big = build_lot(4, {SpotType.CAR: 10}, NearestFirst(), lambda: 0.0)
+    def try_park(i: int):
+        try:
+            return big.park(f"CAR{i:04d}", "car")
+        except ParkingFull:
+            return None
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        tickets = [t for t in pool.map(try_park, range(200)) if t is not None]
+    assert len(tickets) == 40 and len({t.spot for t in tickets}) == 40
+    assert big.free_count(SpotType.CAR) == 0
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
+
+public class ParkingLotDemo {
+
+    enum SpotType { BIKE, CAR, TRUCK }
+    enum VehicleType {
+        BIKE(SpotType.BIKE), CAR(SpotType.CAR), TRUCK(SpotType.TRUCK);
+        final SpotType fits;
+        VehicleType(SpotType fits) { this.fits = fits; }
+    }
+
+    record Spot(int floor, int number, SpotType type) {}
+    record Ticket(String id, String plate, Spot spot, long entryMillis) {}
+
+    static final Comparator&lt;Spot&gt; NEAREST = Comparator.comparingInt(Spot::floor).thenComparingInt(Spot::number);
+
+    interface AllocationStrategy { Spot choose(Collection&lt;Spot&gt; free); }
+    static final AllocationStrategy NEAREST_FIRST = free -&gt; free.stream().min(NEAREST).orElseThrow();
+    static final AllocationStrategy HIGHEST_FLOOR_FIRST = free -&gt; free.stream()
+        .max(Comparator.comparingInt(Spot::floor).thenComparing(Spot::number, Comparator.reverseOrder())).orElseThrow();
+
+    interface PricingStrategy { long fee(SpotType type, long millis); }
+
+    /** First hour flat, then per started hour (rupees). */
+    record HourlyPricing(Map&lt;SpotType, Long&gt; firstHour, Map&lt;SpotType, Long&gt; perHour) implements PricingStrategy {
+        public long fee(SpotType t, long millis) {
+            long hours = Math.max(1, (millis + 3_599_999) / 3_600_000);   // ceil to started hours
+            return firstHour.get(t) + (hours - 1) * perHour.get(t);
+        }
+    }
+
+    static final class ParkingFullException extends RuntimeException {
+        ParkingFullException(SpotType t) { super("no free " + t + " spot"); }
+    }
+
+    static final class ParkingLot {
+        private final Map&lt;SpotType, Set&lt;Spot&gt;&gt; free = new EnumMap&lt;&gt;(SpotType.class);
+        private final Map&lt;String, Ticket&gt; active = new HashMap&lt;&gt;();
+        private final Set&lt;String&gt; parkedPlates = new HashSet&lt;&gt;();
+        private final ReentrantLock lock = new ReentrantLock();     // one lock guards all three maps
+        private final AllocationStrategy allocation;
+        private final PricingStrategy pricing;
+        private final LongSupplier clock;
+
+        ParkingLot(List&lt;Spot&gt; spots, AllocationStrategy allocation, PricingStrategy pricing, LongSupplier clock) {
+            for (SpotType t : SpotType.values()) free.put(t, new TreeSet&lt;&gt;(NEAREST));
+            for (Spot s : spots) free.get(s.type()).add(s);
+            this.allocation = allocation; this.pricing = pricing; this.clock = clock;
+        }
+
+        Ticket park(String plate, VehicleType vt) {
+            lock.lock();                                          // check-and-take is one atomic step
+            try {
+                if (parkedPlates.contains(plate)) throw new IllegalStateException(plate + " already parked");
+                Set&lt;Spot&gt; candidates = free.get(vt.fits);
+                if (candidates.isEmpty()) throw new ParkingFullException(vt.fits);
+                Spot spot = allocation.choose(candidates);
+                candidates.remove(spot);
+                Ticket t = new Ticket(UUID.randomUUID().toString().substring(0, 8), plate, spot, clock.getAsLong());
+                active.put(t.id(), t);
+                parkedPlates.add(plate);
+                return t;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        long unpark(String ticketId) {
+            Ticket t;
+            lock.lock();
+            try {
+                t = active.remove(ticketId);
+                if (t == null) throw new IllegalArgumentException("unknown or used ticket " + ticketId);
+                free.get(t.spot().type()).add(t.spot());
+                parkedPlates.remove(t.plate());
+            } finally {
+                lock.unlock();
+            }
+            return pricing.fee(t.spot().type(), clock.getAsLong() - t.entryMillis());
+        }
+
+        int freeCount(SpotType t) {
+            lock.lock();
+            try { return free.get(t).size(); } finally { lock.unlock(); }
+        }
+    }
+
+    static ParkingLot build(int floors, Map&lt;SpotType, Integer&gt; perFloor, AllocationStrategy a, LongSupplier clock) {
+        List&lt;Spot&gt; spots = new ArrayList&lt;&gt;();
+        int n = 0;
+        for (int f = 0; f &lt; floors; f++)
+            for (var e : perFloor.entrySet())
+                for (int i = 0; i &lt; e.getValue(); i++) spots.add(new Spot(f, ++n, e.getKey()));
+        PricingStrategy p = new HourlyPricing(
+            Map.of(SpotType.BIKE, 20L, SpotType.CAR, 50L, SpotType.TRUCK, 100L),
+            Map.of(SpotType.BIKE, 10L, SpotType.CAR, 30L, SpotType.TRUCK, 80L));
+        return new ParkingLot(spots, a, p, clock);
+    }
+
+    public static void main(String[] args) throws Exception {
+        long[] now = {0};
+        Map&lt;SpotType, Integer&gt; mix = new EnumMap&lt;&gt;(Map.of(SpotType.BIKE, 1, SpotType.CAR, 2, SpotType.TRUCK, 1));
+        ParkingLot lot = build(2, mix, NEAREST_FIRST, () -&gt; now[0]);
+
+        Ticket t1 = lot.park("KA01AB1234", VehicleType.CAR);
+        check(t1.spot().floor() == 0);
+        Ticket t2 = lot.park("KA01AB9999", VehicleType.CAR);
+        Ticket t3 = lot.park("KA05XY0001", VehicleType.CAR);
+        check(t3.spot().floor() == 1);
+        expectThrows(() -&gt; lot.park("KA01AB1234", VehicleType.CAR));
+        now[0] = 9_000_000;                                       // 2.5 h -&gt; 3 started hours
+        check(lot.unpark(t1.id()) == 50 + 2 * 30);
+        expectThrows(() -&gt; lot.unpark(t1.id()));
+        check(lot.unpark(t2.id()) == 110 &amp;&amp; lot.unpark(t3.id()) == 110);
+
+        ParkingLot top = build(3, Map.of(SpotType.CAR, 2), HIGHEST_FLOOR_FIRST, () -&gt; 0);
+        check(top.park("X", VehicleType.CAR).spot().floor() == 2);
+
+        // 200 threads race for 40 car spots: exactly 40 win, no spot given twice.
+        ParkingLot big = build(4, Map.of(SpotType.CAR, 10), NEAREST_FIRST, () -&gt; 0);
+        ExecutorService pool = Executors.newFixedThreadPool(32);
+        List&lt;Future&lt;Ticket&gt;&gt; fs = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 200; i++) {
+            String plate = "CAR" + i;
+            fs.add(pool.submit(() -&gt; {
+                try { return big.park(plate, VehicleType.CAR); } catch (ParkingFullException e) { return null; }
+            }));
+        }
+        Set&lt;Spot&gt; taken = new HashSet&lt;&gt;();
+        int wins = 0;
+        for (Future&lt;Ticket&gt; f : fs) {
+            Ticket t = f.get();
+            if (t != null) { wins++; taken.add(t.spot()); }
+        }
+        pool.shutdown();
+        check(wins == 40 &amp;&amp; taken.size() == 40 &amp;&amp; big.freeCount(SpotType.CAR) == 0);
+        System.out.println("all checks passed");
+    }
+
+    static void expectThrows(Runnable r) {
+        try { r.run(); } catch (RuntimeException e) { return; }
+        throw new AssertionError("expected an exception");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The concurrency test races 200 threads for 40 car spots and checks the invariant directly: exactly 40 tickets and 40 distinct spots. Remove the lock and run it a few times: you will usually see duplicate spots or a corrupted set. Strategy choice scans the free set (O(spots of that type)), which is fine for hundreds of spots; for a lot with tens of thousands, keep the free spots in a sorted structure (<code>TreeSet</code> or a heap) and let the strategy pick from its ends.</p>
+
+<p><strong>How it extends.</strong> A new vehicle type: one enum constant and its spot type. A new pricing model (weekend rates, monthly passes): a new <code>PricingStrategy</code>. Allocation by gate proximity: a new <code>AllocationStrategy</code> that receives the gate. Per-floor locks for throughput: split the free sets by floor and lock each separately, with a rule for the order in which floors are tried. The EV requirement from the hook is worked through in <a href="#surprise">the surprise section</a>.</p>
+
+<details class="think">
+  <summary><span class="q">Why check “plate already parked” inside the same lock as allocation, instead of in a separate method before calling park()?</span></summary>
+  <div class="a">
+    <p>Because a separate check is a check-then-act race. Two gates could both call <code>isParked("KA01AB1234")</code>, both get <code>false</code>, and both park the same plate. Any invariant that spans a check and an update has to be enforced in one atomic step: the same lock, a <code>ConcurrentHashMap.putIfAbsent</code>, or a database conditional write. The general habit: whenever you write “if (condition) then (change)”, ask who else can change the condition in between.</p>
+  </div>
+</details>
+
+<h3 id="lru-ttl">(b) LRU cache with TTL</h3>
+
+<p><strong>Requirements.</strong> A bounded in-memory cache: <code>get(key)</code> and <code>put(key, value, ttl)</code>. When full, evict the least recently used entry. Each entry expires after its own TTL; an expired entry must never be returned. Expired entries that are never read again must not accumulate forever. Thread-safe. <code>get</code> and <code>put</code> should be O(1) or close.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 436" role="img" aria-label="LRU cache structure. A hash map points each key to a node in a doubly linked list ordered from most recent (after the head sentinel) to least recent (before the tail sentinel). A min-heap orders entries by expiry time; stale heap entries are skipped.">
+      <defs>
+        <marker id="lld-fig2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="lld-fig2-ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="lld-fig2-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">LRU cache with TTL: three structures, one lock</text>
+      <text x="16" y="48" class="t-small t-muted">map for O(1) lookup · linked list for recency order · heap for expiry order</text>
+      <rect x="24" y="80" width="152" height="146" rx="8" class="box"/>
+      <text x="100" y="101" text-anchor="middle" class="t-body">HashMap</text>
+      <line x1="24" y1="110" x2="176" y2="110" class="grid-line"/>
+      <rect x="40" y="118" width="120" height="28" rx="5" class="box-2"/>
+      <text x="100" y="137" text-anchor="middle">key b</text>
+      <rect x="40" y="154" width="120" height="28" rx="5" class="box-2"/>
+      <text x="100" y="173" text-anchor="middle">key a</text>
+      <rect x="40" y="190" width="120" height="28" rx="5" class="box-2"/>
+      <text x="100" y="209" text-anchor="middle">key c</text>
+      <text x="100" y="246" text-anchor="middle" class="t-small t-muted">key → node</text>
+      <rect x="230" y="262" width="70" height="56" rx="8" class="box-2"/>
+      <text x="265" y="285" text-anchor="middle">head</text>
+      <text x="265" y="305" text-anchor="middle" class="t-small t-muted">sentinel</text>
+      <rect x="340" y="262" width="100" height="56" rx="8" class="box-accent"/>
+      <text x="390" y="285" text-anchor="middle">node c</text>
+      <text x="390" y="305" text-anchor="middle" class="t-small t-muted">exp t=40</text>
+      <rect x="480" y="262" width="100" height="56" rx="8" class="box-accent"/>
+      <text x="530" y="285" text-anchor="middle">node a</text>
+      <text x="530" y="305" text-anchor="middle" class="t-small t-muted">exp t=55</text>
+      <rect x="620" y="262" width="100" height="56" rx="8" class="box-accent"/>
+      <text x="670" y="285" text-anchor="middle">node b</text>
+      <text x="670" y="305" text-anchor="middle" class="t-small t-muted">exp t=70</text>
+      <rect x="760" y="262" width="70" height="56" rx="8" class="box-2"/>
+      <text x="795" y="285" text-anchor="middle">tail</text>
+      <text x="795" y="305" text-anchor="middle" class="t-small t-muted">sentinel</text>
+      <line x1="300" y1="280" x2="338" y2="280" class="edge-strong" marker-end="url(#lld-fig2-ah)"/>
+      <line x1="340" y1="300" x2="302" y2="300" class="edge" marker-end="url(#lld-fig2-ahm)"/>
+      <line x1="440" y1="280" x2="478" y2="280" class="edge-strong" marker-end="url(#lld-fig2-ah)"/>
+      <line x1="480" y1="300" x2="442" y2="300" class="edge" marker-end="url(#lld-fig2-ahm)"/>
+      <line x1="580" y1="280" x2="618" y2="280" class="edge-strong" marker-end="url(#lld-fig2-ah)"/>
+      <line x1="620" y1="300" x2="582" y2="300" class="edge" marker-end="url(#lld-fig2-ahm)"/>
+      <line x1="720" y1="280" x2="758" y2="280" class="edge-strong" marker-end="url(#lld-fig2-ah)"/>
+      <line x1="760" y1="300" x2="722" y2="300" class="edge" marker-end="url(#lld-fig2-ahm)"/>
+      <line x1="160" y1="204" x2="390" y2="260" class="edge-accent" marker-end="url(#lld-fig2-aha)"/>
+      <line x1="160" y1="168" x2="530" y2="260" class="edge-accent" marker-end="url(#lld-fig2-aha)"/>
+      <line x1="160" y1="132" x2="670" y2="260" class="edge-accent" marker-end="url(#lld-fig2-aha)"/>
+      <text x="390" y="336" text-anchor="middle" class="t-small t-accent">most recent</text>
+      <text x="670" y="336" text-anchor="middle" class="t-small t-accent">least recent: evict first</text>
+      <rect x="230" y="356" width="600" height="40" rx="8" class="box"/>
+      <text x="246" y="381" class="t-small">expiry heap (min first): (30, v2, a: stale) (40, v7, c) (55, v9, a) (70, v8, b)</text>
+      <text x="230" y="420" class="t-small t-muted">sweep() pops expired entries; a version that no longer matches the node marks a stale entry</text>
+    </svg>
+  </div>
+  <figcaption><b>Each structure answers one question in O(1) or O(log n).</b> “Where is key a?” (map). “Who is least recently used?” (the node before <code>tail</code>). “What expires next?” (top of the heap). Sentinels remove every null check from link and unlink. The stale heap entry for <code>a</code> is left over from an earlier <code>put</code>; versions let the sweeper ignore it instead of searching the heap to delete it.</figcaption>
+</figure>
+
+
+<p><strong>Key decisions.</strong></p>
+<ul>
+  <li><b>Hash map plus doubly linked list</b> is the classic O(1) LRU: the map finds the node, the list keeps recency order, and moving a node to the front or removing the tail is a constant number of pointer changes. Sentinel head and tail nodes remove the null checks. In Python, <code>OrderedDict</code> is exactly this structure (a hash map with a doubly linked list), so <code>move_to_end</code> and <code>popitem(last=False)</code> are O(1); say so in the round, and offer to write the explicit list if the interviewer wants it, as the Java version does.</li>
+  <li><b>Lazy plus periodic expiry.</b> Lazy: <code>get</code> checks the deadline and removes an expired entry on the spot, so correctness never depends on a background thread. Periodic: a sweeper removes entries nobody reads, so memory does not fill with the dead. Bound the work per sweep (<code>max_items</code>) so one sweep never stalls readers for long. Redis uses the same two-part approach (lazy expiry on access plus active expiry in the background).</li>
+  <li><b>An expiry min-heap with versions.</b> The sweeper needs “what expires next?” quickly. A min-heap of <code>(expires_at, version, key)</code> answers it. When a key is overwritten or evicted, its old heap entry is not searched for and deleted (that would be O(n)); its version stops matching, and the sweeper skips it. This lazy deletion is the same trick used to implement Dijkstra’s algorithm with a binary heap.</li>
+  <li><b>Complexity, stated honestly.</b> <code>get</code> is O(1). <code>put</code> is O(log n) because of the heap push. If the interviewer insists on O(1) <code>put</code>: with a single TTL for the whole cache, expiry order equals write order, so a second linked list in write order replaces the heap; or sweep by random sampling, as Redis does.</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import threading
+from collections import OrderedDict
+from typing import Callable, Generic, Hashable, TypeVar
+
+K = TypeVar("K", bound=Hashable)
+V = TypeVar("V")
+
+
+class LruTtlCache(Generic[K, V]):
+    """Bounded LRU cache with per-entry TTL.
+    get: O(1). put: O(log n) because of the expiry heap (see notes for an O(1) variant).
+    Expiry is lazy (checked on get) plus periodic (sweep), so dead entries cannot pile up."""
+
+    def __init__(self, capacity: int, clock: Callable[[], float]) -&gt; None:
+        if capacity &lt; 1:
+            raise ValueError("capacity must be &gt;= 1")
+        self.capacity, self.clock = capacity, clock
+        # OrderedDict is itself a hash map + doubly linked list: O(1) move_to_end and popitem
+        self._data: OrderedDict[K, tuple[V, float]] = OrderedDict()   # key -&gt; (value, expires_at)
+        self._expiry_heap: list[tuple[float, int, K]] = []             # (expires_at, version, key)
+        self._version: dict[K, int] = {}                               # lazy invalidation of heap entries
+        self._seq = 0
+        self._lock = threading.Lock()
+        self.evictions = self.expirations = 0
+
+    def get(self, key: K) -&gt; V | None:
+        with self._lock:
+            item = self._data.get(key)
+            if item is None:
+                return None
+            value, expires_at = item
+            if self.clock() &gt;= expires_at:              # lazy expiry
+                self._remove(key)
+                self.expirations += 1
+                return None
+            self._data.move_to_end(key)                 # most recently used goes to the end
+            return value
+
+    def put(self, key: K, value: V, ttl: float) -&gt; None:
+        with self._lock:
+            expires_at = self.clock() + ttl
+            if key in self._data:
+                self._data.move_to_end(key)
+            self._data[key] = (value, expires_at)
+            self._seq += 1
+            self._version[key] = self._seq
+            heapq.heappush(self._expiry_heap, (expires_at, self._seq, key))
+            if len(self._data) &gt; self.capacity:
+                old_key, _ = self._data.popitem(last=False)   # least recently used is at the front
+                self._version.pop(old_key, None)
+                self.evictions += 1
+
+    def sweep(self, max_items: int = 1_000) -&gt; int:
+        """Remove up to max_items expired entries. Bounded work per call keeps pauses short."""
+        removed = 0
+        with self._lock:
+            now = self.clock()
+            while self._expiry_heap and removed &lt; max_items and self._expiry_heap[0][0] &lt;= now:
+                _, version, key = heapq.heappop(self._expiry_heap)
+                if self._version.get(key) == version:  # skip stale heap entries (overwritten/evicted keys)
+                    self._remove(key)
+                    self.expirations += 1
+                    removed += 1
+            if len(self._expiry_heap) &gt; 2 * len(self._data) + 64:   # compact if mostly stale
+                self._expiry_heap = [e for e in self._expiry_heap if self._version.get(e[2]) == e[1]]
+                heapq.heapify(self._expiry_heap)
+        return removed
+
+    def start_sweeper(self, interval: float) -&gt; threading.Event:
+        """Background sweep every `interval` seconds. Set the returned event to stop it."""
+        stop = threading.Event()
+        def loop() -&gt; None:
+            while not stop.wait(interval):
+                self.sweep()
+        threading.Thread(target=loop, daemon=True).start()
+        return stop
+
+    def _remove(self, key: K) -&gt; None:
+        self._data.pop(key, None)
+        self._version.pop(key, None)
+
+    def __len__(self) -&gt; int:
+        with self._lock:
+            return len(self._data)
+
+
+if __name__ == "__main__":
+    import random
+    now = [0.0]
+    c: LruTtlCache[str, int] = LruTtlCache(capacity=2, clock=lambda: now[0])
+    c.put("a", 1, ttl=10)
+    c.put("b", 2, ttl=10)
+    assert c.get("a") == 1                  # a is now most recent
+    c.put("c", 3, ttl=10)                   # evicts b (least recently used)
+    assert c.get("b") is None and c.get("a") == 1 and c.get("c") == 3 and c.evictions == 1
+
+    now[0] = 10.0
+    assert c.get("a") is None and c.expirations == 1          # lazy: expired exactly at its deadline
+    assert len(c) == 1                                         # c is expired but not yet removed
+    assert c.sweep() == 1 and len(c) == 0                      # periodic sweep removes it
+
+    c.put("k", 1, ttl=5)
+    c.put("k", 2, ttl=100)                  # overwrite extends TTL; old heap entry must be ignored
+    now[0] = 20.0
+    assert c.sweep() == 0 and c.get("k") == 2
+
+    # Randomised check against a simple reference model.
+    rng = random.Random(3)
+    for trial in range(200):
+        now[0] = 0.0
+        cap = rng.randint(1, 4)
+        cache: LruTtlCache[int, int] = LruTtlCache(cap, clock=lambda: now[0])
+        model: list[tuple[int, int, float]] = []          # (key, value, expires_at), LRU first
+        for _ in range(60):
+            now[0] += rng.choice([0, 0.5, 1, 3])
+            k = rng.randint(0, 5)
+            if rng.random() &lt; 0.5:
+                v, ttl = rng.randint(0, 99), rng.choice([1, 2, 5])
+                cache.put(k, v, ttl)
+                model = [e for e in model if e[0] != k] + [(k, v, now[0] + ttl)]
+                if len(model) &gt; cap:
+                    model.pop(0)
+            else:
+                hit = next((e for e in model if e[0] == k), None)
+                expected = hit[1] if hit and now[0] &lt; hit[2] else None
+                if hit:
+                    model.remove(hit)
+                    if expected is not None:
+                        model.append(hit)
+                assert cache.get(k) == expected, (trial, k)
+            if rng.random() &lt; 0.2:
+                cache.sweep()
+                model = [e for e in model if now[0] &lt; e[2]]
+
+    stop = c.start_sweeper(interval=0.01)   # smoke test of the background thread
+    stop.set()
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Random;
+import java.util.function.LongSupplier;
+
+public class LruTtlCache&lt;K, V&gt; {
+
+    // Doubly linked list with sentinels: head.next = most recent, tail.prev = least recent.
+    private static final class Node&lt;K, V&gt; {
+        K key; V value; long expiresAt; long version;
+        Node&lt;K, V&gt; prev, next;
+    }
+    private record Expiry&lt;K&gt;(long at, long version, K key) {}
+
+    private final int capacity;
+    private final LongSupplier clock;
+    private final Map&lt;K, Node&lt;K, V&gt;&gt; map = new HashMap&lt;&gt;();
+    private final Node&lt;K, V&gt; head = new Node&lt;&gt;(), tail = new Node&lt;&gt;();
+    private final PriorityQueue&lt;Expiry&lt;K&gt;&gt; expiries = new PriorityQueue&lt;&gt;((a, b) -&gt; Long.compare(a.at(), b.at()));
+    private long seq;
+    int evictions, expirations;
+
+    LruTtlCache(int capacity, LongSupplier clock) {
+        if (capacity &lt; 1) throw new IllegalArgumentException("capacity &gt;= 1");
+        this.capacity = capacity;
+        this.clock = clock;
+        head.next = tail;
+        tail.prev = head;
+    }
+
+    private void unlink(Node&lt;K, V&gt; n) { n.prev.next = n.next; n.next.prev = n.prev; }
+    private void pushFront(Node&lt;K, V&gt; n) { n.next = head.next; n.prev = head; head.next.prev = n; head.next = n; }
+
+    public synchronized V get(K key) {                       // O(1)
+        Node&lt;K, V&gt; n = map.get(key);
+        if (n == null) return null;
+        if (clock.getAsLong() &gt;= n.expiresAt) {              // lazy expiry
+            unlink(n);
+            map.remove(key);
+            expirations++;
+            return null;
+        }
+        unlink(n);
+        pushFront(n);
+        return n.value;
+    }
+
+    public synchronized void put(K key, V value, long ttlMillis) {   // O(log n): heap push
+        Node&lt;K, V&gt; n = map.get(key);
+        if (n == null) {
+            n = new Node&lt;&gt;();
+            n.key = key;
+            map.put(key, n);
+        } else {
+            unlink(n);
+        }
+        n.value = value;
+        n.expiresAt = clock.getAsLong() + ttlMillis;
+        n.version = ++seq;
+        pushFront(n);
+        expiries.add(new Expiry&lt;&gt;(n.expiresAt, n.version, key));
+        if (map.size() &gt; capacity) {
+            Node&lt;K, V&gt; lru = tail.prev;
+            unlink(lru);
+            map.remove(lru.key);
+            evictions++;
+        }
+    }
+
+    /** Removes up to maxItems expired entries; stale heap entries (overwritten or evicted keys) are skipped. */
+    public synchronized int sweep(int maxItems) {
+        int removed = 0;
+        long now = clock.getAsLong();
+        while (!expiries.isEmpty() &amp;&amp; removed &lt; maxItems &amp;&amp; expiries.peek().at() &lt;= now) {
+            Expiry&lt;K&gt; e = expiries.poll();
+            Node&lt;K, V&gt; n = map.get(e.key());
+            if (n != null &amp;&amp; n.version == e.version()) {
+                unlink(n);
+                map.remove(e.key());
+                expirations++;
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    public synchronized int size() { return map.size(); }
+
+    public static void main(String[] args) {
+        long[] now = {0};
+        LruTtlCache&lt;String, Integer&gt; c = new LruTtlCache&lt;&gt;(2, () -&gt; now[0]);
+        c.put("a", 1, 10_000);
+        c.put("b", 2, 10_000);
+        check(c.get("a") == 1);
+        c.put("c", 3, 10_000);                                 // evicts b
+        check(c.get("b") == null &amp;&amp; c.get("a") == 1 &amp;&amp; c.get("c") == 3 &amp;&amp; c.evictions == 1);
+        now[0] = 10_000;
+        check(c.get("a") == null &amp;&amp; c.expirations == 1);
+        check(c.size() == 1 &amp;&amp; c.sweep(100) == 1 &amp;&amp; c.size() == 0);
+        c.put("k", 1, 5_000);
+        c.put("k", 2, 100_000);                                // overwrite: old heap entry is stale
+        now[0] = 20_000;
+        check(c.sweep(100) == 0 &amp;&amp; c.get("k") == 2);
+
+        // Randomised check against a list-based reference model.
+        Random rng = new Random(3);
+        for (int trial = 0; trial &lt; 200; trial++) {
+            now[0] = 0;
+            int cap = 1 + rng.nextInt(4);
+            LruTtlCache&lt;Integer, Integer&gt; cache = new LruTtlCache&lt;&gt;(cap, () -&gt; now[0]);
+            List&lt;long[]&gt; model = new ArrayList&lt;&gt;();            // {key, value, expiresAt}, LRU first
+            long[] steps = {0, 500, 1000, 3000};
+            for (int s = 0; s &lt; 60; s++) {
+                now[0] += steps[rng.nextInt(4)];
+                int k = rng.nextInt(6);
+                long[] hit = null;
+                for (long[] e : model) if (e[0] == k) hit = e;
+                if (rng.nextBoolean()) {
+                    int v = rng.nextInt(100);
+                    long ttl = new long[]{1000, 2000, 5000}[rng.nextInt(3)];
+                    cache.put(k, v, ttl);
+                    if (hit != null) model.remove(hit);
+                    model.add(new long[]{k, v, now[0] + ttl});
+                    if (model.size() &gt; cap) model.remove(0);
+                } else {
+                    Integer expected = (hit != null &amp;&amp; now[0] &lt; hit[2]) ? (int) hit[1] : null;
+                    if (hit != null) {
+                        model.remove(hit);
+                        if (expected != null) model.add(hit);
+                    }
+                    Integer got = cache.get(k);
+                    check(expected == null ? got == null : expected.equals(got));
+                }
+                if (rng.nextInt(5) == 0) {
+                    cache.sweep(1_000);
+                    model.removeIf(e -&gt; now[0] &gt;= e[2]);
+                }
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">Both versions run a randomised comparison against a simple list-based model (200 trials of 60 mixed operations with moving time), which catches the subtle bugs: forgetting to move a key on <code>get</code>, or evicting a fresh entry instead of the expired-but-unswept one. One coarse lock keeps the reasoning simple; a production cache such as Caffeine uses far more sophisticated concurrency and an admission policy (W-TinyLFU) that usually beats plain LRU on hit rate. The Java version omits the background thread for brevity: schedule <code>sweep</code> with a <code>ScheduledExecutorService</code> and shut it down with the cache.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: expired entries counted as live</p>
+  <p>Capacity 2: put <code>a</code> (TTL 1 s) and <code>b</code> (TTL 60 s). Two seconds later, put <code>c</code>. Is <code>b</code> evicted? With a pure LRU, the least recently used entry is <code>a</code>, which happens to be expired, so evicting it costs nothing. But if <code>a</code> had been read just before it expired, the LRU victim would be <code>b</code>, a perfectly good entry, while the dead <code>a</code> keeps its slot until the sweeper runs. Decide and state the policy: “on put when full, first remove expired entries, then evict LRU” is a good default, at the cost of a sweep on the write path. This is the kind of edge case interviewers use to see whether you think about interactions between features.</p>
+</aside>
+
+<p><strong>How it extends.</strong> LFU or another eviction policy: extract an <code>EvictionPolicy</code> interface with <code>on_access</code>, <code>on_insert</code> and <code>victim()</code>; LRU becomes one implementation. Write-through to a backing store: a <code>loader</code> function on miss (read-through) with single-flight to avoid stampedes (see <a href="patterns-resilience.html#stampede">cache stampede</a>). Metrics: hit, miss, eviction and expiration counters, which the code already tracks.</p>
+
+<h3 id="rate-limiter">(c) Rate limiter library with pluggable algorithms</h3>
+
+<p><strong>Requirements.</strong> A library that other services embed: <code>allow(key) → bool</code>, where the key is a user, API key or IP. Limits are configured per use (“100 requests per minute per user”). Support at least three algorithms (fixed window, sliding window log, token bucket), selectable by configuration, so teams can choose the trade-off. Thread-safe. Testable without sleeping.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 336" role="img" aria-label="Class diagram. A factory function create returns a RateLimiter. FixedWindow, SlidingWindowLog and TokenBucket implement the RateLimiter interface.">
+      <defs>
+        <marker id="lld-fig3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="lld-fig3-ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="lld-fig3-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Rate limiter library: one interface, pluggable algorithms</text>
+      <text x="16" y="48" class="t-small t-muted">callers depend only on allow(key); the factory turns configuration into an algorithm</text>
+      <rect x="330" y="70" width="240" height="72" rx="8" class="box-accent"/>
+      <text x="450" y="86" text-anchor="middle" class="t-small t-muted">«interface»</text>
+      <text x="450" y="104" text-anchor="middle" class="t-body">RateLimiter</text>
+      <line x1="330" y1="114" x2="570" y2="114" class="grid-line"/>
+      <text x="342" y="132" class="t-small">allow(key): bool</text>
+      <rect x="24" y="74" width="250" height="36" rx="8" class="box"/>
+      <text x="149" y="95" text-anchor="middle" class="t-body">create(algorithm, cfg, clock)</text>
+      <line x1="274" y1="92" x2="328" y2="100" class="edge-strong" marker-end="url(#lld-fig3-ah)"/>
+      <text x="300" y="84" text-anchor="middle" class="t-small">returns</text>
+      <rect x="24" y="214" width="270" height="76" rx="8" class="box-2"/>
+      <text x="159" y="235" text-anchor="middle" class="t-body">FixedWindow</text>
+      <line x1="24" y1="244" x2="294" y2="244" class="grid-line"/>
+      <text x="36" y="262" class="t-small">(window index, count) per key</text>
+      <text x="36" y="280" class="t-small">O(1) memory · 2x burst at edges</text>
+      <rect x="315" y="214" width="270" height="76" rx="8" class="box-2"/>
+      <text x="450" y="235" text-anchor="middle" class="t-body">SlidingWindowLog</text>
+      <line x1="315" y1="244" x2="585" y2="244" class="grid-line"/>
+      <text x="327" y="262" class="t-small">timestamps in last window</text>
+      <text x="327" y="280" class="t-small">exact · O(limit) memory per key</text>
+      <rect x="606" y="214" width="270" height="76" rx="8" class="box-2"/>
+      <text x="741" y="235" text-anchor="middle" class="t-body">TokenBucket</text>
+      <line x1="606" y1="244" x2="876" y2="244" class="grid-line"/>
+      <text x="618" y="262" class="t-small">(tokens, last refill) per key</text>
+      <text x="618" y="280" class="t-small">bursts ≤ capacity · avg = rate</text>
+      <line x1="159" y1="214" x2="377.25" y2="144" class="edge dashed" marker-end="url(#lld-fig3-ahm)"/>
+      <line x1="450" y1="214" x2="450" y2="144" class="edge dashed" marker-end="url(#lld-fig3-ahm)"/>
+      <line x1="741" y1="214" x2="522.75" y2="144" class="edge dashed" marker-end="url(#lld-fig3-ahm)"/>
+      <text x="470" y="190" class="t-small t-muted">implements</text>
+      <text x="24" y="320" class="t-small t-muted">every algorithm takes an injected clock (integer milliseconds) and guards its per-key state with a lock</text>
+    </svg>
+  </div>
+  <figcaption><b>The interface is one method.</b> That is what makes the algorithms swappable per route or per tenant from configuration. Everything that differs (state per key, memory, burst behaviour) lives inside each implementation.</figcaption>
+</figure>
+
+
+<p>The three algorithms answer “how many requests in the last T?” with different trade-offs. Knowing these trade-offs cold is most of the interview.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Algorithm</th><th>State per key</th><th>Accuracy</th><th>Bursts</th><th>Use when</th></tr></thead>
+  <tbody>
+    <tr><td><b>Fixed window</b></td><td>Window index and a counter</td><td>Approximate: up to 2× the limit across a window boundary</td><td>Allowed at edges</td><td>Cheap quotas where edge bursts do not matter (daily API quotas)</td></tr>
+    <tr><td><b>Sliding window log</b></td><td>Timestamps of accepted requests in the window</td><td>Exact</td><td>Never more than the limit in any window</td><td>Low limits where precision matters (login attempts, OTP sends)</td></tr>
+    <tr><td><b>Sliding window counter</b> (not coded)</td><td>Two counters</td><td>Approximate: weights the previous window by its overlap</td><td>Smoothed</td><td>High-volume limits where the log would be too big</td></tr>
+    <tr><td><b>Token bucket</b></td><td>Token count and last refill time</td><td>Average rate exact over time</td><td>Up to the bucket capacity, by design</td><td>APIs that should allow short bursts; this is what API Gateway throttling uses</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="code-tabs">
+<pre><code class="language-python">import threading
+from collections import deque
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+Clock = Callable[[], float]
+
+
+class RateLimiter(Protocol):
+    def allow(self, key: str) -&gt; bool: ...
+
+
+class FixedWindow:
+    """Count per key per window [k*w, (k+1)*w). O(1) memory per key. Allows bursts of 2x at window edges."""
+    def __init__(self, limit: int, window: float, clock: Clock) -&gt; None:
+        self.limit, self.window, self.clock = limit, window, clock
+        self._state: dict[str, tuple[int, int]] = {}            # key -&gt; (window index, count)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -&gt; bool:
+        with self._lock:
+            idx = int(self.clock() // self.window)
+            w, count = self._state.get(key, (idx, 0))
+            if w != idx:
+                w, count = idx, 0
+            if count &gt;= self.limit:
+                return False
+            self._state[key] = (w, count + 1)
+            return True
+
+
+class SlidingWindowLog:
+    """Exact: at most `limit` requests in any window of length `window`. O(limit) memory per key."""
+    def __init__(self, limit: int, window: float, clock: Clock) -&gt; None:
+        self.limit, self.window, self.clock = limit, window, clock
+        self._logs: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -&gt; bool:
+        with self._lock:
+            now = self.clock()
+            log = self._logs.setdefault(key, deque())
+            while log and log[0] &lt;= now - self.window:          # window is (now - window, now]
+                log.popleft()
+            if len(log) &gt;= self.limit:
+                return False
+            log.append(now)
+            return True
+
+
+@dataclass
+class _Bucket:
+    tokens: float
+    last: float
+
+
+class TokenBucket:
+    """Bucket of `capacity` tokens refilled at `rate` per second; each request takes one.
+    Allows bursts up to capacity, long-run average of `rate`. O(1) memory per key."""
+    def __init__(self, capacity: int, rate: float, clock: Clock) -&gt; None:
+        self.capacity, self.rate, self.clock = capacity, rate, clock
+        self._buckets: dict[str, _Bucket] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -&gt; bool:
+        with self._lock:
+            now = self.clock()
+            b = self._buckets.setdefault(key, _Bucket(self.capacity, now))
+            b.tokens = min(self.capacity, b.tokens + (now - b.last) * self.rate)   # lazy refill
+            b.last = now
+            if b.tokens &lt; 1:
+                return False
+            b.tokens -= 1
+            return True
+
+
+ALGORITHMS: dict[str, Callable[..., RateLimiter]] = {
+    "fixed_window": FixedWindow, "sliding_log": SlidingWindowLog, "token_bucket": TokenBucket,
+}
+
+
+def create_limiter(algorithm: str, clock: Clock, **cfg) -&gt; RateLimiter:
+    if algorithm not in ALGORITHMS:
+        raise ValueError(f"unknown algorithm {algorithm!r}; choose from {sorted(ALGORITHMS)}")
+    return ALGORITHMS[algorithm](clock=clock, **cfg)
+
+
+if __name__ == "__main__":
+    import random
+    from concurrent.futures import ThreadPoolExecutor
+    now = [0.0]
+    clock = lambda: now[0]
+
+    def burst(lim: RateLimiter, n: int, key: str = "u1") -&gt; int:
+        return sum(lim.allow(key) for _ in range(n))
+
+    # Fixed window lets 2x the limit through across a boundary.
+    fw = create_limiter("fixed_window", clock, limit=5, window=1.0)
+    now[0] = 0.75
+    assert burst(fw, 5) == 5
+    now[0] = 1.0
+    assert burst(fw, 5) == 5                    # 10 requests in 0.25 s
+    # Sliding log does not.
+    sl = create_limiter("sliding_log", clock, limit=5, window=1.0)
+    now[0] = 0.75
+    assert burst(sl, 5) == 5
+    now[0] = 1.0
+    assert burst(sl, 5) == 0
+    now[0] = 1.75
+    assert burst(sl, 5) == 5                    # the 0.75 requests have left the window
+    assert burst(sl, 1, key="u2") == 1          # keys are independent
+
+    tb = create_limiter("token_bucket", clock, capacity=5, rate=2.0)
+    now[0] = 10.0
+    assert burst(tb, 6) == 5                    # burst up to capacity
+    now[0] = 10.5
+    assert burst(tb, 2) == 1                    # 0.5 s * 2 tokens/s = 1 token
+    now[0] = 100.0
+    assert burst(tb, 10) == 5                   # refill is capped at capacity
+
+    # Property: the sliding log never admits more than `limit` in any window.
+    rng = random.Random(11)
+    lim = SlidingWindowLog(3, 1.0, clock)
+    admitted = []
+    now[0] = 0.0
+    for _ in range(2_000):
+        now[0] += rng.choice([0.0, 0.05, 0.1, 0.3])
+        if lim.allow("k"):
+            admitted.append(now[0])
+    for i, t in enumerate(admitted):
+        in_window = [x for x in admitted[i:] if x &lt; t + 1.0]
+        assert len(in_window) &lt;= 3
+
+    # Concurrency: 64 threads, frozen clock, capacity 10 -&gt; exactly 10 admitted.
+    now[0] = 500.0
+    shared = TokenBucket(10, 1.0, clock)
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        results = list(pool.map(lambda _: shared.allow("hot"), range(64)))
+    assert sum(results) == 10
+    try:
+        create_limiter("leaky", clock)
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.LongSupplier;
+
+public class RateLimiterLib {
+
+    interface RateLimiter { boolean allow(String key); }
+
+    /** Count per key per window. O(1) memory per key; bursts of 2x possible at window edges. */
+    static final class FixedWindow implements RateLimiter {
+        private final int limit; private final long windowMs; private final LongSupplier clock;
+        private final Map&lt;String, long[]&gt; state = new HashMap&lt;&gt;();     // key -&gt; {windowIndex, count}
+        FixedWindow(int limit, long windowMs, LongSupplier clock) { this.limit = limit; this.windowMs = windowMs; this.clock = clock; }
+        public synchronized boolean allow(String key) {
+            long idx = clock.getAsLong() / windowMs;
+            long[] s = state.computeIfAbsent(key, k -&gt; new long[]{idx, 0});
+            if (s[0] != idx) { s[0] = idx; s[1] = 0; }
+            if (s[1] &gt;= limit) return false;
+            s[1]++;
+            return true;
+        }
+    }
+
+    /** Exact: at most `limit` requests in any window (now - windowMs, now]. O(limit) memory per key. */
+    static final class SlidingWindowLog implements RateLimiter {
+        private final int limit; private final long windowMs; private final LongSupplier clock;
+        private final Map&lt;String, Deque&lt;Long&gt;&gt; logs = new HashMap&lt;&gt;();
+        SlidingWindowLog(int limit, long windowMs, LongSupplier clock) { this.limit = limit; this.windowMs = windowMs; this.clock = clock; }
+        public synchronized boolean allow(String key) {
+            long now = clock.getAsLong();
+            Deque&lt;Long&gt; log = logs.computeIfAbsent(key, k -&gt; new ArrayDeque&lt;&gt;());
+            while (!log.isEmpty() &amp;&amp; log.peekFirst() &lt;= now - windowMs) log.pollFirst();
+            if (log.size() &gt;= limit) return false;
+            log.addLast(now);
+            return true;
+        }
+    }
+
+    /** Capacity tokens, refilled at ratePerSec; bursts up to capacity. O(1) memory per key. */
+    static final class TokenBucket implements RateLimiter {
+        private final int capacity; private final double ratePerSec; private final LongSupplier clock;
+        private final Map&lt;String, double[]&gt; buckets = new HashMap&lt;&gt;();  // key -&gt; {tokens, lastMs}
+        TokenBucket(int capacity, double ratePerSec, LongSupplier clock) { this.capacity = capacity; this.ratePerSec = ratePerSec; this.clock = clock; }
+        public synchronized boolean allow(String key) {
+            long now = clock.getAsLong();
+            double[] b = buckets.computeIfAbsent(key, k -&gt; new double[]{capacity, now});
+            b[0] = Math.min(capacity, b[0] + (now - b[1]) * ratePerSec / 1000.0);   // lazy refill
+            b[1] = now;
+            if (b[0] &lt; 1) return false;
+            b[0] -= 1;
+            return true;
+        }
+    }
+
+    static RateLimiter create(String algorithm, Map&lt;String, Number&gt; cfg, LongSupplier clock) {
+        return switch (algorithm) {
+            case "fixed_window" -&gt; new FixedWindow(cfg.get("limit").intValue(), cfg.get("windowMs").longValue(), clock);
+            case "sliding_log" -&gt; new SlidingWindowLog(cfg.get("limit").intValue(), cfg.get("windowMs").longValue(), clock);
+            case "token_bucket" -&gt; new TokenBucket(cfg.get("capacity").intValue(), cfg.get("rate").doubleValue(), clock);
+            default -&gt; throw new IllegalArgumentException("unknown algorithm " + algorithm);
+        };
+    }
+
+    static int burst(RateLimiter l, int n, String key) {
+        int ok = 0;
+        for (int i = 0; i &lt; n; i++) if (l.allow(key)) ok++;
+        return ok;
+    }
+
+    public static void main(String[] args) throws Exception {
+        long[] now = {0};
+        LongSupplier clock = () -&gt; now[0];
+
+        RateLimiter fw = create("fixed_window", Map.of("limit", 5, "windowMs", 1000), clock);
+        now[0] = 900;  check(burst(fw, 5, "u1") == 5);
+        now[0] = 1000; check(burst(fw, 5, "u1") == 5);          // 10 requests in 100 ms
+
+        RateLimiter sl = create("sliding_log", Map.of("limit", 5, "windowMs", 1000), clock);
+        now[0] = 900;  check(burst(sl, 5, "u1") == 5);
+        now[0] = 1000; check(burst(sl, 5, "u1") == 0);
+        now[0] = 1900; check(burst(sl, 5, "u1") == 5);          // integer millis: no float edge cases
+        check(burst(sl, 1, "u2") == 1);
+
+        RateLimiter tb = create("token_bucket", Map.of("capacity", 5, "rate", 2.0), clock);
+        now[0] = 10_000; check(burst(tb, 6, "u1") == 5);
+        now[0] = 10_500; check(burst(tb, 2, "u1") == 1);
+        now[0] = 100_000; check(burst(tb, 10, "u1") == 5);
+
+        // Property: the sliding log never admits more than `limit` in any window.
+        Random rng = new Random(11);
+        SlidingWindowLog lim = new SlidingWindowLog(3, 1000, clock);
+        List&lt;Long&gt; admitted = new ArrayList&lt;&gt;();
+        now[0] = 0;
+        long[] steps = {0, 50, 100, 300};
+        for (int i = 0; i &lt; 2000; i++) {
+            now[0] += steps[rng.nextInt(4)];
+            if (lim.allow("k")) admitted.add(now[0]);
+        }
+        for (int i = 0; i &lt; admitted.size(); i++) {
+            int c = 0;
+            for (int j = i; j &lt; admitted.size() &amp;&amp; admitted.get(j) &lt; admitted.get(i) + 1000; j++) c++;
+            check(c &lt;= 3);
+        }
+
+        // Concurrency: 64 threads, frozen clock, capacity 10 -&gt; exactly 10 admitted.
+        now[0] = 500_000;
+        TokenBucket shared = new TokenBucket(10, 1.0, clock);
+        ExecutorService pool = Executors.newFixedThreadPool(64);
+        List&lt;Future&lt;Boolean&gt;&gt; fs = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 64; i++) fs.add(pool.submit(() -&gt; shared.allow("hot")));
+        int ok = 0;
+        for (Future&lt;Boolean&gt; f : fs) if (f.get()) ok++;
+        pool.shutdown();
+        check(ok == 10);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The first checks show the fixed window’s weakness: five requests just before a boundary and five at it are all admitted, ten in a quarter of a second against a limit of five per second, while the sliding log admits none of the second five. The property test checks that the sliding log never admits more than the limit in any window. The Java version uses integer milliseconds; the Python version’s test times are chosen to be exact in binary floating point, because with float timestamps a boundary check such as <code>0.9 ≤ 1.9 − 1.0</code> is false (the subtraction gives 0.8999999999999999). In production, use integer nanoseconds from a monotonic clock.</p>
+
+<p><strong>Key decisions.</strong> One interface with one method, so the algorithm is a configuration choice. A factory turns configuration into an instance and fails fast on unknown names. Each limiter keeps per-key state in a map guarded by one lock; that is simple and correct, and the lock is held for microseconds. If profiling shows contention on hot keys, stripe the lock by key hash, or use a <code>ConcurrentHashMap</code> with atomic per-key updates (<code>compute</code>). Refill in the token bucket is lazy: tokens are topped up when a request arrives, based on elapsed time, so there is no background thread per key.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: per-instance limits in a fleet</p>
+  <p>The library enforces 100 requests per minute <em>per process</em>. Deploy 10 instances behind a load balancer and the real limit is up to 1,000, and it changes every time auto scaling adds an instance. For a global limit you need shared state: a Redis counter or token bucket updated with an atomic script, a DynamoDB counter with conditional updates, or an approximate scheme where each instance gets limit ÷ instances and rebalances. Ask in the clarify step: “per instance or global?” The in-memory library is still the right answer for the round; mentioning the distributed version is the senior signal. See <a href="patterns-resilience.html#rate-limiting">rate limiting and load shedding</a> for where it sits in an architecture.</p>
+</aside>
+
+<p><strong>How it extends.</strong> A sliding window counter: a fourth class, one registry entry. Different limits per tier: wrap the factory in a policy lookup (<code>limits_for(plan)</code>). Returning “retry after N ms” instead of a boolean: change the interface to return a decision object (<code>allowed</code>, <code>retry_after</code>), which every algorithm can compute (the token bucket from the token deficit, the log from its oldest timestamp). Memory: evict idle keys (an LRU over keys, or a TTL equal to the window) so a scan of a million IPs does not leak a million entries.</p>
+
+<h3 id="splitwise">(d) Expense sharing with debt simplification</h3>
+
+<p><strong>Requirements.</strong> Users add expenses: who paid, how much, among whom, and how to split (equally, exact amounts, or percentages). Show each user’s balance. Produce a settle-up plan: a list of transfers that clears every balance, with as few transfers as reasonably possible. Amounts in rupees with paise.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 280" role="img" aria-label="Class diagram. ExpenseBook holds net balances and uses a SplitStrategy; EqualSplit, ExactSplit and PercentSplit implement it. settleUp uses a greedy algorithm over balances.">
+      <defs>
+        <marker id="lld-fig4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="lld-fig4-ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="lld-fig4-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Expense sharing: balances, not a ledger of who owes whom</text>
+      <text x="16" y="48" class="t-small t-muted">every expense updates net balances; settling up is computed from balances alone</text>
+      <rect x="24" y="76" width="330" height="94" rx="8" class="box-accent"/>
+      <text x="189" y="97" text-anchor="middle" class="t-body">ExpenseBook</text>
+      <line x1="24" y1="106" x2="354" y2="106" class="grid-line"/>
+      <text x="36" y="124" class="t-small">balance: user → paise (sums to 0)</text>
+      <text x="36" y="142" class="t-small">addExpense(payer, amount, users, split)</text>
+      <text x="36" y="160" class="t-small">settleUp(): list of transfers</text>
+      <rect x="500" y="76" width="300" height="72" rx="8" class="box"/>
+      <text x="650" y="92" text-anchor="middle" class="t-small t-muted">«interface»</text>
+      <text x="650" y="110" text-anchor="middle" class="t-body">SplitStrategy</text>
+      <line x1="500" y1="120" x2="800" y2="120" class="grid-line"/>
+      <text x="512" y="138" class="t-small">shares(amount, users): user → paise</text>
+      <line x1="354" y1="110" x2="498" y2="110" class="edge-strong" marker-end="url(#lld-fig4-ah)"/>
+      <text x="426" y="101" text-anchor="middle" class="t-small">uses</text>
+      <rect x="440" y="220" width="130" height="36" rx="8" class="box-2"/>
+      <text x="505" y="241" text-anchor="middle" class="t-body">EqualSplit</text>
+      <rect x="585" y="220" width="130" height="36" rx="8" class="box-2"/>
+      <text x="650" y="241" text-anchor="middle" class="t-body">ExactSplit</text>
+      <rect x="730" y="220" width="140" height="36" rx="8" class="box-2"/>
+      <text x="800" y="241" text-anchor="middle" class="t-body">PercentSplit</text>
+      <line x1="505" y1="220" x2="606.5" y2="150" class="edge dashed" marker-end="url(#lld-fig4-ahm)"/>
+      <line x1="650" y1="220" x2="650" y2="150" class="edge dashed" marker-end="url(#lld-fig4-ahm)"/>
+      <line x1="800" y1="220" x2="695" y2="150" class="edge dashed" marker-end="url(#lld-fig4-ahm)"/>
+      <text x="440" y="172" class="t-small t-muted">implements</text>
+      <rect x="24" y="200" width="330" height="56" rx="8" class="box-2"/>
+      <text x="189" y="223" text-anchor="middle" class="t-body">settleUp: greedy</text>
+      <text x="189" y="243" text-anchor="middle" class="t-small t-muted">max debtor → max creditor; ≤ n − 1 transfers</text>
+      <line x1="189" y1="170" x2="189" y2="198" class="edge-strong" marker-end="url(#lld-fig4-ah)"/>
+    </svg>
+  </div>
+  <figcaption><b>Store net balances, derive transfers.</b> Keeping only a balance per user makes the core invariant (balances sum to zero) one line to check, and makes settling up independent of how many expenses were added. Split rules vary, so they are strategies.</figcaption>
+</figure>
+
+
+<p><strong>Key decisions.</strong></p>
+<ul>
+  <li><b>Track net balances, not pairwise debts.</b> For settling up, only each person’s net position matters: positive means the group owes them, negative means they owe the group. One map, one invariant: balances always sum to zero. (If the product must show “you owe Bala ₹300” per pair, keep a pairwise ledger as well; the settle-up still works from net balances.)</li>
+  <li><b>Split rules are strategies.</b> Equal, exact and percent differ in input and validation, and new ones will come (by shares, by item). Each validates its own input: exact amounts must add up to the total; percentages must add up to 100.</li>
+  <li><b>Integer paise, deterministic remainders.</b> ₹1,000 split three ways is 33,333.33 paise each, which does not exist. Give the leftover paise to the first participants in a fixed order, so totals always match exactly and results are reproducible. Floating point here produces balances like 0.0000000001 that never settle.</li>
+  <li><b>Greedy settle-up, honestly labelled.</b> Repeatedly match the largest debtor with the largest creditor and transfer the smaller of the two amounts. Each transfer zeroes at least one person (and the last transfer zeroes two), so with n people who have non-zero balances, it uses at most n − 1 transfers. Two max-heaps make each step O(log n).</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Protocol
+
+
+class SplitStrategy(Protocol):
+    def shares(self, amount: int, users: list[str]) -&gt; dict[str, int]: ...
+
+
+def _spread(amount: int, weights: list[int], users: list[str]) -&gt; dict[str, int]:
+    """Split in proportion to integer weights; leftover paise go to the first users, deterministically."""
+    total = sum(weights)
+    base = [amount * w // total for w in weights]
+    for i in range(amount - sum(base)):
+        base[i] += 1
+    return dict(zip(users, base))
+
+
+class EqualSplit:
+    def shares(self, amount: int, users: list[str]) -&gt; dict[str, int]:
+        return _spread(amount, [1] * len(users), users)
+
+
+@dataclass
+class ExactSplit:
+    amounts: dict[str, int]
+    def shares(self, amount: int, users: list[str]) -&gt; dict[str, int]:
+        if set(self.amounts) != set(users) or sum(self.amounts.values()) != amount:
+            raise ValueError("exact amounts must cover every user and add up to the total")
+        return dict(self.amounts)
+
+
+@dataclass
+class PercentSplit:
+    percents: dict[str, int]
+    def shares(self, amount: int, users: list[str]) -&gt; dict[str, int]:
+        if set(self.percents) != set(users) or sum(self.percents.values()) != 100:
+            raise ValueError("percentages must cover every user and add up to 100")
+        return _spread(amount, [self.percents[u] for u in users], users)
+
+
+class ExpenseBook:
+    """Net balance per user, in paise: positive = is owed money, negative = owes money.
+    Invariant: balances always sum to zero."""
+    def __init__(self) -&gt; None:
+        self.balance: dict[str, int] = defaultdict(int)
+
+    def add_expense(self, payer: str, amount: int, users: list[str], split: SplitStrategy) -&gt; None:
+        if amount &lt;= 0 or not users:
+            raise ValueError("amount must be positive and users non-empty")
+        shares = split.shares(amount, users)
+        self.balance[payer] += amount
+        for user, share in shares.items():
+            self.balance[user] -= share
+
+    def settle_up(self) -&gt; list[tuple[str, str, int]]:
+        """Greedy: the largest debtor pays the largest creditor, repeatedly.
+        At most n - 1 transfers for n non-zero balances (each transfer zeroes at least one person).
+        NOT always the minimum: finding the minimum number of transfers is NP-hard."""
+        creditors = [(-amt, u) for u, amt in self.balance.items() if amt &gt; 0]
+        debtors = [(amt, u) for u, amt in self.balance.items() if amt &lt; 0]
+        heapq.heapify(creditors)
+        heapq.heapify(debtors)
+        transfers = []
+        while creditors:
+            c_amt, c = heapq.heappop(creditors)
+            d_amt, d = heapq.heappop(debtors)
+            x = min(-c_amt, -d_amt)
+            transfers.append((d, c, x))
+            if -c_amt &gt; x:
+                heapq.heappush(creditors, (c_amt + x, c))
+            if -d_amt &gt; x:
+                heapq.heappush(debtors, (d_amt + x, d))
+        return transfers
+
+
+def min_transfers(balances: list[int]) -&gt; int:
+    """Exact optimum, exponential: n minus the max number of disjoint zero-sum groups."""
+    v = [b for b in balances if b]
+    m = len(v)
+    sums = [0] * (1 &lt;&lt; m)
+    best = [0] * (1 &lt;&lt; m)
+    for mask in range(1, 1 &lt;&lt; m):
+        low = (mask &amp; -mask).bit_length() - 1
+        sums[mask] = sums[mask ^ (1 &lt;&lt; low)] + v[low]
+        best[mask] = max(best[mask ^ (1 &lt;&lt; i)] for i in range(m) if mask &gt;&gt; i &amp; 1) + (sums[mask] == 0)
+    return m - best[(1 &lt;&lt; m) - 1] if m else 0
+
+
+if __name__ == "__main__":
+    import random
+    book = ExpenseBook()
+    book.add_expense("asha", 100_000, ["asha", "bala", "chetan"], EqualSplit())   # Rs 1000 dinner
+    assert dict(book.balance) == {"asha": 66_666, "bala": -33_333, "chetan": -33_333}
+    book.add_expense("bala", 50_000, ["asha", "bala"], ExactSplit({"asha": 20_000, "bala": 30_000}))
+    book.add_expense("chetan", 30_000, ["asha", "chetan"], PercentSplit({"asha": 70, "chetan": 30}))
+    assert sum(book.balance.values()) == 0                      # the invariant
+    plan = book.settle_up()
+    after = dict(book.balance)
+    for payer, payee, amt in plan:
+        after[payer] += amt
+        after[payee] -= amt
+    assert all(v == 0 for v in after.values())
+    try:
+        book.add_expense("asha", 100, ["asha", "bala"], PercentSplit({"asha": 60, "bala": 30}))
+        raise AssertionError("bad percentages accepted")
+    except ValueError:
+        pass
+
+    # Greedy is not optimal: Asha owes 400, Bala owes 300; Chetan, Divya, Esha are owed 200, 200, 300.
+    tricky = ExpenseBook()
+    tricky.balance.update({"asha": -40_000, "bala": -30_000, "chetan": 20_000, "divya": 20_000, "esha": 30_000})
+    greedy_plan = tricky.settle_up()
+    assert len(greedy_plan) == 4
+    assert min_transfers(list(tricky.balance.values())) == 3   # bala-&gt;esha, asha-&gt;chetan, asha-&gt;divya
+
+    rng = random.Random(5)
+    for _ in range(500):                                        # greedy always settles, within n - 1
+        b = ExpenseBook()
+        n = rng.randint(2, 7)
+        vals = [rng.randint(-50, 50) * 100 for _ in range(n - 1)]
+        vals.append(-sum(vals))
+        b.balance.update({f"u{i}": v for i, v in enumerate(vals)})
+        plan = b.settle_up()
+        nonzero = sum(1 for v in vals if v)
+        assert len(plan) &lt;= max(0, nonzero - 1) and len(plan) &gt;= min_transfers(vals)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class SplitwiseDemo {
+
+    interface SplitStrategy { Map&lt;String, Long&gt; shares(long amount, List&lt;String&gt; users); }
+
+    /** Proportional split by integer weights; leftover paise go to the first users, deterministically. */
+    static Map&lt;String, Long&gt; spread(long amount, List&lt;Integer&gt; weights, List&lt;String&gt; users) {
+        long total = weights.stream().mapToLong(Integer::longValue).sum();
+        Map&lt;String, Long&gt; out = new LinkedHashMap&lt;&gt;();
+        long used = 0;
+        for (int i = 0; i &lt; users.size(); i++) {
+            long s = amount * weights.get(i) / total;
+            out.put(users.get(i), s);
+            used += s;
+        }
+        for (int i = 0; i &lt; amount - used; i++) out.merge(users.get(i), 1L, Long::sum);
+        return out;
+    }
+
+    static final SplitStrategy EQUAL = (amount, users) -&gt; spread(amount, users.stream().map(u -&gt; 1).toList(), users);
+
+    record ExactSplit(Map&lt;String, Long&gt; amounts) implements SplitStrategy {
+        public Map&lt;String, Long&gt; shares(long amount, List&lt;String&gt; users) {
+            if (!amounts.keySet().equals(new java.util.HashSet&lt;&gt;(users))
+                || amounts.values().stream().mapToLong(Long::longValue).sum() != amount)
+                throw new IllegalArgumentException("exact amounts must cover every user and add up");
+            return amounts;
+        }
+    }
+
+    record PercentSplit(Map&lt;String, Integer&gt; percents) implements SplitStrategy {
+        public Map&lt;String, Long&gt; shares(long amount, List&lt;String&gt; users) {
+            if (!percents.keySet().equals(new java.util.HashSet&lt;&gt;(users))
+                || percents.values().stream().mapToInt(Integer::intValue).sum() != 100)
+                throw new IllegalArgumentException("percentages must cover every user and add up to 100");
+            return spread(amount, users.stream().map(percents::get).toList(), users);
+        }
+    }
+
+    record Transfer(String from, String to, long amount) {}
+    record Entry(String user, long amount) {}
+
+    /** Net balances in paise: positive = is owed, negative = owes. Invariant: they sum to zero. */
+    static final class ExpenseBook {
+        final Map&lt;String, Long&gt; balance = new HashMap&lt;&gt;();
+
+        void addExpense(String payer, long amount, List&lt;String&gt; users, SplitStrategy split) {
+            if (amount &lt;= 0 || users.isEmpty()) throw new IllegalArgumentException("bad expense");
+            Map&lt;String, Long&gt; shares = split.shares(amount, users);
+            balance.merge(payer, amount, Long::sum);
+            shares.forEach((u, s) -&gt; balance.merge(u, -s, Long::sum));
+        }
+
+        /** Greedy largest-debtor-pays-largest-creditor: at most n-1 transfers, not always minimal (NP-hard). */
+        List&lt;Transfer&gt; settleUp() {
+            Comparator&lt;Entry&gt; bigFirst = Comparator.comparingLong(Entry::amount).reversed().thenComparing(Entry::user);
+            PriorityQueue&lt;Entry&gt; creditors = new PriorityQueue&lt;&gt;(bigFirst), debtors = new PriorityQueue&lt;&gt;(bigFirst);
+            balance.forEach((u, a) -&gt; {
+                if (a &gt; 0) creditors.add(new Entry(u, a));
+                if (a &lt; 0) debtors.add(new Entry(u, -a));
+            });
+            List&lt;Transfer&gt; out = new ArrayList&lt;&gt;();
+            while (!creditors.isEmpty()) {
+                Entry c = creditors.poll(), d = debtors.poll();
+                long x = Math.min(c.amount(), d.amount());
+                out.add(new Transfer(d.user(), c.user(), x));
+                if (c.amount() &gt; x) creditors.add(new Entry(c.user(), c.amount() - x));
+                if (d.amount() &gt; x) debtors.add(new Entry(d.user(), d.amount() - x));
+            }
+            return out;
+        }
+    }
+
+    /** Exact optimum (exponential): n minus the maximum number of disjoint zero-sum groups. */
+    static int minTransfers(List&lt;Long&gt; balances) {
+        long[] v = balances.stream().filter(b -&gt; b != 0).mapToLong(Long::longValue).toArray();
+        int m = v.length;
+        if (m == 0) return 0;
+        long[] sums = new long[1 &lt;&lt; m];
+        int[] best = new int[1 &lt;&lt; m];
+        for (int mask = 1; mask &lt; 1 &lt;&lt; m; mask++) {
+            int low = Integer.numberOfTrailingZeros(mask);
+            sums[mask] = sums[mask ^ (1 &lt;&lt; low)] + v[low];
+            int b = 0;
+            for (int i = 0; i &lt; m; i++) if ((mask &gt;&gt; i &amp; 1) == 1) b = Math.max(b, best[mask ^ (1 &lt;&lt; i)]);
+            best[mask] = b + (sums[mask] == 0 ? 1 : 0);
+        }
+        return m - best[(1 &lt;&lt; m) - 1];
+    }
+
+    public static void main(String[] args) {
+        ExpenseBook book = new ExpenseBook();
+        book.addExpense("asha", 100_000, List.of("asha", "bala", "chetan"), EQUAL);
+        check(book.balance.equals(Map.of("asha", 66_666L, "bala", -33_333L, "chetan", -33_333L)));
+        book.addExpense("bala", 50_000, List.of("asha", "bala"), new ExactSplit(Map.of("asha", 20_000L, "bala", 30_000L)));
+        book.addExpense("chetan", 30_000, List.of("asha", "chetan"), new PercentSplit(Map.of("asha", 70, "chetan", 30)));
+        check(book.balance.values().stream().mapToLong(Long::longValue).sum() == 0);
+        Map&lt;String, Long&gt; after = new HashMap&lt;&gt;(book.balance);
+        for (Transfer t : book.settleUp()) {
+            after.merge(t.from(), t.amount(), Long::sum);
+            after.merge(t.to(), -t.amount(), Long::sum);
+        }
+        check(after.values().stream().allMatch(x -&gt; x == 0));
+
+        ExpenseBook tricky = new ExpenseBook();
+        tricky.balance.putAll(Map.of("asha", -40_000L, "bala", -30_000L, "chetan", 20_000L, "divya", 20_000L, "esha", 30_000L));
+        check(tricky.settleUp().size() == 4);
+        check(minTransfers(new ArrayList&lt;&gt;(tricky.balance.values())) == 3);
+
+        Random rng = new Random(5);
+        for (int t = 0; t &lt; 500; t++) {
+            int n = 2 + rng.nextInt(6);
+            List&lt;Long&gt; vals = new ArrayList&lt;&gt;();
+            long sum = 0;
+            for (int i = 0; i &lt; n - 1; i++) { long x = (rng.nextInt(101) - 50) * 100L; vals.add(x); sum += x; }
+            vals.add(-sum);
+            ExpenseBook b = new ExpenseBook();
+            for (int i = 0; i &lt; n; i++) b.balance.put("u" + i, vals.get(i));
+            int plan = b.settleUp().size();
+            long nonzero = vals.stream().filter(x -&gt; x != 0).count();
+            check(plan &lt;= Math.max(0, nonzero - 1) &amp;&amp; plan &gt;= minTransfers(vals));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The randomised test checks two bounds for the greedy plan on 500 random groups: never more than n − 1 transfers, and never fewer than the true optimum, computed by an exact exponential algorithm (<code>min_transfers</code>). The exact algorithm is the useful insight: the minimum number of transfers equals the number of people with non-zero balances minus the maximum number of disjoint groups whose balances sum to zero, because each zero-sum group of k people can settle internally with k − 1 transfers and no fewer.</p>
+
+<p><strong>Greedy is not optimal.</strong> The test includes a case where it loses. Asha owes ₹400 and Bala owes ₹300; Chetan and Divya are each owed ₹200 and Esha is owed ₹300.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Greedy (largest debtor pays largest creditor)</th><th>Optimal (find zero-sum groups first)</th></tr></thead>
+  <tbody>
+    <tr><td>1. Asha → Esha ₹300 (Asha still owes 100)</td><td>1. Bala → Esha ₹300 (group {Bala, Esha} sums to zero)</td></tr>
+    <tr><td>2. Bala → Chetan ₹200 (Bala still owes 100)</td><td>2. Asha → Chetan ₹200</td></tr>
+    <tr><td>3. Asha → Divya ₹100</td><td>3. Asha → Divya ₹200</td></tr>
+    <tr><td>4. Bala → Divya ₹100</td><td></td></tr>
+    <tr><td><b>4 transfers</b></td><td><b>3 transfers</b></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Greedy took the biggest match first and broke up the natural pair (Bala’s 300 and Esha’s 300). Finding the minimum in general is <strong>NP-hard</strong>: deciding whether the balances can be split into many zero-sum groups contains subset-sum-style problems, so no known algorithm does it in polynomial time. In the round, say exactly that: “greedy gives at most n − 1 transfers in O(n log n); the exact minimum is NP-hard, and for small groups I could search for zero-sum subsets with a bitmask DP in O(2<sup>n</sup>·n).” A cheap improvement that often helps: before running greedy, match any debtor and creditor with exactly equal amounts (here, Bala and Esha). This is the <a href="moves-proof.html">Counterexample hunt</a> applied to your own algorithm, and the exchange-argument failure behind it is covered in <a href="dsa-greedy.html">Greedy &amp; the exchange argument</a>.</p>
+
+<details class="think">
+  <summary><span class="q">A product manager asks: “Can the app always show the minimum number of payments?” What do you say, in two sentences?</span></summary>
+  <div class="a">
+    <p>“For typical groups, yes in practice: groups are small, so we can compute the exact minimum quickly, and fall back to a simple method that needs at most one payment fewer than the number of people for large groups. Guaranteeing the true minimum for any group size is a mathematically hard problem, so for very large groups we’d show a good plan, not a provably minimal one.” That answer leads with what they get, gives the limit in plain words, and avoids saying “NP-hard” to someone who does not need the term.</p>
+  </div>
+</details>
+
+<p><strong>How it extends.</strong> Groups: a balance map per group, same code. Settling partially (“Asha paid Bala ₹150”): just another expense with an exact split, which is a nice property of the balance model. Currencies: store per-currency balances and settle per currency, or convert at expense time and record the rate. Audit history: keep the list of expenses (immutable records) and derive balances from it, which also lets you recompute balances if a split rule bug is found.</p>
+
+<h3 id="kv-store">(e) In-memory key-value store with nested transactions</h3>
+
+<p><strong>Requirements.</strong> Commands <code>SET key value</code>, <code>GET key</code> (prints the value or <code>NULL</code>), <code>DELETE key</code>, <code>BEGIN</code>, <code>ROLLBACK</code>, <code>COMMIT</code>. Transactions nest. <code>ROLLBACK</code> undoes only the innermost open transaction. <code>ROLLBACK</code> or <code>COMMIT</code> with no open transaction prints <code>NO TRANSACTION</code>. Reads should stay fast however deep the nesting.</p>
+
+<p><strong>Clarify COMMIT.</strong> This is the question that matters, and the problem statement often leaves it ambiguous. Two common semantics:</p>
+<ul>
+  <li><b>Commit innermost into parent</b> (used here): <code>COMMIT</code> closes the innermost transaction and folds its changes into the enclosing one. They become permanent only when the outermost transaction commits; rolling back the outer transaction still undoes them. This matches savepoint semantics in databases.</li>
+  <li><b>Commit everything</b>: <code>COMMIT</code> closes <em>all</em> open transactions and makes every change permanent. This is the variant in a well-known take-home problem (“simple database”), and it is easier: clear the undo stack.</li>
+</ul>
+<p>Ask which one they want. If they shrug, pick one, say it, and write a test that pins it down.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 286" role="img" aria-label="After SET a 10, BEGIN, SET a 20, SET b 5, BEGIN, DELETE a: the live map holds b = 5 and no a. The top undo log remembers a was 20; the level-1 log remembers a was 10 and b was missing.">
+      <defs>
+        <marker id="lld-fig5-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="lld-fig5-ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="lld-fig5-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Nested transactions with undo logs</text>
+      <text x="16" y="48" class="t-small t-muted">state after the commands on the left</text>
+      <text x="24" y="92" class="t-small">SET a 10</text>
+      <text x="24" y="114" class="t-small">BEGIN</text>
+      <text x="24" y="136" class="t-small">SET a 20</text>
+      <text x="24" y="158" class="t-small">SET b 5</text>
+      <text x="24" y="180" class="t-small">BEGIN</text>
+      <text x="24" y="202" class="t-small">DELETE a</text>
+      <rect x="150" y="76" width="180" height="76" rx="8" class="box-accent"/>
+      <text x="240" y="97" text-anchor="middle" class="t-body">live map</text>
+      <line x1="150" y1="106" x2="330" y2="106" class="grid-line"/>
+      <text x="162" y="124" class="t-small">b = 5</text>
+      <text x="162" y="142" class="t-small">a: absent</text>
+      <rect x="420" y="70" width="280" height="58" rx="8" class="box"/>
+      <text x="560" y="91" text-anchor="middle" class="t-body">undo log, level 2 (top)</text>
+      <line x1="420" y1="100" x2="700" y2="100" class="grid-line"/>
+      <text x="432" y="118" class="t-small">a: 20  (value before DELETE)</text>
+      <rect x="420" y="160" width="280" height="76" rx="8" class="box-2"/>
+      <text x="560" y="181" text-anchor="middle" class="t-body">undo log, level 1</text>
+      <line x1="420" y1="190" x2="700" y2="190" class="grid-line"/>
+      <text x="432" y="208" class="t-small">a: 10</text>
+      <text x="432" y="226" class="t-small">b: MISSING</text>
+      <text x="720" y="94" class="t-small">ROLLBACK: pop the</text>
+      <text x="720" y="112" class="t-small">top log, restore keys</text>
+      <text x="720" y="184" class="t-small">COMMIT: fold top</text>
+      <text x="720" y="202" class="t-small">into level 1; keep</text>
+      <text x="720" y="220" class="t-small">level 1’s older values</text>
+      <text x="24" y="268" class="t-small t-muted">GET reads only the live map, so it is O(1) at any depth; ROLLBACK and COMMIT cost O(keys touched in that transaction)</text>
+    </svg>
+  </div>
+  <figcaption><b>Remember the old value the first time a transaction touches a key.</b> That single rule makes rollback a replay of the top log, and makes commit a merge where the parent keeps its own, older memory of each key. The alternative design (a stack of overlay maps, read top-down) makes rollback O(1) but GET O(depth).</figcaption>
+</figure>
+
+
+<p><strong>Key decisions.</strong> There are two classic designs. <b>Overlay maps</b>: each transaction is a map of its changes (with a tombstone marker for deletes) stacked on the base; <code>GET</code> searches from the top down, so reads cost O(depth), rollback is O(1) (pop a map). <b>Undo logs</b> (used here): there is one live map, and each transaction keeps a log of the value each key had <em>before the transaction first touched it</em>, with a <code>MISSING</code> marker for keys that did not exist. Reads are a plain O(1) lookup; rollback replays the top log; commit merges the top log into its parent, where the parent keeps its own older entry if it has one. Databases use undo logs for the same reason: reads are far more common than rollbacks.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">_MISSING = object()          # "key did not exist" marker in undo logs
+
+
+class NoTransaction(Exception):
+    pass
+
+
+class TxKvStore:
+    """In-memory KV store with nested transactions.
+    Design: one live dict + a stack of undo logs. Each log remembers a key's value from before the
+    transaction first touched it. GET/SET/DELETE are O(1); ROLLBACK and COMMIT cost O(keys touched).
+    COMMIT folds the innermost transaction into its parent; changes become permanent only when the
+    outermost transaction commits."""
+
+    def __init__(self) -&gt; None:
+        self._data: dict[str, str] = {}
+        self._undo: list[dict[str, object]] = []
+
+    def _remember(self, key: str) -&gt; None:
+        if self._undo and key not in self._undo[-1]:          # first touch in this transaction only
+            self._undo[-1][key] = self._data.get(key, _MISSING)
+
+    def get(self, key: str) -&gt; str | None:
+        return self._data.get(key)
+
+    def set(self, key: str, value: str) -&gt; None:
+        self._remember(key)
+        self._data[key] = value
+
+    def delete(self, key: str) -&gt; None:
+        self._remember(key)
+        self._data.pop(key, None)
+
+    def begin(self) -&gt; None:
+        self._undo.append({})
+
+    def rollback(self) -&gt; None:
+        if not self._undo:
+            raise NoTransaction()
+        for key, old in self._undo.pop().items():
+            if old is _MISSING:
+                self._data.pop(key, None)
+            else:
+                self._data[key] = old
+
+    def commit(self) -&gt; None:
+        if not self._undo:
+            raise NoTransaction()
+        child = self._undo.pop()
+        if self._undo:                                       # parent keeps its OLDER remembered value
+            parent = self._undo[-1]
+            for key, old in child.items():
+                parent.setdefault(key, old)
+
+    def depth(self) -&gt; int:
+        return len(self._undo)
+
+
+def run(store: TxKvStore, script: str) -&gt; list[str]:
+    """Tiny command interpreter: SET k v | GET k | DELETE k | BEGIN | ROLLBACK | COMMIT."""
+    out = []
+    for line in script.strip().splitlines():
+        cmd, *args = line.split()
+        try:
+            match cmd.upper(), args:
+                case "SET", [k, v]: store.set(k, v)
+                case "GET", [k]: out.append(store.get(k) or "NULL")
+                case "DELETE", [k]: store.delete(k)
+                case "BEGIN", []: store.begin()
+                case "ROLLBACK", []: store.rollback()
+                case "COMMIT", []: store.commit()
+                case _: out.append(f"ERR unknown command: {line}")
+        except NoTransaction:
+            out.append("NO TRANSACTION")
+    return out
+
+
+if __name__ == "__main__":
+    import copy
+    import random
+    assert run(TxKvStore(), """
+        SET a 10
+        BEGIN
+        SET a 20
+        GET a
+        BEGIN
+        DELETE a
+        GET a
+        ROLLBACK
+        GET a
+        ROLLBACK
+        GET a
+        ROLLBACK
+    """) == ["20", "NULL", "20", "10", "NO TRANSACTION"]
+
+    assert run(TxKvStore(), """
+        BEGIN
+        SET x 1
+        BEGIN
+        SET x 2
+        SET y 9
+        COMMIT
+        GET x
+        GET y
+        ROLLBACK
+        GET x
+        GET y
+        COMMIT
+    """) == ["2", "9", "NULL", "NULL", "NO TRANSACTION"]   # inner COMMIT folded into outer, outer rolled back
+
+    # Randomised check against a model that snapshots the whole map on BEGIN.
+    rng = random.Random(9)
+    for _ in range(500):
+        store, live, snaps = TxKvStore(), {}, []
+        for _ in range(40):
+            op = rng.choice(["set", "set", "del", "begin", "end", "end", "get"])
+            k = rng.choice("abc")
+            if op == "set":
+                v = str(rng.randint(0, 9))
+                store.set(k, v)
+                live[k] = v
+            elif op == "del":
+                store.delete(k)
+                live.pop(k, None)
+            elif op == "begin":
+                store.begin()
+                snaps.append(copy.copy(live))
+            elif op == "end":
+                finish = rng.choice([store.rollback, store.commit])
+                if not snaps:
+                    try:
+                        finish()
+                        raise AssertionError("expected NoTransaction")
+                    except NoTransaction:
+                        pass
+                else:
+                    finish()
+                    snap = snaps.pop()
+                    if finish == store.rollback:
+                        live = snap          # rollback restores the state at BEGIN
+            assert all(store.get(x) == live.get(x) for x in "abc")
+            assert store.depth() == len(snaps)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Random;
+
+public class TxKvStore {
+
+    static final class NoTransactionException extends RuntimeException {}
+
+    // One live map + a stack of undo logs. A log maps key -&gt; value before the transaction first
+    // touched it (Optional.empty() = key was absent). GET/SET/DELETE O(1); ROLLBACK/COMMIT O(keys touched).
+    private final Map&lt;String, String&gt; data = new HashMap&lt;&gt;();
+    private final Deque&lt;Map&lt;String, Optional&lt;String&gt;&gt;&gt; undo = new ArrayDeque&lt;&gt;();
+
+    private void remember(String key) {
+        Map&lt;String, Optional&lt;String&gt;&gt; top = undo.peek();
+        if (top != null &amp;&amp; !top.containsKey(key)) top.put(key, Optional.ofNullable(data.get(key)));
+    }
+
+    String get(String key) { return data.get(key); }
+    void set(String key, String value) { remember(key); data.put(key, value); }
+    void delete(String key) { remember(key); data.remove(key); }
+    void begin() { undo.push(new HashMap&lt;&gt;()); }
+    int depth() { return undo.size(); }
+
+    void rollback() {
+        if (undo.isEmpty()) throw new NoTransactionException();
+        undo.pop().forEach((k, old) -&gt; {
+            if (old.isPresent()) data.put(k, old.get()); else data.remove(k);
+        });
+    }
+
+    /** Folds the innermost transaction into its parent; permanent only when the outermost commits. */
+    void commit() {
+        if (undo.isEmpty()) throw new NoTransactionException();
+        Map&lt;String, Optional&lt;String&gt;&gt; child = undo.pop();
+        Map&lt;String, Optional&lt;String&gt;&gt; parent = undo.peek();
+        if (parent != null) child.forEach(parent::putIfAbsent);    // parent keeps its older value
+    }
+
+    List&lt;String&gt; run(String script) {
+        List&lt;String&gt; out = new ArrayList&lt;&gt;();
+        for (String raw : script.strip().split("\n")) {
+            String[] p = raw.trim().split("\\s+");
+            try {
+                switch (p[0].toUpperCase()) {
+                    case "SET" -&gt; set(p[1], p[2]);
+                    case "GET" -&gt; out.add(Optional.ofNullable(get(p[1])).orElse("NULL"));
+                    case "DELETE" -&gt; delete(p[1]);
+                    case "BEGIN" -&gt; begin();
+                    case "ROLLBACK" -&gt; rollback();
+                    case "COMMIT" -&gt; commit();
+                    default -&gt; out.add("ERR unknown command: " + raw.trim());
+                }
+            } catch (NoTransactionException e) {
+                out.add("NO TRANSACTION");
+            }
+        }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check(new TxKvStore().run("""
+            SET a 10
+            BEGIN
+            SET a 20
+            GET a
+            BEGIN
+            DELETE a
+            GET a
+            ROLLBACK
+            GET a
+            ROLLBACK
+            GET a
+            ROLLBACK
+            """).equals(List.of("20", "NULL", "20", "10", "NO TRANSACTION")));
+
+        check(new TxKvStore().run("""
+            BEGIN
+            SET x 1
+            BEGIN
+            SET x 2
+            SET y 9
+            COMMIT
+            GET x
+            GET y
+            ROLLBACK
+            GET x
+            GET y
+            COMMIT
+            """).equals(List.of("2", "9", "NULL", "NULL", "NO TRANSACTION")));
+
+        // Randomised check against a model that snapshots the whole map on BEGIN.
+        Random rng = new Random(9);
+        String[] keys = {"a", "b", "c"};
+        for (int t = 0; t &lt; 500; t++) {
+            TxKvStore s = new TxKvStore();
+            Map&lt;String, String&gt; live = new HashMap&lt;&gt;();
+            Deque&lt;Map&lt;String, String&gt;&gt; snaps = new ArrayDeque&lt;&gt;();
+            for (int i = 0; i &lt; 40; i++) {
+                String k = keys[rng.nextInt(3)];
+                switch (rng.nextInt(6)) {
+                    case 0, 1 -&gt; { String v = String.valueOf(rng.nextInt(10)); s.set(k, v); live.put(k, v); }
+                    case 2 -&gt; { s.delete(k); live.remove(k); }
+                    case 3 -&gt; { s.begin(); snaps.push(new HashMap&lt;&gt;(live)); }
+                    default -&gt; {
+                        boolean rollback = rng.nextBoolean();
+                        if (snaps.isEmpty()) {
+                            try { if (rollback) s.rollback(); else s.commit(); throw new AssertionError("expected NO TRANSACTION"); }
+                            catch (NoTransactionException expected) { }
+                        } else {
+                            if (rollback) { s.rollback(); live = snaps.pop(); } else { s.commit(); snaps.pop(); }
+                        }
+                    }
+                }
+                for (String x : keys) check(java.util.Objects.equals(s.get(x), live.get(x)));
+                check(s.depth() == snaps.size());
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The first two scripts pin the semantics: delete then rollback restores, an inner commit is still undone by an outer rollback, and an unmatched <code>ROLLBACK</code> prints <code>NO TRANSACTION</code>. The randomised test runs 500 sequences of 40 random operations against a model that snapshots the whole map on <code>BEGIN</code>. The model is too slow for production (O(size) per <code>BEGIN</code>) but obviously correct, which is exactly what a reference model should be. Python’s <code>match</code> statement makes the command parser a readable table.</p>
+
+<p><strong>How it extends.</strong> A <code>COUNT value</code> command (how many keys hold this value) in O(1): maintain a value→count map, updated on every <code>SET</code> and <code>DELETE</code>, and restored on rollback by replaying the undo log through the same <code>set</code>/<code>delete</code> path (which is why the log stores old values rather than raw diffs). Concurrency: a single lock for a single-threaded command loop is enough; real multi-client isolation is a database problem (MVCC), and saying so is better than half-building it. Persistence: append every command to a write-ahead log and replay it on start-up.</p>
+
+<h3 id="elevator">(f) Elevator system: a design discussion</h3>
+
+<p>The elevator problem is usually asked as a discussion, or as a round where the simulation is less important than the model. It is the best LLD question for showing <strong>state machines</strong> and <strong>scheduling strategies</strong> together. Here is how to run the discussion without writing the full code.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Clarify: how many elevators and floors? Hall calls (up/down buttons on each floor) and car calls (buttons inside)? Capacity limits? Is the goal minimal average wait, minimal maximum wait, or energy? Is this a simulation with ticks, or event-driven?</li>
+  <li><span class="tag">O</span> Entities: <code>Elevator</code> (current floor, direction, state, set of target floors), <code>Request</code> (floor, direction or destination, timestamp), <code>Dispatcher</code> (assigns hall calls to elevators), <code>Scheduler</code> per elevator (orders its stops). State of one elevator: <code>IDLE</code>, <code>MOVING_UP</code>, <code>MOVING_DOWN</code>, <code>DOORS_OPEN</code> (and <code>MAINTENANCE</code>). Legal transitions form a small table, exactly like the order lifecycle in <a href="patterns-code.html#state">the State pattern</a>: you may not move with doors open; you may only open doors when stopped at a floor.</li>
+  <li><span class="tag">L</span> Small cases: one elevator at floor 0, calls at 5 (up) and 3 (down) while moving up. Should it stop at 3 on the way up? Not for a down call: the passenger wants to go down, and picking them up while going up takes them the wrong way first. That one case reveals the core rule: serve calls in the current direction, then reverse.</li>
+  <li class="wrong"><span class="tag">V</span> First idea: first-come-first-served. Serve requests in arrival order.</li>
+  <li class="wrong"><span class="tag">E</span> Counterexample: the car is at 1, requests arrive for 10, 2, 9, 3. FCFS travels 1→10→2→9→3, crossing the building four times, while passengers at 2 and 3 wait as it passes them. Throughput collapses under load.</li>
+  <li class="aha"><span class="tag">V</span> The <b>SCAN</b> algorithm (disk-head schedulers call it the elevator algorithm, for obvious reasons): keep moving in one direction, stopping at every requested floor on the way, and reverse only when there are no more requests ahead. <b>LOOK</b> is the common refinement that reverses at the last request rather than the last floor. Per elevator, keep two sorted sets: stops above and stops below the current floor.</li>
+  <li><span class="tag">E</span> Starvation check: can a request wait forever? With SCAN, no: every request is reached within roughly two sweeps of the building (finish the current sweep, then the return sweep), plus door time. Fairness and the worst-case wait are now bounded, which is an argument with a <a href="moves-proof.html">fuel gauge</a>: the distance to the farthest request in the current direction strictly shrinks until reversal.</li>
+  <li><span class="tag">D</span> Dispatching across elevators is a second strategy: nearest idle car, nearest car already moving towards the call in the right direction, or a cost function (estimated time to arrive, given current stops). Put it behind a <code>DispatchStrategy</code> interface. Real buildings also use <em>destination dispatch</em>, where passengers enter their destination floor in the lobby and the system groups them by destination.</li>
+</ol>
+
+<p><strong>What to show if asked for code.</strong> An <code>Elevator</code> class with a state enum and a <code>step()</code> method that moves one floor or opens doors; a <code>LookScheduler</code> with the two sorted sets; a <code>Dispatcher</code> with a pluggable strategy; a tick-driven simulation in <code>main</code> with assertions such as “doors are never open while moving” and “every request is served within a stated bound (about two sweeps plus door time)”. Concurrency: requests arrive on other threads, so the per-elevator stop sets are guarded by that elevator’s lock, and the dispatcher should not hold one elevator’s lock while taking another’s (lock ordering, to avoid deadlock).</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the simulation clock is a design decision</p>
+  <p>Elevator, traffic-light, game and scheduler problems all need time. Code that calls <code>sleep</code> and reads the wall clock is slow to test and non-deterministic. A <strong>discrete-event simulation</strong> keeps a priority queue of future events (door closes at t = 12, arrives at floor 5 at t = 17) and jumps the clock from event to event; a tick-based one advances a counter. Either way the clock is a value you control. <b>Use it:</b> in any LLD problem that involves time, inject the clock (as every design on this page does) and say why: “tests run in milliseconds and are deterministic.” It is one of the cheapest senior signals available.</p>
+</aside>
+
+<h2 id="talking">How to talk while coding</h2>
+
+<p>Silence for an hour is a common reason strong coders get weak feedback. The interviewer is grading your judgement, and judgement is invisible unless you narrate it. But narrating every keystroke is noise. Speak at <em>decision points</em>, in one or two sentences, then go back to typing.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Moment</th><th>Say something like</th></tr></thead>
+  <tbody>
+    <tr><td>After reading the problem</td><td>“Let me restate it and list the operations, then I have three questions that change the design.”</td></tr>
+    <tr><td>Introducing an interface</td><td>“Pricing is behind an interface because you said it will change; vehicle types are an enum because they only differ by spot size.”</td></tr>
+    <tr><td>Choosing a data structure</td><td>“Hash map plus linked list for O(1) get and evict; the heap is only for the sweeper, so <code>put</code> is O(log n). I’ll mention the O(1) variant later.”</td></tr>
+    <tr><td>Taking a shortcut</td><td>“I’m using one lock for the whole lot. It’s correct and simple; at gate speeds contention is negligible. Per-floor locks would be the next step.”</td></tr>
+    <tr><td>Stuck on a bug</td><td>“The fee is off by one hour. I suspect the ceiling at the exact hour boundary. Let me test exactly 3,600 seconds.” (Hypothesis, test.)</td></tr>
+    <tr><td>Running out of time</td><td>“I have ten minutes. I’ll get the demo and the concurrency test running, and describe the refund flow instead of building it.”</td></tr>
+    <tr><td>Walkthrough</td><td>Entities in one breath; then the interfaces and why; then the invariant and how it is protected; then what you would do next. Two minutes.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">When the interviewer disagrees with a choice</p>
+  <p>Do not defend by reflex, and do not cave by reflex. Restate their concern, give the reason for your choice in one sentence, and offer the alternative with its cost: “You’d prefer a class per vehicle type. I used an enum because the types have no different behaviour yet; if EVs need charging logic, I’d add a capability interface rather than a subclass. Want me to switch?” Often they are testing whether you can hold a position with reasons. Sometimes they know something about the next requirement. Either way, the question back keeps it a conversation.</p>
+</aside>
+
+<h2 id="surprise">Extending under a surprise requirement</h2>
+
+<p>Back to the hook: at minute 55, “add EV charging spots; only EVs may use them; they pay per kWh on top of parking.” Here is the change reasoned through, first against a typical rushed codebase, then against the design above.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> New facts: a new spot type (EV), a constraint (only EVs park there; can an EV also use a normal car spot when EV spots are full? Ask. Say the answer is yes), and a new fee component (energy, per kWh, measured at exit).</li>
+  <li class="wrong"><span class="tag">V</span> In the rushed codebase, vehicle types are subclasses (<code>Car</code>, <code>Bike</code>, <code>Truck</code>), allocation is an <code>if/else</code> on <code>instanceof</code> inside <code>park()</code>, and the fee is computed inline in <code>unpark()</code> with a <code>switch</code> on spot type. The instinct is to add <code>class ElectricCar extends Car</code>, another <code>instanceof</code> branch, and another <code>case</code>.</li>
+  <li class="wrong"><span class="tag">E</span> Count the edits: a new subclass, the allocation branch (with fallback to car spots, which is a second branch inside it), the fee switch, the ticket (it now needs kWh), and every <code>instanceof Car</code> check (which now also matches <code>ElectricCar</code>, silently, because it is a subclass: is that what each check intended?). Five files, each edit a chance to break cars. The subclass choice also creates a Liskov question nobody has time to answer at minute 55.</li>
+  <li class="aha"><span class="tag">O</span> In the strategy-based design, map the change onto the axes that already exist. Spot types: add <code>EV</code> to the enum. Which spot types a vehicle may use: change the one-line “fits” mapping from a single spot type to an ordered list of preferences (<code>EV → [EV, CAR]</code>). Energy fee: a new pricing component. Nothing in the lock, the ticket lifecycle or the allocation strategies changes.</li>
+  <li><span class="tag">V</span> Concretely: (1) <code>SpotType.EV</code>; (2) <code>VEHICLE_FITS["ev"] = [SpotType.EV, SpotType.CAR]</code> and <code>park</code> tries each in order inside the same lock; (3) <code>unpark(ticket_id, kwh=0)</code>; (4) an <code>EnergyPricing</code> that adds <code>kwh × rate</code> to whatever the time-based pricing returns, a <a href="patterns-code.html#decorator">Decorator</a> around the existing <code>PricingStrategy</code>.</li>
+  <li><span class="tag">E</span> Tests: an EV takes an EV spot first; with EV spots full it takes a car spot; a petrol car never gets an EV spot; the fee for 2 hours and 10 kWh is time fee plus energy fee; all old tests still pass unchanged.</li>
+  <li><span class="tag">D</span> Say: “Three small changes: a spot type, an ordered preference list per vehicle type, and an energy pricing decorator. The lock and allocation strategies are untouched, and the old tests still pass.” That sentence is the round.</li>
+</ol>
+
+<p>The general method for any surprise requirement is the same four questions: <b>Which existing axis of change does this fall on?</b> (Then it is a new implementation of an existing interface.) <b>Is it a new axis?</b> (Then introduce one interface, at the point where the variation enters.) <b>Does it change an invariant?</b> (Then the locking and tests must change too; say so.) <b>What do the old tests say?</b> (Run them before and after.) If you find yourself editing a <code>switch</code> in four places, stop and say: “This should be one interface; give me three minutes to extract it.” Interviewers usually value that more than the feature.</p>
+
+<details class="think">
+  <summary><span class="q">The interviewer adds: “EVs that finish charging should be moved to a normal spot so the charger is free.” Which part of the design does this stress, and what would you propose?</span></summary>
+  <div class="a">
+    <p>It stresses the ticket model and the invariant. Until now a ticket was bound to one spot for its whole life. Moving a car means a ticket can change spots, so the invariant becomes “each occupied spot belongs to exactly one active ticket, and each active ticket holds exactly one spot”, and the move must be atomic (take the new spot and free the old one under the same lock, or the car is briefly in two spots or none). Pricing may also need segments (time in an EV spot vs a car spot). A clean proposal: add <code>move(ticket_id, to_type)</code> to <code>ParkingLot</code> that reuses allocation for the destination and records spot history on the ticket. Mention the physical reality too: someone has to move the car, so this may really be a notification (“your car is charged, please move it”) plus an idle fee, which is a pricing change, not a parking-lot change. Questioning the requirement is part of step S.</p>
+  </div>
+</details>
+
+<h2 id="checklist">The machine-coding checklist</h2>
+
+<p>Keep this list next to you for practice rounds. After a few, it runs in your head.</p>
+
+<ul class="checklist" data-key="lld-round-checklist">
+  <li data-id="restate">Restated the problem and listed operations as method signatures. <span class="ci-meta">Clarify</span></li>
+  <li data-id="vary">Asked what varies, what is concurrent, and what is out of scope. <span class="ci-meta">Clarify</span></li>
+  <li data-id="invariants">Wrote down the invariants (they become tests). <span class="ci-meta">Model</span></li>
+  <li data-id="owner">One owner per piece of mutable state; the lock lives with the invariant. <span class="ci-meta">Model</span></li>
+  <li data-id="interfaces">Interfaces only on axes of change; enums and records elsewhere. <span class="ci-meta">Model</span></li>
+  <li data-id="types">Integer money, injected clock, specific exceptions. <span class="ci-meta">Code</span></li>
+  <li data-id="e2e">Something runs end to end by minute 60. <span class="ci-meta">Code</span></li>
+  <li data-id="atomic">Every check-then-act on shared state is atomic. <span class="ci-meta">Concurrency</span></li>
+  <li data-id="tests">Tests for the happy path, each error, one boundary, and a thread race if you claimed thread safety. <span class="ci-meta">Tests</span></li>
+  <li data-id="walkthrough">Two-minute walkthrough rehearsed: entities, interfaces and why, invariant, next steps. <span class="ci-meta">Deliver</span></li>
+</ul>
+
+<h2 id="variants">The problems you will meet, by axis of change</h2>
+
+<p>Most machine-coding problems are the same handful of shapes. Before a round, it helps to have seen each shape once, so that in the first ten minutes you recognise which entities hold state, which behaviours vary, and where the concurrency hotspot is. This table is the recognition step for LLD, the way <a href="patterns-code.html#smells">the smell table</a> is for patterns.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Problem</th><th>Core entities</th><th>Axes of change (strategies)</th><th>Concurrency hotspot</th><th>Classic surprise</th></tr></thead>
+  <tbody>
+    <tr><td>Parking lot</td><td>Lot, spot, ticket</td><td>Allocation, pricing</td><td>Two gates take the same spot</td><td>EV spots, reservations, monthly passes</td></tr>
+    <tr><td>LRU / LFU cache</td><td>Cache, node, eviction policy</td><td>Eviction policy, expiry, loader</td><td>Concurrent get/put on the same key; stampede on miss</td><td>Switch to LFU; per-key TTL; size by bytes, not count</td></tr>
+    <tr><td>Rate limiter</td><td>Limiter, per-key state, rule</td><td>Algorithm, limits per tier</td><td>Concurrent requests for one hot key</td><td>Global limits across instances; “retry after”</td></tr>
+    <tr><td>Expense sharing</td><td>User, group, expense, balance</td><td>Split rule, settle-up method</td><td>Usually none (single writer); mention per-group locks</td><td>Groups, partial settlements, currencies</td></tr>
+    <tr><td>KV store with transactions</td><td>Store, transaction, undo log</td><td>Commit semantics, persistence</td><td>Multi-client isolation (say MVCC, do not build it)</td><td><code>COUNT value</code>, TTL keys, snapshots</td></tr>
+    <tr><td>Cab booking / food delivery</td><td>Rider, driver, trip, location</td><td>Matching (nearest, rating), fare, surge</td><td>Two riders matched to one driver</td><td>Pooling, cancellations with fees, driver ratings</td></tr>
+    <tr><td>Movie / ticket booking</td><td>Show, seat, booking, hold</td><td>Pricing by seat class, hold duration</td><td>Two users booking the same seat (hold with expiry)</td><td>Group bookings, partial failures in payment</td></tr>
+    <tr><td>Snake and ladder / board games</td><td>Board, player, dice, game</td><td>Dice strategy, board layout, win rule</td><td>None (turn-based)</td><td>Multiple dice, special cells, undo a move</td></tr>
+    <tr><td>Task scheduler</td><td>Task, schedule, worker pool</td><td>Schedule type (once, fixed rate, cron), retry policy</td><td>Workers taking the same task; cancellation races</td><td>Priorities, task dependencies, persistence</td></tr>
+    <tr><td>Pub-sub / message queue</td><td>Topic, message, subscriber, offset</td><td>Delivery (push, pull), retention</td><td>Concurrent publishers and consumers per partition</td><td>Consumer groups, replay from offset, dead letters</td></tr>
+    <tr><td>Elevator</td><td>Elevator, request, dispatcher</td><td>Scheduling (LOOK), dispatching</td><td>Requests arriving from many threads</td><td>Express elevators, maintenance mode, VIP calls</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Notice how often the concurrency hotspot is the same shape: <em>two actors claim one scarce thing</em> (spot, seat, driver, task). The answer is also the same shape every time: make the claim a single atomic step on the owner of that thing, with a lock, an atomic map operation, or a conditional write, and give holds an expiry so a crashed claimant does not keep the thing forever. Recognising that pattern across problems is worth more than memorising any one solution.</p>
+
+<h2 id="languages">Python or Java in the round?</h2>
+
+<p>Use the language you are fastest and most precise in; interviewers rarely care which. Each has habits worth knowing for this format.</p>
+
+<div class="compare">
+  <div><div class="label">Python</div>
+    <p>Fast to write: dataclasses (<code>frozen=True</code> for value objects), <code>Enum</code>, <code>Protocol</code> for interfaces without inheritance, <code>match</code> for command parsing, <code>heapq</code>, <code>bisect</code>, <code>OrderedDict</code>. Risks: no compiler to catch a typo in a rarely run branch (run every path in your demo), and the GIL does not make compound operations atomic: <code>if k not in d: d[k] = v</code> is still a race between threads. Use <code>threading.Lock</code> and say so.</p>
+  </div>
+  <div><div class="label">Java</div>
+    <p>Strong structure signals: interfaces, records, enums with fields, sealed types, <code>java.util.concurrent</code> (<code>ConcurrentHashMap.compute</code>, <code>ReentrantLock</code>, <code>AtomicLong</code>, executors). Risks: boilerplate eats time (use records, <code>var</code> and static nested classes in one file), and checked exceptions in lambdas. Keep everything in one file with nested static classes during the round; split into packages only if asked.</p>
+  </div>
+</div>
+
+<h2 id="habits">Two habits that separate senior submissions</h2>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: make illegal states unrepresentable</p>
+  <p>Yaron Minsky’s phrase from his work on OCaml at Jane Street: design types so that invalid combinations cannot be constructed at all, instead of checking for them everywhere. Three booleans <code>isPaid</code>, <code>isShipped</code>, <code>isCancelled</code> allow eight combinations; one <code>status</code> enum allows only the valid ones. A <code>Ticket</code> with a nullable <code>exitTime</code> and a nullable <code>fee</code> allows “has fee but no exit time”; separate <code>ActiveTicket</code> and <code>ClosedTicket</code> records do not. Builders that validate in <code>build()</code>, records with compact constructors, and sealed interfaces in Java 21 are the tools. <b>Use it:</b> when you write a validation check, ask whether a different type would make the check unnecessary. In a machine-coding round, one such choice, explained in a sentence, signals more design maturity than three extra features.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: model-based (property-based) testing</p>
+  <p>Every design on this page is tested against a <em>reference model</em>: a second implementation that is too slow or too naive for production but obviously correct (a list for the LRU cache, full snapshots for transactions, brute force for settle-up). Random operation sequences run against both, and any divergence is a bug. This is the idea behind property-based testing, introduced by Claessen and Hughes’ QuickCheck (ICFP 2000) and available as Hypothesis in Python and jqwik in Java; those libraries also <em>shrink</em> a failing sequence to the smallest one that still fails. <b>Use it:</b> in a round, a 15-line randomised model test catches the bugs your hand-written cases miss, and it impresses because few candidates do it. It is the same move as the brute-force check in <a href="method.html#worked-dsa">SOLVED’s first worked example</a>.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the timed round (90 minutes, weekly)</p>
+  <p>Pick a problem from the list below that you have not done. Set a 90-minute timer and follow the five time boxes strictly, out loud (record yourself, or practise with a friend playing interviewer). At minute 60, have the friend (or a coin flip from a list you wrote beforehand) give you a surprise requirement. Afterwards, write a three-line debrief: what you built, which time box overran, and the one design decision you would change. The debrief is where the improvement happens.</p>
+</aside>
+
+<ul class="checklist" data-key="lld-practice">
+  <li data-id="parking">Parking lot from a blank file in your weaker language, then add the EV requirement. <span class="diff m">Medium</span> <span class="ci-meta">90 min</span></li>
+  <li data-id="lru">LRU cache with TTL, explicit doubly linked list, randomised model test. <span class="diff m">Medium</span> <span class="ci-meta">60 min</span></li>
+  <li data-id="ratelimiter">Rate limiter library; add a sliding window counter as a fourth algorithm. <span class="diff m">Medium</span> <span class="ci-meta">60 min</span></li>
+  <li data-id="splitwise">Expense sharing with equal/exact/percent splits; add the “match exact pairs first” improvement to settle-up. <span class="diff m">Medium</span> <span class="ci-meta">90 min</span></li>
+  <li data-id="kv">Transactional KV store; add <code>COUNT value</code> in O(1) that survives rollback. <span class="diff h">Hard</span> <span class="ci-meta">60 min</span></li>
+  <li data-id="snakes">Snake and ladder game for N players with configurable board and dice strategy. <span class="diff e">Easy</span> <span class="ci-meta">60 min</span></li>
+  <li data-id="cab">Cab booking: riders, drivers, nearest-driver matching strategy, trip state machine, fare strategy. <span class="diff h">Hard</span> <span class="ci-meta">120 min</span></li>
+  <li data-id="scheduler">In-memory task scheduler: schedule at time t or every k ms, cancel, worker pool, injected clock. <span class="diff h">Hard</span> <span class="ci-meta">90 min</span></li>
+  <li data-id="pubsub">In-memory pub-sub with topics, consumer groups, offsets and replay. <span class="diff h">Hard</span> <span class="ci-meta">90 min</span></li>
+  <li data-id="elevator-code">Elevator simulation with LOOK scheduling and a tick clock; assert doors never open while moving. <span class="diff h">Hard</span> <span class="ci-meta">120 min</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">It is minute 50 and nothing runs end to end yet. What should you do?</p>
+    <ol class="quiz-options">
+      <li>Keep refining the class hierarchy so the final code is clean.</li>
+      <li data-correct>Wire the thinnest end-to-end path for every required operation and get the demo running, then improve.</li>
+      <li>Start writing unit tests for the classes you have.</li>
+      <li>Ask the interviewer for more time.</li>
+    </ol>
+    <p class="quiz-explain">Working code is the baseline in most rubrics. A thin slice that runs lets the interviewer see your design in action and gives you something to extend; a perfect class with no caller gives them nothing to evaluate.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Car, bike and truck differ only in which spot size they need. Best model?</p>
+    <ol class="quiz-options">
+      <li>An abstract <code>Vehicle</code> class with three subclasses.</li>
+      <li data-correct>A vehicle-type enum with a mapping to the spot types it may use.</li>
+      <li>A string field checked with <code>if/else</code> where needed.</li>
+      <li>A <code>VehicleFactory</code> with a registry.</li>
+    </ol>
+    <p class="quiz-explain">Subclasses are for different behaviour. With only data differences, an enum plus a mapping is shorter, exhaustively checkable, and extends with one line. Strings scatter magic values; a factory adds ceremony for no variation.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Two gates call <code>park()</code> at the same time and both receive spot 7. What is the root cause?</p>
+    <ol class="quiz-options">
+      <li>The allocation strategy is wrong.</li>
+      <li>Spots should be objects with their own lock.</li>
+      <li data-correct>“Find a free spot” and “mark it taken” are not one atomic step.</li>
+      <li>The ticket IDs collided.</li>
+    </ol>
+    <p class="quiz-explain">It is a check-then-act race. Guard the check and the update with the same lock (or use an atomic primitive such as <code>putIfAbsent</code> or a conditional write) so no other thread can act between them.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the LRU cache with TTL, why can the sweeper skip heap entries whose version does not match the node?</p>
+    <ol class="quiz-options">
+      <li>Because heaps cannot delete arbitrary elements.</li>
+      <li data-correct>A mismatched version means the key was overwritten or evicted after that entry was pushed, so the entry no longer describes a live value.</li>
+      <li>Because expired entries are always at the tail of the list.</li>
+      <li>To save memory.</li>
+    </ol>
+    <p class="quiz-explain">Lazy deletion avoids an O(n) search to remove stale heap entries. The version check makes stale entries harmless; occasional compaction keeps the heap from growing without bound.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A fixed-window limiter allows 5 requests per second. What is the most it can admit within a 250 ms span?</p>
+    <ol class="quiz-options">
+      <li>5</li>
+      <li>1</li>
+      <li data-correct>10, if the span straddles a window boundary</li>
+      <li>Unlimited</li>
+    </ol>
+    <p class="quiz-explain">Five at the end of one window and five at the start of the next are both within their windows’ limits. Sliding windows or a token bucket bound this; the code demonstrates it with requests at 0.75 s and 1.0 s.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Balances: A −400, B −300, C +200, D +200, E +300. What is the minimum number of transfers?</p>
+    <ol class="quiz-options">
+      <li>4</li>
+      <li data-correct>3</li>
+      <li>2</li>
+      <li>5</li>
+    </ol>
+    <p class="quiz-explain">Five non-zero balances split into two zero-sum groups, {B, E} and {A, C, D}, giving 5 − 2 = 3 transfers. Greedy largest-to-largest finds 4, which is why it is a heuristic. The exact problem is NP-hard in general.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the KV store, <code>BEGIN; SET x 1; BEGIN; SET x 2; COMMIT; ROLLBACK; GET x</code> on an empty store prints what (commit-into-parent semantics)?</p>
+    <ol class="quiz-options">
+      <li>2</li>
+      <li>1</li>
+      <li data-correct>NULL</li>
+      <li>NO TRANSACTION</li>
+    </ol>
+    <p class="quiz-explain">The inner commit folds <code>x = 2</code> into the outer transaction; the outer rollback then undoes everything since the first <code>BEGIN</code>, so <code>x</code> does not exist. Under commit-everything semantics, the inner <code>COMMIT</code> would make <code>x = 2</code> permanent and the <code>ROLLBACK</code> would print <code>NO TRANSACTION</code>.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An elevator serves requests first-come-first-served. What is the main problem?</p>
+    <ol class="quiz-options">
+      <li>Requests can be lost.</li>
+      <li data-correct>It zig-zags across the building, passing waiting passengers, so throughput and waiting times are poor; SCAN/LOOK serve requests in the direction of travel.</li>
+      <li>It is not thread-safe.</li>
+      <li>Nothing; FCFS is optimal for fairness and throughput.</li>
+    </ol>
+    <p class="quiz-explain">FCFS is fair in arrival order but ignores geometry. SCAN-style scheduling keeps moving in one direction while there are requests ahead, which bounds waiting time and avoids repeated traversals.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Time boxes: clarify 10, entities and interfaces 15, core flow 35, extend and harden 15, tests and demo 15. Something runs end to end by minute 60.</li>
+    <li>Clarify what varies, what is concurrent and what is out of scope. Every “it varies” is an interface; everything else stays concrete.</li>
+    <li>Write the invariants first. They decide where the lock goes and what the tests check.</li>
+    <li>Enums and records for data; interfaces for behaviour; inheritance rarely.</li>
+    <li>Integer money, injected clock, specific exceptions, atomic check-then-act.</li>
+    <li>Test against a simple reference model with random operations; it finds the bugs you did not imagine.</li>
+    <li>Surprise requirement: find the existing axis it falls on; if none, add one interface where the variation enters; rerun the old tests.</li>
+    <li>Talk at decision points: the choice, the reason, the cost, in one or two sentences.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li><a href="patterns-code.html">Design patterns that earn their keep</a>: the Strategy, Factory, State and Decorator patterns that every design here relies on, including the pricing refactoring kata.</li>
+  <li><a href="conc-problems.html">Concurrency problems, solved</a> and <a href="conc-foundations.html">Races, visibility &amp; deadlock</a>: the concurrency reasoning behind the locks on this page.</li>
+  <li><a href="career-interviews.html">The interview playbook</a>: how machine coding fits with the other rounds.</li>
+  <li>Robert C. Martin, <em>Clean Code</em> (2008), chapters on naming, functions and classes; read critically, keep the parts that make code easier to change.</li>
+  <li>Brian Goetz et al., <em>Java Concurrency in Practice</em> (2006). Still the clearest explanation of check-then-act races, lock scope and thread-safe class design.</li>
+  <li>Eric Evans, <em>Domain-Driven Design</em> (2003), for the vocabulary of entities, value objects and aggregates (an aggregate is the unit that one lock or one transaction should protect).</li>
+</ul>
+
+</article>
+</body>
+</html>

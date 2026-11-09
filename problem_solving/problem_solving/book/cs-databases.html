@@ -1,0 +1,1630 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Databases in practice · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="cs-databases">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">CS foundations</p>
+  <h1>Databases in practice</h1>
+  <p class="lede">A working map of the data layer: how to pick a store from its access patterns, model data for it, keep concurrent writes correct, survive replicas and failovers, change schemas without an outage, back up what matters, and put Redis and search beside the database without losing the truth.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>4</b> worked examples</span><span>Prerequisite: none; pairs with <a href="perf-sql.html">Performance &amp; SQL</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Sprint planning. A senior developer says: “Postgres is struggling. Checkout timed out twice last week. Let’s move the order service to DynamoDB, because it scales.” Two people nod. The architect looks at you and asks: “What do you think?”</p>
+  <p>Write down what you would say, and the first two questions you would ask. We will come back to it in the last worked example, with numbers.</p>
+</div>
+
+<h2 id="map">The map, and where the rest lives</h2>
+
+<p>Most database trouble at work is not exotic. It is a lost update nobody noticed for a month, a read replica that is two seconds behind, a migration that held a lock during peak traffic, a backup that was never restored, or a cache that served yesterday’s price. Each has a known shape and a known fix. This page gives you those shapes so you recognise them in the first minute of a call.</p>
+
+<p>Several parts of the topic already have a home in this guide. This page links to them instead of repeating them:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Topic</th><th>Where it lives</th></tr></thead>
+  <tbody>
+    <tr><td>Reading <code>EXPLAIN</code>, indexes, composite index order, N+1, keyset pagination, lock waits, deadlocks, pool sizing</td><td><a href="perf-sql.html#sql">Performance &amp; SQL: SQL investigations</a></td></tr>
+    <tr><td>How rows are stored: B-tree versus LSM tree, the write-ahead log</td><td><a href="sys-structures.html#storage">Data structures inside real systems: storage engines</a></td></tr>
+    <tr><td>Consistency models, CAP and PACELC, quorums, Raft, fencing tokens</td><td><a href="sys-distributed.html#consistency">Distributed invariants</a></td></tr>
+    <tr><td>DynamoDB partitions, capacity, conditional writes, GSIs, incidents</td><td><a href="sys-aws.html#dynamodb">Your stack: DynamoDB</a></td></tr>
+    <tr><td>Isolation anomalies as concurrency bugs</td><td><a href="conc-foundations.html#isolation">Concurrency foundations: database isolation anomalies</a></td></tr>
+    <tr><td>Outbox, saga, CQRS, cache stampede</td><td><a href="patterns-resilience.html#data">Resilience patterns: keeping data right across services</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>What is left, and what this page covers: choosing a store, modelling for it, transactions as you actually use them in Hibernate and DynamoDB, replication from the application’s point of view, the operations every backend engineer ends up owning (migrations, backups, deletion, auditing, multi-tenancy), Redis, and search. The method throughout is <a href="method.html">SOLVED</a>, and the move you will use most is <b>Constraints as hints</b>: the access patterns, the consistency need and the failure budget tell you the design. The data itself rarely does.</p>
+
+<h2 id="choosing">Choosing a store: access patterns first</h2>
+
+<h3 id="access-patterns">Start from the questions, not the nouns</h3>
+
+<p>Example first. You are building “saved items” for an e-commerce app. If you start from the nouns (users, products, saved items) every database looks fine, because every database can store three kinds of thing. Start from the questions instead:</p>
+
+<ol>
+  <li>Show a user their saved items, newest first, 20 at a time. (Thousands of times a second at peak.)</li>
+  <li>Has this user saved this product? (Every product page view.)</li>
+  <li>How many users saved this product? (Product page, can be a minute stale.)</li>
+  <li>Which products were saved most this week, by category? (A daily report.)</li>
+</ol>
+
+<p>Now the stores separate. Questions 1 and 2 are lookups by a known key, at high rate, with a fixed shape: anything handles them, and a key-value store handles them with flat latency at any volume. Question 3 is a counter that tolerates staleness: a cache or a denormalised count. Question 4 is an ad-hoc aggregate across all users: a relational database or an analytics store answers it in one query, and a key-value store answers it only if you designed for it in advance or export the data elsewhere.</p>
+
+<p>This is the whole skill in miniature. An <b>access pattern</b> is a question the application asks of the data, with its shape (by key, by range, by text, by aggregate), its rate, its latency budget and how stale an answer may be. List them before you name a product. Then ask of each candidate store: which of these does it answer natively, which can it answer with extra work, and which can it not answer at all?</p>
+
+<aside class="callout insight"><p class="callout-title" data-icon="i">The one-sentence rule</p><p>Relational databases let you decide your questions <em>later</em>; key-value stores make you decide them <em>first</em> and pay you back with predictable scale. Most product decisions come down to how sure you are of your questions today.</p></aside>
+
+<h3 id="families">The families, one paragraph each</h3>
+
+<dl class="terms">
+  <dt>Relational (PostgreSQL, MySQL, Aurora)</dt>
+  <dd>Tables, joins, constraints, transactions across many rows, and a query planner that answers questions you did not anticipate. Scales up well (a single large instance handles far more than most services need) and out for reads with replicas. Writes scale out only with partitioning or sharding, which is real work. The default for business data with relationships and invariants (“an order’s lines sum to its total”, “a seat is booked once”).</dd>
+  <dt>Key-value and document (DynamoDB, MongoDB, DocumentDB)</dt>
+  <dd>You fetch items by key, or ranges of items under one partition key, and the cost of each request stays flat as the table grows, because each request touches one partition. No joins, limited secondary indexes, and every query must be designed in. Excellent for high-volume, known-shape access: sessions, carts, event state, per-user feeds, idempotency keys. DynamoDB is a key-value store whose items are documents; MongoDB is a document store with richer queries and secondary indexes.</dd>
+  <dt>Wide-column (Cassandra, Amazon Keyspaces, ScyllaDB, HBase)</dt>
+  <dd>Rows grouped by partition key and sorted by clustering columns, built on LSM trees for very high write throughput and multi-region replication. Query-first modelling like DynamoDB, usually with one table per query. You pick it for huge write volume across regions, and you pay with operational complexity (or with a managed service’s limits).</dd>
+  <dt>Search (OpenSearch, Elasticsearch)</dt>
+  <dd>An inverted index (<a href="sys-structures.html#inverted">how it works</a>) over analysed text: relevance ranking, typo tolerance, stemming, facets, autocomplete. Also good at aggregating logs. It is a <em>projection</em>, rebuilt from a source of truth, and should not be the only place your data lives.</dd>
+  <dt>Time-series (Amazon Timestream, InfluxDB, TimescaleDB)</dt>
+  <dd>Append-mostly measurements keyed by time: metrics, sensor readings, ball-tracking samples. Compression, downsampling, retention policies and time-bucket queries are built in. TimescaleDB is a PostgreSQL extension, which is often the cheapest way to try the idea without a new system.</dd>
+  <dt>Graph (Amazon Neptune, Neo4j)</dt>
+  <dd>Questions that walk relationships of unknown depth: “friends of friends who follow this player”, fraud rings, dependency graphs. Relational databases can do a few hops with recursive CTEs; graph stores make many hops cheap and the queries readable.</dd>
+  <dt>Columnar analytics (Redshift, Athena over Parquet, ClickHouse)</dt>
+  <dd>Scans and aggregates over billions of rows, reading only the columns a query needs. This is OLAP (analytical processing) as opposed to OLTP (the many small transactions an application does). Do not run your product’s reports on the OLTP primary; ship the data here.</dd>
+  <dt>Object storage (S3)</dt>
+  <dd>Files and blobs from bytes to terabytes (up to 50 TB per object since December 2025; 5 TB before), very cheap per GB, very durable, with strong read-after-write consistency since December 2020. Not a database: listing is slow, there are no queries beyond prefixes (unless you add Athena), and each request has tens of milliseconds of latency. Put large payloads here and a pointer in the database (the <a href="patterns-resilience.html#claim-check">claim-check pattern</a>).</dd>
+  <dt>Cache (Redis, Valkey, Memcached)</dt>
+  <dd>In-memory key-value with sub-millisecond reads and useful data structures. A copy of data whose truth lives elsewhere, or state you can afford to lose or rebuild (rate-limit counters, sessions with re-login as the fallback). Covered in <a href="#caching">its own section</a>.</dd>
+</dl>
+
+<h3 id="decision-table">Decision table and map</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>If the dominant access pattern is…</th><th>Reach for</th><th>You give up</th></tr></thead>
+  <tbody>
+    <tr><td>Business entities with relationships, invariants across rows, questions not yet known</td><td>Relational</td><td>Effortless horizontal write scaling</td></tr>
+    <tr><td>Get/put by key at high or spiky rate, few known query shapes</td><td>DynamoDB (key-value)</td><td>Ad-hoc queries, joins, cheap schema changes to access patterns</td></tr>
+    <tr><td>Nested documents read and written as a whole, flexible fields, some secondary queries</td><td>Document store (or JSONB in Postgres)</td><td>Cross-document constraints; joins are awkward</td></tr>
+    <tr><td>Very high write rate, multi-region, query by partition</td><td>Wide-column</td><td>Ad-hoc queries; operational simplicity</td></tr>
+    <tr><td>Text relevance, fuzzy match, facets</td><td>OpenSearch, fed from the source of truth</td><td>Being the system of record; transactions</td></tr>
+    <tr><td>Measurements over time, range and bucket queries</td><td>Time-series (or TimescaleDB)</td><td>General-purpose updates and joins</td></tr>
+    <tr><td>Many-hop relationship traversal</td><td>Graph</td><td>Bulk aggregates; familiarity</td></tr>
+    <tr><td>Aggregates over huge history</td><td>Columnar analytics</td><td>Low-latency single-row reads and writes</td></tr>
+    <tr><td>Files, exports, large payloads</td><td>S3 plus a pointer row</td><td>Queries, low latency</td></tr>
+    <tr><td>Hot, repeated reads you could rebuild</td><td>Cache in front of the store</td><td>Freshness (bounded by TTL and invalidation)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 610" role="img" aria-label="Store chooser: list access patterns, then ask eight questions in order; each yes points to a specialised store, and if none applies, use a relational database.">
+      <defs>
+        <marker id="csdb-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="csdb-f1-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <rect class="box box-accent" x="20" y="16" width="470" height="44" rx="8"/>
+      <text class="t-body" x="255" y="43" text-anchor="middle">Start: list access patterns (shape, rate, staleness)</text>
+      <text class="t-title" x="740" y="34" text-anchor="middle">Specialised store</text>
+      <text class="t-small t-muted" x="740" y="52" text-anchor="middle">usually beside a relational one</text>
+      <line class="edge-strong" x1="255" y1="60" x2="255" y2="90" marker-end="url(#csdb-f1-ah)"/>
+
+      <rect class="box" x="20" y="92" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="116" text-anchor="middle">Lookups by known key, huge or spiky rate, few query shapes?</text>
+      <rect class="box box-2" x="600" y="92" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="108" text-anchor="middle">Key-value / document</text>
+      <text class="t-small t-muted" x="740" y="125" text-anchor="middle">DynamoDB, MongoDB</text>
+
+      <rect class="box" x="20" y="148" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="172" text-anchor="middle">Hot repeated reads you could rebuild if lost?</text>
+      <rect class="box box-2" x="600" y="148" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="164" text-anchor="middle">Cache in front</text>
+      <text class="t-small t-muted" x="740" y="181" text-anchor="middle">Redis, Valkey</text>
+
+      <rect class="box" x="20" y="204" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="228" text-anchor="middle">Free-text relevance, typo tolerance, facets?</text>
+      <rect class="box box-2" x="600" y="204" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="220" text-anchor="middle">Search index</text>
+      <text class="t-small t-muted" x="740" y="237" text-anchor="middle">OpenSearch, fed by CDC</text>
+
+      <rect class="box" x="20" y="260" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="284" text-anchor="middle">Append-only measurements, queried by time range?</text>
+      <rect class="box box-2" x="600" y="260" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="276" text-anchor="middle">Time-series</text>
+      <text class="t-small t-muted" x="740" y="293" text-anchor="middle">Timestream, TimescaleDB</text>
+
+      <rect class="box" x="20" y="316" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="340" text-anchor="middle">Questions that follow relationships many hops deep?</text>
+      <rect class="box box-2" x="600" y="316" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="332" text-anchor="middle">Graph</text>
+      <text class="t-small t-muted" x="740" y="349" text-anchor="middle">Neptune, Neo4j</text>
+
+      <rect class="box" x="20" y="372" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="396" text-anchor="middle">Files, exports, payloads from KB to TB?</text>
+      <rect class="box box-2" x="600" y="372" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="388" text-anchor="middle">Object storage + pointer</text>
+      <text class="t-small t-muted" x="740" y="405" text-anchor="middle">S3</text>
+
+      <rect class="box" x="20" y="428" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="452" text-anchor="middle">Very high write rate, multi-region, query by partition?</text>
+      <rect class="box box-2" x="600" y="428" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="444" text-anchor="middle">Wide-column</text>
+      <text class="t-small t-muted" x="740" y="461" text-anchor="middle">Cassandra, Keyspaces</text>
+
+      <rect class="box" x="20" y="484" width="470" height="40" rx="6"/>
+      <text class="t-small" x="255" y="508" text-anchor="middle">Scans and aggregates over billions of rows?</text>
+      <rect class="box box-2" x="600" y="484" width="280" height="40" rx="6"/>
+      <text class="t-body" x="740" y="500" text-anchor="middle">Columnar analytics</text>
+      <text class="t-small t-muted" x="740" y="517" text-anchor="middle">Redshift, Athena + Parquet</text>
+
+      <g>
+        <line class="edge-strong" x1="490" y1="112" x2="597" y2="112" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="168" x2="597" y2="168" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="224" x2="597" y2="224" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="280" x2="597" y2="280" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="336" x2="597" y2="336" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="392" x2="597" y2="392" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="448" x2="597" y2="448" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-strong" x1="490" y1="504" x2="597" y2="504" marker-end="url(#csdb-f1-ah)"/>
+      </g>
+      <g>
+        <text class="t-small t-muted" x="544" y="104" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="160" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="216" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="272" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="328" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="384" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="440" text-anchor="middle">yes</text>
+        <text class="t-small t-muted" x="544" y="496" text-anchor="middle">yes</text>
+      </g>
+      <g>
+        <line class="edge" x1="255" y1="132" x2="255" y2="146" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge" x1="255" y1="188" x2="255" y2="202" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge" x1="255" y1="244" x2="255" y2="258" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge" x1="255" y1="300" x2="255" y2="314" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge" x1="255" y1="356" x2="255" y2="370" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge" x1="255" y1="412" x2="255" y2="426" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge" x1="255" y1="468" x2="255" y2="482" marker-end="url(#csdb-f1-ah)"/>
+        <line class="edge-accent" x1="255" y1="524" x2="255" y2="544" marker-end="url(#csdb-f1-ah-acc)"/>
+      </g>
+      <text class="t-small t-muted" x="266" y="142">no</text>
+      <text class="t-small t-accent" x="266" y="539">none of these</text>
+      <rect class="box box-accent" x="20" y="546" width="860" height="48" rx="8"/>
+      <text class="t-body" x="450" y="567" text-anchor="middle">Relational (PostgreSQL / MySQL / Aurora). Most features end here.</text>
+      <text class="t-small t-muted" x="450" y="585" text-anchor="middle">A yes above usually adds a store next to it; it rarely replaces the source of truth.</text>
+    </svg>
+  </div>
+  <figcaption><b>Ask the questions in order; the default is relational.</b> Each “yes” points to a store that is better at that access pattern. In most systems the specialised store sits beside a relational source of truth and is fed from it, so the arrows add boxes to your architecture more often than they swap one out.</figcaption>
+</figure>
+
+<div class="misfit" id="ff-nosql-scales">
+  <p class="misfit-head"><span>Looks like it fits</span>“NoSQL scales, SQL doesn’t”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>DynamoDB really does serve millions of requests per second for some customers, and a single Postgres primary really does have a write ceiling.</dd>
+    <dt class="fail">Why it fails</dt><dd>DynamoDB scales <em>the access patterns you designed for</em>, spread across many partition keys. A hot key is capped per partition (see <a href="sys-aws.html#ddb-model">partitions</a>), and a question you did not design for becomes a Scan. Meanwhile, most services never get near the ceiling of a well-indexed relational instance; their “scaling problem” is a missing index, an N+1 or connection exhaustion.</dd>
+    <dt>Breaking input</dt><dd>A leaderboard where every write increments one item: on DynamoDB it throttles on that partition; on Postgres the same single hot row becomes a lock queue. Neither store “scales” a single hot key. Or: “orders over ₹10,000 last month, by city” on a DynamoDB table keyed by customer: a full Scan.</dd>
+    <dt class="instead">Use instead</dt><dd>Measure the bottleneck (CPU, I/O, locks, connections) and the access patterns. Choose per pattern. Spread hot keys (write sharding, counters aggregated in batches) on either store.</dd>
+    <dt>Tell-tale sign</dt><dd>The argument names a product but no number: no queries per second, no p99, no saturated resource.</dd>
+  </dl>
+</div>
+
+<h3 id="polyglot">One source of truth, many projections</h3>
+
+<p>Real systems end up with several stores. A typical shape for the reader of this guide: PostgreSQL (or Aurora) holds orders, users and anything with invariants; DynamoDB holds high-rate event state and idempotency keys; S3 holds raw feeds and exports; Redis caches hot reads; OpenSearch powers search. That is fine, as long as one rule holds:</p>
+
+<p><b>Every piece of data has exactly one source of truth, and every other copy is a projection that can be rebuilt from it.</b> The cache can be flushed. The search index can be reindexed. The analytics tables can be reloaded. If two stores both claim to be the truth for the same fact, you will eventually find them disagreeing and have no rule to decide who is right.</p>
+
+<p>Projections are fed by one of three mechanisms, in order of preference: <b>change data capture</b> (CDC: reading the database’s own change log, such as Postgres logical decoding via Debezium, MySQL binlog, or DynamoDB Streams), a <a href="patterns-resilience.html#outbox">transactional outbox</a>, or periodic batch rebuilds. The thing to avoid is the dual write: the application writes the database and then the second store, and a crash between the two leaves them disagreeing forever. <a href="sys-distributed.html#dual-write">Distributed invariants</a> walks through why.</p>
+
+<details class="think">
+  <summary><span class="q">Back to the hook. Before agreeing or disagreeing with “move to DynamoDB”, what are the first two questions you ask?</span></summary>
+  <div class="a"><p>“What exactly is struggling? Which resource is saturated when checkout times out: CPU, I/O, locks or connections?” and “What are the access patterns of the order service, including the reports and admin screens?” The first tells you whether a store change would even touch the cause. The second tells you how much a key-value model would cost you: every ad-hoc query the team runs today becomes either a designed index or an export to somewhere else. Both are <b>S</b> (state it) questions; you cannot judge a fix before you have stated the problem.</p></div>
+</details>
+
+<h2 id="modelling">Data modelling</h2>
+
+<h3 id="normalise">Normalise first, denormalise on purpose</h3>
+
+<p>Example: an <code>orders</code> table stores <code>customer_email</code> on every order. The customer changes their email. Now you must update 340 order rows, and if one update fails, the customer has two emails depending on which screen you look at. That is the problem normalisation solves: <b>store each fact once</b>, refer to it by key, and join when you read.</p>
+
+<p>Normalisation (the “normal forms”) is a formal version of that sentence. In practice you need only the working version: if a fact can change, it should live in one row; everything else points at that row. Third normal form is roughly where most well-designed OLTP schemas land without anyone counting.</p>
+
+<p><b>Denormalisation</b> is copying a fact on purpose, to make a read cheap. It is the right call when:</p>
+<ul>
+  <li>The copied value is a <b>snapshot</b> that must not change. An order line should store the price paid, not point at today’s product price. That is not even denormalisation; it is a different fact (“price at purchase time”).</li>
+  <li>The read is hot and the join is measurably the cost. Example: a <code>comment_count</code> on posts, maintained by the write path, instead of <code>COUNT(*)</code> on every page view.</li>
+  <li>The store has no joins (DynamoDB, most document stores), so the copy is how you answer the question at all.</li>
+</ul>
+
+<p>Every denormalised copy needs an owner and an update path: which code changes it, in which transaction, and what happens if that fails. If you cannot answer, you have a future data-quality ticket. Materialised views, triggers and CDC-fed projections are ways to let the database or a pipeline own the copy instead of scattered application code.</p>
+
+<h3 id="keys">Keys: surrogate, natural, and the UUID question</h3>
+
+<p>A <b>natural key</b> is a real-world identifier (email, PAN, order number printed on an invoice). A <b>surrogate key</b> is an identifier the system invents (a sequence number or UUID). Use surrogate primary keys and put a <code>UNIQUE</code> constraint on natural keys: real-world identifiers change (people change emails, countries reissue codes), and a primary key that changes ripples through every foreign key.</p>
+
+<p>Then the choice: sequence (<code>bigint</code> identity) or UUID? Sequences are compact (8 bytes) and insert in order. UUIDs (16 bytes) can be generated anywhere without asking the database, which helps with idempotent client-generated IDs, merging data across databases, and not leaking “we have 4,312 customers” in your URLs. The catch is which UUID. <a href="sys-structures.html#ids">IDs: unique, sortable, without coordination</a> compares the options; the database-specific part is below.</p>
+
+<div class="misfit" id="ff-uuid-v4">
+  <p class="misfit-head"><span>Looks like it fits</span>“UUID v4 primary keys are free”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Unique everywhere, generated in the app, no coordination, and every language has <code>UUID.randomUUID()</code>.</dd>
+    <dt class="fail">Why it fails</dt><dd>A B-tree index keeps keys sorted. Version 4 UUIDs are random, so each insert lands on a random leaf page anywhere in the index. Once the index is larger than memory, inserts keep pulling cold pages from disk, splitting pages in the middle, and dirtying many pages per checkpoint. In MySQL InnoDB it is worse: the table itself is stored in primary-key order (a clustered index), so the whole row scatters, and every secondary index carries the 16-byte key.</dd>
+    <dt>Breaking input</dt><dd>An events table taking a few thousand inserts per second, grown to hundreds of millions of rows. With a sequential key, inserts touch the rightmost leaf, which stays hot in memory. With v4 keys, almost every insert touches a different leaf, the buffer cache churns, and write I/O and replication volume climb while the row rate stays the same.</dd>
+    <dt class="instead">Use instead</dt><dd>Time-ordered IDs: UUID version 7 (standardised in RFC 9562, 2024: a millisecond timestamp prefix plus random bits), ULID, or a <code>bigint</code> identity with a separate public UUID column. PostgreSQL 18 added a built-in <code>uuidv7()</code> function; on older versions generate v7 in the application.</dd>
+    <dt>Tell-tale sign</dt><dd>Write latency or I/O grows with table size although the insert rate is flat; the index size is far larger than the “hot” recent data.</dd>
+  </dl>
+</div>
+
+<h3 id="single-table">DynamoDB single-table design: basics and when not to</h3>
+
+<p>DynamoDB has no joins. If a page needs a customer and their recent orders, you either make two requests or store them so one <code>Query</code> returns both. <b>Single-table design</b> is the second option taken to its conclusion: several entity types share one table, with generic key attributes (<code>PK</code>, <code>SK</code>) whose values encode the entity, so items that are read together share a partition key and sort next to each other.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>PK</th><th>SK</th><th>Entity</th><th>Other attributes</th></tr></thead>
+  <tbody>
+    <tr><td><code>CUSTOMER#42</code></td><td><code>PROFILE</code></td><td>Customer</td><td>name, email, tier</td></tr>
+    <tr><td><code>CUSTOMER#42</code></td><td><code>ORDER#2026-10-30#9001</code></td><td>Order summary</td><td>total, status</td></tr>
+    <tr><td><code>CUSTOMER#42</code></td><td><code>ORDER#2026-10-31#9017</code></td><td>Order summary</td><td>total, status, <code>GSI1PK=STATUS#PENDING</code></td></tr>
+    <tr><td><code>ORDER#9017</code></td><td><code>LINE#001</code></td><td>Order line</td><td>sku, qty, price_paid</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>“Customer 42 with their ten latest orders” is one <code>Query</code>: <code>PK = CUSTOMER#42</code>, sort descending, limit 11. “All lines of order 9017” is another. “All pending orders” is a query on a global secondary index (GSI) keyed by <code>GSI1PK</code>, an attribute only pending orders carry (a <b>sparse index</b>: items without the attribute are not in the index at all).</p>
+
+<p>The method, as Alex DeBrie teaches it: write the entity list, write <em>every</em> access pattern with its parameters, then design keys and GSIs until each pattern is one <code>GetItem</code> or one <code>Query</code>. The order matters. In relational design, schema comes first and queries follow; here the queries are the input and the keys are the output.</p>
+
+<p>When not to use a single table:</p>
+<ul>
+  <li><b>The access patterns are not known yet.</b> Early product work changes questions weekly. Each new question can mean a new GSI or a backfill of new key attributes over every existing item.</li>
+  <li><b>The entities have different operational needs.</b> Different TTLs, backup policies, stream consumers or capacity profiles are simpler as separate tables.</li>
+  <li><b>The team will query it by hand.</b> Overloaded keys are hard to read in the console and hard to export for analytics. Teams that need ad-hoc reporting export to S3 and query with Athena anyway.</li>
+  <li><b>You do not need the pre-joined read.</b> If entities are never fetched together, putting them in one table buys nothing. Multiple tables with clear names are fine; DeBrie himself has written about cases where several tables are the better choice.</li>
+</ul>
+
+<div class="misfit" id="ff-schemaless">
+  <p class="misfit-head"><span>Looks like it fits</span>“DynamoDB is schemaless, so no modelling needed”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>You can put any attributes on any item without a migration, so it feels like you can decide later.</dd>
+    <dt class="fail">Why it fails</dt><dd>The <em>attributes</em> are schemaless; the <em>keys</em> are the schema, and they are the only thing you can query by. Changing a key design means rewriting every item. The schema also still exists in your code: every reader assumes field names and types, and with no database to enforce them, drift shows up as runtime errors.</dd>
+    <dt>Breaking input</dt><dd>A table keyed by <code>orderId</code>. Product asks for “orders for customer X, newest first”. Options: a GSI on <code>customerId</code> plus <code>createdAt</code> (if every item has those attributes in a sortable format), or a Scan. If <code>createdAt</code> was stored as <code>"31/10/2026"</code> in some items and epoch millis in others, the GSI sort order is wrong and you need a backfill first.</dd>
+    <dt class="instead">Use instead</dt><dd>Model access patterns up front; version item shapes (a <code>schemaVersion</code> attribute); validate on write in code (a typed model class, a JSON schema); store sortable values (ISO-8601 timestamps, zero-padded numbers).</dd>
+    <dt>Tell-tale sign</dt><dd>Nobody can list the table’s access patterns; key names like <code>id</code> and <code>data</code>.</dd>
+  </dl>
+</div>
+
+<h3 id="documents">Document modelling: embed or reference</h3>
+
+<p>In a document store (MongoDB, or JSONB columns in Postgres, or a DynamoDB item), the main modelling question is whether a related thing lives <em>inside</em> the parent document or in its own document with a reference. Example: a blog post and its comments.</p>
+
+<div class="compare">
+  <div><div class="label">Embed when</div><ul><li>The child is read with the parent nearly every time.</li><li>The child has no life of its own (an order’s shipping address at purchase time).</li><li>The number of children is small and bounded (a user’s 3 addresses).</li><li>You want one atomic write for parent and children.</li></ul></div>
+  <div><div class="label">Reference when</div><ul><li>Children grow without bound (comments, events, audit entries).</li><li>Children are queried or updated on their own.</li><li>Many parents share the child (a product referenced by many orders).</li><li>The document would approach the size limit: 16 MB per MongoDB document, 400 KB per DynamoDB item.</li></ul></div>
+</div>
+
+<p>The failure mode of embedding is the unbounded array: a match document with every ball-by-ball event embedded works in testing and fails in a five-day Test match, because each update rewrites a growing document, and eventually the size limit is hit. The failure mode of referencing is the N+1 read, the same trap as in an ORM (<a href="perf-sql.html#n-plus-one">N+1 queries</a>). A useful middle ground is the <b>subset pattern</b>: embed the latest 10 comments for the page, and reference the full list in a separate collection.</p>
+
+<p>Postgres JSONB deserves a mention here: if you need relational integrity for most of the data and flexible attributes for a part of it (product specifications that differ per category), a JSONB column with a GIN index gives you document flexibility without a second database.</p>
+
+<h2 id="transactions">Transactions</h2>
+
+<h3 id="acid">ACID in plain words</h3>
+
+<p>Example: transfer ₹500 from account A to account B. Two updates. If the process dies between them, money vanishes. A <b>transaction</b> groups statements so the database treats them as one unit. ACID names four promises, and each is narrower than it sounds:</p>
+
+<dl class="terms">
+  <dt>Atomicity</dt><dd>All or nothing. If the transaction fails or you roll back, none of its writes stay. It is about crashes and aborts, not about concurrency.</dd>
+  <dt>Consistency</dt><dd>The database moves from one valid state to another, where “valid” means your constraints (foreign keys, <code>CHECK</code>, <code>UNIQUE</code>) hold. The database enforces only the rules you declared; every other rule is the application’s job. This is the weakest letter.</dd>
+  <dt>Isolation</dt><dd>Concurrent transactions do not see each other’s half-done work, to a degree set by the <b>isolation level</b>. This is where nearly all real bugs live, because the default level is not the strongest one.</dd>
+  <dt>Durability</dt><dd>Once the commit returns, the data survives a crash. The database writes the change to its <a href="sys-structures.html#wal">write-ahead log</a> and flushes it before answering. Durability on one machine says nothing about replicas or backups.</dd>
+</dl>
+
+<p>DynamoDB has transactions too (<code>TransactWriteItems</code>, up to 100 items in one all-or-nothing request), plus conditional writes on single items. Most correctness in DynamoDB comes from the condition expression, which is covered in <a href="sys-aws.html#ddb-conditional">conditional writes</a>.</p>
+
+<h3 id="isolation-levels">Isolation levels and what each allows</h3>
+
+<p>An <b>anomaly</b> is something a concurrent schedule can produce that no one-at-a-time schedule could. Five matter in practice:</p>
+
+<dl class="terms">
+  <dt>Dirty read</dt><dd>You read a row another transaction wrote but has not committed. It rolls back; you acted on data that never existed.</dd>
+  <dt>Non-repeatable read</dt><dd>You read a row twice in one transaction and get different values, because someone committed in between.</dd>
+  <dt>Phantom</dt><dd>You run the same query twice and new rows appear (or vanish) that match it.</dd>
+  <dt>Lost update</dt><dd>Two transactions read the same value, both compute a new one, both write. The second write silently erases the first.</dd>
+  <dt>Write skew</dt><dd>Two transactions read overlapping data, each checks a rule, each writes a <em>different</em> row. Each write is fine alone; together they break the rule.</dd>
+</dl>
+
+<p>The SQL standard defines four levels by which of the first three anomalies they forbid. Real engines implement them differently, mostly with <b>MVCC</b> (multi-version concurrency control: each transaction reads a consistent snapshot of committed versions, so readers do not block writers). The table gives the common behaviour; the two engines you are most likely to meet differ where marked.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Level</th><th>Dirty read</th><th>Non-repeatable read</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr></thead>
+  <tbody>
+    <tr><td><b>READ UNCOMMITTED</b></td><td>Allowed by the standard (PostgreSQL treats it as READ COMMITTED)</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+    <tr><td><b>READ COMMITTED</b><br><span class="t-muted">PostgreSQL default</span></td><td>Prevented</td><td>Possible</td><td>Possible</td><td>Possible for read-then-write in app code</td><td>Possible</td></tr>
+    <tr><td><b>REPEATABLE READ</b><br><span class="t-muted">MySQL InnoDB default</span></td><td>Prevented</td><td>Prevented (snapshot)</td><td>Allowed by the standard; plain reads in both engines use a snapshot, so they do not see phantoms</td><td>PostgreSQL: detected, one transaction fails and must retry. InnoDB: possible</td><td>Possible</td></tr>
+    <tr><td><b>SERIALIZABLE</b></td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented (PostgreSQL aborts one transaction; InnoDB uses locks, so expect more waiting)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Defaults as shipped, worth checking on your own instances because a parameter group or connection setting can change them: PostgreSQL uses <code>READ COMMITTED</code>; MySQL InnoDB uses <code>REPEATABLE READ</code>. Check with <code>SHOW transaction_isolation;</code> (PostgreSQL) or <code>SELECT @@transaction_isolation;</code> (MySQL 8). <a href="perf-sql.html#isolation">Performance &amp; SQL</a> has the engine-by-engine detail of locking reads, and <a href="conc-foundations.html#isolation">Concurrency foundations</a> maps each anomaly to the in-memory race it resembles.</p>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: isolation names do not mean the same thing across engines</p><p>“Repeatable read” in PostgreSQL is snapshot isolation and catches lost updates; in MySQL it does not. Oracle’s “serializable” is snapshot isolation, which allows write skew. Berenson and colleagues showed in 1995 (“A Critique of ANSI SQL Isolation Levels”, SIGMOD) that the standard’s definitions miss lost update and write skew entirely. Martin Kleppmann’s Hermitage project on GitHub runs the same anomaly tests against many databases and tabulates what each level really prevents. <b>Use it:</b> when someone says “we run at repeatable read, so we are safe”, ask “on which engine, and against which anomaly?”</p></aside>
+
+<h3 id="lost-update">The lost update, and three fixes</h3>
+
+<p>The lost update is the bug you will meet most, because the default ORM flow produces it. Hibernate loads an entity, you change fields in memory, and on flush it writes an <code>UPDATE</code> setting every mapped column (unless the entity is annotated <code>@DynamicUpdate</code>). Two requests that each load the same row and change different fields will overwrite each other’s field, with no error anywhere.</p>
+
+<p>Worse, the most common version spans two HTTP requests: the user opens an edit form (request one reads the row), thinks for a minute, and submits (request two writes it). No database isolation level can help, because the read and the write are in different transactions. The database never sees a conflict. Only the application can detect it.</p>
+
+<p>Three fixes, from simplest to most general:</p>
+
+<p><b>1. Let the database do the arithmetic.</b> If the new value is a function of the old one, say so in one statement. The row lock taken by <code>UPDATE</code> serialises the writers, and each sees the latest committed value. This is safe at <code>READ COMMITTED</code>.</p>
+
+<pre data-norun><code class="language-sql">-- Safe: read and write are one atomic statement.
+UPDATE stock SET qty = qty - 1 WHERE sku = 'A1' AND qty &gt;= 1;
+-- rows affected = 0 means "out of stock"; check it in code.
+
+UPDATE posts SET likes = likes + 1 WHERE id = 42;</code></pre>
+
+<p><b>2. Pessimistic locking: <code>SELECT … FOR UPDATE</code>.</b> When the logic between read and write is too complex for one statement (check a rule, call a pricing function, then write), lock the row while you read it. Other transactions that want to lock or update it wait until you commit.</p>
+
+<pre data-norun><code class="language-sql">BEGIN;
+SELECT qty, reserved FROM stock WHERE sku = 'A1' FOR UPDATE;  -- others now wait here
+-- application logic decides
+UPDATE stock SET reserved = reserved + 1 WHERE sku = 'A1';
+COMMIT;</code></pre>
+
+<p>In Panache: <code>Stock.findById(sku, LockModeType.PESSIMISTIC_WRITE)</code>; in JPA generally, <code>em.find(Stock.class, sku, LockModeType.PESSIMISTIC_WRITE)</code>. Rules: keep the transaction short, lock rows in a consistent order (otherwise you build the deadlock in <a href="perf-sql.html#locks">Lock waits and deadlocks</a>), and never hold the lock across a network call. Variants worth knowing: <code>NOWAIT</code> (fail immediately instead of waiting) and <code>SKIP LOCKED</code> (see the unknown unknown below).</p>
+
+<p><b>3. Optimistic locking: a version column.</b> Do not lock. Carry the version you read, and make the write conditional on it still being current. If someone else saved first, zero rows match and you know about it.</p>
+
+<pre data-norun><code class="language-sql">UPDATE ticket SET priority = 'P1', assignee = 'ravi', version = version + 1
+WHERE id = 7 AND version = 12;
+-- 1 row: you won.  0 rows: someone saved since you read; reload, merge or tell the user.</code></pre>
+
+<p>In Hibernate, add <code>@Version public long version;</code> to the entity and it does this for you, throwing an <code>OptimisticLockException</code> when zero rows match. For the two-request case, the version must travel with the form (a hidden field), or over HTTP as an <code>ETag</code> that the client sends back in <code>If-Match</code>, with <code>412 Precondition Failed</code> as the conflict response (<a href="cs-web.html">Networking &amp; web</a> covers the headers). DynamoDB’s version is a <code>ConditionExpression</code> on a version attribute; the pattern is worked in <a href="conc-problems.html#p12-dynamo">Concurrency problems: the same thing in DynamoDB</a>.</p>
+
+<p>Optimistic suits low contention (conflicts are rare, so retries are rare) and human-speed edits. Pessimistic suits high contention on a few rows and short machine-speed transactions. The demo below runs the lost update and the versioned fix against a real SQL engine (SQLite), first with two editors, then with a random scheduler and up to six editors, checking that the versioned path never loses a write.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Lost update vs optimistic locking, on a real SQL engine (sqlite3)."""
+import random
+import sqlite3
+
+
+def fresh_db() -&gt; sqlite3.Connection:
+    # Autocommit: every statement is its own short transaction, like a web
+    # request that loads a form in one request and saves it in another.
+    db = sqlite3.connect(":memory:", isolation_level=None)
+    db.execute("CREATE TABLE doc (id INTEGER PRIMARY KEY, title TEXT, body TEXT,"
+               " version INTEGER NOT NULL)")
+    db.execute("INSERT INTO doc VALUES (1, 'Draft', 'old body', 1)")
+    return db
+
+
+def load(db: sqlite3.Connection, doc_id: int) -&gt; dict:
+    title, body, version = db.execute(
+        "SELECT title, body, version FROM doc WHERE id = ?", (doc_id,)).fetchone()
+    return {"id": doc_id, "title": title, "body": body, "version": version}
+
+
+def save_naive(db: sqlite3.Connection, doc: dict) -&gt; bool:
+    # What an ORM does by default: write every column back, no check.
+    db.execute("UPDATE doc SET title = ?, body = ? WHERE id = ?",
+               (doc["title"], doc["body"], doc["id"]))
+    return True
+
+
+def save_versioned(db: sqlite3.Connection, doc: dict) -&gt; bool:
+    # Succeeds only if nobody saved since we loaded. rowcount 0 = conflict.
+    cur = db.execute(
+        "UPDATE doc SET title = ?, body = ?, version = version + 1"
+        " WHERE id = ? AND version = ?",
+        (doc["title"], doc["body"], doc["id"], doc["version"]))
+    return cur.rowcount == 1
+
+
+def two_editors(save) -&gt; tuple[dict, list[bool]]:
+    db = fresh_db()
+    alice = load(db, 1)               # Alice opens the edit form
+    bob = load(db, 1)                 # Bob opens it too: same version
+    alice["title"] = "Final title"    # she edits only the title
+    bob["body"] = "new body"          # he edits only the body
+    results = [save(db, alice), save(db, bob)]
+    return load(db, 1), results
+
+
+def simulate(n: int, versioned: bool, rng: random.Random) -&gt; list[str]:
+    """n editors each append one word; a random scheduler interleaves them."""
+    db = fresh_db()
+    db.execute("UPDATE doc SET body = ''")
+    held: dict[int, dict] = {}        # editor -&gt; the copy it loaded
+    done: set[int] = set()
+    while len(done) &lt; n:
+        e = rng.choice([i for i in range(n) if i not in done])
+        if e not in held:
+            doc = load(db, 1)
+            doc["body"] = (doc["body"] + f" w{e}").strip()
+            held[e] = doc
+        else:
+            doc = held.pop(e)
+            ok = save_versioned(db, doc) if versioned else save_naive(db, doc)
+            if ok:
+                done.add(e)
+            # on conflict the stale copy is dropped; the next turn reloads
+    return load(db, 1)["body"].split()
+
+
+if __name__ == "__main__":
+    final, results = two_editors(save_naive)
+    assert results == [True, True]
+    assert final["title"] == "Draft"          # Alice's change silently vanished
+    assert final["body"] == "new body"
+
+    final, results = two_editors(save_versioned)
+    assert results == [True, False]           # Bob is told, instead of overwriting
+    assert final["title"] == "Final title" and final["body"] == "old body"
+    assert final["version"] == 2
+
+    rng = random.Random(7)
+    lost_somewhere = False
+    for _ in range(300):
+        n = rng.randint(1, 6)
+        naive = simulate(n, versioned=False, rng=rng)
+        safe = simulate(n, versioned=True, rng=rng)
+        assert len(naive) &lt;= n
+        lost_somewhere |= len(naive) &lt; n
+        assert sorted(safe) == sorted(f"w{i}" for i in range(n))   # nothing lost
+    assert lost_somewhere
+    assert simulate(1, versioned=False, rng=rng) == ["w0"]          # no concurrency, no loss
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class DbLostUpdate {
+    record Doc(String title, String body, int version) {}
+
+    /** One row guarded by a monitor: each method is one atomic SQL statement. */
+    static final class DocTable {
+        private Doc row = new Doc("Draft", "old body", 1);
+
+        synchronized Doc load() { return row; }
+
+        // UPDATE doc SET title = ?, body = ? WHERE id = 1
+        synchronized boolean saveNaive(Doc d) {
+            row = new Doc(d.title(), d.body(), row.version());
+            return true;
+        }
+
+        // UPDATE doc SET ..., version = version + 1 WHERE id = 1 AND version = ?
+        synchronized boolean saveVersioned(Doc d) {
+            if (row.version() != d.version()) return false;   // 0 rows updated
+            row = new Doc(d.title(), d.body(), d.version() + 1);
+            return true;
+        }
+    }
+
+    static List&lt;String&gt; simulate(int n, boolean versioned, Random rng) {
+        DocTable t = new DocTable();
+        t.saveNaive(new Doc("Draft", "", 1));
+        Map&lt;Integer, Doc&gt; held = new HashMap&lt;&gt;();
+        Set&lt;Integer&gt; done = new HashSet&lt;&gt;();
+        while (done.size() &lt; n) {
+            List&lt;Integer&gt; live = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; n; i++) if (!done.contains(i)) live.add(i);
+            int e = live.get(rng.nextInt(live.size()));
+            if (!held.containsKey(e)) {
+                Doc d = t.load();
+                held.put(e, new Doc(d.title(), (d.body() + " w" + e).strip(), d.version()));
+            } else {
+                Doc d = held.remove(e);
+                boolean ok = versioned ? t.saveVersioned(d) : t.saveNaive(d);
+                if (ok) done.add(e);           // on conflict: reload next turn
+            }
+        }
+        String body = t.load().body();
+        return body.isEmpty() ? List.of() : Arrays.asList(body.split(" "));
+    }
+
+    static void check(boolean cond, String msg) { if (!cond) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        DocTable t = new DocTable();
+        Doc alice = t.load(), bob = t.load();
+        check(t.saveNaive(new Doc("Final title", alice.body(), alice.version())), "naive a");
+        check(t.saveNaive(new Doc(bob.title(), "new body", bob.version())), "naive b");
+        check(t.load().title().equals("Draft"), "Alice's title should be lost");
+
+        t = new DocTable();
+        alice = t.load(); bob = t.load();
+        check(t.saveVersioned(new Doc("Final title", alice.body(), alice.version())), "alice wins");
+        check(!t.saveVersioned(new Doc(bob.title(), "new body", bob.version())), "bob must conflict");
+        check(t.load().equals(new Doc("Final title", "old body", 2)), "state after conflict");
+
+        Random rng = new Random(7);
+        boolean lostSomewhere = false;
+        for (int trial = 0; trial &lt; 300; trial++) {
+            int n = 1 + rng.nextInt(6);
+            List&lt;String&gt; naive = simulate(n, false, rng);
+            List&lt;String&gt; safe = simulate(n, true, rng);
+            check(naive.size() &lt;= n, "naive size");
+            lostSomewhere |= naive.size() &lt; n;
+            Set&lt;String&gt; want = new HashSet&lt;&gt;();
+            for (int i = 0; i &lt; n; i++) want.add("w" + i);
+            check(new HashSet&lt;&gt;(safe).equals(want) &amp;&amp; safe.size() == n, "versioned lost a write");
+        }
+        check(lostSomewhere, "naive should lose at least one write");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Python uses SQLite in autocommit mode, so each statement is its own transaction, exactly like a load in one request and a save in another. Java has no embedded SQL engine in the standard library, so it models the row with a monitor where each method is one atomic statement; the scheduler and checks are the same. In both, a failed versioned save drops the stale copy and the editor reloads, which is the retry loop you write around an <code>OptimisticLockException</code>.</p>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: <code>SKIP LOCKED</code> turns a table into a work queue</p><p><code>SELECT … FROM jobs WHERE status = 'ready' ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED</code> lets many workers each grab a different batch of rows without blocking on each other: rows another worker has locked are skipped instead of waited on. Available in PostgreSQL 9.5+ and MySQL 8.0+. <b>Use it:</b> for an outbox poller or a modest job queue, it can save you a separate queueing system, and the job and the business write commit in one transaction.</p></aside>
+
+<div class="misfit" id="ff-transactions-safe">
+  <p class="misfit-head"><span>Looks like it fits</span>“It’s in a transaction, so it’s safe”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd><code>@Transactional</code> is on the method. ACID is on the database’s marketing page.</dd>
+    <dt class="fail">Why it fails</dt><dd>A transaction guarantees atomicity. What concurrent transactions may see and overwrite depends on the isolation level, and the default (<code>READ COMMITTED</code> in PostgreSQL, <code>REPEATABLE READ</code> in InnoDB) allows lost updates from read-then-write code and allows write skew. And a transaction cannot protect a read and a write that sit in different requests.</dd>
+    <dt>Breaking input</dt><dd>Two concurrent bookings, each running <code>SELECT count(*) FROM bookings WHERE room = 5 AND day = '2026-11-02'</code>, both see 0, both insert. Room double-booked, inside two perfectly committed transactions.</dd>
+    <dt class="instead">Use instead</dt><dd>A constraint the database enforces (<code>UNIQUE (room, day)</code>), an atomic conditional statement, <code>FOR UPDATE</code> on the rows the decision depends on, a version column, or <code>SERIALIZABLE</code> with a retry loop.</dd>
+    <dt>Tell-tale sign</dt><dd>Code that reads, decides in the application, then writes, with nothing tying the write to what was read.</dd>
+  </dl>
+</div>
+
+<h3 id="write-skew">Write skew, and the phantom you cannot lock</h3>
+
+<p>The classic example (from the literature on snapshot isolation, popularised by Kleppmann’s DDIA): a hospital requires at least one doctor on call. Two doctors are on call and both feel unwell. Each runs: “count doctors on call; if more than one, take myself off”. Under snapshot isolation both transactions see two doctors, both update their <em>own</em> row, and there is no row-level conflict to detect. Zero doctors on call.</p>
+
+<p>Three fixes:</p>
+<ul>
+  <li><b>Lock what you read.</b> <code>SELECT … FROM doctors WHERE shift = 9 AND on_call FOR UPDATE</code> makes the second transaction wait for the first, then see one doctor.</li>
+  <li><b>Run at <code>SERIALIZABLE</code>.</b> PostgreSQL’s serializable snapshot isolation tracks read-write dependencies and aborts one of the two with a serialisation failure (SQLSTATE <code>40001</code>). You must retry the whole transaction. This is the most general fix and costs some aborts under contention.</li>
+  <li><b>Materialise the conflict.</b> When the rule is about rows that do not exist yet (“no overlapping bookings for this room”), there is nothing to lock. Create rows to lock (one row per room-slot), or let a constraint do it. PostgreSQL has <b>exclusion constraints</b>: <code>EXCLUDE USING gist (room_id WITH =, during WITH &amp;&amp;)</code> forbids two bookings of the same room with overlapping time ranges (it needs the <code>btree_gist</code> extension for the equality part).</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">A colleague says: “Let’s just set the whole application to SERIALIZABLE and stop thinking about this.” What do you say?</span></summary>
+  <div class="a"><p>It is a defensible choice in PostgreSQL for a modest-throughput service, with two conditions: every transaction must be wrapped in a retry loop for serialisation failures (they are expected, not exceptional), and transactions must be short, because long ones raise the abort rate. On MySQL, serializable turns plain reads inside transactions into locking reads, so expect more lock waits. The cheaper habit is targeted: atomic statements and constraints for simple rules, versions for edits, <code>FOR UPDATE</code> or serializable for the few transactions that check a rule across rows.</p></div>
+</details>
+
+<h3 id="tx-hygiene">Transaction hygiene</h3>
+
+<p>Most transaction problems in production are not anomalies; they are transactions that live too long. Rules that prevent most of them:</p>
+<ul>
+  <li><b>No network calls inside a transaction.</b> A payment API that takes 8 seconds holds your connection and every row lock for 8 seconds. Do the remote call before or after, and use an <a href="patterns-resilience.html#outbox">outbox</a> for “write and then notify”.</li>
+  <li><b>Know where your transaction boundary is.</b> <code>@Transactional</code> starts one at the method boundary of the bean, but whether an annotated method called from inside the same class is intercepted depends on the framework (Spring’s proxies skip such calls, so the annotation does nothing there). Log or test the boundary rather than assuming it.</li>
+  <li><b>Batch big writes.</b> Updating 5 million rows in one transaction holds locks, bloats the log and replicates as one huge burst. Do it in batches of a few thousand with commits in between.</li>
+  <li><b>Set timeouts.</b> <code>statement_timeout</code>, <code>lock_timeout</code> and <code>idle_in_transaction_session_timeout</code> in PostgreSQL; <code>innodb_lock_wait_timeout</code> in MySQL.</li>
+</ul>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: one forgotten transaction can bloat the whole database</p><p>In PostgreSQL’s MVCC, an update writes a new row version and leaves the old one for <code>VACUUM</code> to clean up later. Vacuum cannot remove versions that some open transaction might still need. A session left <code>idle in transaction</code> for six hours (a debugger paused in a test against staging, a script that forgot to commit) holds back cleanup for every table, so tables and indexes bloat and queries slow down everywhere. <b>Use it:</b> find old transactions with <code>SELECT pid, state, now() - xact_start AS age, left(query, 60) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY age DESC LIMIT 5;</code> and set <code>idle_in_transaction_session_timeout</code>.</p></aside>
+
+<h3 id="across-services">Transactions across services: don’t</h3>
+
+<p>Once data lives in two services (orders in one database, inventory in another), there is no transaction that spans both in practice. Two-phase commit (2PC) exists, but it couples the services’ availability, holds locks across the network, and is not supported by most of the stores and queues you use (DynamoDB, SQS, Kinesis, HTTP APIs). The working answers are:</p>
+<ul>
+  <li><b>Transactional outbox</b>: write the business row and an “event to publish” row in the same local transaction; a relay publishes the event afterwards. <a href="patterns-resilience.html#outbox">Outbox</a>, and the problem it solves in <a href="sys-distributed.html#dual-write">the dual-write problem</a>.</li>
+  <li><b>Saga</b>: a sequence of local transactions, each with a compensating action if a later step fails (“release the reserved stock”). <a href="patterns-resilience.html#saga">Saga</a>.</li>
+  <li><b>Idempotent consumers</b>, because both of the above deliver at least once. <a href="sys-distributed.html#idempotency">Idempotency</a>.</li>
+</ul>
+<p>The first question is still whether the two pieces of data should be in different services. If they must change together atomically in most operations, they probably belong to one service and one database.</p>
+
+<h3 id="trace-lost-update">Worked example 1: the priority change that kept disappearing</h3>
+
+<p>A support tool built on Quarkus and Hibernate Panache. Agents complain: “I set a ticket to P1, and later it is back to P3.” No errors in the logs. It happens a few times a week.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Precisely: a committed change to <code>ticket.priority</code> is later replaced by an older value, without anyone choosing that value. Intermittent, so probably concurrency or a second writer.</li>
+  <li><span class="tag">O</span> Who writes <code>ticket</code>? The edit screen (load, edit, save), an SLA job that updates <code>sla_due_at</code> every minute, and an email integration that appends notes and bumps <code>updated_at</code>. All three use the entity and <code>persist</code>/flush.</li>
+  <li class="wrong"><span class="tag">V</span> First guess: a bug in the SLA job that resets priority. Read the job: it never touches <code>priority</code>. Dead end, but useful: the job does not <em>set</em> priority, yet it could still <em>write</em> it.</li>
+  <li class="aha"><span class="tag">O</span> Hibernate’s default <code>UPDATE</code> includes every mapped column. The SLA job loads the ticket (priority P3), the agent saves P1, the job flushes its copy: <code>SET priority = 'P3', sla_due_at = …</code>. The job wrote a value it never meant to change. This is the lost update, across two writers that touch different fields.</li>
+  <li><span class="tag">L</span> Smallest reproduction: two Hibernate sessions, load the same ticket in both, change different fields, commit A then B. A’s change is gone. Reproduced in a test in ten lines, which turns a “sometimes” into a certainty.</li>
+  <li><span class="tag">V</span> Fixes considered: <code>@DynamicUpdate</code> (writes only changed columns; fixes this pair but not two writers of the same field); <code>@Version</code> (detects every conflict); the SLA job as a single <code>UPDATE ticket SET sla_due_at = … WHERE …</code> without loading entities (fastest, no conflict).</li>
+  <li><span class="tag">E</span> Chosen: <code>@Version</code> on <code>Ticket</code>, a retry-once wrapper in the email integration, the SLA job rewritten as a bulk statement, and the edit form carrying the version so a stale form shows “this ticket changed since you opened it”. Test: the two-session reproduction now throws <code>OptimisticLockException</code>.</li>
+  <li><span class="tag">D</span> To the team: “Lost update: background jobs were writing back stale copies of whole tickets. Fixed with optimistic locking; agents may now see a ‘ticket changed’ prompt, which is the correct behaviour.” Journal line: <em>any entity written by more than one path needs a version.</em></li>
+</ol>
+
+<div class="misfit" id="ff-orm-no-sql">
+  <p class="misfit-head"><span>Looks like it fits</span>“The ORM hides the database, so I don’t need SQL”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Panache and Hibernate make most CRUD a one-liner, and the tests pass on H2 or an empty database.</dd>
+    <dt class="fail">Why it fails</dt><dd>The ORM decides which SQL runs, how many statements, which columns get written and when the flush happens. Every performance and correctness problem on this page (N+1, full-row updates, missing locks, long transactions, implicit casts that skip an index) is visible only in the SQL.</dd>
+    <dt>Breaking input</dt><dd>The ticket incident above: the bug is in the generated <code>UPDATE</code>, which no Java line shows. Or a list endpoint that issues 1 + 200 queries per page because of a lazy association (<a href="perf-sql.html#n-plus-one">N+1</a>).</dd>
+    <dt class="instead">Use instead</dt><dd>Turn on SQL logging in development (<code>quarkus.hibernate-orm.log.sql=true</code>), count statements per request in tests, read the plan of every new query, and drop to native SQL or bulk statements where the ORM’s model fits badly.</dd>
+    <dt>Tell-tale sign</dt><dd>Nobody on the team can say what SQL a given endpoint runs.</dd>
+  </dl>
+</div>
+
+<h2 id="replication">Replication and scaling</h2>
+
+<h3 id="primary-replica">Primary and replicas</h3>
+
+<p>A <b>replica</b> is a copy of the database that follows the primary by replaying its change log. In PostgreSQL that is streaming replication of the WAL; in MySQL it is the binary log. Writes go to the primary; replicas serve reads and stand by for failover.</p>
+
+<p>The key property is whether the primary waits for replicas before confirming a commit:</p>
+<ul>
+  <li><b>Asynchronous</b> (the default in both PostgreSQL and MySQL): the primary commits locally and answers. Replicas apply the change a little later. Fast, but a replica can be behind, and if the primary dies, the last few commits may not have reached any replica.</li>
+  <li><b>Synchronous</b>: the primary waits for at least one replica to confirm. No committed data is lost on failover, at the cost of commit latency and of blocking if the synchronous replica is unavailable. PostgreSQL configures it with <code>synchronous_standby_names</code> and <code>synchronous_commit</code>; MySQL offers semi-synchronous replication.</li>
+</ul>
+
+<p>On AWS: an RDS Multi-AZ instance deployment keeps a synchronous standby in another Availability Zone that you cannot read from; it exists for failover. RDS read replicas are separate and asynchronous. Aurora is different again: the primary and replicas share one distributed storage volume, so replicas do not replay data into their own storage, and their lag is usually small (AWS describes it as typically well under 100 ms), though it still exists and grows under heavy write load.</p>
+
+<h3 id="lag">Replication lag and read-your-writes</h3>
+
+<p>Example: a user updates their display name, the API writes to the primary and redirects to the profile page, which reads from a replica. The replica is 2 seconds behind. The user sees their old name and assumes the save failed. They click save again, or file a bug: “my change disappeared”.</p>
+
+<p>The guarantee that broke is <b>read-your-writes</b>: after you write, your own reads reflect that write. It is a promise to the writer only; other users may still see the old value for a moment, which is usually acceptable. Two related guarantees break the same way: <b>monotonic reads</b> (you never see a value go backwards, which fails when consecutive requests hit replicas with different lag) and <b>consistent prefix</b> (you see changes in the order they happened). <a href="sys-distributed.html#consistency">Consistency models in plain words</a> places these in the full hierarchy.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="Timeline: Asha writes to the primary at 10 seconds; the replica applies the write at 12 seconds; her read at 10.1 seconds goes to the replica and returns the old name; a read at 13 seconds returns the new one.">
+      <defs>
+        <marker id="csdb-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="csdb-f2-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="csdb-f2-ah-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text class="t-body t-accent" x="450" y="32" text-anchor="middle">Fix: route Asha’s reads to the primary until the replica has applied LSN 2</text>
+
+      <text class="t-body" x="20" y="85">Asha (app)</text>
+      <line class="grid-line" x1="110" y1="80" x2="880" y2="80"/>
+      <text class="t-body" x="20" y="195">Primary</text>
+      <line class="grid-line" x1="110" y1="190" x2="880" y2="190"/>
+      <text class="t-body" x="20" y="305">Replica</text>
+      <line class="grid-line" x1="110" y1="300" x2="880" y2="300"/>
+
+      <rect class="box box-trap" x="140" y="288" width="460" height="24" rx="4"/>
+      <text class="t-small t-trap" x="370" y="304" text-anchor="middle">stale window: replica still has “Asha”</text>
+
+      <line class="edge-strong" x1="140" y1="82" x2="140" y2="186" marker-end="url(#csdb-f2-ah)"/>
+      <text class="t-small" x="132" y="130" text-anchor="end">UPDATE name</text>
+      <text class="t-small" x="132" y="146" text-anchor="end">= “Asha Rao”</text>
+      <circle class="fill-accent" cx="140" cy="190" r="5"/>
+      <text class="t-small t-muted" x="132" y="176" text-anchor="end">commit, LSN 2</text>
+
+      <line class="edge-accent dashed" x1="146" y1="193" x2="596" y2="298" marker-end="url(#csdb-f2-ah)"/>
+      <text class="t-small t-muted" x="470" y="225">async: WAL applied 2 s later</text>
+      <circle class="fill-accent" cx="600" cy="300" r="5"/>
+
+      <line class="edge-trap" x1="163" y1="82" x2="163" y2="286" marker-end="url(#csdb-f2-ah-trap)"/>
+      <text class="t-small t-trap" x="150" y="338">t = 10.1 s read → replica → “Asha” (looks lost)</text>
+      <text class="t-small t-muted" x="600" y="338" text-anchor="middle">LSN 2 applied</text>
+
+      <line class="edge-drill" x1="830" y1="82" x2="830" y2="286" marker-end="url(#csdb-f2-ah-drill)"/>
+      <text class="t-small t-drill" x="880" y="338" text-anchor="end">t = 13 s → “Asha Rao”</text>
+
+      <line class="edge" x1="110" y1="370" x2="880" y2="370"/>
+      <line class="edge" x1="140" y1="365" x2="140" y2="375"/>
+      <line class="edge" x1="370" y1="365" x2="370" y2="375"/>
+      <line class="edge" x1="600" y1="365" x2="600" y2="375"/>
+      <line class="edge" x1="830" y1="365" x2="830" y2="375"/>
+      <text class="t-small t-muted" x="140" y="392" text-anchor="middle">t = 10 s</text>
+      <text class="t-small t-muted" x="370" y="392" text-anchor="middle">11 s</text>
+      <text class="t-small t-muted" x="600" y="392" text-anchor="middle">12 s</text>
+      <text class="t-small t-muted" x="830" y="392" text-anchor="middle">13 s</text>
+    </svg>
+  </div>
+  <figcaption><b>The write is safe on the primary; only the replica is behind.</b> Read left to right: the commit at 10 s reaches the replica at 12 s. Any read routed to the replica inside the shaded window returns the old value. The fix is in the router, not the database: the writer’s reads go to the primary (or wait) until the replica has caught up to the writer’s log position.</figcaption>
+</figure>
+
+<p>Fixes, from simplest:</p>
+<ul>
+  <li><b>Read your own data from the primary.</b> Screens that show what the user just edited (their profile, their cart, the order they just placed) read from the primary. Feeds, listings and search read from replicas.</li>
+  <li><b>Sticky-after-write.</b> For N seconds after a user writes, route that user’s reads to the primary. N must exceed your worst normal lag, which you should be measuring (CloudWatch <code>ReplicaLag</code> for RDS read replicas, <code>AuroraReplicaLag</code> for Aurora).</li>
+  <li><b>Log-position tokens.</b> After a write, remember the primary’s log position (PostgreSQL: <code>pg_current_wal_lsn()</code>); before reading from a replica, check that it has replayed at least that far (<code>pg_last_wal_replay_lsn()</code>), otherwise use the primary or wait briefly. Precise, but more plumbing.</li>
+  <li><b>Monotonic reads</b>: pin each user (or session) to one replica, for example by hashing the user ID, so consecutive reads never go backwards.</li>
+</ul>
+
+<p>The simulation below runs the scenario in the figure with a primary, a lagging replica and three routing modes, then shows a monotonic-reads violation with two replicas of different lag.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Read-your-writes on a lagging replica, and two ways to fix it."""
+
+
+class Primary:
+    def __init__(self) -&gt; None:
+        self.data: dict[str, str] = {}
+        self.log: list[tuple[float, str, str]] = []   # (commit time, key, value)
+
+    def write(self, key: str, value: str, now: float) -&gt; int:
+        self.data[key] = value
+        self.log.append((now, key, value))
+        return len(self.log)                          # LSN: position in the log
+
+
+class Replica:
+    """Applies the primary's log `lag` seconds after each commit (async replication)."""
+
+    def __init__(self, primary: Primary, lag: float) -&gt; None:
+        self.primary, self.lag = primary, lag
+        self.data: dict[str, str] = {}
+        self.applied_lsn = 0
+
+    def catch_up(self, now: float) -&gt; None:
+        log = self.primary.log
+        while self.applied_lsn &lt; len(log) and log[self.applied_lsn][0] + self.lag &lt;= now:
+            _, key, value = log[self.applied_lsn]
+            self.data[key] = value
+            self.applied_lsn += 1
+
+    def read(self, key: str, now: float) -&gt; str | None:
+        self.catch_up(now)
+        return self.data.get(key)
+
+
+class Router:
+    """Sends reads to the replica unless that would break read-your-writes."""
+
+    def __init__(self, primary: Primary, replica: Replica, mode: str) -&gt; None:
+        self.primary, self.replica, self.mode = primary, replica, mode
+        self.last_write: dict[str, tuple[float, int]] = {}   # user -&gt; (time, LSN)
+
+    def write(self, user: str, key: str, value: str, now: float) -&gt; None:
+        lsn = self.primary.write(key, value, now)
+        self.last_write[user] = (now, lsn)
+
+    def read(self, user: str, key: str, now: float, sticky_secs: float = 5.0) -&gt; str | None:
+        written_at, lsn = self.last_write.get(user, (float("-inf"), 0))
+        if self.mode == "sticky" and now - written_at &lt; sticky_secs:
+            return self.primary.data.get(key)          # recent writer: go to primary
+        if self.mode == "lsn":
+            self.replica.catch_up(now)
+            if self.replica.applied_lsn &lt; lsn:         # replica has not seen my write yet
+                return self.primary.data.get(key)
+        return self.replica.read(key, now)
+
+
+def scenario(mode: str) -&gt; list[str | None]:
+    p = Primary()
+    r = Replica(p, lag=2.0)
+    router = Router(p, r, mode)
+    router.write("asha", "profile:asha:name", "Asha", now=0.0)
+    router.write("asha", "profile:asha:name", "Asha Rao", now=10.0)   # she fixes her name
+    # she reloads 100 ms later; Ravi looks at 10.2 s; she reloads again at 13 s
+    return [router.read("asha", "profile:asha:name", now=10.1),
+            router.read("ravi", "profile:asha:name", now=10.2),
+            router.read("asha", "profile:asha:name", now=13.0)]
+
+
+if __name__ == "__main__":
+    # Always-replica: Asha sees her old name right after saving. Looks like a lost write.
+    assert scenario("replica") == ["Asha", "Asha", "Asha Rao"]
+    # Both fixes give Asha her own write; Ravi may still see the old value (that is allowed:
+    # read-your-writes is a promise to the writer, not to everyone).
+    assert scenario("sticky") == ["Asha Rao", "Asha", "Asha Rao"]
+    assert scenario("lsn") == ["Asha Rao", "Asha", "Asha Rao"]
+
+    # Monotonic reads: two replicas with different lag, reads alternate between them.
+    p = Primary()
+    fast, slow = Replica(p, lag=0.5), Replica(p, lag=3.0)
+    p.write("k", "v1", now=0.0)
+    p.write("k", "v2", now=5.0)
+    seen = [fast.read("k", 6.0), slow.read("k", 6.1)]
+    assert seen == ["v2", "v1"]          # the value goes backwards in time
+    assert slow.read("k", 8.0) == "v2"   # eventually consistent: it does converge
+
+    # Zero lag behaves like the primary.
+    p = Primary()
+    r = Replica(p, lag=0.0)
+    p.write("x", "1", now=1.0)
+    assert r.read("x", 1.0) == "1" and r.applied_lsn == 1
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class ReplicaLag {
+    record Entry(double commitTime, String key, String value) {}
+
+    static final class Primary {
+        final Map&lt;String, String&gt; data = new HashMap&lt;&gt;();
+        final List&lt;Entry&gt; log = new ArrayList&lt;&gt;();
+
+        long write(String key, String value, double now) {
+            data.put(key, value);
+            log.add(new Entry(now, key, value));
+            return log.size();                       // LSN: position in the log
+        }
+    }
+
+    /** Applies the primary's log `lag` seconds after each commit (async replication). */
+    static final class Replica {
+        final Primary primary; final double lag;
+        final Map&lt;String, String&gt; data = new HashMap&lt;&gt;();
+        long appliedLsn = 0;
+
+        Replica(Primary primary, double lag) { this.primary = primary; this.lag = lag; }
+
+        void catchUp(double now) {
+            while (appliedLsn &lt; primary.log.size()
+                    &amp;&amp; primary.log.get((int) appliedLsn).commitTime() + lag &lt;= now) {
+                Entry e = primary.log.get((int) appliedLsn++);
+                data.put(e.key(), e.value());
+            }
+        }
+
+        String read(String key, double now) { catchUp(now); return data.get(key); }
+    }
+
+    enum Mode { REPLICA, STICKY, LSN }
+
+    static final class Router {
+        final Primary primary; final Replica replica; final Mode mode;
+        final Map&lt;String, double[]&gt; lastWrite = new HashMap&lt;&gt;();   // user -&gt; {time, lsn}
+
+        Router(Primary p, Replica r, Mode m) { primary = p; replica = r; mode = m; }
+
+        void write(String user, String key, String value, double now) {
+            long lsn = primary.write(key, value, now);
+            lastWrite.put(user, new double[] {now, lsn});
+        }
+
+        String read(String user, String key, double now) {
+            double[] w = lastWrite.getOrDefault(user, new double[] {Double.NEGATIVE_INFINITY, 0});
+            if (mode == Mode.STICKY &amp;&amp; now - w[0] &lt; 5.0) return primary.data.get(key);
+            if (mode == Mode.LSN) {
+                replica.catchUp(now);
+                if (replica.appliedLsn &lt; (long) w[1]) return primary.data.get(key);
+            }
+            return replica.read(key, now);
+        }
+    }
+
+    static List&lt;String&gt; scenario(Mode mode) {
+        Primary p = new Primary();
+        Router router = new Router(p, new Replica(p, 2.0), mode);
+        String k = "profile:asha:name";
+        router.write("asha", k, "Asha", 0.0);
+        router.write("asha", k, "Asha Rao", 10.0);
+        return List.of(router.read("asha", k, 10.1), router.read("ravi", k, 10.2),
+                       router.read("asha", k, 13.0));
+    }
+
+    static void check(boolean cond, String msg) { if (!cond) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        check(scenario(Mode.REPLICA).equals(List.of("Asha", "Asha", "Asha Rao")), "replica");
+        check(scenario(Mode.STICKY).equals(List.of("Asha Rao", "Asha", "Asha Rao")), "sticky");
+        check(scenario(Mode.LSN).equals(List.of("Asha Rao", "Asha", "Asha Rao")), "lsn");
+
+        Primary p = new Primary();
+        Replica fast = new Replica(p, 0.5), slow = new Replica(p, 3.0);
+        p.write("k", "v1", 0.0);
+        p.write("k", "v2", 5.0);
+        check(fast.read("k", 6.0).equals("v2") &amp;&amp; slow.read("k", 6.1).equals("v1"), "went backwards");
+        check(slow.read("k", 8.0).equals("v2"), "converges");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The replica applies each log entry <code>lag</code> seconds after its commit, which is what asynchronous replication looks like from outside. Note the third read in each scenario: Ravi, who did not write, still sees the old name under every mode. That is allowed; read-your-writes is a promise to the writer. If Ravi must also see it, you need a stronger model (read from the primary for everyone, or synchronous replication with <code>remote_apply</code>), and you pay in load or latency.</p>
+
+<div class="misfit" id="ff-replicas-current">
+  <p class="misfit-head"><span>Looks like it fits</span>“Read replicas are always up to date”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Lag is usually milliseconds, so in testing every read looks fresh. Aurora’s shared storage makes it feel instantaneous.</dd>
+    <dt class="fail">Why it fails</dt><dd>Asynchronous replication is behind by definition, and the lag is not constant: a large batch update, a long-running query on the replica that conflicts with replay, or a replica with less capacity than the primary can push it to seconds or minutes, exactly at peak.</dd>
+    <dt>Breaking input</dt><dd>A nightly job updates 2 million rows in one transaction. For the next minutes every replica read of those rows is stale, and a write-then-read flow (“create order, then show order”) shows 404 for an order that exists.</dd>
+    <dt class="instead">Use instead</dt><dd>Route reads by the staleness they can tolerate; read-your-own-writes from the primary or with LSN checks; alarm on replica lag; batch big writes.</dd>
+    <dt>Tell-tale sign</dt><dd>“Not found right after create” or “my change disappeared” reports that are intermittent and worse at busy times.</dd>
+  </dl>
+</div>
+
+<h3 id="failover">Failover, from the application’s side</h3>
+
+<p>When the primary fails, a replica or standby is promoted and the DNS name your application uses is pointed at it. From the application’s view, three things happen, and each needs handling:</p>
+<ol>
+  <li><b>Connections break.</b> Every pooled connection to the old primary is dead. Requests in flight fail. The pool must detect dead connections (validation, max lifetime) and reconnect; your code must retry the transaction if the failure happened before commit, and must be idempotent if it might have happened after (<a href="sys-distributed.html#idempotency">idempotency</a>).</li>
+  <li><b>DNS must be re-resolved.</b> The endpoint’s DNS now points at the new primary. A client that cached the old IP keeps trying the dead or demoted host. Check the JVM’s DNS cache setting (<code>networkaddress.cache.ttl</code>) and use the AWS JDBC wrapper or RDS Proxy if you want faster, topology-aware failover.</li>
+  <li><b>Recent writes may be gone.</b> With asynchronous replication, commits that had not reached the promoted replica are lost. That is your RPO (below) for this failure. Synchronous standbys (RDS Multi-AZ) and Aurora’s storage avoid this for single-instance failures.</li>
+</ol>
+<p>Failover takes from tens of seconds to a couple of minutes depending on the setup. Practise it: RDS and Aurora let you trigger a failover (reboot with failover; failover a DB cluster) in a test environment, which is the only way to learn what your application actually does.</p>
+
+<h3 id="scaling">Scaling a relational database, in order</h3>
+
+<p>When the database is the bottleneck, the moves come in a typical order, cheapest first:</p>
+<ol>
+  <li><b>Find the expensive queries.</b> Most “the database can’t keep up” incidents are one query without the right index, or an N+1. <a href="perf-sql.html#sql">SQL investigations</a>.</li>
+  <li><b>Scale up.</b> A bigger instance is a config change. Modern single instances have hundreds of GB of RAM; many working sets fit.</li>
+  <li><b>Offload reads</b> to replicas and caches, respecting the staleness rules above.</li>
+  <li><b>Partition big tables</b> inside one database. PostgreSQL declarative partitioning (by range, list or hash) splits a table into child tables; queries that filter on the partition key touch only the relevant ones, and dropping a whole old partition replaces a slow <code>DELETE</code> of millions of rows.</li>
+  <li><b>Archive or move</b> cold data (to S3 as Parquet, queried by Athena) and move a single high-rate access pattern to a store built for it (DynamoDB for event state, a time-series store for metrics).</li>
+  <li><b>Shard</b>: split the data across several databases by a key (tenant, customer). Citus for PostgreSQL and Vitess for MySQL do this for you; doing it by hand means routing, cross-shard queries and resharding are now your problems. The key choice and the hot-key arithmetic are in <a href="sys-structures.html#partitioning">Partitioning</a>.</li>
+</ol>
+
+<h3 id="connections">Connection limits, and why serverless needs a proxy</h3>
+
+<p>Each PostgreSQL connection is a separate server process with its own memory, and RDS sets <code>max_connections</code> from the instance’s memory, so small instances allow only a few hundred. MySQL uses a thread per connection, cheaper but still bounded. A connection pool in each application instance (Hikari or Agroal in Quarkus) keeps this under control, as long as instances × pool size stays below the limit. <a href="perf-sql.html#pool-sizing">Pool sizing</a> covers how small the pool should be (smaller than you think).</p>
+
+<p>Lambda breaks the arithmetic. Each concurrent execution environment is a separate process with its own connection, so 800 concurrent invocations want 800 connections, and a traffic spike turns into <code>too many connections</code> errors that look like a database outage. Frozen environments can also hold idle connections open for minutes. The usual answers, in order:</p>
+<ul>
+  <li><b>RDS Proxy</b> sits between Lambda and the database, keeps a bounded pool of database connections and multiplexes many client connections over it. Caveat: if your session changes state the proxy cannot share (session variables, temporary tables, some prepared-statement patterns), the connection gets <b>pinned</b> to one client, and multiplexing stops for it. Check the proxy’s pinning metrics after you adopt it.</li>
+  <li><b>Cap concurrency</b> with reserved concurrency on the function, so the database sees a known maximum.</li>
+  <li><b>Use an HTTP data API</b> (Aurora’s Data API, where supported for your engine and version) or a store without connection limits (DynamoDB) for high-fan-out functions.</li>
+</ul>
+
+<h3 id="trace-replica">Worked example 2: “my change disappeared”, but only sometimes</h3>
+
+<p>A Quarkus API on Aurora PostgreSQL. After a release that “moved reads to the reader endpoint to save the writer”, support gets reports: users edit their notification preferences, the page reloads with the old settings, and a second reload shows the new ones. Maybe 1 in 50 saves, more in the evening.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> A successful write is not visible to the same user’s next read, briefly. The writes are not lost: a second reload shows them. Correctness of storage is fine; freshness of the read path is not.</li>
+  <li><span class="tag">O</span> Draw the path: <code>PUT /preferences</code> → writer endpoint; browser redirect → <code>GET /preferences</code> → reader endpoint (two replicas). The release changed exactly the GET’s routing. Timeline in the figure above.</li>
+  <li class="wrong"><span class="tag">V</span> First idea: Hibernate second-level cache serving a stale entity. Plausible, but the cache is disabled for this entity, and a stale cache would not fix itself on a second reload within a second.</li>
+  <li class="aha"><span class="tag">L</span> Extreme case: what if replica lag were 10 seconds? Then every save would “disappear” for 10 seconds. At 0 ms lag, never. The observed rate (1 in 50, worse at peak) is what you get when lag occasionally exceeds the time between PUT and GET (tens of milliseconds for a redirect). Check <code>AuroraReplicaLag</code>: mostly 10–20 ms, spikes to 150 ms in the evening when a batch job writes.</li>
+  <li><span class="tag">V</span> Options: route this GET to the writer; sticky-after-write for 2 seconds per user (a cookie or a short-lived key); return the saved state in the PUT response so the page does not need to re-read at all.</li>
+  <li><span class="tag">E</span> The PUT response option removes the race for this screen. Sticky-after-write covers other screens with the same pattern. Note that a fixed window is a guess at maximum lag; add an alarm on lag above that window.</li>
+  <li><span class="tag">D</span> “Replica lag after the read-routing change: users read their own write from a replica 10–150 ms behind. Fix: PUT returns the new state, and a user’s reads go to the writer for 2 s after they write. Rule for reviews: own-data screens never read from replicas.” Journal: <em>moving reads to replicas is a consistency change, not a performance tweak.</em></li>
+</ol>
+
+<aside class="callout call"><p class="callout-title" data-icon="☎">On a call</p><p>When someone reports “saved but not showing”, ask three questions before anyone opens code: “Does it show up a few seconds later on its own?” (yes: lag or cache; no: a real lost write), “Is it only the person who saved, or everyone?” (the writer only: read-your-writes), and “What changed in the read path recently?” (routing, caches, a CDN). You will usually have the class of bug in under a minute.</p></aside>
+
+<h2 id="operations">Operations every backend engineer ends up owning</h2>
+
+<h3 id="migrations">Schema migrations without an outage</h3>
+
+<p>Example: you rename <code>users.name</code> to <code>display_name</code> in one Flyway migration and deploy. For the minutes of a rolling deployment, old pods still run <code>SELECT name FROM users</code> against a table that no longer has that column. Errors until the rollout finishes. And if the new version has a bug, rolling back the code does not roll back the schema: the old code now fails permanently.</p>
+
+<p>The rule that prevents this: <b>every schema change must be compatible with both the code running before it and the code running after it.</b> Code and schema deploy at different moments, and during a rolling deploy two code versions run at once. The pattern that follows from the rule is <b>expand–contract</b> (also called parallel change):</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 470" role="img" aria-label="Expand-contract in five steps: add the new column, dual write, backfill, switch reads, then stop writing and drop the old column. Steps one to four can be rolled back by redeploying the previous app version; step five cannot.">
+      <defs>
+        <marker id="csdb-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text class="t-small t-muted" x="105" y="30" text-anchor="middle">Step</text>
+      <text class="t-small t-muted" x="218" y="30">What you do</text>
+      <text class="t-small t-muted" x="630" y="30">Columns (r = read, w = written)</text>
+
+      <rect class="box box-accent" x="20" y="44" width="170" height="56" rx="6"/>
+      <text class="t-body" x="105" y="77" text-anchor="middle">1 · Expand</text>
+      <text class="t-small" x="218" y="66">ALTER TABLE users ADD COLUMN display_name text;</text>
+      <text class="t-small t-muted" x="218" y="86">Nullable, no default: metadata-only, fast.</text>
+      <rect class="box box-2" x="630" y="58" width="100" height="28" rx="14"/>
+      <text class="t-small" x="680" y="76" text-anchor="middle">name: r/w</text>
+      <rect class="box dashed" x="740" y="58" width="140" height="28" rx="14"/>
+      <text class="t-small t-muted" x="810" y="76" text-anchor="middle">display_name: –</text>
+
+      <rect class="box box-accent" x="20" y="116" width="170" height="56" rx="6"/>
+      <text class="t-body" x="105" y="149" text-anchor="middle">2 · Dual write</text>
+      <text class="t-small" x="218" y="138">Deploy app v2: writes both columns,</text>
+      <text class="t-small t-muted" x="218" y="158">still reads name. New rows are complete.</text>
+      <rect class="box box-2" x="630" y="130" width="100" height="28" rx="14"/>
+      <text class="t-small" x="680" y="148" text-anchor="middle">name: r/w</text>
+      <rect class="box" x="740" y="130" width="140" height="28" rx="14"/>
+      <text class="t-small" x="810" y="148" text-anchor="middle">display_name: w</text>
+
+      <rect class="box box-accent" x="20" y="188" width="170" height="56" rx="6"/>
+      <text class="t-body" x="105" y="221" text-anchor="middle">3 · Backfill</text>
+      <text class="t-small" x="218" y="210">Copy name → display_name in batches of ~1,000,</text>
+      <text class="t-small t-muted" x="218" y="230">pausing between batches; watch replica lag.</text>
+      <rect class="box box-2" x="630" y="202" width="100" height="28" rx="14"/>
+      <text class="t-small" x="680" y="220" text-anchor="middle">name: r/w</text>
+      <rect class="box" x="740" y="202" width="140" height="28" rx="14"/>
+      <text class="t-small" x="810" y="220" text-anchor="middle">display_name: w</text>
+
+      <rect class="box box-accent" x="20" y="260" width="170" height="56" rx="6"/>
+      <text class="t-body" x="105" y="293" text-anchor="middle">4 · Switch reads</text>
+      <text class="t-small" x="218" y="282">Deploy app v3: reads display_name,</text>
+      <text class="t-small t-muted" x="218" y="302">still writes both, so rollback stays safe.</text>
+      <rect class="box" x="630" y="274" width="100" height="28" rx="14"/>
+      <text class="t-small" x="680" y="292" text-anchor="middle">name: w</text>
+      <rect class="box box-2" x="740" y="274" width="140" height="28" rx="14"/>
+      <text class="t-small" x="810" y="292" text-anchor="middle">display_name: r/w</text>
+
+      <rect class="box box-trap" x="20" y="332" width="170" height="56" rx="6"/>
+      <text class="t-body" x="105" y="365" text-anchor="middle">5 · Contract</text>
+      <text class="t-small" x="218" y="354">Deploy app v4: stops writing name.</text>
+      <text class="t-small t-muted" x="218" y="374">A release later: DROP COLUMN name.</text>
+      <rect class="box box-trap dashed" x="630" y="346" width="100" height="28" rx="14"/>
+      <text class="t-small t-trap" x="680" y="364" text-anchor="middle">name: gone</text>
+      <rect class="box box-2" x="740" y="346" width="140" height="28" rx="14"/>
+      <text class="t-small" x="810" y="364" text-anchor="middle">display_name: r/w</text>
+
+      <line class="edge-strong" x1="105" y1="100" x2="105" y2="114" marker-end="url(#csdb-f3-ah)"/>
+      <line class="edge-strong" x1="105" y1="172" x2="105" y2="186" marker-end="url(#csdb-f3-ah)"/>
+      <line class="edge-strong" x1="105" y1="244" x2="105" y2="258" marker-end="url(#csdb-f3-ah)"/>
+      <line class="edge-strong" x1="105" y1="316" x2="105" y2="330" marker-end="url(#csdb-f3-ah)"/>
+
+      <line class="edge-accent" x1="20" y1="412" x2="560" y2="412"/>
+      <text class="t-small t-accent" x="20" y="432">Steps 1–4: roll back any step by redeploying the previous app version.</text>
+      <line class="edge-trap" x1="580" y1="412" x2="880" y2="412"/>
+      <text class="t-small t-trap" x="580" y="432">Step 5: one-way door.</text>
+      <text class="t-small t-muted" x="580" y="452">Snapshot first; wait a release.</text>
+    </svg>
+  </div>
+  <figcaption><b>Every intermediate state works with two adjacent app versions.</b> Read top to bottom: the schema grows first, data moves while both columns are written, reads switch, and only then does the old column go. The last step is the only one you cannot undo with a redeploy, which is why it waits.</figcaption>
+</figure>
+
+<p>Each step is a separate deploy, sometimes days apart. That is slower than one migration, and it is how you rename a column, split a table, change a type or move data to a new store without a maintenance window. The same shape works beyond databases: an API field, an event schema, a DynamoDB attribute.</p>
+
+<p>The second half of the skill is knowing which DDL statements lock what. In PostgreSQL, most <code>ALTER TABLE</code> forms take an <code>ACCESS EXCLUSIVE</code> lock, which blocks all reads and writes on the table while held. Whether that is a problem depends on how long the statement holds it:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Change (PostgreSQL)</th><th>Cost</th><th>Safer way</th></tr></thead>
+  <tbody>
+    <tr><td>Add a nullable column, or one with a constant default (version 11+)</td><td>Metadata only: the lock is brief</td><td>Fine as is, but still set <code>lock_timeout</code> (see the trace below)</td></tr>
+    <tr><td>Add a column with a volatile default (<code>DEFAULT gen_random_uuid()</code>), or change a column’s type</td><td>Usually rewrites the whole table under the exclusive lock</td><td>Expand–contract: new nullable column, backfill in batches, switch</td></tr>
+    <tr><td><code>CREATE INDEX</code></td><td>Blocks writes for the whole build</td><td><code>CREATE INDEX CONCURRENTLY</code> (slower, cannot run inside a transaction block; check it finished valid)</td></tr>
+    <tr><td>Add a foreign key or <code>CHECK</code> constraint</td><td>Scans the table to validate while holding a lock that blocks at least writes</td><td>Add it <code>NOT VALID</code>, then <code>VALIDATE CONSTRAINT</code> separately (a weaker lock)</td></tr>
+    <tr><td><code>SET NOT NULL</code></td><td>Full scan under the exclusive lock</td><td>Version 12+: add <code>CHECK (col IS NOT NULL) NOT VALID</code>, validate it, then <code>SET NOT NULL</code> uses it and skips the scan</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>MySQL has its own rules: InnoDB online DDL (<code>ALGORITHM=INSTANT</code> or <code>INPLACE</code>, with <code>INSTANT</code> column adds in 8.0), and for anything that would copy a big table, tools like gh-ost or pt-online-schema-change, which build a shadow table and swap it in. MySQL also has metadata locks, which create the same queueing problem as the PostgreSQL trace below. Flyway and Liquibase (both have Quarkus extensions) run the migrations; they do not make them safe. Safety is in what you write.</p>
+
+<h3 id="trace-migration">Worked example 3: a one-line migration that took checkout down</h3>
+
+<p>A Flyway migration runs on deploy at 11:00: <code>ALTER TABLE orders ADD COLUMN source text;</code> PostgreSQL 15, 40 million rows. Reviewed and approved as “metadata-only, instant”. At 11:00 the checkout API starts timing out. At 11:04 it recovers on its own. The migration log shows success.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> For four minutes, queries against <code>orders</code> stalled, coinciding with a migration that should take milliseconds. The migration did complete, so the question is what it waited for and what waited for it.</li>
+  <li class="wrong"><span class="tag">V</span> First guess: the column add rewrote the table. Check: nullable, no default, version 15. That is a catalog-only change. The reviewer was right about the work; wrong about something else.</li>
+  <li><span class="tag">O</span> Model PostgreSQL locks as a queue per table. The <code>ALTER</code> needs <code>ACCESS EXCLUSIVE</code>, which conflicts with every other lock, including the <code>ACCESS SHARE</code> lock a plain <code>SELECT</code> takes. Lock requests are granted in order, so a waiting exclusive request also blocks everyone who arrives after it.</li>
+  <li class="aha"><span class="tag">L</span> Look for the extreme: the oldest transaction at 11:00. The slow query log (<code>log_min_duration_statement</code>) shows a reporting query on <code>orders</code> that started at 10:56 and ran for 8 minutes. The <code>ALTER</code> queued behind it; every checkout query queued behind the <code>ALTER</code>. The migration was instant once it got the lock at 11:04. The outage was the wait.</li>
+  <li><span class="tag">V</span> Fix the class, not the instance: run DDL with <code>SET lock_timeout = '3s'</code> so a blocked migration gives up quickly instead of queueing the world, and retry it a few times with a pause. Move reports to a replica or the analytics store. Set <code>statement_timeout</code> for the reporting role.</li>
+  <li><span class="tag">E</span> Test: in staging, open a transaction that reads <code>orders</code> and leave it open; run the migration with <code>lock_timeout</code>. It fails after 3 seconds; concurrent selects are blocked for at most 3 seconds, not minutes. During the incident, <code>SELECT pid, pg_blocking_pids(pid), left(query, 50) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) &gt; 0;</code> would have shown the chain in seconds.</li>
+  <li><span class="tag">D</span> “The migration itself was instant; it waited 4 minutes for a lock behind a long report, and blocked checkout while waiting. All migrations now set a lock timeout and retry; reports moved off the primary.” Journal: <em>the cost of DDL is the lock wait, not the work.</em></li>
+</ol>
+
+<aside class="callout trap"><p class="callout-title" data-icon="!">The trap</p><p>Reviewing a migration by asking “how much work does this statement do?” misses the lock queue. Ask also: “what lock does it need, and what is the longest transaction that could be holding a conflicting one when it runs?” The smallest counterexample is two sessions: session 1 runs <code>BEGIN; SELECT 1 FROM orders LIMIT 1;</code> and stays open; session 2 runs the <code>ALTER</code>; session 3 runs any <code>SELECT</code> on <code>orders</code> and hangs.</p></aside>
+
+<h3 id="backups">Backups, point-in-time recovery and restore drills</h3>
+
+<p>Two numbers frame every backup decision:</p>
+<dl class="terms">
+  <dt>RPO (recovery point objective)</dt><dd>How much data you can afford to lose, measured in time. “RPO 5 minutes” means after a disaster you may lose up to the last 5 minutes of writes.</dd>
+  <dt>RTO (recovery time objective)</dt><dd>How long until you are serving again. “RTO 1 hour” means the restore, verification and cut-over take at most an hour.</dd>
+</dl>
+
+<p>Different failures need different tools, and replication is not one of them for most failures: a <code>DELETE</code> without a <code>WHERE</code> replicates to every replica in milliseconds.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Failure</th><th>What saves you</th></tr></thead>
+  <tbody>
+    <tr><td>Instance or AZ dies</td><td>Replica or standby failover (minutes; RPO near zero with synchronous standby or Aurora)</td></tr>
+    <tr><td>Bad deploy corrupts or deletes data</td><td>Point-in-time recovery to just before the deploy</td></tr>
+    <tr><td>Corruption noticed weeks later</td><td>Older snapshots, plus the ability to restore a copy and compare</td></tr>
+    <tr><td>Account compromise, or someone deletes the database and its backups</td><td>Copies in another account (and region), deletion protection, restricted delete permissions</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><b>Point-in-time recovery (PITR)</b> combines a periodic full snapshot with the continuous change log, so you can restore to any second within the retention window. RDS and Aurora automated backups give you this with up to 35 days of retention; DynamoDB PITR also covers up to 35 days. In all of them the restore creates a <em>new</em> instance, cluster or table. That has consequences people discover during the incident: a new endpoint (your app config must change or a DNS name must move), and settings that are not copied over (for DynamoDB, things like auto scaling policies, TTL and stream settings; check the documentation for your version of the list). Manual snapshots and AWS Backup copies to another account cover the long tail and the “someone deleted everything” case. Turn on deletion protection for production RDS instances and DynamoDB tables; it is one flag.</p>
+
+<p>Logical dumps (<code>pg_dump</code>, <code>mysqldump</code>) are portable and good for copying a schema or a tenant’s data, but they are a single moment in time and slow to restore at size. They do not replace PITR.</p>
+
+<aside class="callout insight"><p class="callout-title" data-icon="i">A backup you have never restored is a hope</p><p>Run a restore drill on a schedule: restore production’s latest backup into an isolated environment, point a copy of the application at it, run a few known queries, and time every step. The measured time is your real RTO. Drills find the surprises cheaply: the restore takes three hours, not thirty minutes; the restored table lacks its stream; nobody has the IAM permission to restore; the runbook names a Slack channel that no longer exists.</p></aside>
+
+<details class="think">
+  <summary><span class="q">PITR retention is 7 days. Today you discover a bug that has been corrupting 2% of rows in one table for 10 days. What can you do?</span></summary>
+  <div class="a"><p>PITR cannot take you to before the bug started. Look for older manual or AWS Backup snapshots. If there is one from before day 10, restore it to a <em>new</em> instance and repair forward: compute the correct values from the old copy plus the change history (audit logs, CDC, application events) and apply them as updates to production. Do not restore over production; you would lose 10 days of legitimate writes to fix 2% of rows. The lesson for the post-mortem: retention must cover how long it takes you to <em>notice</em> silent corruption, not just how long it takes to notice an outage.</p></div>
+</details>
+
+<h3 id="deletion">Soft delete, hard delete, and deletion that means it</h3>
+
+<p>Soft delete sets <code>deleted_at = now()</code> instead of removing the row. It gives you undo, an audit trail, and protection from accidental deletes. It also changes every query: each one must filter <code>deleted_at IS NULL</code>, or the deleted rows come back. Hibernate can add the filter for you (<code>@SQLRestriction</code>, or <code>@SoftDelete</code> in recent versions), and the ORM still will not cover native SQL, reports or analytics exports.</p>
+
+<p>Other side effects: a unique constraint on <code>email</code> now blocks a user who deleted their account from signing up again. In PostgreSQL, use a partial unique index: <code>CREATE UNIQUE INDEX ON users (email) WHERE deleted_at IS NULL;</code> (MySQL lacks partial indexes; a generated column that is NULL for deleted rows does the same job). Tables also grow forever unless something purges old soft-deleted rows.</p>
+
+<div class="misfit" id="ff-soft-delete">
+  <p class="misfit-head"><span>Looks like it fits</span>“Soft delete is deletion”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The row disappears from every screen. Product calls it “deleted”.</dd>
+    <dt class="fail">Why it fails</dt><dd>The data is still there, in the table, in its replicas, in every backup, in the search index, in caches, in analytics exports and in logs. When a user exercises a legal right to erasure (for example under GDPR or India’s DPDP Act), “hidden from the UI” is not erasure.</dd>
+    <dt>Breaking input</dt><dd>A user requests deletion. The row gets <code>deleted_at</code>. Six months later an analyst exports the table to S3 for a churn study, and the user’s email and phone are in the file.</dd>
+    <dt class="instead">Use instead</dt><dd>Treat erasure as its own workflow: hard-delete or anonymise personal fields in the source of truth; propagate the deletion to every projection (search, caches, analytics) through the same CDC or events that feed them; let backups age out on a documented retention period; consider crypto-shredding for data that is hard to reach. Agree the policy with your privacy or legal team; this page is not legal advice.</dd>
+    <dt>Tell-tale sign</dt><dd>Nobody can list every place a user’s email is stored.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: crypto-shredding</p><p>Encrypt each user’s sensitive fields with a per-user key, kept in a key store (for example a KMS-encrypted data key per user). To erase the user everywhere, including in backups and exports you cannot edit, delete the key. Every copy of the ciphertext becomes unreadable at once. <b>Use it:</b> when data spreads to places where row-level deletion is impractical (immutable logs, long backups, event streams), design the key-per-subject scheme before the data spreads, because retrofitting it means re-encrypting history.</p></aside>
+
+<h3 id="auditing">Auditing: who changed what, when</h3>
+
+<p>Sooner or later someone asks “who changed this customer’s credit limit, and what was it before?” Options, from lightest:</p>
+<ul>
+  <li><b><code>created_at</code>, <code>updated_at</code>, <code>updated_by</code> columns.</b> Tell you the last change only. Cheap; not an audit.</li>
+  <li><b>An audit table written in the same transaction</b> as the change: entity, ID, old value, new value, actor, timestamp, request ID. Hibernate Envers (available as a Quarkus extension) does this automatically for annotated entities.</li>
+  <li><b>Database triggers</b> that copy each changed row into a history table. Catches changes from every path, including manual SQL, but the database does not know which application user made the change unless you pass it (for example <code>SET LOCAL app.user_id = '…'</code> in the transaction, read by the trigger).</li>
+  <li><b>CDC to an append-only store</b>: DynamoDB Streams, or Debezium reading the PostgreSQL WAL, written to S3. No load on the write path; ideal for long retention and analytics.</li>
+  <li><b>Statement logging</b> (the <code>pgaudit</code> extension, database activity streams) for security audits: who ran which SQL, including reads.</li>
+</ul>
+<p>Audit data often contains the personal data you will later be asked to erase, so put it inside the deletion workflow above.</p>
+
+<h3 id="tenancy">Multi-tenancy: three models</h3>
+
+<p>Example: a B2B SaaS with 400 customer organisations, from 5-user startups to one bank with strict isolation demands. Three ways to store their data:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Shared tables + <code>tenant_id</code></th><th>Schema per tenant</th><th>Database per tenant</th></tr></thead>
+  <tbody>
+    <tr><td><b>Isolation</b></td><td>Logical; one missing <code>WHERE</code> leaks data (mitigate with row-level security)</td><td>Separate tables; queries cannot mix tenants by accident</td><td>Strongest; separate credentials, encryption keys, backups</td></tr>
+    <tr><td><b>Cost per tenant</b></td><td>Near zero</td><td>Low, but catalog size grows with tenants × tables</td><td>Highest (an instance or at least a database each)</td></tr>
+    <tr><td><b>Migrations</b></td><td>Once</td><td>Once per schema; 400 runs, some may fail halfway</td><td>Once per database; needs fleet tooling</td></tr>
+    <tr><td><b>Noisy neighbour</b></td><td>One big tenant slows everyone</td><td>Shared instance, same problem</td><td>Contained</td></tr>
+    <tr><td><b>Per-tenant restore or deletion</b></td><td>Hard (delete by <code>tenant_id</code> everywhere)</td><td>Drop the schema</td><td>Drop the database</td></tr>
+    <tr><td><b>Good for</b></td><td>Many small tenants</td><td>Tens to low hundreds of mid-size tenants</td><td>Few large or regulated tenants</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Many SaaS products mix them: shared tables for the long tail, a dedicated database for the bank. Quarkus’s Hibernate ORM extension supports schema and database multi-tenancy (and a discriminator column mode in recent versions), so much of the choice is configuration plus a tenant resolver.</p>
+
+<p>For the shared model, PostgreSQL <b>row-level security</b> (RLS) moves the tenant filter from every query into the database:</p>
+
+<pre data-norun><code class="language-sql">ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;   -- apply to the table owner too
+CREATE POLICY tenant_isolation ON invoices
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+-- Per request, inside the transaction (SET LOCAL resets at commit, which matters with pools):
+BEGIN;
+SET LOCAL app.tenant_id = '6f1c…';
+SELECT * FROM invoices WHERE status = 'open';     -- only this tenant's rows
+COMMIT;</code></pre>
+
+<p>If the setting was never set in the session, <code>current_setting(…, true)</code> returns NULL and the policy matches no rows. On a pooled connection where an earlier transaction used <code>SET LOCAL</code>, it reverts to an empty string instead, and the cast to <code>uuid</code> raises an error. Either way, a request that forgets to set the tenant gets nothing or an error, never another tenant’s rows. Superusers and roles with <code>BYPASSRLS</code> always bypass policies, so the application must connect as an ordinary role. Use <code>SET LOCAL</code> rather than <code>SET</code>: with a connection pool, a plain <code>SET</code> survives into the next request that borrows the connection, which may belong to another tenant.</p>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: tenant isolation in DynamoDB with IAM</p><p>If the partition key starts with the tenant ID, an IAM policy condition on <code>dynamodb:LeadingKeys</code> can restrict a role to items whose partition key equals a value from the caller’s session (for example a session tag). The database then refuses cross-tenant reads even if the application code has a bug. <b>Use it:</b> for multi-tenant serverless designs, issue per-request credentials scoped to the tenant, and let IAM enforce what a <code>WHERE tenant_id</code> enforces in SQL.</p></aside>
+
+<details class="think">
+  <summary><span class="q">The bank tenant asks you to prove that its data can be deleted completely when the contract ends. Which tenancy model makes the answer easiest, and what is still hard?</span></summary>
+  <div class="a"><p>Database per tenant: drop the database, delete its snapshots, done, and you can show it. Even then, the hard parts are the shared projections: search indexes, caches, analytics exports, logs, and backups of shared systems that contain the tenant’s data. That is the same “list every place the data lives” problem as user erasure, which is why the list should exist before anyone asks.</p></div>
+</details>
+
+<h2 id="caching">Caching with Redis</h2>
+
+<h3 id="cache-aside">Cache-aside, the default pattern</h3>
+
+<p>Example: the product price endpoint reads the same 5,000 SKUs millions of times a day, and prices change a few times a day. Reading each from the database every time is wasted work. <b>Cache-aside</b> (also called lazy loading): on read, check the cache; on a miss, read the database and put the result in the cache with a TTL (time to live). On write, update the database and then <em>delete</em> the cache entry, so the next read reloads it.</p>
+
+<p>Why delete instead of writing the new value into the cache? Two writers racing can set the cache in the opposite order to their database commits, leaving the older value cached until the TTL. Deleting is idempotent and order-independent. There is still one race left, and the test below shows it: a slow reader that missed the cache, read the old value, and fills the cache <em>after</em> a writer deleted the entry. That is why every entry also has a TTL: the TTL is the upper bound on how long any bug or race can serve stale data.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Cache-aside with TTL and invalidation, on a fake clock so it is deterministic."""
+
+
+class Clock:
+    def __init__(self) -&gt; None:
+        self.now = 0.0
+
+
+class Db:
+    def __init__(self, rows: dict[str, int]) -&gt; None:
+        self.rows, self.reads = dict(rows), 0
+
+    def get(self, key: str) -&gt; int | None:
+        self.reads += 1
+        return self.rows.get(key)
+
+
+class Cache:
+    def __init__(self, clock: Clock) -&gt; None:
+        self.clock = clock
+        self.items: dict[str, tuple[int, float]] = {}   # key -&gt; (value, expires_at)
+
+    def get(self, key: str) -&gt; int | None:
+        hit = self.items.get(key)
+        if hit is None or hit[1] &lt;= self.clock.now:
+            self.items.pop(key, None)                   # expired entries count as misses
+            return None
+        return hit[0]
+
+    def set(self, key: str, value: int, ttl: float) -&gt; None:
+        self.items[key] = (value, self.clock.now + ttl)
+
+    def delete(self, key: str) -&gt; None:
+        self.items.pop(key, None)
+
+
+class PriceService:
+    def __init__(self, db: Db, cache: Cache, ttl: float, invalidate: bool) -&gt; None:
+        self.db, self.cache, self.ttl, self.invalidate = db, cache, ttl, invalidate
+
+    def get_price(self, sku: str) -&gt; int | None:
+        cached = self.cache.get(sku)
+        if cached is not None:
+            return cached
+        value = self.db.get(sku)                 # miss: the database is the source of truth
+        if value is not None:
+            self.cache.set(sku, value, self.ttl)
+        return value
+
+    def set_price(self, sku: str, value: int) -&gt; None:
+        self.db.rows[sku] = value                # 1. write the source of truth
+        if self.invalidate:
+            self.cache.delete(sku)               # 2. delete (not set): next read reloads
+
+
+def build(invalidate: bool, ttl: float = 60.0) -&gt; tuple[Clock, Db, Cache, PriceService]:
+    clock = Clock()
+    db = Db({"sku-1": 100})
+    cache = Cache(clock)
+    return clock, db, cache, PriceService(db, cache, ttl, invalidate)
+
+
+if __name__ == "__main__":
+    # Hits: the second read does not touch the database.
+    clock, db, cache, svc = build(invalidate=True)
+    assert svc.get_price("sku-1") == 100 and svc.get_price("sku-1") == 100
+    assert db.reads == 1
+
+    # Without invalidation, a write is invisible until the TTL expires.
+    clock, db, cache, svc = build(invalidate=False)
+    svc.get_price("sku-1")
+    svc.set_price("sku-1", 80)
+    clock.now = 59.0
+    assert svc.get_price("sku-1") == 100          # stale for up to one TTL
+    clock.now = 60.0
+    assert svc.get_price("sku-1") == 80           # TTL bounds the damage
+
+    # With invalidation, the next read sees the write.
+    clock, db, cache, svc = build(invalidate=True)
+    svc.get_price("sku-1")
+    svc.set_price("sku-1", 80)
+    assert svc.get_price("sku-1") == 80
+
+    # The race invalidation alone cannot fix: a slow reader fills the cache
+    # with the value it read BEFORE a concurrent write deleted the entry.
+    clock, db, cache, svc = build(invalidate=True, ttl=30.0)
+    old = db.get("sku-1")                         # reader: miss, reads 100 ...
+    svc.set_price("sku-1", 80)                    # writer: DB = 80, cache entry deleted
+    cache.set("sku-1", old, svc.ttl)              # reader (late): caches 100
+    assert svc.get_price("sku-1") == 100          # stale despite invalidation
+    clock.now = 30.0
+    assert svc.get_price("sku-1") == 80           # the TTL is the safety net
+
+    # Missing keys are not cached here, so every lookup of a missing SKU hits the DB.
+    clock, db, cache, svc = build(invalidate=True)
+    assert svc.get_price("nope") is None and svc.get_price("nope") is None
+    assert db.reads == 2
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class CacheAside {
+    static final class Clock { double now = 0; }
+
+    static final class Db {
+        final Map&lt;String, Integer&gt; rows = new HashMap&lt;&gt;();
+        int reads = 0;
+        Integer get(String key) { reads++; return rows.get(key); }
+    }
+
+    record Entry(int value, double expiresAt) {}
+
+    static final class Cache {
+        final Clock clock;
+        final Map&lt;String, Entry&gt; items = new HashMap&lt;&gt;();
+        Cache(Clock clock) { this.clock = clock; }
+
+        Integer get(String key) {
+            Entry e = items.get(key);
+            if (e == null || e.expiresAt() &lt;= clock.now) { items.remove(key); return null; }
+            return e.value();
+        }
+        void set(String key, int value, double ttl) { items.put(key, new Entry(value, clock.now + ttl)); }
+        void delete(String key) { items.remove(key); }
+    }
+
+    static final class PriceService {
+        final Db db; final Cache cache; final double ttl; final boolean invalidate;
+        PriceService(Db db, Cache cache, double ttl, boolean invalidate) {
+            this.db = db; this.cache = cache; this.ttl = ttl; this.invalidate = invalidate;
+        }
+
+        Integer getPrice(String sku) {
+            Integer cached = cache.get(sku);
+            if (cached != null) return cached;
+            Integer value = db.get(sku);                 // miss: database is the source of truth
+            if (value != null) cache.set(sku, value, ttl);
+            return value;
+        }
+
+        void setPrice(String sku, int value) {
+            db.rows.put(sku, value);                     // 1. write the source of truth
+            if (invalidate) cache.delete(sku);           // 2. delete, so the next read reloads
+        }
+    }
+
+    static void check(boolean cond, String msg) { if (!cond) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        Clock clock = new Clock();
+        Db db = new Db(); db.rows.put("sku-1", 100);
+        Cache cache = new Cache(clock);
+        PriceService svc = new PriceService(db, cache, 60, false);
+        svc.getPrice("sku-1");
+        svc.getPrice("sku-1");
+        check(db.reads == 1, "second read should hit the cache");
+        svc.setPrice("sku-1", 80);
+        clock.now = 59;
+        check(svc.getPrice("sku-1") == 100, "stale until TTL");
+        clock.now = 60;
+        check(svc.getPrice("sku-1") == 80, "fresh after TTL");
+
+        clock = new Clock(); db = new Db(); db.rows.put("sku-1", 100); cache = new Cache(clock);
+        svc = new PriceService(db, cache, 30, true);
+        svc.getPrice("sku-1");
+        svc.setPrice("sku-1", 80);
+        check(svc.getPrice("sku-1") == 80, "invalidation makes the write visible");
+
+        // The race: a slow reader caches the value it read before a write deleted the entry.
+        svc.setPrice("sku-1", 100);
+        int old = db.get("sku-1");
+        svc.setPrice("sku-1", 70);
+        cache.set("sku-1", old, svc.ttl);
+        check(svc.getPrice("sku-1") == 100, "stale despite invalidation");
+        clock.now += 30;
+        check(svc.getPrice("sku-1") == 70, "TTL is the safety net");
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The fake clock makes TTL behaviour deterministic, which is also how you should test caching code in a real project (inject a clock). The race test interleaves the reader’s two halves (load, then fill) around the writer by hand. Not caching misses (the last Python check) means repeated lookups of a missing key always hit the database; caching a “not found” marker with a short TTL fixes that, and protects against a client hammering nonexistent IDs.</p>
+
+<h3 id="invalidation">TTLs, invalidation and stampedes</h3>
+
+<ul>
+  <li><b>Pick the TTL from the business</b>, not from the code: “how stale can a price be before it costs money?” Prices: seconds to a minute, plus invalidation. A country list: a day. Add a little random jitter to TTLs so entries written together do not all expire together.</li>
+  <li><b>Invalidate from the source of truth.</b> If several services write the data, deleting the cache entry from each writer is fragile. Drive invalidation from CDC or the outbox events instead, so every committed change invalidates, whichever code path made it.</li>
+  <li><b>Watch for stampedes.</b> When a hot key expires, every concurrent request misses at once and all of them hit the database. Request coalescing (one loader per key), early refresh and stale-while-revalidate are covered in <a href="patterns-resilience.html#stampede">Cache stampede and request coalescing</a>.</li>
+  <li><b>Measure hit rate.</b> A cache with a 20% hit rate adds a network hop to 80% of requests for little gain. Per-user data with a short TTL often looks like this; <a href="perf-sql.html#caching">Performance &amp; SQL</a> works an example.</li>
+  <li><b>Decide what happens when Redis is down.</b> Fall through to the database (can the database take full load?) or fail fast? Know before the incident, and put a short timeout on cache calls so a slow Redis does not become a slow API.</li>
+</ul>
+
+<div class="misfit" id="ff-just-redis">
+  <p class="misfit-head"><span>Looks like it fits</span>“Just add Redis”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is fast, everybody knows it, and the first benchmark shows a 10× improvement on the slow endpoint.</dd>
+    <dt class="fail">Why it fails</dt><dd>A cache adds a second copy of the data with its own staleness, invalidation logic, failure mode and memory limit. It hides a slow query instead of fixing it, so a cold cache (after a deploy, a flush or a failover) sends the full original load to a database that can no longer handle it.</dd>
+    <dt>Breaking input</dt><dd>Redis is restarted during a release; the hit rate drops from 95% to 0%; database queries per second rise 20× in seconds; the database saturates; the API is down until the cache warms, which it cannot do because the database is saturated.</dd>
+    <dt class="instead">Use instead</dt><dd>First fix the query (<a href="perf-sql.html#sql">SQL investigations</a>). Cache only reads that repeat and can be stale; set TTLs from business tolerance; make sure the database survives a cold cache (or warm it deliberately, or shed load).</dd>
+    <dt>Tell-tale sign</dt><dd>The proposal has no hit-rate estimate, no TTL rationale and no answer to “what happens when the cache is empty?”</dd>
+  </dl>
+</div>
+
+<h3 id="redis-structures">Redis data structures that solve real problems</h3>
+
+<p>Redis is more than a key-value cache. Its commands run one at a time on the data (command execution is single-threaded), so each command is atomic, and several of its data structures replace code you would otherwise write and get wrong:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Problem</th><th>Structure and commands</th><th>Note</th></tr></thead>
+  <tbody>
+    <tr><td>Leaderboard: top 10, my rank</td><td>Sorted set: <code>ZINCRBY lb 10 user:42</code>, <code>ZREVRANGE lb 0 9 WITHSCORES</code>, <code>ZREVRANK lb user:42</code></td><td>Updates and rank queries in O(log n)</td></tr>
+    <tr><td>Rate limit per user per minute</td><td>Counter: <code>INCR rl:42:202610311405</code> plus <code>EXPIRE … 60</code> (in a <code>MULTI</code> or Lua so the expiry is always set)</td><td>Fixed window; a sorted set of timestamps gives a sliding log. Algorithms in <a href="sys-structures.html#bucket">Token bucket and leaky bucket</a></td></tr>
+    <tr><td>Count unique visitors per day</td><td>HyperLogLog: <code>PFADD uv:2026-10-31 user:42</code>, <code>PFCOUNT</code></td><td>About 12 KB per key at most, with roughly 0.81% standard error (<a href="sys-structures.html#hll">HyperLogLog</a>)</td></tr>
+    <tr><td>Session or object with fields</td><td>Hash: <code>HSET session:abc user 42 cart 3</code></td><td>Update one field without rewriting the whole value</td></tr>
+    <tr><td>Simple work queue or event log</td><td>List (<code>LPUSH</code>/<code>BRPOP</code>) or Stream (<code>XADD</code>, consumer groups)</td><td>Streams have acknowledgements; lists lose a job if the worker dies mid-way</td></tr>
+    <tr><td>“Who is nearby?”</td><td>Geo: <code>GEOADD</code>, <code>GEOSEARCH</code></td><td>Built on sorted sets with geohash scores (<a href="sys-structures.html#geo">Geohash</a>)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><b>Distributed locks need care.</b> The common recipe is <code>SET lock:job42 &lt;random token&gt; NX PX 30000</code> (set only if absent, expire in 30 s), and release with a small Lua script that deletes the key only if it still holds your token, so you never delete someone else’s lock. That is fine for efficiency (avoid two workers doing the same job twice, where a rare double is harmless). It is not safe for correctness: if your process pauses longer than the expiry (a GC pause, a slow network), the lock expires, another worker takes it, and both believe they hold it. A failover to a replica that had not received the lock key can do the same. Kleppmann’s 2016 essay “How to do distributed locking” lays out the argument, including against the multi-node Redlock algorithm. When correctness depends on the lock, the protected resource must reject stale holders with <b>fencing tokens</b> (<a href="sys-distributed.html#split-brain">Split brain, leases and fencing tokens</a>), or use the database itself: a conditional write or a row lock.</p>
+
+<p>Two operational facts that bite: Redis’s default eviction policy in the open-source build is <code>noeviction</code>, so when memory is full, writes fail instead of old keys being dropped (check <code>maxmemory-policy</code> on your cluster), and persistence (RDB snapshots, AOF) is optional and lossy on crash depending on settings, so treat Redis data as rebuildable unless you have deliberately configured and tested otherwise. In 2024 Redis changed its licence and the Linux Foundation forked it as Valkey, which ElastiCache also offers; the commands here work on both.</p>
+
+<h2 id="search">Search</h2>
+
+<h3 id="like">Why <code>LIKE '%x%'</code> is not search</h3>
+
+<p>Example: a product search box implemented as <code>WHERE name ILIKE '%' || :q || '%'</code>. It works in development with 300 products. In production it has four problems:</p>
+<ol>
+  <li><b>It cannot use a B-tree index.</b> A B-tree is sorted by the value’s prefix; a leading wildcard has no prefix, so every query scans the table (<a href="perf-sql.html#index-killers">Things that silently stop an index being used</a>).</li>
+  <li><b>No linguistics.</b> “running shoes” does not match “run shoe”. No stemming, no synonyms, no handling of word order.</li>
+  <li><b>No typo tolerance.</b> “adiddas” finds nothing.</li>
+  <li><b>No ranking.</b> Results come back in arbitrary order; the best match is not first.</li>
+</ol>
+
+<p>Before reaching for a new system, PostgreSQL has two built-in steps up. The <code>pg_trgm</code> extension with a GIN index on trigrams (three-character chunks) makes <code>LIKE '%x%'</code> and <code>ILIKE</code> fast and adds similarity matching for typos. Built-in full-text search (<code>to_tsvector</code>, <code>to_tsquery</code>, a GIN index, <code>ts_rank</code>) adds stemming and basic ranking. Both are the same idea as a search engine’s <a href="sys-structures.html#inverted">inverted index</a>: map each term to the rows containing it. For an admin search box or a modest catalogue, they are often enough.</p>
+
+<h3 id="opensearch">When to add OpenSearch, and how to keep it in sync</h3>
+
+<p>Add a search engine when you need relevance tuning across several fields (title matters more than description), facets with counts (“Brand: Nike (42)”), autocomplete, per-language analysers, typo tolerance at scale, or search over large text volumes. OpenSearch ranks with BM25 by default and returns facets and aggregations in the same query.</p>
+
+<p>The hard part is not the queries. It is keeping the index in step with the source of truth:</p>
+<ul>
+  <li><b>Do not dual-write</b> from the request path (“save to Postgres, then index in OpenSearch”). A crash or timeout between the two leaves them disagreeing with no record of it.</li>
+  <li><b>Feed it from change data capture.</b> DynamoDB Streams → Lambda → OpenSearch bulk API. For PostgreSQL, logical decoding via Debezium (often through Kafka) or an outbox table read by a relay. Every committed change reaches the index, in order per item, with retries.</li>
+  <li><b>Make updates idempotent and order-safe.</b> Index with the source’s version number and OpenSearch’s external versioning (<code>version_type=external</code>), so a late, older update is rejected instead of overwriting a newer one.</li>
+  <li><b>Be able to rebuild.</b> Index into a new index from a full export, then switch an alias to it. You will need this for every mapping change.</li>
+  <li><b>Expect a short delay.</b> New documents become searchable after the next index refresh (every second by default), so “create then search” in the same flow may not find the new item. Show the created item from the API response, not from a search.</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">The search index and the database disagree for 3% of products. Someone proposes a nightly job that compares them and fixes differences. Good idea?</span></summary>
+  <div class="a"><p>A reconciliation job is a good safety net, and you should keep one, but 3% drift means the sync path is broken, and the nightly job only hides it for up to a day. Find the cause first: dual writes that fail halfway, a CDC consumer that drops events on error instead of retrying, or out-of-order updates without versioning. Fix that, then keep the reconciler and alarm when it finds anything above a tiny threshold. A Merkle-style comparison (<a href="sys-structures.html#merkle">Merkle trees</a>) makes the comparison cheap at scale.</p></div>
+</details>
+
+<h2 id="hook-answer">Worked example 4: the hook, answered</h2>
+
+<p>Back to sprint planning: “Postgres is struggling, let’s move the order service to DynamoDB.” Here is the deep-mode version, with numbers you would gather in an afternoon. (The numbers are an illustrative scenario, not a benchmark.)</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Two separate questions are hiding in one sentence: “why did checkout time out?” and “which store fits the order service?” A store migration only answers the second, so first establish whether the store is even the cause of the first.</li>
+  <li><span class="tag">O</span> Gather the facts. Aurora PostgreSQL writer on 4 vCPUs: CPU averages 20%, peaks at 45%. About 300 writes per second at peak. The two checkout timeouts were both at about 21:00. At those moments <code>DatabaseConnections</code> hit the instance maximum, and a notification Lambda that reads orders had scaled to about 600 concurrent executions, each with its own connection.</li>
+  <li class="wrong"><span class="tag">V</span> The tempting reading: “the database ran out of capacity, so we need a database that scales.” But CPU at the time was 45%. The database was not out of work capacity; it was out of <em>connections</em>, which is a Lambda-to-relational problem (<a href="#connections">connection limits</a>), and DynamoDB would fix it only by accident, at the cost of rewriting the service.</li>
+  <li><span class="tag">L</span> Extreme case: what would DynamoDB cost the order service? List its access patterns: by order ID, by customer and date, by status for the warehouse, by SKU for recalls, finance’s monthly reconciliation by region and payment method, and ad-hoc support queries. Six known patterns become six key designs or GSIs. The ad-hoc ones become exports to Athena. The invariants (“an order’s lines sum to the total”, “stock never goes negative”) become conditional writes and transactions you write by hand.</li>
+  <li class="aha"><span class="tag">E</span> The fix for the incident is small: RDS Proxy in front of Aurora for the Lambda (or reserved concurrency on it), and the one slow status query the notification Lambda runs gets the composite index it was missing. Load test: 1,000 concurrent Lambdas, connections at the database stay under 100, p99 for checkout flat.</li>
+  <li><span class="tag">V</span> Now the part where DynamoDB <em>is</em> the right call. Product also wants “live reactions” during matches: fans tap an emoji, and counts update on screen. Access patterns: write a reaction (up to tens of thousands per second for minutes during a big match, near zero otherwise), read current counts per match (polled every few seconds), no ad-hoc queries, no cross-entity invariants, losing a few reactions is acceptable. That is key-value access with spiky volume, which is DynamoDB’s home ground, and it keeps this burst far away from the order database.</li>
+  <li><span class="tag">E</span> Examine the hot key: one match’s counter would be one item, and a single partition accepts at most about 1,000 write units per second (<a href="sys-aws.html#ddb-model">partitions</a>). So reactions go through a stream, a consumer aggregates per match per second, and writes one increment per match per second (or spreads writes over sharded counter items such as <code>MATCH#77#S3</code> and sums them on read). The burst becomes a few writes per second per match.</li>
+  <li><span class="tag">D</span> What you say in the meeting: “The checkout timeouts were connection exhaustion from the notification Lambda, not database capacity: CPU was under 50%. RDS Proxy and one index fix that this sprint. Orders stay in Postgres because their queries and invariants are relational. The new live-reactions feature is a good fit for DynamoDB, with aggregation in front of it to avoid a hot key.” Journal: <em>name the saturated resource before naming a new product.</em></li>
+</ol>
+
+<p>Compare that with what you wrote at the start. The useful answer was mostly questions in the first minute (“what was saturated?”, “what are the access patterns?”), and then a split decision: keep the store that fits the existing service, use the new store for the feature whose access pattern matches it.</p>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>Each belief below is true somewhere, which is why it survives. Rows link to the full entries.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-nosql-scales">“NoSQL scales, SQL doesn’t”</a></td><td>DynamoDB scales designed access patterns across many keys; most relational “scaling problems” are queries or connections</td><td>One hot counter item throttles; an undesigned report becomes a Scan</td><td>Measure the saturated resource; choose per access pattern</td></tr>
+    <tr><td><a href="#ff-uuid-v4">“UUID v4 primary keys are free”</a></td><td>Random keys scatter B-tree inserts; InnoDB clusters rows by primary key</td><td>Large insert-heavy table: I/O grows with size at a flat insert rate</td><td>UUIDv7, ULID, or bigint identity plus a public UUID</td></tr>
+    <tr><td><a href="#ff-schemaless">“DynamoDB is schemaless, so no modelling”</a></td><td>Keys are the schema and the only way to query</td><td>New “by customer, newest first” query over inconsistent timestamp formats</td><td>Model access patterns first; version and validate item shapes</td></tr>
+    <tr><td><a href="#ff-transactions-safe">“It’s in a transaction, so it’s safe”</a></td><td>Default isolation allows lost updates and write skew; cross-request edits are not one transaction</td><td>Two bookings both count 0 rows, both insert</td><td>Constraints, atomic statements, <code>FOR UPDATE</code>, versions, or <code>SERIALIZABLE</code> with retry</td></tr>
+    <tr><td><a href="#ff-orm-no-sql">“The ORM hides the database”</a></td><td>The generated SQL decides correctness and cost</td><td>Full-row <code>UPDATE</code> overwrites another writer’s field</td><td>Log SQL, count statements, read plans, use bulk SQL where it fits</td></tr>
+    <tr><td><a href="#ff-replicas-current">“Read replicas are always up to date”</a></td><td>Asynchronous replicas lag, more at peak</td><td>Big batch update; “create then show” returns 404</td><td>Own-data reads from the primary; LSN or sticky routing; alarm on lag</td></tr>
+    <tr><td><a href="#ff-soft-delete">“Soft delete is deletion”</a></td><td>Data remains in the table, backups, projections and exports</td><td>Erased user’s email appears in an analytics export</td><td>An erasure workflow across every copy; crypto-shredding</td></tr>
+    <tr><td><a href="#ff-just-redis">“Just add Redis”</a></td><td>A second copy with staleness and a cold-start failure mode</td><td>Cache restart sends 20× load to the database</td><td>Fix the query first; cache repeatable, stale-tolerant reads with a cold-cache plan</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<p>None of these needs a new project. Each takes under an hour on systems you already have.</p>
+
+<ul class="checklist" data-key="cs-databases-practice">
+  <li data-id="run-demos">Run the three demos on this page. Change one parameter in each (more editors, a bigger lag, a shorter TTL) and predict the result before running. <span class="ci-meta">Prediction first, then run: that is the drill.</span></li>
+  <li data-id="isolation-check">Find the isolation level your main service actually runs at (<code>SHOW transaction_isolation;</code> or <code>SELECT @@transaction_isolation;</code>), from the application’s connection, not a console. <span class="ci-meta">Pools and frameworks can override the server default.</span></li>
+  <li data-id="multi-writer">List every entity in one service that more than one code path writes. Does each have <code>@Version</code> or an atomic update? <span class="ci-meta">Background jobs count as writers.</span></li>
+  <li data-id="access-patterns">Write the access patterns of one DynamoDB table you own: key condition, index, rate, staleness. Mark any that use Scan. <span class="ci-meta">If you cannot list them, that is the finding.</span></li>
+  <li data-id="replica-lag">Find your replica lag metric (<code>ReplicaLag</code> or <code>AuroraReplicaLag</code>) for last week. What was the worst minute, and which screens read from replicas? <span class="ci-meta">Compare the worst lag to the time between a save and the next read.</span></li>
+  <li data-id="long-tx">Run the long-transaction query from the vacuum callout on staging and on production (read-only). What is the oldest open transaction? <span class="ci-meta">Anything idle in transaction for minutes is a finding.</span></li>
+  <li data-id="migration-review">Review the last five migrations in your repository: which lock did each need, and did any set <code>lock_timeout</code>? <span class="ci-meta">Use the DDL table above.</span></li>
+  <li data-id="restore-drill">Do (or schedule) a restore drill: restore last night’s backup or a PITR point into a test account, connect the app, and time each step. <span class="ci-meta">Write the measured RTO next to the target.</span></li>
+  <li data-id="data-map">For one user, list every place their email is stored: tables, caches, search, exports, logs, backups. <span class="ci-meta">This is the erasure workflow’s first draft.</span></li>
+  <li data-id="hermitage">Read the Hermitage results table for PostgreSQL and MySQL, and reproduce one anomaly (a lost update at <code>READ COMMITTED</code>) by hand in two psql sessions. <span class="ci-meta">Ten minutes; you will remember it for years.</span></li>
+</ul>
+
+<aside class="callout drill"><p class="callout-title" data-icon="✓">Drill: the 60-second store review</p><p>Pick any design you meet this month (a ticket, a design doc, a colleague’s proposal). In 60 seconds, answer out loud: what are the top three access patterns, what is the source of truth for each piece of data, how stale may each read be, and what happens to the data when the primary fails? If you cannot answer one, that is the question to ask in the review.</p></aside>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">Two users open the same ticket edit form, each changes a different field, and both submit. The service runs PostgreSQL at REPEATABLE READ. What happens with a default Hibernate entity without <code>@Version</code>?</p>
+    <ol class="quiz-options">
+      <li>PostgreSQL detects the conflict and the second save fails with a serialisation error.</li>
+      <li data-correct>The second save overwrites the first user’s field without any error.</li>
+      <li>Both changes are kept, because they changed different columns.</li>
+      <li>The second save blocks until the first user closes the form.</li>
+    </ol>
+    <p class="quiz-explain">The reads and writes happen in different requests, hence different transactions; by the time the second save runs, the first has committed, so there is no concurrent transaction to conflict with. Hibernate’s default <code>UPDATE</code> writes every column, so the second user’s stale copy of the first user’s field wins. Only a version carried with the form detects it.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which statement safely decrements stock at PostgreSQL’s default isolation level, without extra locking?</p>
+    <ol class="quiz-options">
+      <li><code>SELECT qty</code>, compute <code>qty - 1</code> in Java, then <code>UPDATE stock SET qty = :newQty</code></li>
+      <li data-correct><code>UPDATE stock SET qty = qty - 1 WHERE sku = :sku AND qty &gt;= 1</code>, then check rows affected</li>
+      <li><code>SELECT qty</code> twice to make sure it did not change, then update</li>
+      <li>Wrap the read-compute-write in <code>@Transactional</code></li>
+    </ol>
+    <p class="quiz-explain">The single statement reads and writes under the row lock, and a concurrent update makes it re-check against the latest committed row. Read-compute-write in application code is a lost update at <code>READ COMMITTED</code>, transaction or not.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Two on-call doctors each check “more than one on call?” and take themselves off, under snapshot isolation. Both succeed. Which anomaly is this, and which level prevents it in PostgreSQL?</p>
+    <ol class="quiz-options">
+      <li>Lost update; REPEATABLE READ</li>
+      <li>Phantom; REPEATABLE READ</li>
+      <li data-correct>Write skew; SERIALIZABLE</li>
+      <li>Dirty read; READ COMMITTED</li>
+    </ol>
+    <p class="quiz-explain">Each transaction writes a different row, so there is no write-write conflict for snapshot isolation to catch. That is write skew. PostgreSQL’s SERIALIZABLE tracks the read-write dependency and aborts one; <code>FOR UPDATE</code> on the rows read also works.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">After a user saves their profile, the next page load sometimes shows the old data, and a refresh fixes it. Reads go to a replica. What is the most precise name for the broken guarantee?</p>
+    <ol class="quiz-options">
+      <li>Durability</li>
+      <li data-correct>Read-your-writes</li>
+      <li>Atomicity</li>
+      <li>Linearizability for all users</li>
+    </ol>
+    <p class="quiz-explain">The write is durable on the primary; the writer’s own next read goes to a replica that has not applied it. Read-your-writes is a promise to the writer only, which is why routing that user’s reads to the primary for a short window (or checking the replica’s log position) fixes it without making every read expensive.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A migration <code>ALTER TABLE orders ADD COLUMN note text;</code> (nullable, no default, PostgreSQL 15) causes a several-minute outage. Most likely cause?</p>
+    <ol class="quiz-options">
+      <li>The statement rewrote 40 million rows.</li>
+      <li data-correct>It waited for its exclusive lock behind a long transaction, and every later query on the table queued behind it.</li>
+      <li>Flyway ran it twice.</li>
+      <li>Adding a column invalidated every index on the table.</li>
+    </ol>
+    <p class="quiz-explain">Adding a nullable column without a default is catalog-only, but it still needs <code>ACCESS EXCLUSIVE</code>. While it waits, it blocks newer lock requests. Set <code>lock_timeout</code> and retry, and keep long-running queries off the primary.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In cache-aside, why delete the cache entry on write rather than set it to the new value?</p>
+    <ol class="quiz-options">
+      <li>Deleting is faster than setting in Redis.</li>
+      <li>Setting would make the TTL unnecessary.</li>
+      <li data-correct>Two concurrent writers can set the cache in the opposite order to their database commits; deleting is order-independent, and the next read loads the committed value.</li>
+      <li>Deleting guarantees the cache is never stale.</li>
+    </ol>
+    <p class="quiz-explain">Delete-on-write removes the writer-writer race. It does not remove every race: a slow reader can still fill the cache with a value read before the delete, which is why entries also need a TTL.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Lambda function that queries RDS PostgreSQL fails with “too many connections” during traffic spikes, while database CPU is at 30%. Best first fix?</p>
+    <ol class="quiz-options">
+      <li>Move to a larger instance class.</li>
+      <li>Raise the Lambda’s memory so it runs faster.</li>
+      <li data-correct>Put RDS Proxy in front of the database (and cap the function’s concurrency).</li>
+      <li>Add a read replica.</li>
+    </ol>
+    <p class="quiz-explain">Each concurrent Lambda environment holds its own connection, so concurrency, not load, sets the connection count. A proxy multiplexes many client connections onto a bounded pool; reserved concurrency caps the worst case. A bigger instance raises the limit a little and leaves the cause in place.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">You keep OpenSearch in sync with PostgreSQL. Which design is most reliable?</p>
+    <ol class="quiz-options">
+      <li>In the request handler, write Postgres, then index into OpenSearch.</li>
+      <li>In the request handler, index into OpenSearch first, then write Postgres.</li>
+      <li data-correct>Capture committed changes (CDC or an outbox) and index them with the source version using external versioning.</li>
+      <li>Rebuild the whole index every night and accept a day of staleness.</li>
+    </ol>
+    <p class="quiz-explain">Both dual-write orders leave the stores disagreeing when the process fails between the writes. CDC or an outbox delivers every committed change with retries, and external versioning stops a late, older event from overwriting a newer document. A nightly rebuild is a useful backstop, not the sync mechanism.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>List access patterns (shape, rate, staleness) before naming a database. Relational lets you decide questions later; key-value makes you decide them first and pays back in predictable scale.</li>
+    <li>Every fact has one source of truth. Caches, search indexes and analytics are projections fed by CDC or an outbox, never by dual writes.</li>
+    <li>A transaction gives atomicity; isolation is a level, and the default allows lost updates and write skew. Know your engine’s default.</li>
+    <li>Fix lost updates with an atomic statement, <code>FOR UPDATE</code>, or a version column. Any entity with more than one writer needs a version.</li>
+    <li>Replicas lag. Own-data reads go to the primary (or check the log position); alarm on lag.</li>
+    <li>Every schema change must work with the code before and after it: expand, migrate, contract. Set <code>lock_timeout</code> on DDL.</li>
+    <li>Backups are measured by RPO and RTO, and proved only by a timed restore. Retention must cover how long silent corruption takes to notice.</li>
+    <li>Soft delete is hiding. Erasure is a workflow across every copy.</li>
+    <li>Cache with delete-on-write plus a TTL, and plan for a cold cache. Redis locks are for efficiency; correctness needs fencing or the database.</li>
+    <li>In a store debate, name the saturated resource first.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (O’Reilly, 2017; a second edition with Chris Riccomini updates it). Chapters on replication, partitioning and transactions are the best single treatment of everything on this page.</li>
+  <li>Markus Winand, <a href="https://use-the-index-luke.com/"><em>Use The Index, Luke</em></a> (free online). How indexes really work across the major databases, written for developers.</li>
+  <li>Alex DeBrie, <em>The DynamoDB Book</em> (2020). Access-pattern-first modelling, single-table design and its trade-offs, with worked examples.</li>
+  <li>PostgreSQL documentation, <a href="https://www.postgresql.org/docs/current/transaction-iso.html">“Transaction Isolation”</a>, and the <a href="https://www.postgresql.org/docs/current/explicit-locking.html">“Explicit Locking”</a> chapter, which lists which statement takes which lock.</li>
+  <li>Martin Kleppmann, Hermitage (on GitHub): isolation-level tests across databases. And his 2016 essay “How to do distributed locking”.</li>
+  <li>In this guide: <a href="perf-sql.html">Performance &amp; SQL</a> for query-level work, <a href="sys-distributed.html">Distributed invariants</a> for consistency and fencing, and next in this part, <a href="cs-containers.html">Containers, VMs &amp; serverless</a>.</li>
+</ul>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,2158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Data structures inside real systems · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+<script src="assets/viz-sys-structures.js" defer></script>
+</head>
+<body data-page="sys-structures">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 4 · Algorithms inside systems</p>
+  <h1>Data structures inside real systems</h1>
+  <p class="lede">The structures that databases, caches, streams and load balancers are built on, each explained as a problem, a trick and a price. After this page you will recognise them in any architecture diagram, choose between them in a design discussion, and see the DSA idea you already know underneath each one.</p>
+  <div class="ch-meta"><span><b>55 min</b> read</span><span><b>3</b> worked examples</span><span>Prerequisite: <a href="dsa-arrays.html">hashing</a>, <a href="dsa-heaps.html">heaps &amp; k-way merge</a>, <a href="dsa-trees.html">trees &amp; tries</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Three questions from one week of real work. (1) Why can Cassandra or RocksDB absorb hundreds of thousands of writes per second on hardware where a B-tree database starts to struggle? (2) How does Redis count 100 million distinct users in 12 KB of memory? (3) When you add a node to a cache cluster, why do most keys stay where they were, instead of nearly all of them moving?</p>
+  <p>Each answer is a structure you met in a DSA course, plus one twist. Before reading on, guess the DSA idea behind each. You will see how close you were.</p>
+</div>
+
+<h2 id="how">How to read this page</h2>
+
+<p>Every structure here is a <em>bought trade</em>. You pay in one currency (memory, accuracy, write cost, read cost, complexity) to get something else cheaper. Senior engineers do not memorise the structures; they recognise the <em>trade</em>, and then remember which structure makes it. So each entry answers the same five questions:</p>
+
+<ol>
+  <li><strong>Problem:</strong> what was too slow or too big without it?</li>
+  <li><strong>Trick:</strong> the one idea that makes it work.</li>
+  <li><strong>Trade-off:</strong> what you pay.</li>
+  <li><strong>Where you meet it:</strong> real systems, including the ones you run.</li>
+  <li><strong>DSA underneath:</strong> the algorithm you already know.</li>
+</ol>
+
+<p>This is the <a href="moves-search.html">Reduce to a known problem</a> move at system scale. When a design question sounds new (“how do we know whether we have seen this event before, at 50,000 per second?”), the fastest path is to recognise it as an old problem (“set membership with a memory budget”) and pull the known answer off the shelf.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the RUM conjecture</p>
+  <p>Manos Athanassoulis and colleagues (EDBT 2016) proposed that every access method trades off three overheads: <b>R</b>ead cost, <b>U</b>pdate cost and <b>M</b>emory (space) cost, and that you can optimise any two at the expense of the third. A B-tree favours reads. An LSM tree favours writes. A Bloom filter spends a little memory to save a lot of reads, and pays with accuracy. It is a conjecture, not a theorem, but it is a useful lens. <b>Use it:</b> when someone proposes a structure that is “faster at everything”, ask which of the three it is paying with. There is always a bill.</p>
+</aside>
+
+<h3 id="map">The map</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Structure</th><th>Problem it solves</th><th>Pays with</th><th>DSA underneath</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#btree">B-tree</a></td><td>Sorted data on disk, few I/Os per lookup</td><td>Random writes, whole-page rewrites</td><td>Balanced search tree with huge fan-out</td></tr>
+    <tr><td><a href="#lsm">LSM tree</a></td><td>Very high write throughput</td><td>Read and space amplification, compaction work</td><td>Sorted runs + k-way merge</td></tr>
+    <tr><td><a href="#wal">Write-ahead log</a></td><td>Durability and crash recovery</td><td>An extra sequential write</td><td>Append-only array; replay</td></tr>
+    <tr><td><a href="#bloom">Bloom filter</a></td><td>“Is it in the set?” in tiny memory</td><td>False positives</td><td>Hashing into a bit array</td></tr>
+    <tr><td><a href="#cms">Count-min sketch</a></td><td>Frequencies of huge streams</td><td>Overestimates</td><td>Several hash tables of counters</td></tr>
+    <tr><td><a href="#hll">HyperLogLog</a></td><td>Count distinct in KB</td><td>~1% error</td><td>Max of leading-zero counts</td></tr>
+    <tr><td><a href="#consistent">Consistent hashing</a></td><td>Spread keys, move few on resize</td><td>Imbalance (fixed by virtual nodes)</td><td>Sorted array + binary search on a circle</td></tr>
+    <tr><td><a href="#skiplist">Skip list</a></td><td>Sorted map with cheap concurrent inserts</td><td>Extra pointers, randomness</td><td>Linked lists with express lanes</td></tr>
+    <tr><td><a href="#merkle">Merkle tree</a></td><td>Find what differs between replicas</td><td>Hashing cost, tree upkeep</td><td>Tree of hashes; recursive descent</td></tr>
+    <tr><td><a href="#inverted">Inverted index</a></td><td>Full-text search</td><td>Index size, update cost</td><td>Hash map of sorted lists; two-pointer merge</td></tr>
+    <tr><td><a href="#geo">Geohash / quadtree</a></td><td>“What is near me?”</td><td>Edge effects, uneven cells</td><td>Space-filling curves; 4-ary trees</td></tr>
+    <tr><td><a href="#ring">Ring buffer</a></td><td>Fast bounded queues</td><td>Fixed capacity</td><td>Array + modular indices</td></tr>
+    <tr><td><a href="#bucket">Token bucket</a></td><td>Rate limiting with bursts</td><td>Burst size to tune</td><td>A counter refilled by elapsed time</td></tr>
+    <tr><td><a href="#lru">LRU / LFU caches</a></td><td>Keep the hot set in memory</td><td>Bookkeeping per access</td><td>Hash map + linked list; sampling</td></tr>
+    <tr><td><a href="#hashmap">Hash map internals</a></td><td>O(1) average lookup</td><td>Worst case, resizing, attacks</td><td>Chaining vs open addressing</td></tr>
+    <tr><td><a href="#trie">Trie / radix tree</a></td><td>Longest prefix match</td><td>Memory for sparse nodes</td><td>Tree keyed by characters or bits</td></tr>
+    <tr><td><a href="#ids">Sortable IDs</a></td><td>Unique IDs without coordination, in time order</td><td>Clock dependence; hot ranges</td><td>Bit packing</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="storage">Storage engines: where your rows actually live</h2>
+
+<p>Every database has to solve one problem: keep sorted data on a device where random access is expensive, and survive a crash in the middle of a write. Two families of answer dominate, and almost every database you will use picks one of them.</p>
+
+<h3 id="btree">B-tree: update in place</h3>
+
+<p><strong>Problem.</strong> A binary search tree over a billion rows is about 30 levels deep. If each level is a disk read, a lookup costs 30 random I/Os. Far too slow.</p>
+
+<p><strong>Trick.</strong> Make each node a whole disk page (typically 4–16 KB; Postgres uses 8 KB pages, InnoDB 16 KB) holding hundreds of keys. With a fan-out of 500, three levels index 500<sup>3</sup> = 125 million keys and four levels index over 60 billion. The top levels are small enough to stay cached in memory, so a lookup typically costs one or two actual disk reads. Rudolf Bayer and Edward McCreight described the structure in 1970; it has been the default index for over fifty years.</p>
+
+<p><strong>Trade-off.</strong> Writes modify pages in place. Changing a 100-byte row means reading its page, modifying it in memory, and later writing the whole 8 or 16 KB page back, plus a log record. Inserts into a full page split it, which touches parent pages too. Writes land at random places on disk.</p>
+
+<p><strong>Where you meet it.</strong> PostgreSQL and MySQL/InnoDB indexes, most relational databases, and many key-value stores. The 2022 USENIX paper on Amazon DynamoDB (Elhemali et al.) describes each storage replica as a write-ahead log plus a B-tree holding the key-value data.</p>
+
+<p><strong>DSA underneath.</strong> A balanced search tree, with the fan-out chosen to match the hardware. Same invariant as a BST (keys in a node split the key space of its children), same O(log n) lookups, with a base of a few hundred instead of 2.</p>
+
+<h3 id="lsm">LSM tree: append now, sort later</h3>
+
+<p><strong>Problem.</strong> Random writes are the expensive kind for disks and still costly for SSDs. A workload with a firehose of inserts (metrics, events, logs, IoT readings) spends its life doing page rewrites in a B-tree.</p>
+
+<p><strong>Trick.</strong> Never update in place. Patrick O’Neil and colleagues described the Log-Structured Merge tree in 1996 (<em>Acta Informatica</em>); Google’s Bigtable (2006) made it famous. The write path:</p>
+
+<ol>
+  <li>Append the write to a write-ahead log (sequential) so it survives a crash.</li>
+  <li>Insert it into an in-memory sorted structure, the <strong>memtable</strong> (often a skip list; RocksDB’s default memtable is one).</li>
+  <li>When the memtable is full, write it to disk in one sequential pass as an immutable sorted file, an <strong>SSTable</strong> (sorted string table).</li>
+  <li>In the background, <strong>compaction</strong> merges SSTables into bigger sorted files, keeping only the newest version of each key and dropping deleted ones.</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 450" role="img" aria-label="Side-by-side write paths. B-tree: a write is appended to the WAL, then the tree is walked from root to a leaf page, which is modified in place and later rewritten as a whole page at a random location. LSM tree: a write is appended to the WAL and inserted into an in-memory sorted memtable; full memtables are flushed sequentially as immutable SSTables at level 0, and compaction merges them into larger sorted runs at levels 1 and 2.">
+      <defs>
+        <marker id="sys-structures-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="sys-structures-f1-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Two ways to put a write on disk</text>
+      <text x="16" y="48" class="t-small t-muted">left: update in place · right: append, then merge in the background</text>
+      <line x1="450" y1="64" x2="450" y2="436" class="grid-line"/>
+
+      <text x="30" y="82" class="t-body">B-tree</text>
+      <rect x="30" y="96" width="140" height="36" rx="8" class="box-accent"/>
+      <text x="100" y="119" text-anchor="middle">write(k, v)</text>
+      <rect x="250" y="96" width="180" height="36" rx="8" class="box"/>
+      <text x="340" y="119" text-anchor="middle">WAL: append</text>
+      <line x1="170" y1="114" x2="246" y2="114" class="edge-strong" marker-end="url(#sys-structures-f1-ah)"/>
+      <text x="208" y="104" text-anchor="middle" class="t-small t-muted">1. log it</text>
+      <path d="M 100 132 L 100 191 L 156 191" fill="none" class="edge-strong" marker-end="url(#sys-structures-f1-ah)"/>
+      <text x="112" y="160" class="t-small t-muted">2. walk root → leaf</text>
+      <rect x="160" y="176" width="100" height="30" rx="6" class="box-2"/>
+      <text x="210" y="196" text-anchor="middle" class="t-small">root</text>
+      <rect x="60" y="232" width="100" height="30" rx="6" class="box-2"/>
+      <rect x="170" y="232" width="100" height="30" rx="6" class="box-2"/>
+      <rect x="280" y="232" width="100" height="30" rx="6" class="box-2"/>
+      <text x="220" y="252" text-anchor="middle" class="t-small">inner</text>
+      <line x1="190" y1="206" x2="110" y2="232" class="edge"/>
+      <line x1="210" y1="206" x2="220" y2="232" class="edge"/>
+      <line x1="230" y1="206" x2="330" y2="232" class="edge"/>
+      <rect x="40" y="290" width="62" height="30" rx="6" class="box"/>
+      <rect x="112" y="290" width="62" height="30" rx="6" class="box"/>
+      <rect x="184" y="290" width="62" height="30" rx="6" class="box-trap"/>
+      <rect x="256" y="290" width="62" height="30" rx="6" class="box"/>
+      <rect x="328" y="290" width="62" height="30" rx="6" class="box"/>
+      <text x="215" y="310" text-anchor="middle" class="t-small t-trap">leaf</text>
+      <line x1="90" y1="262" x2="71" y2="290" class="edge"/>
+      <line x1="130" y1="262" x2="143" y2="290" class="edge"/>
+      <line x1="210" y1="262" x2="215" y2="290" class="edge-trap"/>
+      <line x1="240" y1="262" x2="287" y2="290" class="edge"/>
+      <line x1="330" y1="262" x2="359" y2="290" class="edge"/>
+      <text x="30" y="352" class="t-small t-trap">3. modify the leaf page in memory, later</text>
+      <text x="30" y="370" class="t-small t-trap">   rewrite the whole 8–16 KB page in place</text>
+      <text x="30" y="396" class="t-small t-muted">reads: 3–4 levels, top levels cached → 1–2 I/Os</text>
+      <text x="30" y="414" class="t-small t-muted">writes: random, page-sized, plus splits</text>
+
+      <text x="470" y="82" class="t-body">LSM tree</text>
+      <rect x="470" y="96" width="140" height="36" rx="8" class="box-accent"/>
+      <text x="540" y="119" text-anchor="middle">write(k, v)</text>
+      <rect x="690" y="96" width="180" height="36" rx="8" class="box"/>
+      <text x="780" y="119" text-anchor="middle">WAL: append</text>
+      <line x1="610" y1="114" x2="686" y2="114" class="edge-strong" marker-end="url(#sys-structures-f1-ah)"/>
+      <text x="648" y="104" text-anchor="middle" class="t-small t-muted">1. log it</text>
+      <line x1="540" y1="132" x2="540" y2="166" class="edge-strong" marker-end="url(#sys-structures-f1-ah)"/>
+      <rect x="470" y="170" width="260" height="36" rx="8" class="box-drill"/>
+      <text x="600" y="193" text-anchor="middle">2. memtable (sorted, in RAM)</text>
+      <line x1="600" y1="206" x2="600" y2="236" class="edge-accent" marker-end="url(#sys-structures-f1-acc)"/>
+      <text x="612" y="226" class="t-small t-accent">3. flush when full: one sequential write</text>
+      <rect x="470" y="240" width="70" height="30" rx="6" class="box"/>
+      <rect x="550" y="240" width="70" height="30" rx="6" class="box"/>
+      <rect x="630" y="240" width="70" height="30" rx="6" class="box"/>
+      <text x="505" y="260" text-anchor="middle" class="t-small">SST</text>
+      <text x="585" y="260" text-anchor="middle" class="t-small">SST</text>
+      <text x="665" y="260" text-anchor="middle" class="t-small">SST</text>
+      <text x="712" y="260" class="t-small t-muted">L0: recent flushes</text>
+      <line x1="585" y1="270" x2="585" y2="306" class="edge-accent" marker-end="url(#sys-structures-f1-acc)"/>
+      <text x="597" y="294" class="t-small t-accent">4. compaction = k-way merge</text>
+      <rect x="470" y="310" width="300" height="30" rx="6" class="box"/>
+      <text x="620" y="330" text-anchor="middle" class="t-small">L1: one sorted run, ~10× bigger</text>
+      <line x1="620" y1="340" x2="620" y2="366" class="edge-accent" marker-end="url(#sys-structures-f1-acc)"/>
+      <rect x="470" y="370" width="400" height="30" rx="6" class="box"/>
+      <text x="670" y="390" text-anchor="middle" class="t-small">L2: ~10× bigger again</text>
+      <text x="470" y="424" class="t-small t-muted">reads: memtable, then levels; Bloom filters skip files</text>
+    </svg>
+  </div>
+  <figcaption><b>A B-tree pays at write time; an LSM tree pays later, in the background, and at read time.</b> Both log first for durability. The B-tree then finds the one page that owns the key and rewrites it. The LSM tree only ever writes big sequential files and lets compaction (a k-way merge of sorted runs) clean up afterwards.</figcaption>
+</figure>
+
+<p><strong>Trade-off.</strong> Engineers describe the costs as three <em>amplifications</em>:</p>
+
+<dl class="terms">
+  <dt>Write amplification</dt><dd>Bytes written to the device ÷ bytes the application wrote. In an LSM tree each record is rewritten every time compaction moves it down a level, so leveled compaction can rewrite data many times over its life. In a B-tree, a small update rewrites a whole page.</dd>
+  <dt>Read amplification</dt><dd>Work per read. An LSM read may have to check the memtable and then several SSTables, newest first, until it finds the key. Bloom filters per SSTable (below) avoid most of the pointless file reads.</dd>
+  <dt>Space amplification</dt><dd>Bytes on disk ÷ live data. Old versions and tombstones (deletion markers) take space until compaction removes them.</dd>
+</dl>
+
+<p>Compaction strategies trade these against each other. Size-tiered compaction (merge files of similar size) keeps write amplification low but leaves more overlapping files, hurting reads and space. Leveled compaction keeps each level as one sorted run, which helps reads and space but rewrites data more often. Cassandra lets you choose per table, which is a hint that neither wins everywhere.</p>
+
+<p><strong>Where you meet it.</strong> RocksDB and LevelDB (embedded in many systems), Cassandra, ScyllaDB, HBase, Bigtable, and the storage layer of many time-series and streaming systems.</p>
+
+<p><strong>DSA underneath.</strong> Compaction is exactly the k-way merge from <a href="dsa-heaps.html">heaps &amp; intervals</a>: k sorted runs, a min-heap of their current heads, pop the smallest, push its successor. The only twist is the tie-break: when two runs hold the same key, the newer run wins and the older version is dropped. A delete is a write of a <em>tombstone</em>, and compaction removes the tombstone once it reaches the bottom level and nothing older can resurface.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+from bisect import bisect_left
+
+TOMBSTONE = object()   # a delete is a write of "nothing here any more"
+
+
+class TinyLSM:
+    """Writes go to an in-memory table; full tables are frozen into sorted,
+    immutable runs (SSTables). Reads check newest to oldest. Compaction is a
+    k-way merge of sorted runs that keeps only the newest version of each key."""
+
+    def __init__(self, memtable_limit: int = 4):
+        self.memtable: dict[str, object] = {}
+        self.runs: list[list[tuple[str, object]]] = []   # runs[-1] is the newest
+        self.limit = memtable_limit
+
+    def put(self, key: str, value: object) -&gt; None:
+        self.memtable[key] = value          # (a real store appends to a WAL first)
+        if len(self.memtable) &gt;= self.limit:
+            self.runs.append(sorted(self.memtable.items()))   # flush: one sequential write
+            self.memtable = {}
+
+    def delete(self, key: str) -&gt; None:
+        self.put(key, TOMBSTONE)
+
+    def get(self, key: str) -&gt; object | None:
+        if key in self.memtable:
+            v = self.memtable[key]
+            return None if v is TOMBSTONE else v
+        for run in reversed(self.runs):     # newest run wins: read amplification lives here
+            i = bisect_left(run, (key,))
+            if i &lt; len(run) and run[i][0] == key:
+                return None if run[i][1] is TOMBSTONE else run[i][1]
+        return None
+
+    def compact(self) -&gt; None:
+        """Merge all runs into one. Heap entries are (key, -age, value) so that for
+        equal keys the newest run (age = highest index) pops first."""
+        heap = []
+        for age, run in enumerate(self.runs):
+            if run:
+                k, v = run[0]
+                heap.append((k, -age, 0, v))
+        heapq.heapify(heap)
+        merged: list[tuple[str, object]] = []
+        last_key = None
+        while heap:
+            k, neg_age, i, v = heapq.heappop(heap)
+            run = self.runs[-neg_age]
+            if i + 1 &lt; len(run):
+                nk, nv = run[i + 1]
+                heapq.heappush(heap, (nk, neg_age, i + 1, nv))
+            if k == last_key:
+                continue                     # older version of a key we already kept
+            last_key = k
+            if v is not TOMBSTONE:           # bottom level: tombstones can finally go
+                merged.append((k, v))
+        self.runs = [merged] if merged else []
+
+
+if __name__ == "__main__":
+    rng = random.Random(3)
+    for trial in range(200):                 # randomised check against a plain dict
+        db, model = TinyLSM(memtable_limit=rng.randint(1, 6)), {}
+        for _ in range(rng.randint(0, 80)):
+            key = f"k{rng.randint(0, 15)}"
+            r = rng.random()
+            if r &lt; 0.6:
+                db.put(key, r)
+                model[key] = r
+            elif r &lt; 0.8:
+                db.delete(key)
+                model.pop(key, None)
+            else:
+                db.compact()
+            probe = f"k{rng.randint(0, 15)}"
+            assert db.get(probe) == model.get(probe)
+        db.compact()
+        assert len(db.runs) &lt;= 1
+        for k in (f"k{i}" for i in range(16)):
+            assert db.get(k) == model.get(k)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class TinyLsm {
+    static final String TOMBSTONE = new String("&lt;deleted&gt;");   // identity marks a delete
+
+    record Entry(String key, String value) {}
+
+    final Map&lt;String, String&gt; memtable = new HashMap&lt;&gt;();
+    List&lt;List&lt;Entry&gt;&gt; runs = new ArrayList&lt;&gt;();      // last element is the newest run
+    final int limit;
+
+    TinyLsm(int memtableLimit) { this.limit = memtableLimit; }
+
+    void put(String key, String value) {
+        memtable.put(key, value);                     // (a real store appends to a WAL first)
+        if (memtable.size() &gt;= limit) {               // flush: one sorted, sequential write
+            List&lt;Entry&gt; run = new ArrayList&lt;&gt;();
+            new TreeMap&lt;&gt;(memtable).forEach((k, v) -&gt; run.add(new Entry(k, v)));
+            runs.add(run);
+            memtable.clear();
+        }
+    }
+
+    void delete(String key) { put(key, TOMBSTONE); }
+
+    String get(String key) {
+        if (memtable.containsKey(key)) {
+            String v = memtable.get(key);
+            return v == TOMBSTONE ? null : v;
+        }
+        for (int r = runs.size() - 1; r &gt;= 0; r--) {  // newest run wins
+            List&lt;Entry&gt; run = runs.get(r);
+            int lo = 0, hi = run.size();              // binary search for the first key &gt;= target
+            while (lo &lt; hi) {
+                int mid = (lo + hi) &gt;&gt;&gt; 1;
+                if (run.get(mid).key().compareTo(key) &lt; 0) lo = mid + 1; else hi = mid;
+            }
+            if (lo &lt; run.size() &amp;&amp; run.get(lo).key().equals(key)) {
+                String v = run.get(lo).value();
+                return v == TOMBSTONE ? null : v;
+            }
+        }
+        return null;
+    }
+
+    /** k-way merge of all runs; for equal keys the newest run pops first and wins. */
+    void compact() {
+        record Cursor(int run, int idx) {}
+        PriorityQueue&lt;Cursor&gt; heap = new PriorityQueue&lt;&gt;((a, b) -&gt; {
+            int c = runs.get(a.run()).get(a.idx()).key().compareTo(runs.get(b.run()).get(b.idx()).key());
+            return c != 0 ? c : Integer.compare(b.run(), a.run());   // newer run first
+        });
+        for (int r = 0; r &lt; runs.size(); r++) if (!runs.get(r).isEmpty()) heap.add(new Cursor(r, 0));
+        List&lt;Entry&gt; merged = new ArrayList&lt;&gt;();
+        String lastKey = null;
+        while (!heap.isEmpty()) {
+            Cursor c = heap.poll();
+            Entry e = runs.get(c.run()).get(c.idx());
+            if (c.idx() + 1 &lt; runs.get(c.run()).size()) heap.add(new Cursor(c.run(), c.idx() + 1));
+            if (e.key().equals(lastKey)) continue;    // an older version: drop it
+            lastKey = e.key();
+            if (e.value() != TOMBSTONE) merged.add(e); // bottom level: tombstones can go
+        }
+        runs = new ArrayList&lt;&gt;();
+        if (!merged.isEmpty()) runs.add(merged);
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(3);
+        for (int trial = 0; trial &lt; 200; trial++) {   // randomised check against a HashMap
+            TinyLsm db = new TinyLsm(1 + rng.nextInt(6));
+            Map&lt;String, String&gt; model = new HashMap&lt;&gt;();
+            int ops = rng.nextInt(81);
+            for (int i = 0; i &lt; ops; i++) {
+                String key = "k" + rng.nextInt(16);
+                double r = rng.nextDouble();
+                if (r &lt; 0.6) { db.put(key, "v" + r); model.put(key, "v" + r); }
+                else if (r &lt; 0.8) { db.delete(key); model.remove(key); }
+                else db.compact();
+                String probe = "k" + rng.nextInt(16);
+                check(Objects.equals(db.get(probe), model.get(probe)));
+            }
+            db.compact();
+            check(db.runs.size() &lt;= 1);
+            for (int k = 0; k &lt; 16; k++) check(Objects.equals(db.get("k" + k), model.get("k" + k)));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">A toy, but every behaviour that matters is real: writes never modify a run, reads go newest to oldest, deletes are tombstones, and compaction is a heap-driven k-way merge with “newest wins”. The randomised test compares it against a plain map after every operation. Real engines add per-level compaction, Bloom filters, block indexes and compression. Merging k runs of total size N costs O(N log k).</p>
+
+<details class="think">
+  <summary><span class="q">The toy drops tombstones during compaction. Why would a real multi-level LSM tree be wrong to drop a tombstone when merging only L0 into L1?</span></summary>
+  <div class="a">
+    <p>Because an older value for the same key may still sit in L2 or below. If you drop the tombstone in the L0→L1 merge, a later read finds nothing in L0 or L1, continues down, finds the old value in L2 and returns it: the deleted row comes back to life. A tombstone can only be discarded when the merge includes the bottom level (or when the engine can prove no older version exists). This is also why delete-heavy workloads in Cassandra build up tombstones that slow reads: they must be kept, and read past, until compaction reaches them. The invariant is “a tombstone must outlive every older version of its key”.</p>
+  </div>
+</details>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: “LSM is for writes, B-tree is for reads”</p>
+  <p>As a slogan it is half right. Range scans in an LSM tree must merge across levels, and point reads for missing keys depend on Bloom filters. But B-trees also handle heavy write loads well when the working set is in memory, and LSM trees serve reads well when compaction keeps up. The honest version: an LSM tree turns random writes into sequential writes plus background work, so it wins when writes dominate <em>and</em> you have spare I/O for compaction. When compaction falls behind, reads slow down and disk usage grows, often at the worst time.</p>
+</aside>
+
+<h3 id="wal">Write-ahead log: say it before you do it</h3>
+
+<p><strong>Problem.</strong> A crash in the middle of updating a page leaves a half-written mess. A crash after acknowledging a write but before it reaches disk loses data the client was told was safe.</p>
+
+<p><strong>Trick.</strong> Before changing any data structure, append a record describing the change to a log, and force it to disk (fsync). Only then acknowledge. After a crash, replay the log to redo committed changes (and undo uncommitted ones). Appends are sequential, so the log is fast even on slow devices. The ARIES recovery algorithm (Mohan et al., 1992) is the classic formal treatment.</p>
+
+<p><strong>Trade-off.</strong> Every write is written twice (log, then data), and fsync latency sits on the critical path. Systems batch commits (group commit) to amortise the fsync.</p>
+
+<p><strong>Where you meet it.</strong> PostgreSQL’s WAL (also the basis of its replication), InnoDB’s redo log, the commit log in Cassandra, the WAL in front of every LSM memtable. And at system scale: Kafka and Kinesis <em>are</em> logs. An event-sourced system treats the log as the source of truth and every table as a cache of it. Jay Kreps’ 2013 essay “The Log: What every software engineer should know about real-time data’s unifying abstraction” is the best long read on this idea.</p>
+
+<p><strong>DSA underneath.</strong> An append-only array plus replay. The invariant: <em>the log always describes a superset of the changes in the data files</em>. Replay is idempotent by design (each record carries a sequence number, and a page remembers the last sequence applied to it), which is the same idea you will meet in <a href="sys-distributed.html">idempotent consumers</a>.</p>
+
+<h3 id="worked-store">Worked example 1: choosing a store for match events</h3>
+
+<p><strong>Problem.</strong> A sports data pipeline ingests ball-by-ball and point-by-point events: about 30,000 writes per second at peak across all live matches, each event about 500 bytes. Reads are mostly “latest state of match X” and occasionally “all events of match X in order”. The team is choosing between a relational database with B-tree indexes and an LSM-based wide-column store, or DynamoDB.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Write-heavy (30k/s), append-mostly (events are not updated), two read shapes: point read of latest state, and ordered range read of one match’s events.</li>
+  <li><span class="tag">O</span> Volume: 30,000 × 500 B = 15 MB/s at peak. If peak runs 4 hours a day, about 15 MB × 14,400 s ≈ 216 GB/day, before replication and indexes.</li>
+  <li class="wrong"><span class="tag">V</span> “Writes dominate, so an LSM store. Done.”</li>
+  <li class="aha"><span class="tag">E</span> The structure question comes second. The <em>key design</em> decides almost everything. Partitioning by match ID puts every write for a big match on one partition: a hot key (that is the Amdahl α from <a href="sys-napkin.html">napkin math</a>). In DynamoDB or Cassandra alike, partition by match ID and sort by event sequence, and check the per-partition write limit against the busiest match, not the average.</li>
+  <li><span class="tag">E</span> Read shapes: “all events of match X in order” is a range scan within one partition, which both B-trees and LSM trees do well when the sort key is the sequence number. “Latest state” is better served by a separate, small table updated per event (or a cache) than by scanning events.</li>
+  <li><span class="tag">D</span> “Any of the three can take 15 MB/s. The decision is the key: partition by match, sort by sequence, and keep latest state in its own item. If a single match can exceed the per-partition write limit, we shard that match’s events across N sub-keys and merge on read. Pick the store the team can operate; the structure difference matters less than the key.”</li>
+</ol>
+
+<p>The lesson generalises: the storage engine sets the cost of each operation, but the access pattern and key design decide how many of those operations land on the same place. Most “the database is slow” incidents in DynamoDB-style systems are hot keys, not engine choice.</p>
+
+<h2 id="bplus">B-trees vs B+ trees in real databases</h2>
+
+<p>When PostgreSQL or MySQL says “B-tree index”, the structure on disk is almost always a <strong>B+ tree</strong>, a variant with two changes that matter enormously for real workloads. The <a href="#btree">B-tree entry above</a> gives the core idea (one node per disk page, hundreds of keys per node). This section explains the variant, does the height arithmetic properly, and connects it to the decisions you actually make: the primary key type, which columns go in an index, and why a table keyed by random UUIDs gets slower as it grows.</p>
+
+<h3 id="bplus-shape">Two changes: data only in leaves, leaves linked</h3>
+
+<p>In a classic B-tree, every node holds keys <em>and</em> their values (the row, or a pointer to it). A lookup can stop at an internal node if the key happens to live there. A B+ tree makes two changes:</p>
+<ol>
+  <li><strong>Values live only in the leaves.</strong> Internal nodes hold separator keys and child page numbers, nothing else. Each internal entry is therefore small, so an internal page holds many more of them: higher fan-out, and a shorter tree. Every lookup goes all the way to a leaf, which makes the cost uniform and predictable.</li>
+  <li><strong>Leaves are linked.</strong> Each leaf points to the next (and in most engines the previous) leaf in key order. A range query descends once to the first matching key and then walks sideways along the leaf level, never climbing back up the tree.</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 370" role="img" aria-label="A B+ tree. The root holds only the separator key 40. Its left child holds separator 20 and points to leaves [5, 10] and [20, 30]; its right child holds separators 60 and 80 and points to leaves [40, 50], [60, 70] and [80, 90]. Leaves hold every key plus the row or a pointer to it, and each leaf links to the next. A range query for keys between 25 and 65 descends root, left child, leaf [20, 30], then follows the leaf links through [40, 50] to [60, 70] and stops at 70.">
+      <defs>
+        <marker id="sys-structures-f9-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="sys-structures-f9-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">B+ tree: keys route, leaves hold data, leaves link</text>
+      <path d="M 450 100 L 192 150" fill="none" class="edge-accent"/>
+      <path d="M 450 100 L 622 150" fill="none" class="edge"/>
+      <path d="M 192 190 L 106 250" fill="none" class="edge"/>
+      <path d="M 192 190 L 278 250" fill="none" class="edge-accent"/>
+      <path d="M 622 190 L 450 250 M 622 190 L 622 250 M 622 190 L 794 250" fill="none" class="edge"/>
+      <rect x="390" y="60" width="120" height="40" rx="6" class="box"/>
+      <text x="450" y="85" text-anchor="middle">40</text>
+      <text x="530" y="86" class="t-small t-muted">internal pages: separator keys + child page numbers</text>
+      <rect x="132" y="150" width="120" height="40" rx="6" class="box"/>
+      <text x="192" y="175" text-anchor="middle">20</text>
+      <rect x="562" y="150" width="120" height="40" rx="6" class="box"/>
+      <text x="622" y="175" text-anchor="middle">60 | 80</text>
+      <rect x="31" y="250" width="150" height="56" rx="6" class="box"/>
+      <text x="106" y="274" text-anchor="middle">5 · 10</text>
+      <text x="106" y="294" text-anchor="middle" class="t-small t-muted">+ rows or row ptrs</text>
+      <rect x="203" y="250" width="150" height="56" rx="6" class="box-accent"/>
+      <text x="278" y="274" text-anchor="middle">20 · 30</text>
+      <text x="278" y="294" text-anchor="middle" class="t-small t-muted">+ rows or row ptrs</text>
+      <rect x="375" y="250" width="150" height="56" rx="6" class="box-accent"/>
+      <text x="450" y="274" text-anchor="middle">40 · 50</text>
+      <text x="450" y="294" text-anchor="middle" class="t-small t-muted">+ rows or row ptrs</text>
+      <rect x="547" y="250" width="150" height="56" rx="6" class="box-accent"/>
+      <text x="622" y="274" text-anchor="middle">60 · 70</text>
+      <text x="622" y="294" text-anchor="middle" class="t-small t-muted">+ rows or row ptrs</text>
+      <rect x="719" y="250" width="150" height="56" rx="6" class="box"/>
+      <text x="794" y="274" text-anchor="middle">80 · 90</text>
+      <text x="794" y="294" text-anchor="middle" class="t-small t-muted">+ rows or row ptrs</text>
+      <path d="M 181 278 L 201 278" fill="none" class="edge-strong" marker-end="url(#sys-structures-f9-ah)"/>
+      <path d="M 353 278 L 373 278" fill="none" class="edge-accent" marker-end="url(#sys-structures-f9-acc)"/>
+      <path d="M 525 278 L 545 278" fill="none" class="edge-accent" marker-end="url(#sys-structures-f9-acc)"/>
+      <path d="M 697 278 L 717 278" fill="none" class="edge-strong" marker-end="url(#sys-structures-f9-ah)"/>
+      <text x="31" y="332" class="t-small">leaves: every key, plus the row (clustered index) or a pointer to it; linked left to right</text>
+      <text x="31" y="354" class="t-small t-accent">BETWEEN 25 AND 65: one descent (3 pages), then follow leaf links until a key exceeds 65</text>
+    </svg>
+  </div>
+  <figcaption><b>A B+ tree answers a range query with one root-to-leaf descent followed by a sequential walk along linked leaves.</b> Internal nodes only route; highlighted edges and leaves are the pages the query reads. A real page holds hundreds of keys, not two.</figcaption>
+</figure>
+
+<p>The B+ tree is the <a href="dsa-trees.html#btrees">balanced search tree</a> with its fan-out chosen for the hardware, plus a linked list threaded through the bottom level. PostgreSQL’s implementation follows Lehman and Yao’s 1981 B-link tree, which adds right-links at every level so that readers can tolerate a concurrent page split without holding locks on the whole path.</p>
+
+<h3 id="bplus-height">Fan-out and height: the arithmetic</h3>
+
+<p>Height is what you pay per lookup, so it is worth computing once. If an internal page holds f child pointers and a leaf holds L entries, a tree of height h (counting the leaf level) indexes about f<sup>h−1</sup> × L entries. Equivalently, h ≈ 1 + ⌈log<sub>f</sub>(N / L)⌉.</p>
+
+<p><strong>Page sizes.</strong> InnoDB uses 16 KB pages by default (configurable when the instance is created). PostgreSQL uses 8 KB blocks (a compile-time option that almost nobody changes). Pages are not filled to the brim: headers, slot arrays and free space take a share, so treat these as rough numbers and use the database’s own statistics for real ones.</p>
+
+<p><strong>Example 1: an index with ~100-byte entries</strong>, say a secondary index on an email column plus row identifier and per-entry overhead.</p>
+<ul>
+  <li>16 KB page: 16,384 / 100 ≈ 160 entries when full, around 110–150 at typical fill. Take f ≈ 150 and L ≈ 150.</li>
+  <li>Height 3 covers 150 × 150 × 150 ≈ 3.4 million entries. Height 4 covers ≈ 506 million.</li>
+  <li>8 KB page: about 80 entries, f ≈ L ≈ 75 after overhead. Height 4 covers 75<sup>4</sup> ≈ 32 million; height 5 covers ≈ 2.4 billion.</li>
+</ul>
+
+<p><strong>Example 2: a narrow key.</strong> A <code>BIGINT</code> primary key in InnoDB: an internal entry is the 8-byte key, a page number and a few bytes of record header, roughly 15–20 bytes, so f is in the high hundreds to around a thousand. With 200-byte rows stored in the leaves (InnoDB keeps rows in the primary-key tree, see below), L ≈ 16,000 / 200 ≈ 80. Height 3 covers about 800 × 800 × 80 ≈ 51 million rows; height 4 covers about 40 billion. A table of a few hundred million rows sits at height 4.</p>
+
+<p><strong>What this buys.</strong> With f in the hundreds, the root and the second level together are a few hundred pages, a few megabytes. They stay in the buffer pool permanently. So a lookup on a four-level tree typically costs one or two real reads from storage, and often zero once the working set is warm. Two practical consequences: narrow keys mean higher fan-out and shorter trees, and a key that is 10× wider (a long string, a fat composite) costs you roughly one extra level across the range of table sizes you care about.</p>
+
+<details class="think">
+  <summary><span class="q">A table grows from 10 million to 1 billion rows, 100× larger. Roughly how much slower does a primary-key lookup get?</span></summary>
+  <div class="a"><p>With f ≈ 500, 100× more rows adds log<sub>500</sub>(100) ≈ 0.74 of a level: at most one extra page read, and that page is an internal one that will probably be cached. The lookup barely changes. What does change is whether the <em>leaves</em> you touch fit in memory, which depends on the access pattern, not the tree height. That is why “the table got big and slow” is almost always a cache or access-pattern story, not a tree-depth story.</p></div>
+</details>
+
+<h3 id="bplus-clustered">Clustered index vs heap plus index</h3>
+
+<p>The two most common engines put the rows in different places, and it changes how you design keys.</p>
+
+<div class="compare">
+  <div><div class="label">InnoDB (MySQL): clustered</div><p>The table <em>is</em> the primary-key B+ tree: leaf pages hold the full rows, in primary-key order. If you declare no primary key, InnoDB uses the first unique non-null index, or failing that a hidden 6-byte row ID. Secondary index leaves store the indexed columns plus the <strong>primary key</strong>, not a physical address. A lookup by secondary index therefore walks two trees: the secondary index to find the primary key, then the primary-key tree to find the row.</p></div>
+  <div><div class="label">PostgreSQL: heap + indexes</div><p>Rows live in a <strong>heap</strong>: data pages in no particular order, each row addressed by a tuple ID (page number, slot). Every index, including the primary key, is a separate B+ tree whose leaves map keys to tuple IDs. A lookup is one index descent plus one heap page fetch. Updates create new row versions (MVCC), which may need new index entries unless the update qualifies as heap-only (HOT).</p></div>
+</div>
+
+<p>Consequences you can use:</p>
+<ul>
+  <li><strong>InnoDB range scans on the primary key are cheap</strong> because adjacent keys are physically adjacent rows. A range on a secondary index costs one primary-key lookup per matching row, which is why InnoDB’s optimiser often prefers a full scan when a secondary range matches a large fraction of the table.</li>
+  <li><strong>A wide InnoDB primary key is copied into every secondary index.</strong> A 36-character UUID string as the primary key makes every secondary index fatter, which lowers fan-out and buffer-pool hit rates.</li>
+  <li><strong>PostgreSQL range scans on a secondary index may hop all over the heap</strong>, one random page per row, unless the heap happens to be in index order. The planner tracks this as the column’s <em>correlation</em> statistic and switches to a bitmap heap scan (collect tuple IDs, sort them by page, then read pages in order) when correlation is low. <code>CLUSTER</code> rewrites the heap in index order once, but the order is not maintained afterwards.</li>
+</ul>
+
+<h3 id="bplus-covering">Index-only scans and covering indexes</h3>
+
+<p>If every column a query needs is in the index, the engine can answer from the B+ tree leaves alone and skip the row fetch entirely. That is a <strong>covering index</strong>, and the plan shows <code>Using index</code> in MySQL or <code>Index Only Scan</code> in PostgreSQL. The <a href="perf-sql.html#btree">SQL performance page</a> walks through reading those plans.</p>
+<ul>
+  <li>In InnoDB, every secondary index implicitly contains the primary key, so an index on <code>(customer_id, created_at)</code> already covers <code>SELECT id, created_at … WHERE customer_id = ?</code>.</li>
+  <li>PostgreSQL 11 and later let you add non-key payload columns with <code>CREATE INDEX … (customer_id, created_at) INCLUDE (status)</code>. The included columns sit in the leaves but not in the internal pages, so they do not lower the internal fan-out.</li>
+  <li>PostgreSQL has one extra condition: an index-only scan still checks row visibility, and it can skip the heap only for pages that the visibility map marks all-visible. On a table with heavy recent writes and lagging vacuum, an “index-only” scan still does many heap fetches. <code>EXPLAIN (ANALYZE)</code> shows the count as <code>Heap Fetches</code>.</li>
+</ul>
+
+<h3 id="bplus-splits">Page splits, random keys and fill factor</h3>
+
+<p>When an insert lands on a full leaf, the engine <strong>splits</strong> it: allocates a new page, moves roughly half the entries across, and inserts a new separator into the parent (which may split in turn). Where inserts land decides how often this happens and how full pages end up.</p>
+
+<ul>
+  <li><strong>Sequential keys</strong> (auto-increment, timestamps, UUIDv7) always insert at the right edge of the tree. Both InnoDB and PostgreSQL recognise this pattern and split the rightmost page so that the old page stays nearly full and the new one starts nearly empty. Pages end up densely packed, and the only hot leaf is the last one, which stays in memory.</li>
+  <li><strong>Random keys</strong> (UUIDv4, hashes) insert anywhere. Every leaf of the index is equally likely to receive the next insert, so the whole index becomes the working set. Once it outgrows memory, inserts turn into random reads plus random writes. Pages split in the middle and settle at roughly two-thirds full on average (a classic result usually credited to Andrew Yao, 1978, puts the expected fill under random insertions at about ln 2 ≈ 69%), so the index is larger, fan-out per byte of cache is worse, and in PostgreSQL each first touch of a page after a checkpoint writes a full page image to the WAL, which amplifies write volume.</li>
+</ul>
+
+<p>The practical rule: prefer a time-ordered key for large insert-heavy tables. UUIDv7 (standardised in RFC 9562, 2024) puts a 48-bit millisecond timestamp in the high bits followed by random bits, so it is globally unique without coordination and still inserts near the right edge. PostgreSQL 18 added a built-in <code>uuidv7()</code> function; on older versions, generate it in the application. The <a href="#ids">IDs section</a> below covers Snowflake-style alternatives. One caution in the other direction: a strictly sequential key concentrates every insert on one page, which can become a latch hotspot at very high insert concurrency, and in distributed databases that range-partition by key it puts every write on one partition. Time-ordered keys are right for a single-node B+ tree and often wrong for a range-partitioned cluster.</p>
+
+<p><strong>Fill factor</strong> is the knob for the opposite trade-off. It tells the engine to leave free space in each page when building or filling it, so later inserts or updates into that key range fit without splitting. PostgreSQL’s B-tree indexes default to a fillfactor of 90 (tables default to 100; lowering a table’s fillfactor leaves room for HOT updates on the same page). InnoDB tries to leave about 1/16 of each clustered-index page free for later inserts and updates, and has an <code>innodb_fill_factor</code> setting for sorted index builds. Lower fill factors suit indexes with scattered inserts or updates into existing key ranges; for append-only keys, the defaults are already right.</p>
+
+<aside class="callout unknown"><p class="callout-title" data-icon="?">Unknown unknown: the “random UUID primary key” slowdown is gradual</p><p>A table with UUIDv4 keys performs fine in testing and for months in production. Insert latency degrades only when the index outgrows the buffer pool, and then it degrades steadily, which looks like a capacity problem rather than a key-design one. Symptoms: insert throughput falling as the table grows, high read I/O on a write-only workload, indexes much larger than row count × entry size predicts. <b>Use it:</b> when you choose an ID scheme for a table that will reach tens of millions of rows, ask “where does the next insert land in the index?” If the answer is “anywhere”, budget for the whole index in memory or pick a time-ordered key.</p></aside>
+
+<h3 id="bplus-vs-lsm">Why range queries love B+ trees, and why LSM trees differ</h3>
+
+<p>A B+ tree range scan is one descent plus a sequential walk over k / L leaf pages for k matching entries. The data for a key range lives in one place, in order, and with a clustered index the rows are right there too. That is why “all orders for customer X in date order” is cheap with an index on <code>(customer_id, created_at)</code>: the matching entries are contiguous.</p>
+
+<p>An <a href="#lsm">LSM tree</a> stores the same key range scattered across the memtable and several sorted runs (SSTables) at different levels. A range scan opens an iterator on each run and does a <a href="dsa-heaps.html#k-way-merge">k-way merge</a>, discarding older versions and tombstones as it goes. Bloom filters, which make LSM point reads cheap by skipping runs that do not contain a key, do not help an arbitrary range (some engines offer prefix filters for ranges within one key prefix). So range reads cost more, and they cost more again when compaction has fallen behind and there are many runs. In return, LSM writes are sequential and cheap. The rule from the <a href="#worked-store">worked example above</a> still applies: the access pattern and key design matter first, and the engine shifts the cost between reads and writes.</p>
+
+<aside class="callout call"><p class="callout-title" data-icon="☎">On a call</p><p>When someone proposes “just use UUIDs” for a new high-volume table, a one-sentence answer covers it: “Fine for uniqueness, but v4 inserts land on random index pages, so once the index outgrows memory every insert is a random read; UUIDv7 gives the same uniqueness with inserts at the end of the index.” If the database is a range-partitioned distributed store instead, flip it: there, random keys spread load and sequential keys create a hot partition.</p></aside>
+
+<h2 id="probabilistic">Probabilistic structures: trading exactness for memory</h2>
+
+<p>An exact set of 100 million 16-byte IDs needs at least 1.6 GB, before any hash-table overhead. Often you do not need exact answers. “Probably yes / definitely no”, “about 2,000 times, never fewer”, “roughly 41 million distinct users, ±1%” are good enough to decide something, and the structures that give them fit in kilobytes or megabytes. This family is one of the highest-value unknown unknowns for backend engineers: most people reach for a database query or a <code>HashSet</code> and never learn that a 12 KB answer existed.</p>
+
+<h3 id="bloom">Bloom filter: “definitely not” or “probably yes”</h3>
+
+<p><strong>Problem.</strong> Before doing an expensive lookup (a disk read, a network call), you want to know cheaply whether the key could possibly be there. Most lookups are for keys that are not present.</p>
+
+<p><strong>Trick.</strong> Burton Bloom (1970) proposed a bit array of m bits, all zero, and k hash functions. To add an item, set the k bits its hashes point to. To query, check those k bits: if any is 0, the item was <em>definitely never added</em>; if all are 1, it was <em>probably</em> added, because other items might have set those bits by coincidence.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 360" role="img" aria-label="A 16-bit Bloom filter with k equals 3. Adding cat sets bits 1, 5 and 11. Adding dog sets bits 3, 5 and 14. Querying fox checks bits 1, 11 and 14, all set, so the answer is probably yes, a false positive. Querying emu checks bits 3, 8 and 14; bit 8 is zero, so emu is definitely not present.">
+      <text x="16" y="28" class="t-title">A Bloom filter: 16 bits, k = 3 hash functions</text>
+      <text x="16" y="48" class="t-small t-muted">adds set bits (above) · queries check bits (below) · one 0 is enough to say “no”</text>
+      <rect x="150" y="70" width="100" height="30" rx="8" class="box-accent"/>
+      <text x="200" y="90" text-anchor="middle">add “cat”</text>
+      <rect x="590" y="70" width="100" height="30" rx="8" class="box-accent"/>
+      <text x="640" y="90" text-anchor="middle">add “dog”</text>
+      <line x1="200" y1="100" x2="166" y2="150" class="edge-accent"/>
+      <line x1="200" y1="100" x2="342" y2="150" class="edge-accent"/>
+      <line x1="200" y1="100" x2="606" y2="150" class="edge-accent"/>
+      <line x1="640" y1="100" x2="254" y2="150" class="edge-accent"/>
+      <line x1="640" y1="100" x2="342" y2="150" class="edge-accent"/>
+      <line x1="640" y1="100" x2="738" y2="150" class="edge-accent"/>
+      <rect x="100" y="150" width="44" height="44" class="box"/><text x="122" y="164" text-anchor="middle" class="t-small t-muted">0</text><text x="122" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="144" y="150" width="44" height="44" class="box-accent"/><text x="166" y="164" text-anchor="middle" class="t-small t-muted">1</text><text x="166" y="186" text-anchor="middle" class="t-body">1</text>
+      <rect x="188" y="150" width="44" height="44" class="box"/><text x="210" y="164" text-anchor="middle" class="t-small t-muted">2</text><text x="210" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="232" y="150" width="44" height="44" class="box-accent"/><text x="254" y="164" text-anchor="middle" class="t-small t-muted">3</text><text x="254" y="186" text-anchor="middle" class="t-body">1</text>
+      <rect x="276" y="150" width="44" height="44" class="box"/><text x="298" y="164" text-anchor="middle" class="t-small t-muted">4</text><text x="298" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="320" y="150" width="44" height="44" class="box-accent"/><text x="342" y="164" text-anchor="middle" class="t-small t-muted">5</text><text x="342" y="186" text-anchor="middle" class="t-body">1</text>
+      <rect x="364" y="150" width="44" height="44" class="box"/><text x="386" y="164" text-anchor="middle" class="t-small t-muted">6</text><text x="386" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="408" y="150" width="44" height="44" class="box"/><text x="430" y="164" text-anchor="middle" class="t-small t-muted">7</text><text x="430" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="452" y="150" width="44" height="44" class="box-trap"/><text x="474" y="164" text-anchor="middle" class="t-small t-muted">8</text><text x="474" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="496" y="150" width="44" height="44" class="box"/><text x="518" y="164" text-anchor="middle" class="t-small t-muted">9</text><text x="518" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="540" y="150" width="44" height="44" class="box"/><text x="562" y="164" text-anchor="middle" class="t-small t-muted">10</text><text x="562" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="584" y="150" width="44" height="44" class="box-accent"/><text x="606" y="164" text-anchor="middle" class="t-small t-muted">11</text><text x="606" y="186" text-anchor="middle" class="t-body">1</text>
+      <rect x="628" y="150" width="44" height="44" class="box"/><text x="650" y="164" text-anchor="middle" class="t-small t-muted">12</text><text x="650" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="672" y="150" width="44" height="44" class="box"/><text x="694" y="164" text-anchor="middle" class="t-small t-muted">13</text><text x="694" y="186" text-anchor="middle" class="t-body">0</text>
+      <rect x="716" y="150" width="44" height="44" class="box-accent"/><text x="738" y="164" text-anchor="middle" class="t-small t-muted">14</text><text x="738" y="186" text-anchor="middle" class="t-body">1</text>
+      <rect x="760" y="150" width="44" height="44" class="box"/><text x="782" y="164" text-anchor="middle" class="t-small t-muted">15</text><text x="782" y="186" text-anchor="middle" class="t-body">0</text>
+      <line x1="166" y1="194" x2="300" y2="270" class="edge-trap"/>
+      <line x1="606" y1="194" x2="300" y2="270" class="edge-trap"/>
+      <line x1="738" y1="194" x2="300" y2="270" class="edge-trap"/>
+      <line x1="254" y1="194" x2="640" y2="270" class="edge-drill"/>
+      <line x1="474" y1="194" x2="640" y2="270" class="edge-drill"/>
+      <line x1="738" y1="194" x2="640" y2="270" class="edge-drill"/>
+      <rect x="245" y="270" width="110" height="30" rx="8" class="box-trap"/>
+      <text x="300" y="290" text-anchor="middle">“fox”?</text>
+      <rect x="585" y="270" width="110" height="30" rx="8" class="box-drill"/>
+      <text x="640" y="290" text-anchor="middle">“emu”?</text>
+      <text x="300" y="322" text-anchor="middle" class="t-small t-trap">bits 1, 11, 14 all 1 → “probably yes”</text>
+      <text x="300" y="340" text-anchor="middle" class="t-small t-trap">wrong: fox was never added (false positive)</text>
+      <text x="640" y="322" text-anchor="middle" class="t-small t-drill">bit 8 is 0 → “definitely no”</text>
+      <text x="640" y="340" text-anchor="middle" class="t-small t-drill">always right: no false negatives</text>
+    </svg>
+  </div>
+  <figcaption><b>A 0 bit is proof of absence; a 1 bit is only a rumour.</b> “cat” and “dog” together happened to set every bit that “fox” hashes to, so the filter wrongly says “probably yes”. Nothing can make it wrongly say “no”, because adding an item only ever turns bits on.</figcaption>
+</figure>
+
+<p><strong>The numbers.</strong> With n items, m bits and k hash functions, the false-positive probability is approximately</p>
+
+<p><span class="math">p ≈ (1 − e<sup>−kn/m</sup>)<sup>k</sup></span></p>
+
+<p>and the best k for a given m/n is <span class="math">k = (m/n) ln 2</span>, which leaves about half the bits set. Rearranged for sizing: you need about <span class="math">m/n = −ln p / (ln 2)² ≈ 1.44 log₂(1/p)</span> bits per item. Each extra 4.8 bits per item cuts the false-positive rate by 10×.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th class="num">Target false-positive rate</th><th class="num">Bits per item</th><th class="num">Hash functions k</th><th>For 100 M items</th></tr></thead>
+  <tbody>
+    <tr><td class="num">10%</td><td class="num">4.8</td><td class="num">3</td><td>~57 MiB</td></tr>
+    <tr><td class="num">1%</td><td class="num">9.6</td><td class="num">7</td><td>~114 MiB</td></tr>
+    <tr><td class="num">0.1%</td><td class="num">14.4</td><td class="num">10</td><td>~171 MiB</td></tr>
+    <tr><td class="num">0.01%</td><td class="num">19.2</td><td class="num">13</td><td>~229 MiB</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="fig-wide"><div class="fig-frame"><div class="viz" id="viz-bloom">
+  <div class="viz-controls">
+    <label>Bits per item m/n <input type="range" id="b-bits" min="20" max="240" step="2" value="96"><output id="b-bits-out">9.6</output></label>
+    <label>Hash functions k <input type="range" id="b-k" min="1" max="20" step="1" value="7"><output id="b-k-out">7</output></label>
+    <button type="button" id="b-opt">Use the best k</button>
+  </div>
+  <svg class="dg" viewBox="0 0 900 450" role="img" aria-label="False-positive rate on a logarithmic scale against the number of hash functions, for a fixed budget of bits per item. The curve falls, reaches a minimum where k equals m over n times the natural log of 2, and rises again. A grid of 100 squares alongside shows what fraction of the bit array is set."></svg>
+  <p class="viz-readout" id="b-readout">With JavaScript on, change the bits per item and the number of hash functions to find the minimum false-positive rate.</p>
+</div></div><figcaption><b>More hash functions is not better; there is a best k.</b> Each extra hash function gives an item another chance to be contradicted by a 0 bit, which helps, but it also sets another bit, which fills the array and hurts. The two effects cross at <span class="math">k = (m/n)·ln2</span>, exactly where about half the bits are set. The square grid shows that fill level: push k past the dashed line and watch the array saturate while the rate climbs back up. Drag the bits per item instead and the other half of the trade shows up: each extra 4.8 bits buys a 10× better rate, so accuracy gets expensive in a very predictable way.</figcaption></figure>
+
+<p>Compare the 1% row with the 1.6 GB exact set: 14× smaller, and the item size does not matter (a 1 KB URL costs the same 9.6 bits as an 8-byte integer).</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import math
+
+
+class BloomFilter:
+    """m bits, k hash functions. Answers "definitely not present" or "probably present".
+    Invariant: every added item's k bits are 1, so there are never false negatives."""
+
+    def __init__(self, expected_items: int, fp_rate: float):
+        # Optimal sizing: m = -n ln p / (ln 2)^2 bits, k = (m / n) ln 2 hash functions.
+        self.m = math.ceil(-expected_items * math.log(fp_rate) / math.log(2) ** 2)
+        self.k = max(1, round(self.m / expected_items * math.log(2)))
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _positions(self, item: str):
+        # Double hashing (Kirsch &amp; Mitzenmacher): k positions from two 64-bit hashes.
+        d = hashlib.blake2b(item.encode(), digest_size=16).digest()
+        h1, h2 = int.from_bytes(d[:8], "little"), int.from_bytes(d[8:], "little") | 1
+        for i in range(self.k):
+            yield (h1 + i * h2) % self.m
+
+    def add(self, item: str) -&gt; None:
+        for p in self._positions(item):
+            self.bits[p &gt;&gt; 3] |= 1 &lt;&lt; (p &amp; 7)
+
+    def might_contain(self, item: str) -&gt; bool:
+        return all(self.bits[p &gt;&gt; 3] &amp; (1 &lt;&lt; (p &amp; 7)) for p in self._positions(item))
+
+
+def predicted_fp(m: int, n: int, k: int) -&gt; float:
+    return (1 - math.exp(-k * n / m)) ** k
+
+
+if __name__ == "__main__":
+    n = 10_000
+    bf = BloomFilter(n, 0.01)
+    print(f"m = {bf.m} bits ({bf.m / n:.2f} bits per item, {bf.m // 8 // 1024} KB), k = {bf.k}")
+    assert 9.5 &lt; bf.m / n &lt; 9.7 and bf.k == 7
+    members = [f"user-{i}" for i in range(n)]
+    for x in members:
+        bf.add(x)
+    assert all(bf.might_contain(x) for x in members)          # no false negatives, ever
+    trials = 200_000
+    fps = sum(bf.might_contain(f"stranger-{i}") for i in range(trials))
+    measured, predicted = fps / trials, predicted_fp(bf.m, n, bf.k)
+    print(f"false-positive rate: measured {measured:.4f}, formula {predicted:.4f}")
+    assert abs(measured - predicted) &lt; 0.002
+    # Overfill it 3x: the false-positive rate climbs fast. Size for your real n.
+    for i in range(n, 3 * n):
+        bf.add(f"user-{i}")
+    over = sum(bf.might_contain(f"stranger-{i}") for i in range(20_000)) / 20_000
+    print(f"after 3x overfill: {over:.3f}")
+    assert over &gt; 0.2
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.BitSet;
+
+public class BloomFilter {
+    final int m, k;          // m bits, k hash functions
+    final BitSet bits;
+
+    BloomFilter(int expectedItems, double fpRate) {
+        // Optimal sizing: m = -n ln p / (ln 2)^2, k = (m / n) ln 2.
+        m = (int) Math.ceil(-expectedItems * Math.log(fpRate) / (Math.log(2) * Math.log(2)));
+        k = Math.max(1, (int) Math.round((double) m / expectedItems * Math.log(2)));
+        bits = new BitSet(m);
+    }
+
+    // SplitMix64 finaliser: scrambles bits so nearby inputs land far apart.
+    static long mix(long z) {
+        z = (z ^ (z &gt;&gt;&gt; 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z &gt;&gt;&gt; 27)) * 0x94d049bb133111ebL;
+        return z ^ (z &gt;&gt;&gt; 31);
+    }
+
+    static long fnv1a(String s) {
+        long h = 0xcbf29ce484222325L;
+        for (byte b : s.getBytes(StandardCharsets.UTF_8)) { h ^= (b &amp; 0xff); h *= 0x100000001b3L; }
+        return h;
+    }
+
+    // Double hashing (Kirsch &amp; Mitzenmacher): position i = h1 + i * h2 (mod m).
+    int position(long h1, long h2, int i) {
+        return (int) Math.floorMod(h1 + i * h2, (long) m);
+    }
+
+    void add(String item) {
+        long h1 = mix(fnv1a(item)), h2 = mix(h1 ^ 0x9e3779b97f4a7c15L) | 1;
+        for (int i = 0; i &lt; k; i++) bits.set(position(h1, h2, i));
+    }
+
+    boolean mightContain(String item) {
+        long h1 = mix(fnv1a(item)), h2 = mix(h1 ^ 0x9e3779b97f4a7c15L) | 1;
+        for (int i = 0; i &lt; k; i++) if (!bits.get(position(h1, h2, i))) return false;
+        return true;   // all k bits set: "probably present"
+    }
+
+    static double predictedFp(int m, int n, int k) {
+        return Math.pow(1 - Math.exp(-(double) k * n / m), k);
+    }
+
+    public static void main(String[] args) {
+        int n = 10_000;
+        BloomFilter bf = new BloomFilter(n, 0.01);
+        System.out.printf("m = %d bits (%.2f bits per item), k = %d%n", bf.m, (double) bf.m / n, bf.k);
+        check(bf.k == 7 &amp;&amp; bf.m / (double) n &gt; 9.5 &amp;&amp; bf.m / (double) n &lt; 9.7);
+        for (int i = 0; i &lt; n; i++) bf.add("user-" + i);
+        for (int i = 0; i &lt; n; i++) check(bf.mightContain("user-" + i));   // never a false negative
+        int trials = 200_000, fps = 0;
+        for (int i = 0; i &lt; trials; i++) if (bf.mightContain("stranger-" + i)) fps++;
+        double measured = (double) fps / trials, predicted = predictedFp(bf.m, n, bf.k);
+        System.out.printf("false-positive rate: measured %.4f, formula %.4f%n", measured, predicted);
+        check(Math.abs(measured - predicted) &lt; 0.002);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Sizing from n and p, then an empirical check: 10,000 items at 1% gives 95,851 bits (about 12 KB) and k = 7, and 200,000 strangers produce a measured false-positive rate within 0.2 percentage points of the formula. The k positions come from two hashes using <em>double hashing</em> (Kirsch and Mitzenmacher, 2006 showed this loses essentially nothing compared with k independent hashes). The Python version also shows what happens if you insert 3× the planned items: the rate jumps from 1% to about 43%. Size for your real n, with margin.</p>
+
+<p><strong>Trade-off.</strong> False positives, no deletes (clearing a bit might erase someone else’s), and the filter must be sized in advance. <strong>Where you meet it.</strong> Every LSM engine keeps a Bloom filter per SSTable so that point reads skip files that cannot contain the key (RocksDB’s commonly used setting of 10 bits per key gives roughly 1%). Cassandra, HBase and Bigtable do the same. Web browsers and CDNs have used them for “is this URL on a list?” checks. <strong>DSA underneath:</strong> hashing into an array; the analysis is the classic balls-into-bins probability.</p>
+
+<h4 id="bloom-variants">Variants you should know exist</h4>
+<ul>
+  <li><strong>Counting Bloom filter</strong> (Fan, Cao, Almeida and Broder, 2000): replace each bit with a small counter (4 bits is typical) so that you can delete by decrementing. Costs about 4× the memory.</li>
+  <li><strong>Cuckoo filter</strong> (Fan, Andersen, Kaminsky and Mitzenmacher, 2014): stores short fingerprints in a cuckoo hash table. Supports deletes, and the authors report it uses less space than a Bloom filter when the target false-positive rate is below about 3%. Lookups touch at most two buckets.</li>
+  <li><strong>Partitioned or blocked Bloom filters:</strong> keep all k bits of an item in one cache line, so a query costs one memory access instead of k. A good example of the latency ladder shaping a data structure.</li>
+</ul>
+
+<h3 id="worked-dedupe">Worked example 2: a Bloom filter for duplicate events?</h3>
+
+<p><strong>Problem.</strong> A Lambda consumes a Kinesis stream at 20,000 events per second. Duplicates are rare (producers retry occasionally), but processing a duplicate double-counts a statistic. Today each event does a DynamoDB conditional write on its event ID (“put if not exists”) before processing. A teammate proposes: “Keep a Bloom filter of seen IDs in the Lambda’s memory and skip DynamoDB for events it has never seen. That removes most of the writes.”</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Goal: fewer DynamoDB calls without ever double-processing. The non-negotiable invariant: <em>each event ID is processed at most once</em>.</li>
+  <li><span class="tag">O</span> This is set membership with a memory budget, so a Bloom filter is the right <em>shape</em>. Its guarantee: no false negatives for items added <em>to this filter</em>.</li>
+  <li class="wrong"><span class="tag">V</span> If the filter says “not seen”, the event is new, so process it without the DynamoDB write. If it says “maybe seen”, check DynamoDB.</li>
+  <li class="aha"><span class="tag">E</span> Find the smallest counterexample. A Lambda execution environment is recycled (scale-in, a deploy, a crash, a shard moving to another environment). The new environment starts with an empty filter. A producer retry arrives for an event processed before the recycle. The filter says “definitely not seen”, which is true <em>of this filter</em> and false of the world. The event is processed twice. The guarantee only holds for the filter’s own history, and in-memory state in Lambda has no durable history.</li>
+  <li><span class="tag">E</span> Second problem: even with a perfect filter, a new event still has to be <em>recorded</em> durably, or the next duplicate cannot be detected after a recycle. The conditional write already does check-and-record atomically in one round trip. The filter can at best remove a read that does not exist.</li>
+  <li><span class="tag">D</span> “Keep the conditional write; it is the only thing that makes the invariant hold across restarts. A Bloom filter is the wrong tool here because our set lives in a durable store and the filter’s memory does not. If DynamoDB cost is the concern, write the dedupe record with a TTL so the table stays small, and batch where we can.”</li>
+</ol>
+
+<p>The general rule this example teaches: <strong>a Bloom filter is safe when it is built from the source of truth and cannot drift from it.</strong> An SSTable’s filter is built from that immutable file’s keys, so it can never miss one. A filter rebuilt nightly from a database export is safe for “definitely not in yesterday’s set”. A filter that accumulates state in a process that can restart is not a source of truth for anything.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone proposes a Bloom filter, ask two questions: “What happens on a false positive?” (it must be cheap, usually an extra lookup) and “Where does the filter come from, and can it ever be missing items that are in the real set?” If the second answer is “yes, after a restart”, the “definitely not” answer is no longer definite.</p>
+</aside>
+
+<h3 id="cms">Count-min sketch: “about how many times?”</h3>
+
+<p><strong>Problem.</strong> Which API keys, IP addresses or partition keys are the heavy hitters in a stream of millions of events per minute? An exact counter per key needs memory proportional to the number of distinct keys, which is unbounded.</p>
+
+<p><strong>Trick.</strong> Graham Cormode and S. Muthukrishnan (2005) proposed d rows of w counters, each row with its own hash function. To add an item, increment one counter per row. To estimate its count, take the <em>minimum</em> of its d counters. Collisions only ever add to a counter, so every counter is at least the true count, and the minimum is the least-polluted one. With <span class="math">w = ⌈e/ε⌉</span> and <span class="math">d = ⌈ln(1/δ)⌉</span>, the estimate exceeds the true count by at most εN (N = total of all counts) with probability at least 1 − δ.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import math
+import random
+from collections import Counter
+
+
+class CountMinSketch:
+    """d rows of w counters. Each item increments one counter per row; its estimate
+    is the minimum across rows. Collisions only ever ADD, so estimates never undercount.
+    With w = ceil(e / eps) and d = ceil(ln(1 / delta)), the overcount is at most
+    eps * N (N = total count) with probability at least 1 - delta."""
+
+    def __init__(self, eps: float, delta: float):
+        self.w = math.ceil(math.e / eps)
+        self.d = math.ceil(math.log(1 / delta))
+        self.rows = [[0] * self.w for _ in range(self.d)]
+        self.total = 0
+
+    def _cols(self, item: str):
+        for r in range(self.d):
+            dig = hashlib.blake2b(item.encode(), digest_size=8, salt=r.to_bytes(8, "little")).digest()
+            yield r, int.from_bytes(dig, "little") % self.w
+
+    def add(self, item: str, count: int = 1) -&gt; None:
+        self.total += count
+        for r, c in self._cols(item):
+            self.rows[r][c] += count
+
+    def estimate(self, item: str) -&gt; int:
+        return min(self.rows[r][c] for r, c in self._cols(item))
+
+
+if __name__ == "__main__":
+    rng = random.Random(11)
+    # Skewed traffic: 10 hot API keys carry 30% of requests; 50,000 others share the rest.
+    stream = [f"hot-{int(rng.paretovariate(1.0)) % 10}" if rng.random() &lt; 0.3
+              else f"key-{rng.randrange(50_000)}" for _ in range(200_000)]
+    truth = Counter(stream)
+    cms = CountMinSketch(eps=0.001, delta=0.01)       # 2,719 x 5 counters
+    for x in stream:
+        cms.add(x)
+    print(f"{cms.d} rows x {cms.w} columns = {cms.d * cms.w:,} counters "
+          f"for {len(truth):,} distinct keys")
+    bound = 0.001 * cms.total
+    over = [cms.estimate(k) - c for k, c in truth.items()]
+    assert min(over) &gt;= 0                              # never undercounts
+    assert sum(o &gt; bound for o in over) &lt;= 0.01 * len(over) + 1
+    top_true = {k for k, _ in truth.most_common(5)}
+    top_est = set(sorted(truth, key=cms.estimate, reverse=True)[:5])
+    print("true top 5:", sorted(top_true))
+    assert top_true == top_est                        # heavy hitters survive the noise
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+public class CountMinSketch {
+    final int w, d;
+    final long[][] rows;
+    long total;
+
+    CountMinSketch(double eps, double delta) {
+        w = (int) Math.ceil(Math.E / eps);
+        d = (int) Math.ceil(Math.log(1 / delta));
+        rows = new long[d][w];
+    }
+
+    static long mix(long z) {                  // SplitMix64 finaliser
+        z = (z ^ (z &gt;&gt;&gt; 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z &gt;&gt;&gt; 27)) * 0x94d049bb133111ebL;
+        return z ^ (z &gt;&gt;&gt; 31);
+    }
+
+    static long fnv1a(String s) {
+        long h = 0xcbf29ce484222325L;
+        for (byte c : s.getBytes(StandardCharsets.UTF_8)) { h ^= (c &amp; 0xff); h *= 0x100000001b3L; }
+        return h;
+    }
+
+    int col(long base, int row) {              // an independent-looking hash per row
+        return (int) Math.floorMod(mix(base + row * 0x9e3779b97f4a7c15L), (long) w);
+    }
+
+    void add(String item) {
+        total++;
+        long base = fnv1a(item);
+        for (int r = 0; r &lt; d; r++) rows[r][col(base, r)]++;
+    }
+
+    long estimate(String item) {               // min over rows: collisions only add
+        long base = fnv1a(item), best = Long.MAX_VALUE;
+        for (int r = 0; r &lt; d; r++) best = Math.min(best, rows[r][col(base, r)]);
+        return best;
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(11);
+        Map&lt;String, Integer&gt; truth = new HashMap&lt;&gt;();
+        CountMinSketch cms = new CountMinSketch(0.001, 0.01);
+        for (int i = 0; i &lt; 200_000; i++) {
+            String key;
+            if (rng.nextDouble() &lt; 0.3) {      // 10 hot keys with skewed weights
+                int hot = (int) (1 / (1 - rng.nextDouble())) % 10;   // Pareto(1), folded
+                key = "hot-" + hot;
+            } else {
+                key = "key-" + rng.nextInt(50_000);
+            }
+            truth.merge(key, 1, Integer::sum);
+            cms.add(key);
+        }
+        System.out.printf("%d x %d counters for %,d distinct keys%n", cms.d, cms.w, truth.size());
+        double bound = 0.001 * cms.total;
+        int bad = 0;
+        for (var e : truth.entrySet()) {
+            long over = cms.estimate(e.getKey()) - e.getValue();
+            check(over &gt;= 0);                  // never undercounts
+            if (over &gt; bound) bad++;
+        }
+        check(bad &lt;= 0.01 * truth.size() + 1);
+        List&lt;String&gt; byTrue = new ArrayList&lt;&gt;(truth.keySet());
+        byTrue.sort((a, b) -&gt; truth.get(b) - truth.get(a));
+        List&lt;String&gt; byEst = new ArrayList&lt;&gt;(truth.keySet());
+        byEst.sort((a, b) -&gt; Long.compare(cms.estimate(b), cms.estimate(a)));
+        check(new HashSet&lt;&gt;(byTrue.subList(0, 5)).equals(new HashSet&lt;&gt;(byEst.subList(0, 5))));
+        System.out.println("top 5: " + byTrue.subList(0, 5));
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">13,595 counters summarise about 47,000 distinct keys, the estimates never undercount, and the top five keys come out in the right set. The error bound is relative to the <em>total</em> stream (εN), so the sketch is accurate for heavy hitters and nearly useless for rare keys, whose true counts are smaller than the noise. That is exactly the right shape for “find the hot keys”.</p>
+
+<p><strong>Trade-off.</strong> Overestimates only; error grows with total volume; you cannot list the keys (the sketch does not store them), so you pair it with a small heap of current top candidates. <strong>Where you meet it.</strong> Network monitoring (top talkers), hot-key detection in caches and streams, approximate frequency features in ad and recommendation systems, and inside the TinyLFU admission policy used by the Caffeine cache (below). <strong>DSA underneath:</strong> several independent hash tables of counters, with the minimum as an estimator; for top-k, a min-heap of size k.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: finding hot partition keys before they page you</p>
+  <p>Hot keys (one match, one tenant, one device ID carrying a large share of the traffic) are the most common cause of throttling in Kinesis and DynamoDB. You usually discover them from a throttling alarm. A count-min sketch plus a top-k heap in the producer or consumer, reset every minute and logged, tells you the top keys continuously in a few hundred KB. <b>Use it:</b> when you see throttling on a stream or table that is under its total limits, suspect a hot key and measure key frequency, not total throughput. The <a href="sys-aws.html">AWS page</a> covers the per-partition limits.</p>
+</aside>
+
+<h3 id="hll">HyperLogLog: count distinct in kilobytes</h3>
+
+<p><strong>Problem.</strong> “How many distinct users visited today?” An exact answer needs a set of every user ID seen. For 100 million users that is gigabytes, and merging daily sets into a monthly one is expensive.</p>
+
+<p><strong>Trick.</strong> Start with coin flips. If someone tells you the longest run of heads they got at the start of a sequence was 10, they probably flipped about 2<sup>10</sup> sequences: a run of 10 heads has probability 1/1,024. Hash each item to a random-looking bit string; the number of leading zeros plays the role of the run of heads. The maximum seen hints at the count. One maximum is very noisy (one lucky hash ruins it), so HyperLogLog (Flajolet, Fusy, Gandouet and Meunier, 2007) splits the stream into m buckets using the first bits of the hash, keeps one maximum per bucket, and combines them with a harmonic mean, which resists the occasional lucky outlier. The standard error is about <span class="math">1.04 / √m</span>.</p>
+
+<p>The <span class="math">√m</span> there is the ordinary law of averages, and it is the half worth internalising. Each register is a noisy, independent estimate of the same quantity, and averaging m of them cuts the spread by <span class="math">√m</span>, exactly as in <a href="math-statistics.html#clt">the central limit theorem</a>. That is why accuracy is bought in expensive blocks: quadruple the registers to halve the error. The 1.04 is not something you can recover at a whiteboard. It falls out of the variance analysis in the Flajolet paper, so take the constant on trust and do your reasoning with the <span class="math">1/√m</span>.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="HyperLogLog update. The item's 64-bit hash begins 1011, which selects register 11. The remaining bits begin 0001, three zeros then a one, so the rank is 4. Register 11 held 3 and is updated to the maximum, 4. The estimate combines all registers with a harmonic mean. Redis uses 16,384 six-bit registers, 12 KB, with 0.81 percent standard error.">
+      <defs>
+        <marker id="sys-structures-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">HyperLogLog: one hash, one register, keep the max</text>
+      <text x="16" y="48" class="t-small t-muted">drawn with 16 registers (b = 4 bits of index); real sketches use thousands</text>
+      <text x="16" y="100" class="t-small">hash(item) =</text>
+      <rect x="130" y="80" width="30" height="30" class="box-accent"/><text x="145" y="100" text-anchor="middle">1</text>
+      <rect x="160" y="80" width="30" height="30" class="box-accent"/><text x="175" y="100" text-anchor="middle">0</text>
+      <rect x="190" y="80" width="30" height="30" class="box-accent"/><text x="205" y="100" text-anchor="middle">1</text>
+      <rect x="220" y="80" width="30" height="30" class="box-accent"/><text x="235" y="100" text-anchor="middle">1</text>
+      <rect x="250" y="80" width="30" height="30" class="box-trap"/><text x="265" y="100" text-anchor="middle">0</text>
+      <rect x="280" y="80" width="30" height="30" class="box-trap"/><text x="295" y="100" text-anchor="middle">0</text>
+      <rect x="310" y="80" width="30" height="30" class="box-trap"/><text x="325" y="100" text-anchor="middle">0</text>
+      <rect x="340" y="80" width="30" height="30" class="box-drill"/><text x="355" y="100" text-anchor="middle">1</text>
+      <rect x="370" y="80" width="30" height="30" class="box"/><text x="385" y="100" text-anchor="middle">0</text>
+      <rect x="400" y="80" width="30" height="30" class="box"/><text x="415" y="100" text-anchor="middle">1</text>
+      <rect x="430" y="80" width="30" height="30" class="box"/><text x="445" y="100" text-anchor="middle">1</text>
+      <rect x="460" y="80" width="30" height="30" class="box"/><text x="475" y="100" text-anchor="middle">0</text>
+      <rect x="490" y="80" width="30" height="30" class="box"/><text x="505" y="100" text-anchor="middle">1</text>
+      <rect x="520" y="80" width="30" height="30" class="box"/><text x="535" y="100" text-anchor="middle">0</text>
+      <rect x="550" y="80" width="30" height="30" class="box"/><text x="565" y="100" text-anchor="middle">0</text>
+      <rect x="580" y="80" width="30" height="30" class="box"/><text x="595" y="100" text-anchor="middle">1</text>
+      <text x="622" y="100" class="t-muted">… (64 bits)</text>
+      <line x1="130" y1="120" x2="250" y2="120" class="edge-accent"/>
+      <text x="130" y="140" class="t-small t-accent">first b bits: 1011 → register 11</text>
+      <line x1="250" y1="160" x2="370" y2="160" class="edge-drill"/>
+      <text x="250" y="180" class="t-small t-drill">3 zeros, then a 1 → rank 4</text>
+      <path d="M 340 186 L 600 244" fill="none" class="edge-drill" marker-end="url(#sys-structures-f3-ah)"/>
+      <text x="488" y="200" class="t-small t-drill">register[11] = max(3, 4)</text>
+      <rect x="100" y="250" width="44" height="40" class="box"/><text x="122" y="276" text-anchor="middle">2</text>
+      <rect x="144" y="250" width="44" height="40" class="box"/><text x="166" y="276" text-anchor="middle">5</text>
+      <rect x="188" y="250" width="44" height="40" class="box"/><text x="210" y="276" text-anchor="middle">1</text>
+      <rect x="232" y="250" width="44" height="40" class="box"/><text x="254" y="276" text-anchor="middle">3</text>
+      <rect x="276" y="250" width="44" height="40" class="box"/><text x="298" y="276" text-anchor="middle">0</text>
+      <rect x="320" y="250" width="44" height="40" class="box"/><text x="342" y="276" text-anchor="middle">4</text>
+      <rect x="364" y="250" width="44" height="40" class="box"/><text x="386" y="276" text-anchor="middle">2</text>
+      <rect x="408" y="250" width="44" height="40" class="box"/><text x="430" y="276" text-anchor="middle">6</text>
+      <rect x="452" y="250" width="44" height="40" class="box"/><text x="474" y="276" text-anchor="middle">1</text>
+      <rect x="496" y="250" width="44" height="40" class="box"/><text x="518" y="276" text-anchor="middle">3</text>
+      <rect x="540" y="250" width="44" height="40" class="box"/><text x="562" y="276" text-anchor="middle">2</text>
+      <rect x="584" y="250" width="44" height="40" class="box-drill"/><text x="606" y="276" text-anchor="middle">3→4</text>
+      <rect x="628" y="250" width="44" height="40" class="box"/><text x="650" y="276" text-anchor="middle">1</text>
+      <rect x="672" y="250" width="44" height="40" class="box"/><text x="694" y="276" text-anchor="middle">2</text>
+      <rect x="716" y="250" width="44" height="40" class="box"/><text x="738" y="276" text-anchor="middle">4</text>
+      <rect x="760" y="250" width="44" height="40" class="box"/><text x="782" y="276" text-anchor="middle">2</text>
+      <text x="122" y="308" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="342" y="308" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="562" y="308" text-anchor="middle" class="t-small t-muted">10</text>
+      <text x="606" y="308" text-anchor="middle" class="t-small t-drill">11</text>
+      <text x="782" y="308" text-anchor="middle" class="t-small t-muted">15</text>
+      <text x="16" y="274" class="t-small">registers</text>
+      <text x="100" y="350" class="t-body">estimate = α · m² / Σ 2^(−register): a harmonic mean, so one lucky register cannot dominate</text>
+      <text x="100" y="384" class="t-body t-accent">Redis: 16,384 registers × 6 bits = 12 KB, standard error 1.04 / √16,384 ≈ 0.81%</text>
+    </svg>
+  </div>
+  <figcaption><b>Each item touches one small register, and duplicates change nothing.</b> The first bits of the hash pick a register; the run of zeros in the rest is a noisy hint of how many distinct items that register has seen. Keeping the maximum makes the structure immune to duplicates, and taking the register-wise maximum of two sketches gives the sketch of their union.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import math
+
+
+class HyperLogLog:
+    """Count distinct items in m small registers. Intuition: in random bit strings,
+    seeing a run of z leading zeros suggests you have seen about 2^(z+1) distinct items.
+    One register is noisy; averaging m registers (harmonic mean) tames the noise."""
+
+    def __init__(self, b: int = 10):
+        self.b, self.m = b, 1 &lt;&lt; b
+        self.registers = [0] * self.m
+        self.alpha = 0.7213 / (1 + 1.079 / self.m)
+
+    def add(self, item: str) -&gt; None:
+        x = int.from_bytes(hashlib.blake2b(item.encode(), digest_size=8).digest(), "big")
+        j = x &gt;&gt; (64 - self.b)                         # first b bits choose the register
+        rest = x &amp; ((1 &lt;&lt; (64 - self.b)) - 1)          # remaining 64 - b bits
+        rank = (64 - self.b) - rest.bit_length() + 1   # position of the first 1-bit
+        self.registers[j] = max(self.registers[j], rank)   # duplicates change nothing
+
+    def estimate(self) -&gt; float:
+        e = self.alpha * self.m ** 2 / sum(2.0 ** -r for r in self.registers)
+        zeros = self.registers.count(0)
+        if e &lt;= 2.5 * self.m and zeros:                # small range: count empty registers
+            e = self.m * math.log(self.m / zeros)
+        return e
+
+    def merge(self, other: "HyperLogLog") -&gt; None:
+        """Union of two sketches = register-wise max. This is why HLLs aggregate."""
+        self.registers = [max(a, b) for a, b in zip(self.registers, other.registers)]
+
+
+if __name__ == "__main__":
+    print(f"m = 1024 registers, expected standard error 1.04/sqrt(m) = {1.04 / 32:.1%}")
+    for n in (100, 5_000, 200_000):
+        hll = HyperLogLog(b=10)
+        for rep in range(3):                           # every item added three times
+            for i in range(n):
+                hll.add(f"device-{i}")
+        est = hll.estimate()
+        print(f"true {n:&gt;7,}  estimate {est:&gt;9,.0f}  error {(est - n) / n:+.1%}")
+        assert abs(est - n) / n &lt; 0.10                 # within ~3 standard errors
+    a, b = HyperLogLog(), HyperLogLog()
+    for i in range(30_000):
+        a.add(f"u{i}")
+    for i in range(20_000, 50_000):
+        b.add(f"u{i}")
+    a.merge(b)                                         # union has 50,000 distinct
+    assert abs(a.estimate() - 50_000) / 50_000 &lt; 0.10
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+
+public class HyperLogLogDemo {
+
+    static final class Hll {
+        final int b, m;
+        final byte[] registers;
+        final double alpha;
+
+        Hll(int b) {
+            this.b = b;
+            this.m = 1 &lt;&lt; b;
+            this.registers = new byte[m];
+            this.alpha = 0.7213 / (1 + 1.079 / m);
+        }
+
+        static long hash(String s) {          // FNV-1a then SplitMix64 finaliser
+            long h = 0xcbf29ce484222325L;
+            for (byte c : s.getBytes(StandardCharsets.UTF_8)) { h ^= (c &amp; 0xff); h *= 0x100000001b3L; }
+            h = (h ^ (h &gt;&gt;&gt; 30)) * 0xbf58476d1ce4e5b9L;
+            h = (h ^ (h &gt;&gt;&gt; 27)) * 0x94d049bb133111ebL;
+            return h ^ (h &gt;&gt;&gt; 31);
+        }
+
+        void add(String item) {
+            long x = hash(item);
+            int j = (int) (x &gt;&gt;&gt; (64 - b));                   // first b bits pick the register
+            long rest = x &lt;&lt; b;                               // remaining bits, left-aligned
+            int rank = Math.min(Long.numberOfLeadingZeros(rest), 64 - b) + 1;
+            if (rank &gt; registers[j]) registers[j] = (byte) rank;   // duplicates change nothing
+        }
+
+        double estimate() {
+            double sum = 0;
+            int zeros = 0;
+            for (byte r : registers) { sum += Math.pow(2, -r); if (r == 0) zeros++; }
+            double e = alpha * m * (double) m / sum;
+            if (e &lt;= 2.5 * m &amp;&amp; zeros &gt; 0) e = m * Math.log((double) m / zeros);  // small range
+            return e;
+        }
+
+        void merge(Hll o) {                    // union = register-wise max
+            for (int i = 0; i &lt; m; i++) registers[i] = (byte) Math.max(registers[i], o.registers[i]);
+        }
+    }
+
+    public static void main(String[] args) {
+        for (int n : new int[]{100, 5_000, 200_000}) {
+            Hll h = new Hll(10);
+            for (int rep = 0; rep &lt; 3; rep++)
+                for (int i = 0; i &lt; n; i++) h.add("device-" + i);
+            double est = h.estimate();
+            System.out.printf("true %,8d  estimate %,10.0f  error %+.1f%%%n", n, est, 100 * (est - n) / n);
+            check(Math.abs(est - n) / n &lt; 0.10);
+        }
+        Hll a = new Hll(10), b = new Hll(10);
+        for (int i = 0; i &lt; 30_000; i++) a.add("u" + i);
+        for (int i = 20_000; i &lt; 50_000; i++) b.add("u" + i);
+        a.merge(b);
+        check(Math.abs(a.estimate() - 50_000) / 50_000 &lt; 0.10);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">1,024 registers (1 KB here, since each register fits in a byte) estimate 200,000 distinct items, each added three times, to within a few percent; the expected standard error is 3.2%. The small-range correction (counting empty registers, called <em>linear counting</em>) keeps small cardinalities accurate. The merge test is the property that makes HLL so useful in practice: sketches combine without re-reading the data.</p>
+
+<p><strong>Trade-off.</strong> About 1% error for typical sizes; unions are exact merges but intersections are not directly supported (estimating them by inclusion–exclusion gets inaccurate when the intersection is small). <strong>Where you meet it.</strong> Redis’s <code>PFADD</code>/<code>PFCOUNT</code>/<code>PFMERGE</code>, which the Redis documentation describes as using up to 12 KB per key with a standard error of 0.81%. Approximate distinct-count functions in analytics engines: <code>approx_distinct</code> in Presto/Trino and Athena, <code>APPROX_COUNT_DISTINCT</code> in BigQuery, Redshift’s <code>APPROXIMATE COUNT(DISTINCT …)</code>, and Elasticsearch/OpenSearch’s cardinality aggregation. Google’s “HyperLogLog in Practice” (Heule, Nunkesser and Hall, EDBT 2013) describes the HLL++ improvements most of these use.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: mergeable sketches change dashboard design</p>
+  <p>Because HLL sketches (and count-min sketches, and histograms) merge, you can store one small sketch per hour and answer “distinct users last 7 days” or “last 30 days” by merging 168 or 720 sketches, without ever re-scanning raw events. Exact distinct counts do not compose like this: you cannot add hourly distinct counts (the same user appears in many hours). <b>Use it:</b> when a product team asks for “unique X over any time range” on high-volume data, store sketches per time bucket. It turns an expensive query into a cheap merge, at the cost of about 1% error that nobody looking at a dashboard will notice.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">A product manager asks for “users active both last week and this week”. You have weekly HLL sketches. Can you answer it?</span></summary>
+  <div class="a">
+    <p>Only roughly. HLL gives unions directly (merge, then count). For an intersection you would use |A ∩ B| = |A| + |B| − |A ∪ B|, where each term carries about 1% error <em>of its own size</em>. If A and B each have 10 million users and the overlap is 200,000, the errors on the three terms (each around 100,000) are as big as the answer. For large overlaps it is fine; for small ones it is noise. If intersections matter, use a sketch designed for them (for example, theta sketches from the Apache DataSketches library, which support set operations with better accuracy for this use) or compute it exactly offline. This is the RUM lens again: you paid for tiny memory with a structure that only answers some questions well.</p>
+  </div>
+</details>
+
+<h2 id="partitioning">Partitioning: deciding which node owns a key</h2>
+
+<h3 id="consistent">Consistent hashing with virtual nodes</h3>
+
+<p><strong>Problem.</strong> You spread keys across N cache nodes with <code>hash(key) mod N</code>. It works perfectly until N changes. Going from 5 to 6 nodes changes the owner of about 5/6 of all keys (a key stays put only when its hash gives the same remainder mod 5 and mod 6). For a cache, that is a near-total miss storm landing on the database at the exact moment you were adding capacity.</p>
+
+<p><strong>Trick.</strong> David Karger and colleagues (1997) put both nodes and keys on the same circle of hash values. A key belongs to the first node clockwise from it. Adding a node only takes the keys between it and its predecessor, about 1/(N+1) of them, and only from one neighbour. Removing a node hands its keys to its successor. To fix the imbalance of a few random points on a circle, each physical node is placed at many points, called <strong>virtual nodes</strong> (vnodes), a technique Amazon’s 2007 Dynamo paper made standard.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 470" role="img" aria-label="Two hash rings. Left: nodes A, B and C each own three virtual nodes, nine slices in all. Keys k1 and k2 both fall in the slice ending at B1, so B owns both. Right: node D is added with three virtual nodes. D takes three slices, one from a neighbour at each of its points. k1 now falls in D1's slice and moves to D; k2 stays on B. All other slices are unchanged.">
+      <defs>
+        <marker id="sys-structures-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Consistent hashing with virtual nodes</text>
+      <text x="16" y="48" class="t-small t-muted">a key belongs to the first point clockwise · each slice is coloured by the node that owns it</text>
+<path d="M 182.1 118.4 A 140 140 0 0 1 277.9 118.4 L 264.2 156.0 A 100 100 0 0 0 195.8 156.0 Z" class="box-accent"/>
+<path d="M 277.9 118.4 A 140 140 0 0 1 361.6 202.1 L 324.0 215.8 A 100 100 0 0 0 264.2 156.0 Z" class="box-drill"/>
+<path d="M 361.6 202.1 A 140 140 0 0 1 365.2 286.2 L 326.6 275.9 A 100 100 0 0 0 324.0 215.8 Z" class="box-trap"/>
+<path d="M 365.2 286.2 A 140 140 0 0 1 320.0 357.2 L 294.3 326.6 A 100 100 0 0 0 326.6 275.9 Z" class="box-accent"/>
+<path d="M 320.0 357.2 A 140 140 0 0 1 205.7 387.9 L 212.6 348.5 A 100 100 0 0 0 294.3 326.6 Z" class="box-drill"/>
+<path d="M 205.7 387.9 A 140 140 0 0 1 131.0 349.0 L 159.3 320.7 A 100 100 0 0 0 212.6 348.5 Z" class="box-trap"/>
+<path d="M 131.0 349.0 A 140 140 0 0 1 98.4 297.9 L 136.0 284.2 A 100 100 0 0 0 159.3 320.7 Z" class="box-accent"/>
+<path d="M 98.4 297.9 A 140 140 0 0 1 122.8 160.0 L 153.4 185.7 A 100 100 0 0 0 136.0 284.2 Z" class="box-drill"/>
+<path d="M 122.8 160.0 A 140 140 0 0 1 182.1 118.4 L 195.8 156.0 A 100 100 0 0 0 153.4 185.7 Z" class="box-trap"/>
+<circle cx="277.9" cy="118.4" r="5" class="fill-accent"/>
+<text x="284.0" y="105.5" text-anchor="start" class="t-small t-accent">A1</text>
+<circle cx="361.6" cy="202.1" r="5" class="fill-drill"/>
+<text x="378.5" y="200.0" text-anchor="start" class="t-small t-drill">B1</text>
+<circle cx="365.2" cy="286.2" r="5" class="fill-trap"/>
+<text x="382.6" y="294.9" text-anchor="start" class="t-small t-trap">C1</text>
+<circle cx="320.0" cy="357.2" r="5" class="fill-accent"/>
+<text x="331.6" y="375.0" text-anchor="start" class="t-small t-accent">A2</text>
+<circle cx="205.7" cy="387.9" r="5" class="fill-drill"/>
+<text x="202.6" y="409.6" text-anchor="middle" class="t-small t-drill">B2</text>
+<circle cx="131.0" cy="349.0" r="5" class="fill-trap"/>
+<text x="118.3" y="365.7" text-anchor="end" class="t-small t-trap">C2</text>
+<circle cx="98.4" cy="297.9" r="5" class="fill-accent"/>
+<text x="81.5" y="308.0" text-anchor="end" class="t-small t-accent">A3</text>
+<circle cx="122.8" cy="160.0" r="5" class="fill-drill"/>
+<text x="109.0" y="152.4" text-anchor="end" class="t-small t-drill">B3</text>
+<circle cx="182.1" cy="118.4" r="5" class="fill-trap"/>
+<text x="176.0" y="105.5" text-anchor="end" class="t-small t-trap">C3</text>
+<circle cx="290.0" cy="146.1" r="4" class="fill-bg"/>
+<circle cx="290.0" cy="146.1" r="2.5" class="fill-muted"/>
+<text x="271.0" y="183.0" text-anchor="middle" class="t-small">k1</text>
+<circle cx="331.8" cy="186.4" r="4" class="fill-bg"/>
+<circle cx="331.8" cy="186.4" r="2.5" class="fill-muted"/>
+<text x="299.5" y="210.5" text-anchor="middle" class="t-small">k2</text>
+<path d="M 622.1 118.4 A 140 140 0 0 1 717.9 118.4 L 704.2 156.0 A 100 100 0 0 0 635.8 156.0 Z" class="box-accent"/>
+<path d="M 717.9 118.4 A 140 140 0 0 1 769.0 151.0 L 740.7 179.3 A 100 100 0 0 0 704.2 156.0 Z" class="box-unknown"/>
+<path d="M 769.0 151.0 A 140 140 0 0 1 801.6 202.1 L 764.0 215.8 A 100 100 0 0 0 740.7 179.3 Z" class="box-drill"/>
+<path d="M 801.6 202.1 A 140 140 0 0 1 805.2 286.2 L 766.6 275.9 A 100 100 0 0 0 764.0 215.8 Z" class="box-trap"/>
+<path d="M 805.2 286.2 A 140 140 0 0 1 760.0 357.2 L 734.3 326.6 A 100 100 0 0 0 766.6 275.9 Z" class="box-accent"/>
+<path d="M 760.0 357.2 A 140 140 0 0 1 706.2 385.2 L 695.9 346.6 A 100 100 0 0 0 734.3 326.6 Z" class="box-unknown"/>
+<path d="M 706.2 385.2 A 140 140 0 0 1 645.7 387.9 L 652.6 348.5 A 100 100 0 0 0 695.9 346.6 Z" class="box-drill"/>
+<path d="M 645.7 387.9 A 140 140 0 0 1 571.0 349.0 L 599.3 320.7 A 100 100 0 0 0 652.6 348.5 Z" class="box-trap"/>
+<path d="M 571.0 349.0 A 140 140 0 0 1 538.4 297.9 L 576.0 284.2 A 100 100 0 0 0 599.3 320.7 Z" class="box-accent"/>
+<path d="M 538.4 297.9 A 140 140 0 0 1 532.1 225.7 L 571.5 232.6 A 100 100 0 0 0 576.0 284.2 Z" class="box-unknown"/>
+<path d="M 532.1 225.7 A 140 140 0 0 1 562.8 160.0 L 593.4 185.7 A 100 100 0 0 0 571.5 232.6 Z" class="box-drill"/>
+<path d="M 562.8 160.0 A 140 140 0 0 1 622.1 118.4 L 635.8 156.0 A 100 100 0 0 0 593.4 185.7 Z" class="box-trap"/>
+<circle cx="717.9" cy="118.4" r="5" class="fill-accent"/>
+<text x="724.0" y="105.5" text-anchor="start" class="t-small t-accent">A1</text>
+<circle cx="769.0" cy="151.0" r="5" class="fill-muted"/>
+<text x="781.7" y="142.3" text-anchor="start" class="t-small t-unknown">D1</text>
+<circle cx="801.6" cy="202.1" r="5" class="fill-drill"/>
+<text x="818.5" y="200.0" text-anchor="start" class="t-small t-drill">B1</text>
+<circle cx="805.2" cy="286.2" r="5" class="fill-trap"/>
+<text x="822.6" y="294.9" text-anchor="start" class="t-small t-trap">C1</text>
+<circle cx="760.0" cy="357.2" r="5" class="fill-accent"/>
+<text x="771.6" y="375.0" text-anchor="start" class="t-small t-accent">A2</text>
+<circle cx="706.2" cy="385.2" r="5" class="fill-muted"/>
+<text x="710.9" y="406.6" text-anchor="middle" class="t-small t-unknown">D2</text>
+<circle cx="645.7" cy="387.9" r="5" class="fill-drill"/>
+<text x="642.6" y="409.6" text-anchor="middle" class="t-small t-drill">B2</text>
+<circle cx="571.0" cy="349.0" r="5" class="fill-trap"/>
+<text x="558.3" y="365.7" text-anchor="end" class="t-small t-trap">C2</text>
+<circle cx="538.4" cy="297.9" r="5" class="fill-accent"/>
+<text x="521.5" y="308.0" text-anchor="end" class="t-small t-accent">A3</text>
+<circle cx="532.1" cy="225.7" r="5" class="fill-muted"/>
+<text x="514.4" y="226.6" text-anchor="end" class="t-small t-unknown">D3</text>
+<circle cx="562.8" cy="160.0" r="5" class="fill-drill"/>
+<text x="549.0" y="152.4" text-anchor="end" class="t-small t-drill">B3</text>
+<circle cx="622.1" cy="118.4" r="5" class="fill-trap"/>
+<text x="616.0" y="105.5" text-anchor="end" class="t-small t-trap">C3</text>
+<circle cx="730.0" cy="146.1" r="4" class="fill-bg"/>
+<circle cx="730.0" cy="146.1" r="2.5" class="fill-muted"/>
+<text x="711.0" y="183.0" text-anchor="middle" class="t-small">k1</text>
+<circle cx="771.8" cy="186.4" r="4" class="fill-bg"/>
+<circle cx="771.8" cy="186.4" r="2.5" class="fill-muted"/>
+<text x="739.5" y="210.5" text-anchor="middle" class="t-small">k2</text>
+      <text x="230" y="246" text-anchor="middle" class="t-small t-muted">owner = next</text>
+      <text x="230" y="262" text-anchor="middle" class="t-small t-muted">point clockwise</text>
+      <text x="670" y="246" text-anchor="middle" class="t-small t-muted">D takes 3 slices;</text>
+      <text x="670" y="262" text-anchor="middle" class="t-small t-muted">the rest stay put</text>
+      <line x1="414" y1="250" x2="496" y2="250" class="edge-strong" marker-end="url(#sys-structures-f4-ah)"/>
+      <text x="455" y="240" text-anchor="middle" class="t-small">add D</text>
+      <text x="230" y="446" text-anchor="middle" class="t-small">A, B, C × 3 vnodes: k1 and k2 → B</text>
+      <text x="670" y="446" text-anchor="middle" class="t-small">k1 moves to D; k2 stays on B</text>
+    </svg>
+  </div>
+  <figcaption><b>Adding a node moves only the keys in the slices it takes.</b> Blue is A, green is B, red is C, and the new node D is purple. Each of D’s three points cuts one slice in two and takes the counter-clockwise half. Everything else is untouched. With more vnodes per node, each node’s share of the circle evens out and a dead node’s load spreads across all survivors rather than landing on one neighbour.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+from bisect import bisect_right
+from collections import Counter
+
+
+def h(s: str) -&gt; int:
+    """A stable 64-bit hash (Python's built-in hash() is randomised per process)."""
+    return int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest(), "big")
+
+
+class Ring:
+    """Consistent hashing: nodes and keys hash onto the same circle; a key belongs
+    to the first node clockwise from it. Each node owns `vnodes` points."""
+
+    def __init__(self, nodes: list[str], vnodes: int = 100):
+        self.vnodes = vnodes
+        self.points: list[tuple[int, str]] = []
+        for n in nodes:
+            self.add(n)
+
+    def add(self, node: str) -&gt; None:
+        self.points.extend((h(f"{node}#{i}"), node) for i in range(self.vnodes))
+        self.points.sort()
+
+    def remove(self, node: str) -&gt; None:
+        self.points = [p for p in self.points if p[1] != node]
+
+    def owner(self, key: str) -&gt; str:
+        i = bisect_right(self.points, (h(key), "￿"))   # first point clockwise
+        return self.points[i % len(self.points)][1]           # wrap around the circle
+
+
+def imbalance(ring: Ring, keys: list[str]) -&gt; float:
+    """Most-loaded node's share divided by the fair share (1.0 is perfect)."""
+    load = Counter(ring.owner(k) for k in keys)
+    return max(load.values()) / (len(keys) / len(load))
+
+
+if __name__ == "__main__":
+    keys = [f"order-{i}" for i in range(50_000)]
+    nodes = [f"node-{i}" for i in range(5)]
+
+    one = imbalance(Ring(nodes, vnodes=1), keys)
+    many = imbalance(Ring(nodes, vnodes=200), keys)
+    print(f"max load vs fair share: 1 vnode {one:.2f}x, 200 vnodes {many:.2f}x")
+    assert many &lt; 1.15 &lt; one
+
+    ring = Ring(nodes, vnodes=200)
+    before = {k: ring.owner(k) for k in keys}
+    ring.add("node-5")
+    after = {k: ring.owner(k) for k in keys}
+    moved = [k for k in keys if before[k] != after[k]]
+    print(f"adding a 6th node moved {len(moved) / len(keys):.1%} of keys (ideal 1/6 = 16.7%)")
+    assert all(after[k] == "node-5" for k in moved)    # keys only move TO the new node
+    assert 0.12 &lt; len(moved) / len(keys) &lt; 0.22
+
+    mod_moved = sum(h(k) % 5 != h(k) % 6 for k in keys) / len(keys)
+    print(f"hash mod N, 5 -&gt; 6 nodes, moved {mod_moved:.1%}")
+    assert mod_moved &gt; 0.8
+
+    ring.remove("node-2")                               # a node dies: only its keys move
+    after_removal = {k: ring.owner(k) for k in keys}
+    assert all(after_removal[k] == after[k] for k in keys if after[k] != "node-2")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+
+public class ConsistentHashRing {
+    final TreeMap&lt;Long, String&gt; ring = new TreeMap&lt;&gt;();   // point on the circle -&gt; node
+    final int vnodes;
+
+    ConsistentHashRing(List&lt;String&gt; nodes, int vnodes) {
+        this.vnodes = vnodes;
+        nodes.forEach(this::add);
+    }
+
+    // Stable 64-bit hash from MD5 (fine for placement; not for security).
+    static long hash(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8));
+            long h = 0;
+            for (int i = 0; i &lt; 8; i++) h = (h &lt;&lt; 8) | (d[i] &amp; 0xff);
+            return h;
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    void add(String node) {
+        for (int i = 0; i &lt; vnodes; i++) ring.put(hash(node + "#" + i), node);
+    }
+
+    void remove(String node) {
+        ring.values().removeIf(n -&gt; n.equals(node));
+    }
+
+    String owner(String key) {
+        Map.Entry&lt;Long, String&gt; e = ring.higherEntry(hash(key));   // first point clockwise
+        return (e != null ? e : ring.firstEntry()).getValue();     // wrap around
+    }
+
+    static double imbalance(ConsistentHashRing r, List&lt;String&gt; keys) {
+        Map&lt;String, Integer&gt; load = new HashMap&lt;&gt;();
+        for (String k : keys) load.merge(r.owner(k), 1, Integer::sum);
+        int max = Collections.max(load.values());
+        return max / ((double) keys.size() / load.size());
+    }
+
+    public static void main(String[] args) {
+        List&lt;String&gt; keys = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 50_000; i++) keys.add("order-" + i);
+        List&lt;String&gt; nodes = List.of("node-0", "node-1", "node-2", "node-3", "node-4");
+
+        double one = imbalance(new ConsistentHashRing(nodes, 1), keys);
+        double many = imbalance(new ConsistentHashRing(nodes, 200), keys);
+        System.out.printf("max load vs fair share: 1 vnode %.2fx, 200 vnodes %.2fx%n", one, many);
+        check(many &lt; 1.15 &amp;&amp; one &gt; 1.15);
+
+        ConsistentHashRing r = new ConsistentHashRing(nodes, 200);
+        Map&lt;String, String&gt; before = new HashMap&lt;&gt;();
+        for (String k : keys) before.put(k, r.owner(k));
+        r.add("node-5");
+        int moved = 0;
+        for (String k : keys) {
+            String now = r.owner(k);
+            if (!now.equals(before.get(k))) {
+                moved++;
+                check(now.equals("node-5"));          // keys only move TO the new node
+            }
+        }
+        double frac = (double) moved / keys.size();
+        System.out.printf("adding a 6th node moved %.1f%% of keys (ideal 16.7%%)%n", frac * 100);
+        check(frac &gt; 0.12 &amp;&amp; frac &lt; 0.22);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The checks are the invariants: with one point per node, the busiest node gets 2–3× its fair share; with 200 vnodes it is within about 10%. That improvement is the law of averages doing its usual work. One point per node is a single noisy sample of “how much of the circle did I get”, while V points average V such samples, so the spread of a node’s share shrinks like <a href="math-statistics.html#clt">1/√V</a>. From 1 to 200 vnodes is a <span class="math">√200 ≈ 14×</span> tightening, which is just about what turns a 2–3× overshoot into ten percent. Adding a sixth node moves about 1/6 of the keys, and <em>every</em> moved key moves to the new node. With <code>mod N</code>, 83% move. Lookups are a binary search over the sorted points: O(log(N·V)) for N nodes and V vnodes each. Note the stable hash: Python’s built-in <code>hash()</code> is randomised per process, so two servers would disagree about the ring.</p>
+
+<p><strong>Trade-off.</strong> Memory for the ring (N × V points) and some residual imbalance; heterogeneous nodes need different vnode counts. <strong>Where you meet it.</strong> Cassandra’s token ring, Riak, many memcached client libraries, and load balancers that need session affinity (Envoy offers ring-hash and Maglev load-balancing policies; Maglev is Google’s variant, NSDI 2016). Kinesis uses a close cousin: it hashes each partition key with MD5 into a 128-bit space, and each shard owns a contiguous range of that space. Splitting a shard divides one range, so only that shard’s keys move. <strong>DSA underneath:</strong> a sorted array (or <code>TreeMap</code>) and binary search for the successor, with wrap-around: <a href="dsa-binary-search.html">binary search</a> on a circle.</p>
+
+<details class="think">
+  <summary><span class="q">Three cache nodes, one point each on the ring. Node B dies. What happens to the load on the other two, and why do vnodes fix it?</span></summary>
+  <div class="a">
+    <p>All of B’s keys go to its clockwise successor, say C. C’s load roughly doubles (more if B’s slice happened to be large) while A’s does not change. If C was already near capacity, it falls over, its keys move to A, and A falls over: a cascade. With 100 vnodes per node, B’s 100 slices are scattered around the ring, and each one’s successor is a random surviving node. B’s load splits roughly evenly between A and C, each taking about half. That is the real reason for vnodes: balance during <em>failure</em>, not only in steady state.</p>
+  </div>
+</details>
+
+<h3 id="rendezvous">Rendezvous hashing and jump hash, briefly</h3>
+
+<p><strong>Rendezvous (highest random weight) hashing</strong>, from David Thaler and Chinya Ravishankar in the 1990s: for each key, compute <code>hash(key, node)</code> for every node and pick the node with the highest score. Removing a node only moves the keys it won; adding one only takes the keys it now wins. No ring, no vnodes, naturally balanced, and “top 3 scores” gives you 3 replicas for free. The cost is O(N) per lookup, which is fine for tens of nodes.</p>
+
+<p><strong>Jump consistent hash</strong> (John Lamping and Eric Veach, 2014): a few lines of code, no memory, O(log N) time, near-perfect balance. Its restriction: buckets are numbered 0 to N−1 and you can only add or remove at the end. That suits sharded storage with numbered shards; it does not suit a cache cluster where any node can die.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Recognise the shape</p>
+  <p>All three answer the same question (“which node owns this key, such that changing the node set moves as few keys as possible?”). The fuel-gauge view: the number of keys that move on a membership change is the cost, and each scheme bounds it at about K/N for K keys. When someone in a design review says “we’ll shard by user ID mod 16”, ask what happens when 16 becomes 24.</p>
+</aside>
+
+<h2 id="ordered">Ordered and searchable structures</h2>
+
+<h3 id="skiplist">Skip list: a sorted linked list with express lanes</h3>
+
+<p><strong>Problem.</strong> You want a sorted map (insert, delete, find, range scan in order) that many threads can update at once. Balanced trees work, but rebalancing touches many nodes, which makes fine-grained locking or lock-free updates hard.</p>
+
+<p><strong>Trick.</strong> William Pugh (1990, <em>Communications of the ACM</em>) kept a plain sorted linked list and added “express lanes”: each node is promoted to the next level up with probability ½, so level 1 skips about every other node, level 2 about every fourth, and so on. Search starts in the top lane and drops down when the next step would overshoot, like taking an express train and switching to the local. Expected search and insert cost is O(log n), with no rebalancing: an insert only splices pointers next to the new node.</p>
+
+<p><strong>Trade-off.</strong> Extra pointers (on average two per node at p = ½), performance that is probabilistic rather than guaranteed, and poorer cache locality than an array-based tree. <strong>Where you meet it.</strong> Java’s <code>ConcurrentSkipListMap</code> (the standard library’s concurrent sorted map), the memtable in LevelDB and RocksDB, and Redis sorted sets, which pair a skip list (for ranges by score and rank) with a hash table (for O(1) lookup of a member’s score), switching to a compact list encoding for small sets. <strong>DSA underneath:</strong> a linked list plus randomisation that gives a balanced-tree shape <em>in expectation</em>. It is LeetCode 1206, <a href="https://leetcode.com/problems/design-skiplist/">Design Skiplist</a>.</p>
+
+<h3 id="trie">Tries and longest prefix match</h3>
+
+<p><strong>Problem.</strong> A VPC route table says: <code>10.0.0.0/16 → local</code>, <code>10.0.5.0/24 → peering</code>, <code>0.0.0.0/0 → internet gateway</code>. A packet for <code>10.0.5.7</code> matches all three. The rule is to use the most specific match (AWS documents that the most specific route that matches the traffic wins), so it goes to the peering connection. A router does this lookup for every packet.</p>
+
+<p><strong>Trick.</strong> Store prefixes in a binary trie keyed by address bits. Walk down the bits of the destination address and remember the last node that carried a route. When you fall off the trie, the remembered route is the longest matching prefix. Cost is at most 32 steps for IPv4 (128 for IPv6), whatever the table size.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import ipaddress
+import random
+
+
+class RouteTrie:
+    """Binary trie over address bits. Each node may hold a route target.
+    Lookup walks down the bits of the address and remembers the LAST node that had
+    a route: that is the longest (most specific) matching prefix."""
+
+    def __init__(self):
+        self.root: dict = {}
+
+    def add(self, cidr: str, target: str) -&gt; None:
+        net = ipaddress.ip_network(cidr)
+        bits = format(int(net.network_address), "032b")[: net.prefixlen]
+        node = self.root
+        for b in bits:
+            node = node.setdefault(b, {})
+        node["route"] = target
+
+    def lookup(self, ip: str) -&gt; str | None:
+        node, best = self.root, self.root.get("route")
+        for b in format(int(ipaddress.ip_address(ip)), "032b"):
+            node = node.get(b)
+            if node is None:
+                break
+            best = node.get("route", best)
+        return best
+
+
+def brute(routes: dict[str, str], ip: str) -&gt; str | None:
+    addr = ipaddress.ip_address(ip)
+    matches = [ipaddress.ip_network(c) for c in routes if addr in ipaddress.ip_network(c)]
+    return routes[str(max(matches, key=lambda n: n.prefixlen))] if matches else None
+
+
+if __name__ == "__main__":
+    routes = {"0.0.0.0/0": "internet-gateway", "10.0.0.0/16": "local",
+              "10.0.5.0/24": "peering", "10.0.5.128/25": "firewall"}
+    t = RouteTrie()
+    for c, tgt in routes.items():
+        t.add(c, tgt)
+    assert t.lookup("10.0.5.7") == "peering"          # /16 and /0 also match; /24 wins
+    assert t.lookup("10.0.5.200") == "firewall"
+    assert t.lookup("10.0.9.1") == "local"
+    assert t.lookup("8.8.8.8") == "internet-gateway"
+    rng = random.Random(2)
+    for _ in range(300):                               # randomised check against brute force
+        rs = {}
+        for _ in range(rng.randint(1, 8)):
+            n = ipaddress.ip_network((rng.getrandbits(32), rng.randint(0, 32)), strict=False)
+            rs[str(n)] = f"t{rng.randint(0, 9)}"
+        tr = RouteTrie()
+        for c, tgt in rs.items():
+            tr.add(c, tgt)
+        for _ in range(20):
+            some = rng.choice(list(rs))
+            base = int(ipaddress.ip_network(some).network_address)
+            ip = str(ipaddress.ip_address(base ^ rng.getrandbits(rng.randint(0, 12))))
+            assert tr.lookup(ip) == brute(rs, ip), (rs, ip)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class RouteTrie {
+    static final class Node {
+        final Node[] child = new Node[2];
+        String route;                          // non-null if a prefix ends here
+    }
+
+    final Node root = new Node();
+
+    static long parseIp(String ip) {
+        long v = 0;
+        for (String part : ip.split("\\.")) v = (v &lt;&lt; 8) | Integer.parseInt(part);
+        return v;
+    }
+
+    void add(String cidr, String target) {
+        String[] p = cidr.split("/");
+        long addr = parseIp(p[0]);
+        int len = Integer.parseInt(p[1]);
+        Node node = root;
+        for (int i = 0; i &lt; len; i++) {
+            int bit = (int) ((addr &gt;&gt;&gt; (31 - i)) &amp; 1);
+            if (node.child[bit] == null) node.child[bit] = new Node();
+            node = node.child[bit];
+        }
+        node.route = target;
+    }
+
+    /** Walk the address bits; remember the last route seen = longest matching prefix. */
+    String lookup(String ip) {
+        long addr = parseIp(ip);
+        Node node = root;
+        String best = root.route;
+        for (int i = 0; i &lt; 32 &amp;&amp; node != null; i++) {
+            node = node.child[(int) ((addr &gt;&gt;&gt; (31 - i)) &amp; 1)];
+            if (node != null &amp;&amp; node.route != null) best = node.route;
+        }
+        return best;
+    }
+
+    static String brute(Map&lt;String, String&gt; routes, String ip) {
+        long addr = parseIp(ip);
+        int bestLen = -1;
+        String best = null;
+        for (var e : routes.entrySet()) {
+            String[] p = e.getKey().split("/");
+            int len = Integer.parseInt(p[1]);
+            long mask = len == 0 ? 0 : (0xFFFFFFFFL &lt;&lt; (32 - len)) &amp; 0xFFFFFFFFL;
+            if ((addr &amp; mask) == (parseIp(p[0]) &amp; mask) &amp;&amp; len &gt; bestLen) {
+                bestLen = len;
+                best = e.getValue();
+            }
+        }
+        return best;
+    }
+
+    static String ipString(long v) {
+        return ((v &gt;&gt;&gt; 24) &amp; 255) + "." + ((v &gt;&gt;&gt; 16) &amp; 255) + "." + ((v &gt;&gt;&gt; 8) &amp; 255) + "." + (v &amp; 255);
+    }
+
+    public static void main(String[] args) {
+        RouteTrie t = new RouteTrie();
+        t.add("0.0.0.0/0", "internet-gateway");
+        t.add("10.0.0.0/16", "local");
+        t.add("10.0.5.0/24", "peering");
+        t.add("10.0.5.128/25", "firewall");
+        check(t.lookup("10.0.5.7").equals("peering"));
+        check(t.lookup("10.0.5.200").equals("firewall"));
+        check(t.lookup("10.0.9.1").equals("local"));
+        check(t.lookup("8.8.8.8").equals("internet-gateway"));
+
+        Random rng = new Random(2);
+        for (int trial = 0; trial &lt; 300; trial++) {   // randomised check against brute force
+            Map&lt;String, String&gt; rs = new HashMap&lt;&gt;();
+            int n = 1 + rng.nextInt(8);
+            for (int i = 0; i &lt; n; i++) {
+                int len = rng.nextInt(33);
+                long mask = len == 0 ? 0 : (0xFFFFFFFFL &lt;&lt; (32 - len)) &amp; 0xFFFFFFFFL;
+                long net = (rng.nextLong() &amp; 0xFFFFFFFFL) &amp; mask;
+                rs.put(ipString(net) + "/" + len, "t" + rng.nextInt(10));
+            }
+            RouteTrie tr = new RouteTrie();
+            rs.forEach(tr::add);
+            List&lt;String&gt; keys = new ArrayList&lt;&gt;(rs.keySet());
+            for (int q = 0; q &lt; 20; q++) {
+                long base = parseIp(keys.get(rng.nextInt(keys.size())).split("/")[0]);
+                long ip = base ^ (rng.nextLong() &amp; ((1L &lt;&lt; rng.nextInt(13)) - 1));
+                String s = ipString(ip);
+                check(Objects.equals(tr.lookup(s), brute(rs, s)));
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The invariant during the walk: <code>best</code> is the route of the longest prefix of the address seen so far. The randomised test checks the trie against brute force (try every route, keep the longest match). Production implementations compress chains of single-child nodes (radix or Patricia tries), consume several bits per step (multibit tries), or use special hardware (TCAM) to match in one cycle. Linux’s IPv4 routing table uses a compressed trie variant.</p>
+
+<p><strong>Where else you meet it.</strong> Autocomplete, HTTP path routers in many web frameworks, and any “most specific rule wins” configuration (IAM-style resource paths, feature flags by prefix). <strong>DSA underneath:</strong> the trie from <a href="dsa-trees.html">trees &amp; tries</a>, LeetCode 208, <a href="https://leetcode.com/problems/implement-trie-prefix-tree/">Implement Trie</a>, with “remember the last terminal node” added.</p>
+
+<h3 id="inverted">Inverted index: how search engines find documents</h3>
+
+<p><strong>Problem.</strong> Find every log line containing both “throttling” and “kinesis” among a billion lines. Scanning is O(total text) per query.</p>
+
+<p><strong>Trick.</strong> Invert the mapping. Instead of document → words, store word → sorted list of document IDs that contain it (a <em>posting list</em>). A query for “throttling AND kinesis” intersects two sorted lists. With two pointers that is O(a + b); when one list is much shorter, jump through the longer one with skip pointers or galloping (exponential then binary) search, which is closer to O(a log b).</p>
+
+<p><strong>Trade-off.</strong> Index size (often comparable to the compressed text), tokenisation choices baked in at index time, and update cost. Lucene (inside Elasticsearch and OpenSearch) handles updates the LSM way: new documents go into small immutable <em>segments</em> that are merged in the background. <strong>Where you meet it.</strong> Elasticsearch/OpenSearch, PostgreSQL’s GIN indexes (used for full-text search, <code>jsonb</code> and arrays). <strong>DSA underneath:</strong> a hash map from term to sorted array, and the merge step of merge sort. LeetCode 349 (Intersection of Two Arrays) is the core move.</p>
+
+<h3 id="geo">Geohash and quadtrees: “what is near me?”</h3>
+
+<p><strong>Problem.</strong> Find drivers within 2 km of a rider. A B-tree index on latitude finds a band; one on longitude finds another band; neither finds a circle.</p>
+
+<p><strong>Trick 1: geohash</strong> (Gustavo Niemeyer, 2008). Interleave the bits of longitude and latitude (one bit of each, alternating) into a single number, then write it in base 32. Points close together usually share a long prefix, so a 2-D proximity query becomes a 1-D <em>prefix</em> query, which any sorted index (B-tree, DynamoDB sort key, Redis sorted set) answers. Six characters is a cell of about 1.2 km × 0.6 km; seven is about 150 m × 150 m. Redis’s GEO commands store geohash-derived scores in a sorted set.</p>
+
+<p><strong>Trick 2: quadtree</strong> (Raphael Finkel and Jon Bentley, 1974). Recursively split a square into four quadrants whenever it holds too many points. Dense cities get deep, small cells; empty ocean stays as one big cell. Searching a radius descends only into cells that intersect it.</p>
+
+<p><strong>Trade-off.</strong> Geohash cells are fixed-size and the curve has seams: two points a metre apart on either side of a cell boundary can share no prefix at all. The standard fix is to search the target cell <em>and its eight neighbours</em>. Quadtrees adapt to density but are harder to store in a plain key-value database. Google’s S2 library (cells on a cube projected onto the sphere, ordered by a Hilbert curve) and Uber’s H3 (hexagonal cells) are the industrial-strength versions. <strong>DSA underneath:</strong> a space-filling curve (Z-order) that maps 2-D to 1-D while mostly preserving locality; a 4-ary tree.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: only searching the user’s own cell</p>
+  <p>Smallest counterexample: a rider standing a metre east of a cell boundary, a driver a metre west of it. Same street corner, different geohash prefixes, and a prefix query for the rider’s cell returns nothing. Always query the neighbouring cells too, and filter the candidates by true distance afterwards.</p>
+</aside>
+
+<h3 id="merkle">Merkle trees: finding the needle that differs</h3>
+
+<p><strong>Problem.</strong> Two replicas each hold a billion keys. After a network partition, a few thousand differ. Comparing them by shipping all keys across the network is absurd.</p>
+
+<p><strong>Trick.</strong> Ralph Merkle’s hash tree (1979): hash each key range (leaf), then hash pairs of hashes up to a single root. Two replicas first compare roots. Equal roots mean (with overwhelming probability) identical data. Different roots: compare the two children, and recurse only into subtrees whose hashes differ. Finding d differing ranges costs about d × log(n) hash comparisons instead of n.</p>
+
+<p><strong>Where you meet it.</strong> Anti-entropy repair in Dynamo-style stores (the 2007 Dynamo paper, Cassandra’s repair, Riak). Git: every file (blob), directory (tree) and commit is named by the hash of its contents, so the commit hash covers the whole history, and comparing two commits can skip every subtree whose hash is unchanged. Certificate Transparency logs and blockchains use the same idea for tamper evidence. <strong>DSA underneath:</strong> a binary tree with a summary at every node, and divide and conquer: the <a href="moves-search.html">Bisect</a> move, applied to data instead of to commits.</p>
+
+<details class="think">
+  <summary><span class="q">You run <code>git status</code> on a repo with 200,000 files and only one changed. Why is it fast, and which part is the Merkle idea?</span></summary>
+  <div class="a">
+    <p>Two ideas cooperate. The index caches each file’s metadata (size, modification time), so Git can skip hashing files whose metadata did not change. The Merkle part shows up when comparing trees: a directory’s tree object hash covers everything below it, so when comparing two commits, any directory whose hash is equal is skipped entirely without looking inside. One change rehashes only the path from that file to the root: the file’s blob, each enclosing directory’s tree, and the commit. That is O(depth) new objects, not O(files).</p>
+  </div>
+</details>
+
+<h2 id="flow">Flow control and caching</h2>
+
+<h3 id="ring">Ring buffer and the LMAX Disruptor</h3>
+
+<p><strong>Problem.</strong> Pass messages between threads at millions per second. A linked queue allocates a node per message (garbage-collection pressure) and contends on head and tail locks.</p>
+
+<p><strong>Trick.</strong> Pre-allocate a fixed array and treat it as a circle. Producers and consumers each keep a monotonically increasing <em>sequence number</em>; the slot is <code>sequence mod size</code>, which is a bit mask when the size is a power of two. The queue is full when the producer is a whole lap ahead of the slowest consumer. The LMAX Disruptor (Martin Thompson and colleagues, 2011) built a trading exchange on this: pre-allocated entries, one writer per sequence, consumers that track their own sequences, and padding so that hot counters do not share a CPU cache line (avoiding <em>false sharing</em>).</p>
+
+<p><strong>Trade-off.</strong> Fixed capacity (a full ring means block, drop or overwrite), and careful memory-ordering code. <strong>Where you meet it.</strong> Log4j 2’s asynchronous loggers use the Disruptor; Linux’s <code>io_uring</code> uses submission and completion rings shared between kernel and user space; <code>ArrayBlockingQueue</code> in Java is a circular array; Python’s <code>collections.deque(maxlen=n)</code> gives “keep the last n”. <strong>DSA underneath:</strong> an array with modular indices, LeetCode 622, <a href="https://leetcode.com/problems/design-circular-queue/">Design Circular Queue</a>. The sequence numbers are a fuel gauge: they only increase, which is what makes the lock-free reasoning tractable.</p>
+
+<h3 id="bucket">Token bucket and leaky bucket</h3>
+
+<p><strong>Problem.</strong> Limit a client to 100 requests per second on average, but allow short bursts (a page load fires 20 calls at once).</p>
+
+<p><strong>Trick.</strong> A bucket holds up to <em>capacity</em> tokens and refills at <em>rate</em> tokens per second. Each request takes a token; no token, no service. A full bucket absorbs a burst of <em>capacity</em> requests; over any interval of t seconds, at most <span class="math">capacity + rate × t</span> requests pass. You do not need a timer: on each request, add <span class="math">(now − last) × rate</span> tokens, capped at capacity.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">class TokenBucket:
+    """Allows bursts up to `capacity`, and `rate` requests per second on average.
+    Invariant: 0 &lt;= tokens &lt;= capacity. Tokens are refilled lazily from elapsed time,
+    so there is no background timer."""
+
+    def __init__(self, rate: float, capacity: float, now: float = 0.0):
+        self.rate, self.capacity = rate, capacity
+        self.tokens, self.last = capacity, now
+
+    def allow(self, now: float, cost: float = 1.0) -&gt; bool:
+        self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
+        self.last = now
+        if self.tokens &gt;= cost:
+            self.tokens -= cost
+            return True
+        return False
+
+
+if __name__ == "__main__":
+    tb = TokenBucket(rate=10, capacity=20)
+    burst = sum(tb.allow(0.0) for _ in range(50))
+    assert burst == 20                          # a full bucket absorbs a burst of 20
+    assert not tb.allow(0.0)                    # then it is empty
+    assert tb.allow(0.1)                        # 0.1 s later one token has dripped in
+    assert not tb.allow(0.1)
+    # Long run: hammer it 1,000 times a second for 60 s; at most capacity + rate * t pass.
+    tb = TokenBucket(rate=10, capacity=20)
+    passed = sum(tb.allow(i / 1000) for i in range(60_000))
+    assert passed &lt;= 20 + 10 * 60 and passed &gt;= 10 * 60
+    # Idle for an hour: tokens cap at capacity, they do not pile up to 36,000.
+    tb.allow(3600.0)
+    assert tb.tokens &lt;= tb.capacity
+    print(f"passed {passed} of 60,000 requests in 60 s")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">public class TokenBucket {
+    final double rate, capacity;
+    double tokens, last;
+
+    // Invariant: 0 &lt;= tokens &lt;= capacity. Refill lazily from elapsed time; no timer thread.
+    TokenBucket(double rate, double capacity, double now) {
+        this.rate = rate;
+        this.capacity = capacity;
+        this.tokens = capacity;
+        this.last = now;
+    }
+
+    synchronized boolean allow(double now) {
+        tokens = Math.min(capacity, tokens + (now - last) * rate);
+        last = now;
+        if (tokens &gt;= 1) {
+            tokens -= 1;
+            return true;
+        }
+        return false;
+    }
+
+    public static void main(String[] args) {
+        TokenBucket tb = new TokenBucket(10, 20, 0);
+        int burst = 0;
+        for (int i = 0; i &lt; 50; i++) if (tb.allow(0)) burst++;
+        check(burst == 20);                  // a full bucket absorbs a burst of 20
+        check(!tb.allow(0));
+        check(tb.allow(0.1));                // one token drips in every 0.1 s
+        check(!tb.allow(0.1));
+
+        tb = new TokenBucket(10, 20, 0);
+        int passed = 0;
+        for (int i = 0; i &lt; 60_000; i++) if (tb.allow(i / 1000.0)) passed++;
+        check(passed &lt;= 20 + 10 * 60 &amp;&amp; passed &gt;= 10 * 60);
+        tb.allow(3600);
+        check(tb.tokens &lt;= tb.capacity);     // idle time does not bank unlimited tokens
+        System.out.println("passed " + passed + " of 60,000 requests in 60 s");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Time is passed in rather than read from the clock, which makes the limiter deterministic to test (the same trick works for any time-based logic). The Java version is <code>synchronized</code> because a real limiter is shared across request threads; <a href="conc-problems.html">Concurrency problems, solved</a> builds a lock-free one. Use a monotonic clock in production (<code>time.monotonic()</code>, <code>System.nanoTime()</code>), never wall-clock time, which can jump backwards.</p>
+
+<p>The <strong>leaky bucket</strong> is the mirror image: requests enter a queue that drains at a constant rate. It <em>smooths</em> output (good in front of a fragile downstream that hates bursts) where the token bucket <em>permits</em> bursts (good for user-facing APIs). As a pure meter without a queue, the leaky bucket and token bucket admit the same traffic; the difference is whether excess traffic waits or is rejected.</p>
+
+<p><strong>Where you meet it.</strong> API Gateway’s throttling, which AWS documents as a token bucket (a steady-state rate plus a burst). DynamoDB’s burst capacity, which AWS documents as retaining up to five minutes of unused read and write capacity. Burstable EC2 instances’ CPU credits. Once you see the shape you notice that you already pay for several token buckets.</p>
+
+<h3 id="worked-limiter">Worked example 3: a rate limiter across 20 instances</h3>
+
+<p><strong>Problem.</strong> A public API must limit each customer’s API key to 100 requests per second with bursts of up to 200. The API runs on 20 instances behind a load balancer, and autoscales between 10 and 40.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Limit per key, across the fleet. How strict? Ask. The answer here: “roughly right is fine; we are protecting the backend, not billing”.</li>
+  <li><span class="tag">O</span> A token bucket per key. The question is where the bucket’s state lives.</li>
+  <li class="wrong"><span class="tag">V</span> Local buckets: each instance allows 100 / 20 = 5 per second per key, burst 10.</li>
+  <li class="aha"><span class="tag">E</span> Two counterexamples. The load balancer does not spread one client’s requests evenly (connection reuse can pin a client to a few instances), so a client on 3 instances gets 15 per second, not 100. And when autoscaling moves to 40 instances, the effective limit doubles to 200 unless every instance learns the new divisor.</li>
+  <li><span class="tag">V</span> Shared state: one bucket per key in Redis, updated atomically (a Lua script that refills and takes in one step) or in DynamoDB with a conditional update. Exact, at the cost of one network round trip per request and a dependency in the hot path.</li>
+  <li><span class="tag">E</span> Failure mode: if Redis is down, do we fail open (allow everything) or closed (reject everything)? For backend protection, fail open with a local fallback limit is usually right. Cost: at 20,000 requests per second, that is 20,000 Redis operations per second, which one Redis node can handle, but it is now critical infrastructure.</li>
+  <li><span class="tag">D</span> “Use API Gateway usage plans if we can, since they are a managed token bucket (AWS describes usage-plan limits as best-effort, which suits ‘roughly right’). If we need custom logic, a Redis token bucket per key with fail-open and a generous local fallback. Local-only buckets give the wrong answer whenever traffic is uneven or the fleet resizes.”</li>
+</ol>
+
+<h3 id="lru">LRU, LFU and their approximations</h3>
+
+<p><strong>Problem.</strong> A cache with room for 10,000 items receives requests for millions. Which item do you evict when it is full?</p>
+
+<p><strong>Trick (exact LRU).</strong> Evict the least recently used item. A hash map gives O(1) lookup; a doubly linked list ordered by recency gives O(1) “move to front” and “remove from back”. Python’s <code>OrderedDict</code> and Java’s <code>LinkedHashMap</code> (in access order) are exactly this pair. It is LeetCode 146, <a href="https://leetcode.com/problems/lru-cache/">LRU Cache</a>.</p>
+
+<p><strong>Trick (approximate LRU).</strong> Redis does not keep a linked list over every key. It stores a small last-access timestamp per key, and when it must evict, it samples a few keys (5 by default, set by <code>maxmemory-samples</code>) and evicts the one idle longest, keeping a small pool of good candidates between evictions. The experiment below shows why that is enough.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from collections import OrderedDict
+
+
+class LRUCache:
+    """Exact LRU: a hash map for O(1) lookup plus a recency order for O(1) eviction.
+    OrderedDict is both (a dict whose entries sit on a doubly linked list)."""
+
+    def __init__(self, capacity: int):
+        self.capacity, self.data = capacity, OrderedDict()
+
+    def get(self, key):
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)             # most recently used goes to the back
+        return self.data[key]
+
+    def put(self, key, value) -&gt; None:
+        self.data[key] = value
+        self.data.move_to_end(key)
+        if len(self.data) &gt; self.capacity:
+            self.data.popitem(last=False)      # evict from the front: least recent
+
+
+class SampledLRU:
+    """Redis-style approximation: no linked list. Each entry stores its last-access
+    time; to evict, look at a few random keys and drop the one idle longest."""
+
+    def __init__(self, capacity: int, samples: int, rng: random.Random):
+        self.capacity, self.samples, self.rng = capacity, samples, rng
+        self.last_used: dict = {}
+        self.keys: list = []                   # for O(1) random sampling
+        self.pos: dict = {}
+        self.clock = 0
+
+    def access(self, key) -&gt; bool:
+        self.clock += 1
+        hit = key in self.last_used
+        if not hit:
+            if len(self.keys) &gt;= self.capacity:
+                victim = min(self.rng.sample(self.keys, self.samples), key=self.last_used.get)
+                i = self.pos.pop(victim)
+                last = self.keys.pop()          # swap-remove keeps the list compact
+                if last != victim:
+                    self.keys[i], self.pos[last] = last, i
+                del self.last_used[victim]
+            self.pos[key] = len(self.keys)
+            self.keys.append(key)
+        self.last_used[key] = self.clock
+        return hit
+
+
+def hit_rate_exact(trace, capacity) -&gt; float:
+    c, hits = LRUCache(capacity), 0
+    for k in trace:
+        if c.get(k) is None:
+            c.put(k, True)
+        else:
+            hits += 1
+    return hits / len(trace)
+
+
+if __name__ == "__main__":
+    c = LRUCache(2)
+    c.put("a", 1); c.put("b", 2); c.get("a"); c.put("c", 3)   # "b" is least recent
+    assert c.get("b") is None and c.get("a") == 1 and c.get("c") == 3
+
+    rng = random.Random(5)
+    keys = range(100_000)                     # Zipf-like popularity: key i has weight 1/(i+1)
+    trace = rng.choices(keys, weights=[1 / (i + 1) for i in keys], k=200_000)
+    exact = hit_rate_exact(trace, 2_000)
+    sampled = [SampledLRU(2_000, s, random.Random(1)) for s in (1, 5, 10)]
+    rates = [sum(map(c.access, trace)) / len(trace) for c in sampled]
+    print(f"exact LRU {exact:.3f} | sample 1 (random) {rates[0]:.3f} | "
+          f"sample 5 {rates[1]:.3f} | sample 10 {rates[2]:.3f}")
+    assert rates[1] &gt; rates[0] and abs(rates[1] - exact) &lt; 0.02
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class LruExperiment {
+
+    /** Exact LRU: LinkedHashMap in access order evicts its eldest entry. */
+    static final class LruCache&lt;K, V&gt; extends LinkedHashMap&lt;K, V&gt; {
+        final int capacity;
+        LruCache(int capacity) { super(16, 0.75f, true); this.capacity = capacity; }
+        @Override protected boolean removeEldestEntry(Map.Entry&lt;K, V&gt; eldest) {
+            return size() &gt; capacity;
+        }
+    }
+
+    /** Redis-style approximation: sample a few keys, evict the one idle longest. */
+    static final class SampledLru {
+        final int capacity, samples;
+        final Random rng;
+        final Map&lt;Integer, Long&gt; lastUsed = new HashMap&lt;&gt;();
+        final List&lt;Integer&gt; keys = new ArrayList&lt;&gt;();
+        final Map&lt;Integer, Integer&gt; pos = new HashMap&lt;&gt;();
+        long clock;
+
+        SampledLru(int capacity, int samples, Random rng) {
+            this.capacity = capacity; this.samples = samples; this.rng = rng;
+        }
+
+        boolean access(int key) {
+            clock++;
+            boolean hit = lastUsed.containsKey(key);
+            if (!hit) {
+                if (keys.size() &gt;= capacity) {
+                    int victim = keys.get(rng.nextInt(keys.size()));
+                    for (int s = 1; s &lt; samples; s++) {
+                        int cand = keys.get(rng.nextInt(keys.size()));
+                        if (lastUsed.get(cand) &lt; lastUsed.get(victim)) victim = cand;
+                    }
+                    int i = pos.remove(victim);
+                    int last = keys.remove(keys.size() - 1);       // swap-remove
+                    if (last != victim) { keys.set(i, last); pos.put(last, i); }
+                    lastUsed.remove(victim);
+                }
+                pos.put(key, keys.size());
+                keys.add(key);
+            }
+            lastUsed.put(key, clock);
+            return hit;
+        }
+    }
+
+    public static void main(String[] args) {
+        LruCache&lt;String, Integer&gt; c = new LruCache&lt;&gt;(2);
+        c.put("a", 1); c.put("b", 2); c.get("a"); c.put("c", 3);   // "b" is least recent
+        check(!c.containsKey("b") &amp;&amp; c.get("a") == 1 &amp;&amp; c.get("c") == 3);
+
+        int n = 100_000;                       // Zipf-like popularity: weight 1/(i+1)
+        double[] cum = new double[n];
+        double total = 0;
+        for (int i = 0; i &lt; n; i++) { total += 1.0 / (i + 1); cum[i] = total; }
+        Random rng = new Random(5);
+        int[] trace = new int[200_000];
+        for (int t = 0; t &lt; trace.length; t++) {
+            int idx = Arrays.binarySearch(cum, rng.nextDouble() * total);
+            trace[t] = idx &gt;= 0 ? idx : -idx - 1;
+        }
+        LruCache&lt;Integer, Boolean&gt; exact = new LruCache&lt;&gt;(2_000);
+        int exactHits = 0;
+        for (int k : trace) { if (exact.get(k) != null) exactHits++; else exact.put(k, true); }
+        double exactRate = (double) exactHits / trace.length;
+        double[] rates = new double[3];
+        int[] sampleSizes = {1, 5, 10};
+        for (int s = 0; s &lt; 3; s++) {
+            SampledLru sl = new SampledLru(2_000, sampleSizes[s], new Random(1));
+            int hits = 0;
+            for (int k : trace) if (sl.access(k)) hits++;
+            rates[s] = (double) hits / trace.length;
+        }
+        System.out.printf("exact LRU %.3f | sample 1 %.3f | sample 5 %.3f | sample 10 %.3f%n",
+                exactRate, rates[0], rates[1], rates[2]);
+        check(rates[1] &gt; rates[0] &amp;&amp; Math.abs(rates[1] - exactRate) &lt; 0.02);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">On a skewed (Zipf-like) workload with a 2,000-item cache, sampling 5 keys gets a hit rate within about half a percentage point of exact LRU, and sampling 1 (random eviction) loses several points. The sampled version needs no per-access list surgery, which matters when millions of keys are touched per second. The <code>keys</code> list plus <code>pos</code> map with swap-remove is the trick from LeetCode 380, <a href="https://leetcode.com/problems/insert-delete-getrandom-o1/">Insert Delete GetRandom O(1)</a>: O(1) random sampling from a changing set.</p>
+
+<p><strong>LFU and its problems.</strong> Least-frequently-used evicts the item with the fewest hits. It resists a one-off scan (a batch job reading every key once would flush an LRU cache), but naive LFU never forgets: yesterday’s popular item keeps its high count. Redis’s LFU mode (since 4.0) uses a tiny logarithmic counter per key that increments probabilistically and decays over time. Java’s Caffeine library uses <em>W-TinyLFU</em> (Einziger, Friedman and Manes): a small LRU window for new items, and an admission filter that uses a count-min sketch to admit a new item only if it is likely to be more popular than the one it would evict. Quarkus’s cache extension is built on Caffeine, so if you use <code>@CacheResult</code>, you are already running a count-min sketch.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: admission matters as much as eviction</p>
+  <p>Most engineers think of caching only as “what do I evict?”. TinyLFU’s insight is to also ask “should this new item get in at all?”. A one-hit wonder (a key requested once and never again) that enters an LRU cache pushes out something useful. Refusing it entry, when the sketch says it is rarer than the eviction candidate, is a big part of why Caffeine’s hit rates beat plain LRU on many real traces. <b>Use it:</b> when a cache’s hit rate is disappointing, look at how many entries are touched only once. If the answer is “most”, the fix is admission, not size.</p>
+</aside>
+
+<h3 id="hashmap">Hash map internals</h3>
+
+<p>You use hash maps a hundred times a day. Four details explain most of their surprises.</p>
+
+<ul>
+  <li><strong>Chaining vs open addressing.</strong> Java’s <code>HashMap</code> uses <em>separate chaining</em>: an array of buckets, each holding a linked list of entries. Python’s <code>dict</code> uses <em>open addressing</em>: entries live in the array itself, and a collision probes other slots in a pseudo-random sequence. Since Python 3.6 the dict is also <em>compact</em> (a small index array pointing into a dense array of entries), which is why it preserves insertion order, a guarantee since 3.7. Open addressing is cache-friendly but needs care with deletes (tombstones) and degrades sharply when nearly full.</li>
+  <li><strong>Load factor and resizing.</strong> Java’s <code>HashMap</code> defaults to 16 buckets and a load factor of 0.75: when the number of entries exceeds 75% of the bucket count, it doubles and rehashes everything. Python’s dict resizes at about two-thirds full. Each resize is O(n), but doubling makes the average cost per insert O(1) (amortised analysis, as in <a href="dsa-stacks.html">monotonic structures</a>). If you know the size, pre-size the map and skip the resizes.</li>
+  <li><strong>Treeified buckets (Java 8+).</strong> When one bucket’s list grows beyond 8 entries and the table has at least 64 buckets, <code>HashMap</code> converts that bucket into a red-black tree, so the worst case for that bucket becomes O(log n) instead of O(n). (If the table is smaller than 64, it resizes instead.) A tree shrinks back to a list at 6 entries. The table size is always a power of two, and the index is <code>hash &amp; (n − 1)</code>; because that mask only sees the low bits, <code>HashMap</code> first mixes the high bits in with <code>h ^ (h &gt;&gt;&gt; 16)</code>.</li>
+  <li><strong>Hash flooding.</strong> If an attacker can choose keys that all collide, every operation degrades to the worst case. Scott Crosby and Dan Wallach demonstrated such algorithmic-complexity attacks in 2003; in 2011 Alexander Klink and Julian Wälde showed that web frameworks in many languages could be stalled by one HTTP request full of colliding form-parameter names. The responses: Python randomises string hashing per process by default (since 3.3) and uses SipHash (since 3.4); Java 8 added the treeified buckets above (JEP 180).</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">Two Python services compute <code>hash("order-42") % 16</code> to pick a shard. In testing on one machine it works. In production, orders go to the wrong shards. Why?</span></summary>
+  <div class="a">
+    <p>Python’s <code>hash()</code> of a string is randomised per process (unless <code>PYTHONHASHSEED</code> is fixed), as a defence against hash flooding. Two processes disagree about the hash of the same string, so they disagree about the shard. On one machine in one process, everything looked consistent. Use a stable hash (<code>hashlib</code>, or a named algorithm like MurmurHash or xxHash) for anything that crosses a process boundary: sharding, partition keys, cache keys, Bloom filters. Java’s <code>String.hashCode()</code> is specified and stable across JVMs, but it is weak and attacker-predictable, so do not use it for untrusted input either.</p>
+  </div>
+</details>
+
+<h2 id="ids">IDs: unique, sortable, without coordination</h2>
+
+<p><strong>Problem.</strong> You need unique IDs across many machines, generated without a central counter (a single point of failure and a bottleneck), and ideally sortable by creation time so that recent items are adjacent in an index.</p>
+
+<p><strong>Trick (Snowflake).</strong> Twitter’s Snowflake (2010) packs a 64-bit integer: a timestamp in milliseconds since a custom epoch, a machine ID, and a per-millisecond sequence counter. IDs from one machine are strictly increasing; IDs across machines are roughly time-ordered.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 180" role="img" aria-label="Snowflake 64-bit ID layout: 1 sign bit, 41 bits of millisecond timestamp, 10 bits of machine ID, 12 bits of sequence. 41 bits of milliseconds last about 69 years; 10 bits allow 1,024 machines; 12 bits allow 4,096 IDs per millisecond per machine.">
+      <text x="16" y="28" class="t-title">A Snowflake ID: 64 bits, packed</text>
+      <text x="16" y="48" class="t-small t-muted">widths drawn to scale, 12 px per bit</text>
+      <rect x="66" y="70" width="12" height="40" class="box-2"/>
+      <rect x="78" y="70" width="492" height="40" class="box-accent"/>
+      <rect x="570" y="70" width="120" height="40" class="box-drill"/>
+      <rect x="690" y="70" width="144" height="40" class="box-trap"/>
+      <text x="72" y="62" text-anchor="middle" class="t-small t-muted">sign</text>
+      <text x="324" y="95" text-anchor="middle" class="t-small t-accent">41-bit timestamp (ms since a custom epoch)</text>
+      <text x="630" y="95" text-anchor="middle" class="t-small t-drill">10-bit machine</text>
+      <text x="762" y="95" text-anchor="middle" class="t-small t-trap">12-bit sequence</text>
+      <text x="324" y="132" text-anchor="middle" class="t-small t-muted">2^41 ms ≈ 69.7 years</text>
+      <text x="630" y="132" text-anchor="middle" class="t-small t-muted">1,024 machines</text>
+      <text x="762" y="152" text-anchor="middle" class="t-small t-muted">4,096 IDs per ms per machine</text>
+    </svg>
+  </div>
+  <figcaption><b>Uniqueness comes from the layout, not from coordination.</b> Two machines can never collide because their machine bits differ, and one machine cannot collide with itself because the sequence counts within a millisecond. Coordination is pushed to deployment time (handing out machine IDs) instead of request time.</figcaption>
+</figure>
+
+<p><strong>Alternatives.</strong> ULID: 128 bits, a 48-bit millisecond timestamp plus 80 random bits, written as 26 characters of Crockford base32 so that string order is time order. UUID version 7, standardised in RFC 9562 (2024): also a 48-bit Unix millisecond timestamp followed by random bits, in the familiar UUID format. Both need no machine IDs at all; they rely on 80-ish random bits making collisions negligible.</p>
+
+<p><strong>Trade-off.</strong> Clock dependence: if a machine’s clock jumps backwards, a Snowflake generator must wait or risk duplicates (good implementations refuse to issue IDs until the clock catches up). Information leakage: anyone can read the creation time out of the ID. And ordering helps some stores and hurts others:</p>
+<ul>
+  <li><strong>B-tree indexes like it.</strong> Random UUIDv4 primary keys insert into random leaf pages all over the index (cache misses, page splits everywhere). Time-ordered keys append at the right-hand edge, which keeps the hot part of the index small.</li>
+  <li><strong>Range-partitioned stores do not.</strong> Bigtable, HBase and Spanner split key space into contiguous ranges; monotonically increasing keys send every new write to the last range, one hot server. Their documentation warns against it. Hash-partitioned stores (DynamoDB partition keys, Kinesis partition keys) hash the key first, so this particular problem does not arise there.</li>
+</ul>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When the team debates ID formats, the useful sentence is: “Who sorts by this, and how is the store partitioned?” If a B-tree sorts by it, time-ordered IDs help. If a range-partitioned store splits on it, they create a hot spot. If it is only a DynamoDB partition key, it barely matters, and UUIDv4 is fine.</p>
+</aside>
+
+<h2 id="transfer">Transfer: naming the structure in a design discussion</h2>
+
+<p>The value of this page is not knowing how a cuckoo filter places fingerprints. It is the speed at which you can say “that is a set-membership problem with a memory budget” or “that is a k-way merge” when a design question arrives dressed as something new. Some translations you can use directly:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>What someone says</th><th>What it is</th><th>What to propose or ask</th></tr></thead>
+  <tbody>
+    <tr><td>“We need to know if we’ve already sent this notification, for 500 M users, cheaply.”</td><td>Set membership</td><td>Bloom filter built nightly from the sent log, with the database as the authority on “maybe”.</td></tr>
+    <tr><td>“Which customers are hammering us right now?”</td><td>Heavy hitters</td><td>Count-min sketch + top-k heap per minute.</td></tr>
+    <tr><td>“Unique devices per day, per week, per month, on the dashboard.”</td><td>Count distinct, mergeable</td><td>HLL sketch per hour; merge for any range.</td></tr>
+    <tr><td>“When we add a cache node, the database falls over.”</td><td>Rehashing with mod N</td><td>Consistent hashing with vnodes, or rendezvous hashing.</td></tr>
+    <tr><td>“Writes are fine but reads got slow after we started deleting a lot.”</td><td>Tombstones in an LSM store</td><td>Check compaction backlog and tombstone counts; reconsider TTL-based deletes.</td></tr>
+    <tr><td>“Two replicas disagree and we don’t know which keys.”</td><td>Set reconciliation</td><td>Merkle tree comparison by key range.</td></tr>
+    <tr><td>“Most specific rule should win.”</td><td>Longest prefix match</td><td>Trie over the rule keys.</td></tr>
+    <tr><td>“Allow bursts but cap the average.”</td><td>Rate limiting</td><td>Token bucket; decide where its state lives.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: structure spotting (15 minutes, once a week)</p>
+  <p>Open the architecture diagram or the README of one system you use (a database, a cache, Kafka, OpenSearch, your own service). List every data structure from this page you can find in it, and for each, name the trade it made. Then read one engineering blog post or design doc and do the same. The goal is to make “which structure is this?” a reflex, the way “which pattern is this?” becomes one in DSA.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<ul class="checklist" data-key="sys-structures-practice">
+  <li data-id="lc146"><a href="https://leetcode.com/problems/lru-cache/">146. LRU Cache</a> <span class="diff m">Medium</span> <span class="ci-meta">Hash map + linked list, both languages</span></li>
+  <li data-id="lc460"><a href="https://leetcode.com/problems/lfu-cache/">460. LFU Cache</a> <span class="diff h">Hard</span> <span class="ci-meta">Frequency buckets; compare with Redis’s approach</span></li>
+  <li data-id="lc23"><a href="https://leetcode.com/problems/merge-k-sorted-lists/">23. Merge k Sorted Lists</a> <span class="diff h">Hard</span> <span class="ci-meta">This is LSM compaction</span></li>
+  <li data-id="lc208"><a href="https://leetcode.com/problems/implement-trie-prefix-tree/">208. Implement Trie</a> <span class="diff m">Medium</span> <span class="ci-meta">Then add longest-prefix lookup</span></li>
+  <li data-id="lc1206"><a href="https://leetcode.com/problems/design-skiplist/">1206. Design Skiplist</a> <span class="diff h">Hard</span> <span class="ci-meta">Randomised levels</span></li>
+  <li data-id="lc622"><a href="https://leetcode.com/problems/design-circular-queue/">622. Design Circular Queue</a> <span class="diff m">Medium</span> <span class="ci-meta">Ring buffer with sequence counters</span></li>
+  <li data-id="lc380"><a href="https://leetcode.com/problems/insert-delete-getrandom-o1/">380. Insert Delete GetRandom O(1)</a> <span class="diff m">Medium</span> <span class="ci-meta">The sampling trick behind approximate LRU</span></li>
+  <li data-id="lc706"><a href="https://leetcode.com/problems/design-hashmap/">706. Design HashMap</a> <span class="diff e">Easy</span> <span class="ci-meta">Write it twice: chaining, then open addressing</span></li>
+  <li data-id="lc981"><a href="https://leetcode.com/problems/time-based-key-value-store/">981. Time Based Key-Value Store</a> <span class="diff m">Medium</span> <span class="ci-meta">Versioned values, like LSM and MVCC</span></li>
+  <li data-id="bloom-own">Change the Bloom filter code to size for 1 million items at 0.1%. Predict m and k first, then run it. <span class="ci-meta">Code</span></li>
+  <li data-id="ring-own">Run the consistent-hashing code with 10, 50 and 200 vnodes. Plot max-load ratio against vnodes. <span class="ci-meta">Experiment</span></li>
+  <li data-id="pf-redis">If you have a Redis instance: <code>PFADD</code> a million IDs, check <code>PFCOUNT</code> and <code>MEMORY USAGE</code> of the key. <span class="ci-meta">Real world</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Bloom filter says an item is <em>not</em> present. How confident can you be?</p>
+    <ol class="quiz-options">
+      <li>About 99%, matching the configured false-positive rate.</li>
+      <li data-correct>Certain, as long as every item in the real set was added to this filter.</li>
+      <li>It depends on the number of hash functions.</li>
+      <li>Not at all; Bloom filters only give probabilistic answers.</li>
+    </ol>
+    <p class="quiz-explain">Adding only turns bits on, so an added item’s bits are always 1: no false negatives. The condition matters, as worked example 2 showed: a filter that lost state (a restart) can say “not present” about items the real set contains.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What does LSM compaction have in common with LeetCode 23 (Merge k Sorted Lists)?</p>
+    <ol class="quiz-options">
+      <li>Nothing; compaction is a sort, not a merge.</li>
+      <li data-correct>It is a k-way merge of sorted runs with a min-heap, plus a rule that the newest version of a key wins.</li>
+      <li>Both use binary search on each list.</li>
+      <li>Both require all data to fit in memory.</li>
+    </ol>
+    <p class="quiz-explain">SSTables are already sorted, so compaction streams them through a heap of k heads: O(N log k) and sequential I/O. The tie-break (newest wins, tombstones dropped at the bottom level) is the only twist.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A cache cluster uses <code>hash(key) mod N</code>. You go from 9 to 10 nodes. Roughly what fraction of keys change owner?</p>
+    <ol class="quiz-options">
+      <li>About 10%</li>
+      <li>About 50%</li>
+      <li data-correct>About 90%</li>
+      <li>None, if the hash is good.</li>
+    </ol>
+    <p class="quiz-explain">A key keeps its owner only if hash mod 9 equals hash mod 10, which happens for about 1 in 10 keys. With consistent hashing, about 1/10 move instead: the inverse.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Redis HyperLogLog uses 16,384 registers. What standard error does 1.04/√m predict?</p>
+    <ol class="quiz-options">
+      <li>About 0.08%</li>
+      <li data-correct>About 0.81%</li>
+      <li>About 1.04%</li>
+      <li>About 8%</li>
+    </ol>
+    <p class="quiz-explain">√16,384 = 128, and 1.04/128 ≈ 0.0081. To halve the error you need four times the registers: error falls with the square root of memory, the usual statistical bargain.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why does a count-min sketch never undercount?</p>
+    <ol class="quiz-options">
+      <li>It stores exact counts for frequent keys.</li>
+      <li data-correct>Each of an item’s counters includes all of its own increments plus any collisions, and collisions only add.</li>
+      <li>It uses a cryptographic hash.</li>
+      <li>It takes the average of its counters.</li>
+    </ol>
+    <p class="quiz-explain">Every counter for an item is (true count + noise ≥ 0), so the minimum is still ≥ the true count. Taking the minimum picks the least-polluted counter.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In Java 8+, when does a <code>HashMap</code> bucket become a red-black tree?</p>
+    <ol class="quiz-options">
+      <li>When the map’s load factor exceeds 0.75.</li>
+      <li>When any bucket has more than 2 entries.</li>
+      <li data-correct>When a bucket grows beyond 8 entries and the table has at least 64 buckets; otherwise the table resizes instead.</li>
+      <li>Never; that was removed in Java 11.</li>
+    </ol>
+    <p class="quiz-explain">The load factor triggers resizing of the whole table. Treeification is per bucket and caps that bucket’s worst case at O(log n), which also blunts hash-flooding attacks.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which store is most likely to suffer a write hot spot from monotonically increasing primary keys (such as Snowflake IDs)?</p>
+    <ol class="quiz-options">
+      <li>A DynamoDB table using the ID as its partition key.</li>
+      <li>A Postgres table with a B-tree primary key.</li>
+      <li data-correct>A range-partitioned store such as Bigtable, HBase or Spanner.</li>
+      <li>A Redis hash.</li>
+    </ol>
+    <p class="quiz-explain">Range partitioning puts adjacent keys on the same server, so every new key lands on the last range. DynamoDB hashes partition keys, and a single-node B-tree benefits from appending at the right edge.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Approximate LRU in Redis samples a handful of keys and evicts the oldest. Why is that close to exact LRU in practice?</p>
+    <ol class="quiz-options">
+      <li>Because Redis keys are sorted by access time.</li>
+      <li data-correct>Because the evicted key only needs to be among the older ones, and the best of 5 random samples very likely is; hit rates on skewed workloads end up close to exact LRU.</li>
+      <li>Because Redis falls back to exact LRU when memory is full.</li>
+      <li>It is not; it behaves like random eviction.</li>
+    </ol>
+    <p class="quiz-explain">If you take the oldest of 5 random keys, it is in the oldest 20% of keys with probability 1 − 0.8<sup>5</sup> ≈ 67%, and almost never among the most recent. The experiment on this page shows a gap of under one percentage point, without maintaining a linked list over millions of keys.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Every structure is a bought trade among read cost, write cost, memory and accuracy. Ask what it pays with.</li>
+    <li>B-trees update in place and read in a few I/Os; LSM trees append, flush sorted runs, and compact with a k-way merge. Key design usually matters more than engine choice.</li>
+    <li>Log before you change anything (WAL). Kafka and Kinesis are the same idea at system scale.</li>
+    <li>Bloom filter: no false negatives for what it contains, ~9.6 bits per item for 1% false positives. Safe only when built from the source of truth.</li>
+    <li>Count-min sketch overestimates, never underestimates: perfect for heavy hitters. HLL counts distinct with ~1.04/√m error and merges by taking maxima.</li>
+    <li>Consistent hashing moves about 1/N of keys on a resize; virtual nodes fix balance, especially during failures.</li>
+    <li>Skip lists, tries, inverted indexes, Merkle trees, ring buffers and token buckets are DSA classics with one engineering twist each.</li>
+    <li>Approximate is often enough: sampled LRU, TinyLFU admission, sketches per hour.</li>
+    <li>Know your hash map: chaining vs probing, load factor, treeified buckets, and never use a per-process randomised hash across processes.</li>
+    <li>Time-ordered IDs help B-trees and hurt range-partitioned stores.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017), chapter 3 (“Storage and Retrieval”). The best single treatment of B-trees, LSM trees and indexes for working engineers.</li>
+  <li>Alex Petrov, <em>Database Internals</em> (2019). Goes one level deeper on B-tree variants, LSM compaction and distributed storage.</li>
+  <li>Graham Cormode and S. Muthukrishnan, “An improved data stream summary: the count-min sketch and its applications”, <em>Journal of Algorithms</em> (2005). Short and readable.</li>
+  <li>Flajolet, Fusy, Gandouet and Meunier, “HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm” (2007), then Heule, Nunkesser and Hall, “HyperLogLog in Practice” (EDBT 2013) for the engineering.</li>
+  <li>DeCandia et al., “Dynamo: Amazon’s Highly Available Key-value Store” (SOSP 2007). Consistent hashing, vnodes, Merkle trees, quorums and vector clocks in one paper.</li>
+  <li>Next: <a href="sys-distributed.html">Distributed invariants</a>, where these structures meet partial failure, and <a href="sys-aws.html">your AWS stack</a>.</li>
+</ul>
+
+</article>
+</body>
+</html>

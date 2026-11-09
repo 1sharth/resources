@@ -1,0 +1,1520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Distributed invariants · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="sys-distributed">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 4 · Algorithms inside systems</p>
+  <h1>Distributed invariants</h1>
+  <p class="lede">Retries, idempotency, ordering, quorums, consensus, locks and clocks, each reduced to the one invariant that keeps it correct and the one sentence you can say about it on a call. After this page, “what happens if this message is delivered twice, late, or never?” becomes a question you ask automatically, and can answer.</p>
+  <div class="ch-meta"><span><b>55 min</b> read</span><span><b>10</b> pause-and-think scenarios</span><span>Prerequisite: <a href="moves-proof.html">certainty moves</a> (invariants, fuel gauges)</span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Your Lambda calls a payment provider to charge a customer ₹4,999. After 2 seconds, the call times out. No response, no error code, nothing. The SDK is configured to retry. Should it?</p>
+  <p>Write down your answer and one sentence of reasoning. Most engineers answer “yes, retries are standard” or “no, we might double-charge”. Both answers are incomplete in the same way, and the gap between them is the subject of this page.</p>
+</div>
+
+<h2 id="truths">Three truths that create every problem on this page</h2>
+
+<p>In a single process, a function call either returns or throws. Memory is shared, the clock is one clock, and if the machine dies, everything dies together. Distribution breaks all three.</p>
+
+<ol>
+  <li><strong>The network is unreliable.</strong> Messages can be lost, delayed by seconds, duplicated or reordered. You cannot distinguish “the request was lost” from “the reply was lost” from “the other side is slow”.</li>
+  <li><strong>There is no global clock.</strong> Each machine’s clock drifts and is corrected in jumps. Two timestamps from two machines cannot be trusted to say which event happened first.</li>
+  <li><strong>Failure is partial.</strong> One node, one network link or one dependency fails while the rest carry on, often believing different things about the world.</li>
+</ol>
+
+<p>Everything that follows (idempotency, sequence numbers, quorums, consensus, fencing tokens) is an invariant designed to stay true <em>despite</em> those three facts. That is the same discipline as an <a href="moves-proof.html">invariant</a> in a loop: name the property that must hold after every step, then make sure every step, including the weird ones (retry, timeout, crash, duplicate), preserves it.</p>
+
+<h3 id="fallacies">The eight fallacies of distributed computing</h3>
+
+<p>In the 1990s, Peter Deutsch and colleagues at Sun Microsystems listed assumptions that programmers new to distributed systems tend to make, all false. James Gosling later added the eighth. Each still causes incidents.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>The fallacy</th><th>What it costs you when you believe it</th></tr></thead>
+  <tbody>
+    <tr><td>1. The network is reliable.</td><td>No retries, or retries without idempotency: lost or duplicated work.</td></tr>
+    <tr><td>2. Latency is zero.</td><td>Chatty designs: 40 sequential calls per request, each a few ms (see the <a href="sys-napkin.html#numbers">latency ladder</a>).</td></tr>
+    <tr><td>3. Bandwidth is infinite.</td><td>Shipping whole objects when a delta would do; surprise data-transfer bills.</td></tr>
+    <tr><td>4. The network is secure.</td><td>Trusting internal traffic without authentication or encryption.</td></tr>
+    <tr><td>5. Topology doesn’t change.</td><td>Hard-coded IPs, caches of DNS answers that outlive the instance.</td></tr>
+    <tr><td>6. There is one administrator.</td><td>Assuming you control the config, quotas and upgrade schedule of every dependency.</td></tr>
+    <tr><td>7. Transport cost is zero.</td><td>Ignoring serialisation CPU and per-request charges.</td></tr>
+    <tr><td>8. The network is homogeneous.</td><td>Assuming every client speaks the same protocol version, MTU and TLS settings.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>The single most useful question in any design review involving two services: <b>“What happens if this message is delivered twice, delivered late, or never delivered?”</b> Ask it about every arrow on the diagram. It finds more bugs than any other sentence on this page.</p>
+</aside>
+
+<h2 id="delivery">Delivery semantics: at-most-once, at-least-once, “exactly-once”</h2>
+
+<p>Go back to the hook. Here is what the client can and cannot know.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 360" role="img" aria-label="Sequence diagram. The client sends a charge request to the payments API, which charges the card network and receives approval. The 200 OK reply is lost on the way back. The client's 2-second timeout fires. From the client's side, a lost request, a lost reply and a slow server all look identical.">
+      <defs>
+        <marker id="sys-distributed-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="sys-distributed-f1-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">The timeout ambiguity</text>
+      <text x="16" y="48" class="t-small t-muted">time flows downwards · the client only ever sees its own lifeline</text>
+      <rect x="90" y="64" width="120" height="34" rx="8" class="box-accent"/>
+      <text x="150" y="86" text-anchor="middle">Client</text>
+      <rect x="380" y="64" width="140" height="34" rx="8" class="box"/>
+      <text x="450" y="86" text-anchor="middle">Payments API</text>
+      <rect x="690" y="64" width="120" height="34" rx="8" class="box"/>
+      <text x="750" y="86" text-anchor="middle">Card network</text>
+      <line x1="150" y1="98" x2="150" y2="292" class="edge dashed"/>
+      <line x1="450" y1="98" x2="450" y2="292" class="edge dashed"/>
+      <line x1="750" y1="98" x2="750" y2="292" class="edge dashed"/>
+      <line x1="150" y1="140" x2="446" y2="140" class="edge-strong" marker-end="url(#sys-distributed-f1-ah)"/>
+      <text x="300" y="132" text-anchor="middle" class="t-small">POST /charge ₹4,999</text>
+      <line x1="450" y1="170" x2="746" y2="170" class="edge-strong" marker-end="url(#sys-distributed-f1-ah)"/>
+      <text x="600" y="162" text-anchor="middle" class="t-small">charge card</text>
+      <line x1="750" y1="200" x2="454" y2="200" class="edge-strong" marker-end="url(#sys-distributed-f1-ah)"/>
+      <text x="600" y="192" text-anchor="middle" class="t-small t-drill">approved: money moved</text>
+      <line x1="450" y1="230" x2="306" y2="230" class="edge-trap dashed" marker-end="url(#sys-distributed-f1-trap)"/>
+      <line x1="294" y1="222" x2="306" y2="238" class="edge-trap"/>
+      <line x1="294" y1="238" x2="306" y2="222" class="edge-trap"/>
+      <text x="380" y="222" text-anchor="middle" class="t-small t-trap">200 OK</text>
+      <text x="300" y="256" text-anchor="middle" class="t-small t-trap">reply lost</text>
+      <line x1="120" y1="140" x2="120" y2="260" class="edge-trap"/>
+      <line x1="114" y1="140" x2="126" y2="140" class="edge-trap"/>
+      <line x1="114" y1="260" x2="126" y2="260" class="edge-trap"/>
+      <text x="108" y="196" text-anchor="end" class="t-small t-trap">2 s</text>
+      <text x="108" y="212" text-anchor="end" class="t-small t-trap">timeout</text>
+      <text x="150" y="312" text-anchor="middle" class="t-small t-trap">“did it work?”</text>
+      <text x="450" y="344" text-anchor="middle" class="t-small t-muted">request lost · charged but reply lost · still processing: the client sees the same silence in all three</text>
+    </svg>
+  </div>
+  <figcaption><b>A timeout tells you nothing about whether the work happened.</b> Here the customer has been charged, and the client cannot know. Retrying risks a double charge; not retrying risks a lost order. The way out is not a better timeout. It is to make the retry harmless.</figcaption>
+</figure>
+
+<p>Every messaging system picks one of two defaults in the face of this ambiguity:</p>
+
+<dl class="terms">
+  <dt>At-most-once</dt>
+  <dd>Send once and never retry. Nothing is ever duplicated, but some messages are lost. Acceptable for metrics samples, live position updates where a newer one will follow, and anything where “lost” is cheaper than “twice”.</dd>
+  <dt>At-least-once</dt>
+  <dd>Retry until acknowledged. Nothing is lost (while the sender survives), but some messages arrive more than once. This is the default of SQS standard queues, Kinesis and Kafka consumers, Lambda event sources, and almost every webhook provider.</dd>
+  <dt>“Exactly-once”</dt>
+  <dd>Delivery exactly once over an unreliable network is impossible in general, for the reason in the diagram: the sender can never be sure the receiver acted. What systems actually provide is <strong>effectively-once processing</strong> = at-least-once delivery + idempotent (or deduplicated) processing. Kafka’s “exactly-once semantics” (idempotent producers and transactions, since 2017) is real, but it covers reading from and writing to Kafka; the moment your consumer charges a card or writes to DynamoDB, you are back to needing idempotency yourself.</dd>
+</dl>
+
+<p><b>On a call:</b> “Exactly-once delivery isn’t on offer from anyone. We get at-least-once and make the consumer idempotent, which gives us effectively-once.”</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: trusting the word “exactly-once” in a product page</p>
+  <p>When a service advertises exactly-once, read the scope. SQS FIFO queues deduplicate messages with the same deduplication ID within a time window; Kafka transactions cover Kafka-to-Kafka pipelines; Flink’s exactly-once applies to its own state. None of them can stop your consumer from calling an external API twice if it crashes after the call and before recording that it made it. The <a href="sys-aws.html">AWS page</a> has the specific guarantees of the services you use.</p>
+</aside>
+
+<h2 id="idempotency">Idempotency: making the retry harmless</h2>
+
+<p>An operation is <em>idempotent</em> if doing it twice has the same effect as doing it once. Setting a value is idempotent (<code>status = SHIPPED</code>). Incrementing is not (<code>count = count + 1</code>). Appending is not. Charging a card is not. There are three ways to get idempotency, in order of preference:</p>
+
+<ol>
+  <li><strong>Choose naturally idempotent operations.</strong> Write absolute state instead of deltas: “set balance to 900 if version is 7” rather than “subtract 100”. Upserts keyed by a business ID instead of inserts with generated IDs. This is often a modelling change, not a code change: step O of SOLVED.</li>
+  <li><strong>Deduplicate by a unique ID.</strong> Every message carries an ID (event ID, Kinesis sequence number, SQS message ID or, better, a business ID). Record processed IDs in the same store, ideally in the same transaction, as the effect. A DynamoDB conditional write with <code>attribute_not_exists</code> on the ID does the check and the record in one atomic step.</li>
+  <li><strong>Idempotency keys for APIs.</strong> The <em>client</em> generates a unique key per logical operation and sends it with every attempt of that operation. The server remembers key → result and returns the stored result on retries.</li>
+</ol>
+
+<h3 id="idem-keys">Idempotency keys, Stripe-style</h3>
+
+<p>Stripe’s API popularised the third pattern. Its documentation describes it: the client sends an <code>Idempotency-Key</code> header (up to 255 characters, typically a random UUID); the server saves the result of the first request made with that key and returns the same result for later requests with the same key; keys can be removed after they are at least 24 hours old; and a reused key with <em>different</em> parameters is rejected, to catch client bugs. Brandur Leach’s 2017 article “Implementing Stripe-like Idempotency Keys in Postgres” is the best walk-through of building it, and there is an IETF draft standardising the header.</p>
+
+<p>The algorithm has three steps and four cases. The invariant: <strong>for each key, the side effect runs at most once while the key’s record exists, and every retry gets the first attempt’s response.</strong></p>
+
+<ol>
+  <li><strong>Claim the key atomically.</strong> Insert a record <code>{key, status: IN_PROGRESS, fingerprint of the request body}</code> only if no record exists (a conditional insert). Exactly one concurrent attempt can win.</li>
+  <li>If the claim failed, look at the existing record: <em>different fingerprint</em> → reject (422); <em>COMPLETE</em> → return the stored response; <em>IN_PROGRESS</em> → tell the client to retry later (409), because the original is still running.</li>
+  <li>If you won the claim, do the side effect, then store the response and mark the record COMPLETE.</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import json
+import threading
+import time
+from dataclasses import dataclass
+
+
+@dataclass
+class Record:
+    status: str            # "IN_PROGRESS" or "COMPLETE"
+    fingerprint: str       # hash of the request body, to catch key reuse with a new body
+    response: tuple | None
+    expires_at: float
+
+
+class IdempotentEndpoint:
+    """Stripe-style idempotency keys. Invariant: for each key, the side effect runs at
+    most once while the record lives; every retry gets the first attempt's response.
+    The dict + lock stands in for a table with a conditional insert
+    (DynamoDB attribute_not_exists, or SQL INSERT ... ON CONFLICT DO NOTHING)."""
+
+    def __init__(self, side_effect, ttl_s: float = 24 * 3600, clock=time.monotonic):
+        self.side_effect, self.ttl, self.clock = side_effect, ttl_s, clock
+        self.records: dict[str, Record] = {}
+        self.lock = threading.Lock()
+
+    def handle(self, key: str, body: dict) -&gt; tuple[int, dict]:
+        fp = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        now = self.clock()
+        with self.lock:                              # step 1: atomically claim the key
+            rec = self.records.get(key)
+            if rec and rec.expires_at &lt;= now:
+                rec = None                           # expired: treated as a brand-new key
+            if rec is None:
+                self.records[key] = Record("IN_PROGRESS", fp, None, now + self.ttl)
+            elif rec.fingerprint != fp:
+                return 422, {"error": "idempotency key reused with a different body"}
+            elif rec.status == "COMPLETE":
+                return rec.response                  # replay: no second side effect
+            else:
+                return 409, {"error": "original request still in progress; retry later"}
+        try:                                         # step 2: side effect, outside the lock
+            response = (200, self.side_effect(body))
+        except Exception:
+            with self.lock:                          # failed before any effect: allow a retry
+                del self.records[key]
+            raise
+        with self.lock:                              # step 3: record the outcome
+            self.records[key].status, self.records[key].response = "COMPLETE", response
+        return response
+
+
+if __name__ == "__main__":
+    charges = []
+
+    def charge(body: dict) -&gt; dict:
+        time.sleep(0.05)                             # a slow payment provider
+        charges.append(body["amount"])
+        return {"charge_id": f"ch_{len(charges)}", "amount": body["amount"]}
+
+    api = IdempotentEndpoint(charge)
+    results, start = [], threading.Barrier(20)
+
+    def client():
+        start.wait()                                 # 20 retries arrive at the same instant
+        results.append(api.handle("key-123", {"amount": 500}))
+
+    threads = [threading.Thread(target=client) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert len(charges) == 1                         # the customer is charged once
+    assert all(code in (200, 409) for code, _ in results)   # in progress, or the replay
+    assert {str(r) for c, r in results if c == 200} == {str({"charge_id": "ch_1", "amount": 500})}
+    first = api.handle("key-123", {"amount": 500})   # a later retry replays the result
+    assert first == (200, {"charge_id": "ch_1", "amount": 500}) and len(charges) == 1
+    assert api.handle("key-123", {"amount": 900})[0] == 422
+
+    fake_now = [0.0]                                 # TTL: after expiry the key is new again
+    api2 = IdempotentEndpoint(charge, ttl_s=60, clock=lambda: fake_now[0])
+    api2.handle("k", {"amount": 1})
+    fake_now[0] = 61.0
+    api2.handle("k", {"amount": 1})
+    assert charges.count(1) == 2                     # charged twice: TTL must outlive retries
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
+
+public class IdempotencyKeys {
+
+    record Response(int status, String body) {}
+
+    static final class Record {
+        volatile String status;                 // IN_PROGRESS or COMPLETE
+        final String fingerprint;
+        volatile Response response;
+        final long expiresAtMs;
+        Record(String fp, long expiresAtMs) {
+            this.status = "IN_PROGRESS"; this.fingerprint = fp; this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    /** Invariant: per key, the side effect runs at most once while the record lives,
+     *  and every retry receives the first attempt's response. putIfAbsent plays the role
+     *  of a conditional insert in the database. */
+    static final class Endpoint {
+        final ConcurrentHashMap&lt;String, Record&gt; records = new ConcurrentHashMap&lt;&gt;();
+        final Function&lt;String, String&gt; sideEffect;
+        final long ttlMs;
+        final LongSupplier clock;
+
+        Endpoint(Function&lt;String, String&gt; sideEffect, long ttlMs, LongSupplier clock) {
+            this.sideEffect = sideEffect; this.ttlMs = ttlMs; this.clock = clock;
+        }
+
+        Response handle(String key, String body) {
+            String fp = sha256(body);
+            long now = clock.getAsLong();
+            Record mine = new Record(fp, now + ttlMs);
+            Record existing = records.putIfAbsent(key, mine);           // step 1: claim
+            if (existing != null &amp;&amp; existing.expiresAtMs &lt;= now
+                    &amp;&amp; records.replace(key, existing, mine)) {
+                existing = null;                                        // expired: new key
+            }
+            if (existing != null) {
+                if (!existing.fingerprint.equals(fp)) return new Response(422, "key reused with a different body");
+                if ("COMPLETE".equals(existing.status)) return existing.response;   // replay
+                return new Response(409, "original request still in progress; retry later");
+            }
+            String result;
+            try {
+                result = sideEffect.apply(body);                        // step 2: the effect
+            } catch (RuntimeException e) {
+                records.remove(key, mine);                              // nothing happened: allow retry
+                throw e;
+            }
+            mine.response = new Response(200, result);                  // step 3: record outcome
+            mine.status = "COMPLETE";
+            return mine.response;
+        }
+    }
+
+    static String sha256(String s) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        List&lt;String&gt; charges = Collections.synchronizedList(new ArrayList&lt;&gt;());
+        Function&lt;String, String&gt; charge = body -&gt; {
+            try { Thread.sleep(50); } catch (InterruptedException e) { throw new RuntimeException(e); }
+            charges.add(body);
+            return "ch_" + charges.size();
+        };
+        Endpoint api = new Endpoint(charge, 24 * 3600_000L, System::currentTimeMillis);
+        ExecutorService pool = Executors.newFixedThreadPool(20);
+        CountDownLatch start = new CountDownLatch(1);
+        List&lt;Future&lt;Response&gt;&gt; futures = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 20; i++) {
+            futures.add(pool.submit(() -&gt; { start.await(); return api.handle("key-123", "{\"amount\":500}"); }));
+        }
+        start.countDown();                                              // 20 retries at once
+        for (Future&lt;Response&gt; f : futures) {
+            Response r = f.get(5, TimeUnit.SECONDS);
+            check(r.status() == 409 || (r.status() == 200 &amp;&amp; r.body().equals("ch_1")));
+        }
+        pool.shutdown();
+        check(pool.awaitTermination(5, TimeUnit.SECONDS));
+        check(charges.size() == 1);                                     // charged exactly once
+        check(api.handle("key-123", "{\"amount\":500}").body().equals("ch_1"));
+        check(api.handle("key-123", "{\"amount\":900}").status() == 422);
+
+        long[] fakeNow = {0};
+        Endpoint api2 = new Endpoint(charge, 60_000, () -&gt; fakeNow[0]);
+        api2.handle("k", "{\"amount\":1}");
+        fakeNow[0] = 61_000;                                            // after the TTL...
+        api2.handle("k", "{\"amount\":1}");
+        check(charges.stream().filter(b -&gt; b.equals("{\"amount\":1}")).count() == 2);  // ...charged again
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Twenty concurrent retries of the same request produce exactly one charge; the others get 409 or the replayed response. The lock (Python) and <code>putIfAbsent</code> (Java) stand in for a database’s conditional insert; in production the record lives in a table (DynamoDB with a TTL attribute, or Postgres with a unique constraint), never in process memory, for the same reason the Bloom filter failed in <a href="sys-structures.html#worked-dedupe">structures, worked example 2</a>. The last test shows the TTL’s sharp edge: once the record expires, the same key charges again.</p>
+
+<p>Four details separate a correct implementation from one that passes the happy-path test:</p>
+
+<ul>
+  <li><strong>The claim must be atomic.</strong> “Check if the key exists, then insert” as two separate calls lets two concurrent retries both see “absent” and both charge. This is the same check-then-act race as in <a href="conc-foundations.html">races, visibility &amp; deadlock</a>, moved from threads to network calls. Use a conditional write.</li>
+  <li><strong>The crash in the middle.</strong> If the process dies after the side effect and before marking COMPLETE, the record is stuck IN_PROGRESS. Retries get 409 forever, or, if you expire IN_PROGRESS records, a retry re-runs the side effect. The dependable fix is to make the side effect <em>itself</em> idempotent by passing the key downstream (Stripe and most payment providers accept one) or to write the effect and the COMPLETE status in one database transaction when the effect is local.</li>
+  <li><strong>The TTL must outlive every retry.</strong> A client that retries for up to 1 hour needs keys kept for more than 1 hour. If a message can sit in a dead-letter queue for 14 days and be redriven, a 24-hour TTL does not protect it.</li>
+  <li><strong>Fingerprint the body.</strong> Otherwise a client bug that reuses a key for a different request silently returns the old response.</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: you probably don’t have to write this yourself</p>
+  <p>Powertools for AWS Lambda (available for Python, Java, TypeScript and .NET) includes an idempotency utility that implements this pattern with a DynamoDB table: it hashes a chosen part of the event as the key, stores the in-progress and completed states with an expiry, and returns the stored result on repeats. <b>Use it:</b> before building idempotency for a Lambda handler, check whether the utility covers your case, and read its documentation’s section on what happens when the function times out mid-flight. It is the same crash-in-the-middle problem described above.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Back to the hook: the payment call timed out after 2 s. Should the client retry? Give the complete answer.</span></summary>
+  <div class="a">
+    <p><strong>Retry only if the request carries an idempotency key that the provider honours, and reuse the same key on every attempt.</strong> Then the retry either performs the charge (if the first attempt never arrived) or returns the first attempt’s result (if it did), and the customer is charged once either way. Without a key, a blind retry risks a double charge, and not retrying risks an order marked failed while the money moved. In that case, do not retry the charge; query the provider for the status of the payment (by your own order reference) and reconcile. Either way: back off with jitter, cap the attempts, and make the timeout long enough that you are not routinely retrying work that was merely slow. “Yes” and “no” were both incomplete because the real answer is a precondition: <em>retry if and only if the operation is idempotent</em>.</p>
+  </div>
+</details>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>“A timeout doesn’t tell us whether the charge happened. We can retry safely only if we send the same idempotency key each time. If the provider doesn’t support keys, we shouldn’t retry the charge; we should look it up by order reference and reconcile.”</p>
+</aside>
+
+<h2 id="retries">Retries, backoff, jitter, timeouts and budgets</h2>
+
+<p>Once a retry is safe, the next question is <em>when</em>. Immediate retries hit a struggling service at the worst time. Fixed-interval retries from many clients arrive in synchronised waves. In 2015, Marc Brooker of AWS published “Exponential Backoff And Jitter” on the AWS Architecture Blog, simulating clients contending for a shared resource. His result: exponential backoff alone still produces clusters of retries, and adding randomness (“jitter”) dramatically cuts both the total number of calls and the time to finish. The recommended form, <strong>full jitter</strong>:</p>
+
+<p><span class="math">sleep = random(0, min(cap, base × 2<sup>attempt</sup>))</span></p>
+
+<p>He also compared <em>equal jitter</em> (keep half the exponential delay, randomise the other half) and <em>decorrelated jitter</em> (<span class="math">sleep = min(cap, random(base, previous_sleep × 3))</span>); both full and decorrelated jitter performed well, and full jitter is the simplest. The simulation below reproduces the effect in miniature: 200 clients hit a server that can accept 4 calls per millisecond.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from collections import defaultdict
+
+BASE_MS, CAP_MS = 10, 10_000
+
+
+def no_jitter(attempt: int, rng: random.Random) -&gt; int:
+    return min(CAP_MS, BASE_MS * 2 ** attempt)
+
+
+def full_jitter(attempt: int, rng: random.Random) -&gt; int:
+    """Brooker (AWS Architecture Blog, 2015): sleep = random(0, min(cap, base * 2^attempt))."""
+    return rng.randint(0, min(CAP_MS, BASE_MS * 2 ** attempt))
+
+
+def equal_jitter(attempt: int, rng: random.Random) -&gt; int:
+    """Keep half the backoff, randomise the other half."""
+    t = min(CAP_MS, BASE_MS * 2 ** attempt)
+    return t // 2 + rng.randint(0, t // 2)
+
+
+def simulate(policy, clients: int = 200, capacity_per_ms: int = 4, seed: int = 1):
+    """All clients call at t=0. The server accepts `capacity_per_ms` calls in each
+    millisecond and rejects the rest; a rejected client backs off and retries.
+    Returns (total calls made, ms until every client has succeeded)."""
+    rng = random.Random(seed)
+    schedule = defaultdict(list)          # ms -&gt; clients calling then
+    schedule[0] = list(range(clients))
+    attempts = [0] * clients
+    calls, done, t = 0, 0, 0
+    while done &lt; clients:
+        arrivals = schedule.pop(t, [])
+        rng.shuffle(arrivals)
+        calls += len(arrivals)
+        done += min(len(arrivals), capacity_per_ms)
+        for c in arrivals[capacity_per_ms:]:    # rejected: back off and retry
+            schedule[t + 1 + policy(attempts[c], rng)].append(c)
+            attempts[c] += 1
+        t += 1
+    return calls, t
+
+
+if __name__ == "__main__":
+    rng = random.Random(0)
+    for a in range(8):                           # delays stay inside their window
+        assert 0 &lt;= full_jitter(a, rng) &lt;= min(CAP_MS, BASE_MS * 2 ** a)
+        t = min(CAP_MS, BASE_MS * 2 ** a)
+        assert t // 2 &lt;= equal_jitter(a, rng) &lt;= t
+    results = {}
+    for name, policy in [("no jitter", no_jitter), ("equal jitter", equal_jitter),
+                         ("full jitter", full_jitter)]:
+        calls, finish = simulate(policy)
+        results[name] = (calls, finish)
+        print(f"{name:13}: {calls:5} calls, all done after {finish:5} ms")
+    # Without jitter, rejected clients retry in lockstep and collide again every time.
+    assert results["full jitter"][0] * 3 &lt; results["no jitter"][0]
+    assert results["full jitter"][1] &lt; results["no jitter"][1]
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+import java.util.function.BiFunction;
+
+public class BackoffJitter {
+    static final long BASE_MS = 10, CAP_MS = 10_000;
+
+    static long window(int attempt) {
+        return Math.min(CAP_MS, BASE_MS &lt;&lt; Math.min(attempt, 30));
+    }
+
+    static long noJitter(int attempt, Random rng) { return window(attempt); }
+
+    /** Brooker (AWS Architecture Blog, 2015): random between 0 and the exponential window. */
+    static long fullJitter(int attempt, Random rng) {
+        return (long) (rng.nextDouble() * (window(attempt) + 1));
+    }
+
+    static long equalJitter(int attempt, Random rng) {
+        long t = window(attempt);
+        return t / 2 + (long) (rng.nextDouble() * (t / 2 + 1));
+    }
+
+    /** Server accepts `capacity` calls per ms; rejected clients back off. Returns {calls, finishMs}. */
+    static long[] simulate(BiFunction&lt;Integer, Random, Long&gt; policy, int clients, int capacity, long seed) {
+        Random rng = new Random(seed);
+        TreeMap&lt;Long, List&lt;Integer&gt;&gt; schedule = new TreeMap&lt;&gt;();
+        List&lt;Integer&gt; first = new ArrayList&lt;&gt;();
+        for (int c = 0; c &lt; clients; c++) first.add(c);
+        schedule.put(0L, first);
+        int[] attempts = new int[clients];
+        long calls = 0, t = 0;
+        int done = 0;
+        while (done &lt; clients) {
+            List&lt;Integer&gt; arrivals = schedule.remove(t);
+            if (arrivals != null) {
+                Collections.shuffle(arrivals, rng);
+                calls += arrivals.size();
+                done += Math.min(arrivals.size(), capacity);
+                for (int i = capacity; i &lt; arrivals.size(); i++) {   // rejected: retry later
+                    int c = arrivals.get(i);
+                    long at = t + 1 + policy.apply(attempts[c], rng);
+                    schedule.computeIfAbsent(at, k -&gt; new ArrayList&lt;&gt;()).add(c);
+                    attempts[c]++;
+                }
+            }
+            t++;
+        }
+        return new long[]{calls, t};
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(0);
+        for (int a = 0; a &lt; 8; a++) {
+            long f = fullJitter(a, rng), e = equalJitter(a, rng);
+            check(f &gt;= 0 &amp;&amp; f &lt;= window(a));
+            check(e &gt;= window(a) / 2 &amp;&amp; e &lt;= window(a));
+        }
+        long[] none = simulate(BackoffJitter::noJitter, 200, 4, 1);
+        long[] equal = simulate(BackoffJitter::equalJitter, 200, 4, 1);
+        long[] full = simulate(BackoffJitter::fullJitter, 200, 4, 1);
+        System.out.printf("no jitter   : %5d calls, done after %6d ms%n", none[0], none[1]);
+        System.out.printf("equal jitter: %5d calls, done after %6d ms%n", equal[0], equal[1]);
+        System.out.printf("full jitter : %5d calls, done after %6d ms%n", full[0], full[1]);
+        check(full[0] * 3 &lt; none[0] &amp;&amp; full[1] &lt; none[1]);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Without jitter, every rejected client retries at exactly the same moment, collides again, and the waves only thin by 4 per round: about 5,100 calls and several minutes of simulated time, as the backoff grows to its cap. With full jitter, retries spread across each window, most land in a free slot, and everyone is done in about 100 ms with roughly 670 calls. The exact numbers depend on the parameters; the order-of-magnitude gap does not.</p>
+
+<h3 id="timeouts">Timeouts and deadline propagation</h3>
+
+<p>A retry policy is only as good as the timeout that triggers it. Three rules:</p>
+
+<ol>
+  <li><strong>Set every timeout explicitly.</strong> Many HTTP clients and SDKs default to very long or infinite timeouts. An infinite timeout is a decision to let a slow dependency consume all your threads or concurrency (Little’s Law, from <a href="sys-napkin.html#little">napkin math</a>).</li>
+  <li><strong>Base it on the dependency’s latency distribution.</strong> A timeout a little above the dependency’s p99 or p99.9 under normal load means you only abandon calls that are genuinely stuck. A timeout at its p50 means you retry half your calls and double its load.</li>
+  <li><strong>Nest them inward.</strong> If the caller gives up at 3 s, the callee working on that request at 4 s is wasting effort. Each layer’s timeout should be shorter than its caller’s. Better still, <strong>propagate a deadline</strong>: the edge sets “this request must finish by 12:00:03.000”, passes it along, and every layer checks the remaining budget before starting expensive work. gRPC carries a deadline with each call for exactly this reason.</li>
+</ol>
+
+<p>In the serverless world, these rules show up as concrete knobs (a Lambda function timeout, an SDK’s connect and read timeouts, an SQS visibility timeout that must comfortably exceed the function timeout so that a message is not redelivered while still being processed). The <a href="sys-aws.html">AWS page</a> gives the recommended relationships.</p>
+
+<h3 id="budgets">Retry budgets</h3>
+
+<p>Backoff spreads retries out; it does not limit how many there are. When a dependency is really down, every client retrying three times quadruples its load (and with retries at several layers, multiplies it: three layers of 3 attempts each give 3 × 3 × 3 = 27, as <a href="sys-napkin.html#retries">napkin math</a> shows). A <strong>retry budget</strong> caps retries as a fraction of traffic: the Google SRE book describes clients that only retry while retries are under about 10% of their requests. AWS SDKs’ standard retry mode has a client-side retry quota with the same purpose. When the budget is exhausted, requests fail fast, and the dependency gets room to recover.</p>
+
+<p><b>On a call:</b> “Retries are fine if the call is idempotent, they back off with jitter, and there’s a budget. Without the budget, retries turn a partial outage into a full one.”</p>
+
+<details class="think">
+  <summary><span class="q">A downstream service returns HTTP 429 (Too Many Requests) with a <code>Retry-After: 30</code> header. Your client’s policy is “retry up to 3 times with full jitter, base 100 ms”. What should it do?</span></summary>
+  <div class="a">
+    <p>Respect <code>Retry-After</code>: wait at least 30 seconds, not 100 ms. A 429 is the server telling you its capacity is exhausted; retrying within milliseconds adds load to exactly the resource that is overloaded, and three quick retries are three more 429s. Generally: retry quickly only on errors that are likely transient <em>and</em> not caused by load (a dropped connection); back off much harder on throttling; and do not retry at all on client errors (400, 403, 404, 422), which will fail identically. If the caller cannot wait 30 seconds, fail fast and let the request be retried later from a queue.</p>
+  </div>
+</details>
+
+<h2 id="ordering">Ordering: what “before” means when there is no global clock</h2>
+
+<p>Your consumer receives “order cancelled” and then “order placed” for the same order. Do you end up with a live order? It depends on whether your system guarantees order, and for which messages.</p>
+
+<h3 id="per-key">Per-key ordering is the practical answer</h3>
+
+<p>A <em>total order</em> (every consumer sees every message in one global sequence) requires funnelling everything through one sequencer, which caps throughput at what one node can do. Partitioned logs make a different deal: <strong>order is guaranteed within a partition, and nothing is promised across partitions.</strong> Kafka orders within a partition. Kinesis orders within a shard, and records with the same partition key go to the same shard. SQS FIFO orders within a message group. So the design move is to choose the partition key so that <em>everything that must be ordered relative to each other shares a key</em>: all events for one order, one account, one match. Events for different orders can be processed in parallel, in any relative order, because nothing depends on it.</p>
+
+<p>Order can still be broken after the log, by your own code:</p>
+<ul>
+  <li>A consumer that processes a batch in parallel threads, or with an async fan-out, loses the order within the batch.</li>
+  <li>A failed message retried later (or sent to a dead-letter queue and redriven next week) arrives after messages that were behind it.</li>
+  <li>Two producers writing for the same key from different machines have no order between them at all, until the log assigns one.</li>
+</ul>
+
+<p>The defensive fix is to make the consumer <strong>order-tolerant</strong>: every event carries a per-key sequence number or version, and the consumer applies an update only if it is newer than what it has stored. In DynamoDB that is a conditional write: “update status to CANCELLED, set version = 8, if version &lt; 8”. Stale and duplicate events become no-ops. This is the invariant “stored version only increases”, a fuel gauge running in reverse.</p>
+
+<p><b>On a call:</b> “We get ordering per partition key, not globally. So the key has to be the thing whose events must stay in order, and the consumer should still reject anything older than what it has.”</p>
+
+<h3 id="lamport">Lamport clocks: ordering without clocks</h3>
+
+<p>In 1978, Leslie Lamport (“Time, Clocks, and the Ordering of Events in a Distributed System”, <em>Communications of the ACM</em>) asked what “happened before” can mean without a shared clock. His answer: event a <em>happened before</em> b (written a → b) if they are on the same process and a came first, or a is the sending of a message and b its receipt, or there is a chain of such steps from a to b. If neither a → b nor b → a, the events are <em>concurrent</em>: no information could have flowed between them, so no observer can say which came first.</p>
+
+<p>A <strong>Lamport clock</strong> is one counter per process: increment it on every event; attach it to every message; on receipt, set it to max(own, received) and then increment. It guarantees: if a → b then L(a) &lt; L(b). The converse is false: L(a) &lt; L(b) does not mean a happened before b. Lamport timestamps (with the process ID as a tie-breaker) give a <em>total order consistent with causality</em>, which is enough for things like ordering operations in a replicated log, but they cannot tell you whether two events were concurrent.</p>
+
+<p>A <strong>vector clock</strong> (Colin Fidge and Friedemann Mattern, both 1988) keeps one counter per process. It gives the full answer: a → b exactly when a’s vector is ≤ b’s in every entry and different in at least one; otherwise they are concurrent. The cost is a vector per message that grows with the number of processes. Amazon’s 2007 Dynamo paper used vector clocks to detect conflicting writes so they could be reconciled.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+class Process:
+    """Each process keeps a Lamport clock (one integer) and a vector clock
+    (one integer per process). Rules:
+      local event or send: tick your own entry
+      receive: take the max with the message's clock, then tick."""
+
+    def __init__(self, pid: int, n: int):
+        self.pid, self.lamport, self.vector = pid, 0, [0] * n
+
+    def tick(self) -&gt; tuple[int, tuple]:
+        self.lamport += 1
+        self.vector[self.pid] += 1
+        return self.lamport, tuple(self.vector)
+
+    def receive(self, msg_lamport: int, msg_vector: tuple) -&gt; tuple[int, tuple]:
+        self.lamport = max(self.lamport, msg_lamport)
+        self.vector = [max(a, b) for a, b in zip(self.vector, msg_vector)]
+        return self.tick()
+
+
+def vc_before(a: tuple, b: tuple) -&gt; bool:
+    """a happened-before b  iff  a &lt;= b in every entry and a != b."""
+    return all(x &lt;= y for x, y in zip(a, b)) and a != b
+
+
+def run(n: int, steps: int, rng: random.Random):
+    procs = [Process(i, n) for i in range(n)]
+    events = []                     # (pid, lamport, vector)
+    edges = []                      # happened-before edges: program order + messages
+    last = [None] * n
+    in_flight = []                  # (send event index, destination)
+    for _ in range(steps):
+        p = rng.randrange(n)
+        kind = rng.random()
+        if in_flight and kind &lt; 0.35:
+            src, dst = in_flight.pop(rng.randrange(len(in_flight)))
+            p = dst
+            stamp = procs[p].receive(events[src][1], events[src][2])
+            edges.append((src, len(events)))
+        else:
+            stamp = procs[p].tick()
+            if kind &lt; 0.7:
+                in_flight.append((len(events), rng.choice([q for q in range(n) if q != p])))
+        if last[p] is not None:
+            edges.append((last[p], len(events)))
+        last[p] = len(events)
+        events.append((p, *stamp))
+    return events, edges
+
+
+def reachable(n_events: int, edges) -&gt; list[set]:
+    succ = [[] for _ in range(n_events)]
+    for a, b in edges:
+        succ[a].append(b)
+    reach = [set() for _ in range(n_events)]
+    for a in reversed(range(n_events)):        # edges always point forward in time
+        for b in succ[a]:
+            reach[a] |= {b} | reach[b]
+    return reach
+
+
+if __name__ == "__main__":
+    rng = random.Random(9)
+    concurrent_but_ordered = 0
+    for _ in range(50):
+        events, edges = run(n=3, steps=40, rng=rng)
+        hb = reachable(len(events), edges)       # ground truth: paths in the event graph
+        for a in range(len(events)):
+            for b in range(len(events)):
+                if a == b:
+                    continue
+                truth = b in hb[a]
+                if truth:
+                    assert events[a][1] &lt; events[b][1]     # Lamport: a -&gt; b implies L(a) &lt; L(b)
+                assert vc_before(events[a][2], events[b][2]) == truth   # vectors: iff
+                if not truth and a not in hb[b] and events[a][1] &lt; events[b][1]:
+                    concurrent_but_ordered += 1
+    # The converse fails for Lamport clocks: smaller timestamp does NOT mean "happened first".
+    assert concurrent_but_ordered &gt; 0
+    print(f"{concurrent_but_ordered} concurrent pairs had different Lamport timestamps")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class LogicalClocks {
+
+    static final class Process {
+        final int pid;
+        long lamport;
+        final long[] vector;
+        Process(int pid, int n) { this.pid = pid; this.vector = new long[n]; }
+
+        Event tick() {                         // local event or send
+            lamport++;
+            vector[pid]++;
+            return new Event(pid, lamport, vector.clone());
+        }
+
+        Event receive(Event msg) {             // merge with the sender's clock, then tick
+            lamport = Math.max(lamport, msg.lamport());
+            for (int i = 0; i &lt; vector.length; i++) vector[i] = Math.max(vector[i], msg.vector()[i]);
+            return tick();
+        }
+    }
+
+    record Event(int pid, long lamport, long[] vector) {}
+
+    /** a happened-before b iff a &lt;= b entrywise and a != b. */
+    static boolean vcBefore(long[] a, long[] b) {
+        boolean strictly = false;
+        for (int i = 0; i &lt; a.length; i++) {
+            if (a[i] &gt; b[i]) return false;
+            if (a[i] &lt; b[i]) strictly = true;
+        }
+        return strictly;
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(9);
+        int n = 3, concurrentButOrdered = 0;
+        for (int trial = 0; trial &lt; 50; trial++) {
+            Process[] procs = new Process[n];
+            for (int i = 0; i &lt; n; i++) procs[i] = new Process(i, n);
+            List&lt;Event&gt; events = new ArrayList&lt;&gt;();
+            List&lt;int[]&gt; edges = new ArrayList&lt;&gt;();
+            List&lt;int[]&gt; inFlight = new ArrayList&lt;&gt;();      // {send event index, destination}
+            int[] last = {-1, -1, -1};
+            for (int step = 0; step &lt; 40; step++) {
+                int p = rng.nextInt(n);
+                double kind = rng.nextDouble();
+                Event e;
+                if (!inFlight.isEmpty() &amp;&amp; kind &lt; 0.35) {
+                    int[] m = inFlight.remove(rng.nextInt(inFlight.size()));
+                    p = m[1];
+                    e = procs[p].receive(events.get(m[0]));
+                    edges.add(new int[]{m[0], events.size()});
+                } else {
+                    e = procs[p].tick();
+                    if (kind &lt; 0.7) inFlight.add(new int[]{events.size(), (p + 1 + rng.nextInt(n - 1)) % n});
+                }
+                if (last[p] &gt;= 0) edges.add(new int[]{last[p], events.size()});
+                last[p] = events.size();
+                events.add(e);
+            }
+            int m = events.size();                  // ground truth: reachability in the event graph
+            boolean[][] hb = new boolean[m][m];
+            List&lt;List&lt;Integer&gt;&gt; succ = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; m; i++) succ.add(new ArrayList&lt;&gt;());
+            for (int[] ed : edges) succ.get(ed[0]).add(ed[1]);
+            for (int a = m - 1; a &gt;= 0; a--)
+                for (int b : succ.get(a)) {
+                    hb[a][b] = true;
+                    for (int c = 0; c &lt; m; c++) if (hb[b][c]) hb[a][c] = true;
+                }
+            for (int a = 0; a &lt; m; a++)
+                for (int b = 0; b &lt; m; b++) {
+                    if (a == b) continue;
+                    Event ea = events.get(a), eb = events.get(b);
+                    if (hb[a][b]) check(ea.lamport() &lt; eb.lamport());          // Lamport: one way only
+                    check(vcBefore(ea.vector(), eb.vector()) == hb[a][b]);    // vectors: both ways
+                    if (!hb[a][b] &amp;&amp; !hb[b][a] &amp;&amp; ea.lamport() &lt; eb.lamport()) concurrentButOrdered++;
+                }
+        }
+        check(concurrentButOrdered &gt; 0);
+        System.out.println(concurrentButOrdered + " concurrent pairs had different Lamport timestamps");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The test builds random runs of 3 processes exchanging messages, computes the true happened-before relation by graph reachability (program order plus message edges), and checks both claims against it: Lamport clocks respect happened-before in one direction only; vector clocks capture it exactly. It also counts thousands of <em>concurrent</em> pairs that nevertheless have different Lamport timestamps, which is the reason you cannot use a Lamport timestamp to decide “which write came first” between independent clients.</p>
+
+<p><b>On a call:</b> “Timestamps from different machines can’t tell us which write came first. If we need causality, we need a version or a logical clock per key, not wall time.”</p>
+
+<h2 id="dual-write">The dual-write problem and the transactional outbox</h2>
+
+<p>A service saves an order to its database and then publishes <code>OrderPlaced</code> to a stream so other services can react. Two writes to two systems. What if the process crashes between them?</p>
+
+<ul>
+  <li>Database first, then publish: crash in between leaves an order that nobody downstream ever hears about.</li>
+  <li>Publish first, then database: crash in between announces an order that does not exist.</li>
+  <li>“Wrap both in a try/catch and undo on failure”: the undo can fail too, and the publish might have succeeded even though the client saw a timeout (the ambiguity diagram again).</li>
+</ul>
+
+<p>There is no ordering of two independent writes that survives a crash between them. The <strong>transactional outbox</strong> pattern removes the second write from the critical path. In the same database transaction as the order, insert a row into an <code>outbox</code> table describing the event. The transaction makes them atomic: either both exist or neither does. A separate relay process reads the outbox and publishes each event, marking it sent. The relay may publish an event twice (crash after publish, before marking), so delivery is at-least-once and consumers must be idempotent, which you now know how to do.</p>
+
+<p>In AWS terms, DynamoDB Streams is a built-in outbox: every committed item change appears in the stream, in order per item, and a Lambda can publish from it. That is <em>change data capture</em> (CDC), the general form of the idea: let the database’s own log be the source of events. The pattern, its variants and the saga pattern built on top of it are in <a href="patterns-resilience.html">architecture &amp; resilience patterns</a>.</p>
+
+<p><b>On a call:</b> “Writing to the database and the stream separately can always fail in the middle. Put the event in the same transaction as the data, an outbox or the table’s change stream, and publish from there at-least-once.”</p>
+
+<details class="think">
+  <summary><span class="q">A Lambda processes an SQS message by writing a row to DynamoDB and then sending an email through an external API. It crashes after the DynamoDB write. SQS redelivers. What happens, and how do you fix it?</span></summary>
+  <div class="a">
+    <p>On redelivery the Lambda runs from the top. If the DynamoDB write is an unconditional put of the same item, it is harmlessly repeated, and then the email is sent: fine, one email. But if the crash happened <em>after</em> the email and before the message was deleted, the redelivery sends a second email. The DynamoDB write is idempotent; the email is not. Fixes: record “email sent for message X” with a conditional write before (or as part of) sending, pass an idempotency key to the email provider if it supports one, or split the work: the first step writes the row (idempotently), and the row’s stream event triggers a separate, idempotent email step. Each step then has exactly one non-idempotent effect, guarded by exactly one key.</p>
+  </div>
+</details>
+
+<h2 id="consistency">Consistency models in plain words</h2>
+
+<p>“Consistent” is one of the most overloaded words in engineering. When someone says a store is consistent, ask: what would a user <em>see</em>? Here are the models you will meet, strongest first, each described by what can and cannot happen.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Model</th><th>Promise</th><th>What a user would see</th><th>Where you meet it</th></tr></thead>
+  <tbody>
+    <tr><td><b>Linearizable</b></td><td>Every operation appears to take effect at one instant between its start and end, consistent with real time. The system behaves like a single copy.</td><td>Once anyone has seen the new value, everyone who reads afterwards sees it too. No “I saw it, refresh, it’s gone”.</td><td>Consensus-backed stores (etcd, ZooKeeper for writes), single-leader databases reading from the leader. DynamoDB’s strongly consistent reads, which AWS describes as reflecting all writes that succeeded before the read, give this per item.</td></tr>
+    <tr><td><b>Sequential</b></td><td>All clients see operations in the same order, and each client’s own operations in its program order, but that order need not match real time.</td><td>Everyone agrees on the story; the story might lag slightly behind the wall clock.</td><td>Mostly in theory and in CPU memory models.</td></tr>
+    <tr><td><b>Causal</b></td><td>If one operation could have influenced another, everyone sees them in that order. Concurrent operations may be seen in different orders.</td><td>A reply never appears before the comment it replies to. Two unrelated comments may appear in different orders for different people.</td><td>Some geo-replicated databases; the target of many collaborative apps.</td></tr>
+    <tr><td><b>Read-your-writes</b></td><td>A client always sees its own earlier writes.</td><td>You update your profile, refresh, and see the update, even if other people still see the old one for a moment.</td><td>Session guarantees; often provided by routing a user’s reads to the leader for a short time after they write.</td></tr>
+    <tr><td><b>Monotonic reads</b></td><td>A client never sees time go backwards.</td><td>Once you have seen 10 comments, a refresh never shows 9.</td><td>Sticky routing to one replica.</td></tr>
+    <tr><td><b>Eventual</b></td><td>If writes stop, all replicas converge to the same value eventually. No bound on when, and no promise about what you see before then.</td><td>You may read stale data, and two reads in a row may disagree.</td><td>DynamoDB’s default (eventually consistent) reads, DNS, most caches, asynchronous replicas.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Maurice Herlihy and Jeannette Wing defined linearizability in 1990. The practical point: <strong>the weaker the model, the more of the reasoning moves into your application code.</strong> With eventual consistency, “read the balance, check it is enough, write the new balance” is a bug unless the write is conditional on the version you read.</p>
+
+<p><b>On a call:</b> “The question isn’t whether it’s consistent; it’s what a user can see. Can they read their own write? Can they see time go backwards? Which of those would break the feature?”</p>
+
+<h2 id="cap">CAP and PACELC, stated correctly</h2>
+
+<p>The CAP theorem (Eric Brewer’s conjecture at PODC 2000; proved by Seth Gilbert and Nancy Lynch in 2002) is usually quoted as “consistency, availability, partition tolerance: pick two”. That phrasing misleads, because partition tolerance is not optional: networks partition whether you choose it or not. The correct statement:</p>
+
+<p><strong>When a network partition happens, a system must choose between consistency (here meaning linearizability) and availability (every request to a non-failed node gets a non-error response).</strong> A CP system refuses some requests on the minority side of the partition to stay consistent. An AP system answers everywhere and accepts that answers may be stale or conflicting, to be reconciled later.</p>
+
+<p>CAP says nothing about the 99.9% of the time when there is no partition. Daniel Abadi’s <strong>PACELC</strong> (IEEE Computer, 2012) fills the gap: if there is a <b>P</b>artition, choose <b>A</b>vailability or <b>C</b>onsistency; <b>E</b>lse (normal operation), choose <b>L</b>atency or <b>C</b>onsistency. Strong consistency costs coordination (waiting for a quorum or a leader) on <em>every</em> request, partition or not. That everyday latency cost is usually the trade-off you are actually making.</p>
+
+<p><b>On a call:</b> “CAP only bites during a partition, and then we choose between refusing requests and serving possibly stale data. The everyday trade-off is PACELC’s: strong consistency costs latency on every request.”</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: labelling whole databases “CP” or “AP”</p>
+  <p>Most real systems offer different guarantees per operation or per configuration: DynamoDB has eventually and strongly consistent reads; Cassandra’s guarantees depend on the consistency level you pass on each query; a Postgres primary is linearizable while its asynchronous replicas are not. Labels on whole products hide the knob you actually have to set. Ask “which reads, at which setting, during which failure?”</p>
+</aside>
+
+<h2 id="quorums">Quorums: R + W &gt; N</h2>
+
+<p>Keep N copies of each item. Acknowledge a write once W replicas have it. Answer a read from R replicas and take the newest version among them. If <strong>R + W &gt; N</strong>, every read set shares at least one replica with every write set, so every read sees at least one copy of the latest acknowledged write. This is the <a href="moves-proof.html">pigeonhole principle</a>: R + W slots among N nodes cannot all be different nodes.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 290" role="img" aria-label="Five replicas n1 to n5. The write quorum is n1, n2 and n3. The read quorum is n3, n4 and n5. They overlap at n3, which holds the latest write, so the read sees it. With N equals 5 and R plus W equals 6, any read set must overlap any write set.">
+      <text x="16" y="28" class="t-title">Why R + W &gt; N works: the sets must overlap</text>
+      <text x="16" y="48" class="t-small t-muted">N = 5, W = 3, R = 3: 3 + 3 = 6 &gt; 5, so at least one node is in both</text>
+      <text x="166" y="104" class="t-small t-accent">write quorum: W = 3 acknowledged</text>
+      <rect x="166" y="114" width="328" height="112" rx="14" class="edge-accent dashed"/>
+      <rect x="406" y="126" width="328" height="88" rx="14" class="edge-drill dashed"/>
+      <circle cx="210" cy="170" r="34" class="box"/><text x="210" y="175" text-anchor="middle">n1</text>
+      <circle cx="330" cy="170" r="34" class="box"/><text x="330" y="175" text-anchor="middle">n2</text>
+      <circle cx="450" cy="170" r="34" class="box-trap"/><text x="450" y="175" text-anchor="middle">n3</text>
+      <circle cx="570" cy="170" r="34" class="box"/><text x="570" y="175" text-anchor="middle">n4</text>
+      <circle cx="690" cy="170" r="34" class="box"/><text x="690" y="175" text-anchor="middle">n5</text>
+      <text x="734" y="244" text-anchor="end" class="t-small t-drill">read quorum: R = 3 asked</text>
+      <text x="450" y="270" text-anchor="middle" class="t-small t-trap">n3 is in both: the read sees version 8</text>
+    </svg>
+  </div>
+  <figcaption><b>The overlap is forced, not lucky.</b> Any 3 of 5 nodes and any other 3 of 5 nodes must share at least one, because there are only 5 nodes. The read collects versions from n3, n4 and n5, and keeps the newest, which n3 has. With R = 2 and W = 3, the read set n4, n5 could miss the write entirely.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">from itertools import combinations
+
+
+def always_overlap(n: int, r: int, w: int) -&gt; bool:
+    """Brute force: does EVERY read set of size r share a node with EVERY write set of size w?"""
+    nodes = range(n)
+    return all(set(rs) &amp; set(ws) for rs in combinations(nodes, r) for ws in combinations(nodes, w))
+
+
+def failures_tolerated(n: int) -&gt; int:
+    """A majority quorum needs floor(n/2) + 1 live nodes; the rest may fail."""
+    return n - (n // 2 + 1)
+
+
+if __name__ == "__main__":
+    for n in range(1, 8):
+        for r in range(1, n + 1):
+            for w in range(1, n + 1):
+                # Pigeonhole: r + w &gt; n slots among n nodes forces a shared node.
+                assert always_overlap(n, r, w) == (r + w &gt; n), (n, r, w)
+    assert [failures_tolerated(n) for n in range(1, 8)] == [0, 0, 1, 1, 2, 2, 3]
+    print("N=3 tolerates 1, N=4 tolerates 1, N=5 tolerates 2")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">public class QuorumOverlap {
+
+    /** Brute force over bitmasks: does every r-subset intersect every w-subset of n nodes? */
+    static boolean alwaysOverlap(int n, int r, int w) {
+        for (int rs = 0; rs &lt; (1 &lt;&lt; n); rs++) {
+            if (Integer.bitCount(rs) != r) continue;
+            for (int ws = 0; ws &lt; (1 &lt;&lt; n); ws++) {
+                if (Integer.bitCount(ws) == w &amp;&amp; (rs &amp; ws) == 0) return false;  // disjoint pair found
+            }
+        }
+        return true;
+    }
+
+    static int failuresTolerated(int n) {
+        return n - (n / 2 + 1);                 // majority = floor(n/2) + 1
+    }
+
+    public static void main(String[] args) {
+        for (int n = 1; n &lt;= 7; n++)
+            for (int r = 1; r &lt;= n; r++)
+                for (int w = 1; w &lt;= n; w++)
+                    check(alwaysOverlap(n, r, w) == (r + w &gt; n));   // pigeonhole
+        int[] expected = {0, 0, 1, 1, 2, 2, 3};
+        for (int n = 1; n &lt;= 7; n++) check(failuresTolerated(n) == expected[n - 1]);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Brute force over every read set and write set for N up to 7 confirms that “every pair overlaps” holds exactly when R + W &gt; N. The same arithmetic gives majority quorums their fault tolerance: N = 3 survives 1 failure, N = 4 still only 1, N = 5 survives 2. Checking a theorem by brute force over small cases is step L of SOLVED, and it is how you should test any claim like this before relying on it.</p>
+
+<p>Common settings: N = 3 with W = 2 and R = 2 (overlap, tolerates one slow or failed node for both reads and writes); W = N, R = 1 (fast reads, but one failed node blocks writes); W = 1, R = N (the reverse). Lower R and W mean lower latency and higher availability, and give up the overlap.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: R + W &gt; N is not the whole story</p>
+  <p>Overlap guarantees a read <em>contacts</em> a replica with the latest acknowledged write. It does not by itself give linearizability. Concurrent writes still need a rule for which version wins (and last-write-wins by timestamp can silently drop a write when clocks skew). A write that failed after reaching some replicas may or may not appear later. And “sloppy quorums” (accepting writes on stand-in nodes during failures, as Dynamo-style systems can) break the overlap guarantee. Treat quorum arithmetic as necessary, not sufficient.</p>
+</aside>
+
+<p><b>On a call:</b> “With three replicas, writing to two and reading from two guarantees the read touches the latest write. It doesn’t resolve concurrent writes; we still need versions for that.”</p>
+
+<h2 id="consensus">Consensus: Raft in plain words</h2>
+
+<p>Sometimes eventual agreement is not enough. Exactly one node must be the leader. A configuration change must be seen in the same order by everyone. A lock must have one owner. These need <em>consensus</em>: a group of nodes agreeing on a sequence of values, such that once a value is decided it is never undone, even if some nodes crash.</p>
+
+<p>Paxos (Lamport, published 1998) solved it first and is famously hard to follow. Diego Ongaro and John Ousterhout designed <strong>Raft</strong> (USENIX ATC 2014, “In Search of an Understandable Consensus Algorithm”) to be teachable. It is what runs inside etcd (and so Kubernetes), Consul, CockroachDB and TiKV, and Kafka’s KRaft mode uses a Raft-based protocol. The 2022 DynamoDB paper describes each partition’s replicas using Multi-Paxos for leader election and replication. You will not implement either. You should be able to explain one in two minutes.</p>
+
+<ol>
+  <li><strong>Terms.</strong> Time is divided into numbered <em>terms</em>. Each term has at most one leader. Term numbers only increase, and any message from an older term is ignored: a fuel gauge that fences out stale leaders.</li>
+  <li><strong>Leader election.</strong> Followers expect regular heartbeats from the leader. A follower that hears nothing for its <em>election timeout</em> becomes a candidate, increments the term and asks for votes. Each node votes at most once per term, and only for a candidate whose log is at least as up to date as its own. A candidate with votes from a <em>majority</em> becomes leader. Timeouts are randomised (the paper uses a range like 150–300 ms) so that two candidates rarely split the vote; if they do, a new term starts.</li>
+  <li><strong>Log replication.</strong> Clients send commands to the leader. The leader appends each to its log and sends it to followers (AppendEntries). Followers check that the entry before it matches their own log, which keeps logs identical up to that point.</li>
+  <li><strong>Majority commit.</strong> Once an entry is stored on a majority of nodes, the leader marks it <em>committed</em>, applies it, and replies to the client. Committed entries are never lost: any future leader must win votes from a majority, every majority overlaps every other majority in at least one node (the quorum argument again), and nodes refuse to vote for a candidate whose log is behind theirs. So every future leader already has every committed entry.</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 360" role="img" aria-label="Raft logs on five servers. Each cell is a log entry labelled with its term. The leader S1 in term 3 has entries 1 to 6. S2 and S3 have acknowledged entry 6. S4 is slow and has up to entry 5. S5 is partitioned and has up to entry 3. Entry 6 is on 3 of 5 servers, a majority, so it is committed.">
+      <text x="16" y="28" class="t-title">Raft: an entry is committed when a majority stores it</text>
+      <text x="16" y="48" class="t-small t-muted">each cell is a log entry, labelled with the term in which it was created</text>
+<text x="190" y="66" text-anchor="middle" class="t-small t-muted">1</text>
+<text x="234" y="66" text-anchor="middle" class="t-small t-muted">2</text>
+<text x="278" y="66" text-anchor="middle" class="t-small t-muted">3</text>
+<text x="322" y="66" text-anchor="middle" class="t-small t-muted">4</text>
+<text x="366" y="66" text-anchor="middle" class="t-small t-muted">5</text>
+<text x="410" y="66" text-anchor="middle" class="t-small t-muted">6</text>
+<text x="164" y="66" text-anchor="end" class="t-small t-muted">index</text>
+<text x="16" y="94" class="t-small t-accent">S1 leader, term 3</text>
+<rect x="170" y="75" width="40" height="30" rx="4" class="box-accent"/><text x="190" y="95" text-anchor="middle">1</text>
+<rect x="214" y="75" width="40" height="30" rx="4" class="box-accent"/><text x="234" y="95" text-anchor="middle">1</text>
+<rect x="258" y="75" width="40" height="30" rx="4" class="box-accent"/><text x="278" y="95" text-anchor="middle">2</text>
+<rect x="302" y="75" width="40" height="30" rx="4" class="box-accent"/><text x="322" y="95" text-anchor="middle">3</text>
+<rect x="346" y="75" width="40" height="30" rx="4" class="box-accent"/><text x="366" y="95" text-anchor="middle">3</text>
+<rect x="390" y="75" width="40" height="30" rx="4" class="box-drill"/><text x="410" y="95" text-anchor="middle">3</text>
+<text x="470" y="94" class="t-small t-accent">appends entry 6, sends AppendEntries</text>
+<text x="16" y="144" class="t-small">S2 follower</text>
+<rect x="170" y="125" width="40" height="30" rx="4" class="box"/><text x="190" y="145" text-anchor="middle">1</text>
+<rect x="214" y="125" width="40" height="30" rx="4" class="box"/><text x="234" y="145" text-anchor="middle">1</text>
+<rect x="258" y="125" width="40" height="30" rx="4" class="box"/><text x="278" y="145" text-anchor="middle">2</text>
+<rect x="302" y="125" width="40" height="30" rx="4" class="box"/><text x="322" y="145" text-anchor="middle">3</text>
+<rect x="346" y="125" width="40" height="30" rx="4" class="box"/><text x="366" y="145" text-anchor="middle">3</text>
+<rect x="390" y="125" width="40" height="30" rx="4" class="box-drill"/><text x="410" y="145" text-anchor="middle">3</text>
+<text x="470" y="144" class="t-small t-drill">acknowledged entry 6</text>
+<text x="16" y="194" class="t-small">S3 follower</text>
+<rect x="170" y="175" width="40" height="30" rx="4" class="box"/><text x="190" y="195" text-anchor="middle">1</text>
+<rect x="214" y="175" width="40" height="30" rx="4" class="box"/><text x="234" y="195" text-anchor="middle">1</text>
+<rect x="258" y="175" width="40" height="30" rx="4" class="box"/><text x="278" y="195" text-anchor="middle">2</text>
+<rect x="302" y="175" width="40" height="30" rx="4" class="box"/><text x="322" y="195" text-anchor="middle">3</text>
+<rect x="346" y="175" width="40" height="30" rx="4" class="box"/><text x="366" y="195" text-anchor="middle">3</text>
+<rect x="390" y="175" width="40" height="30" rx="4" class="box-drill"/><text x="410" y="195" text-anchor="middle">3</text>
+<text x="470" y="194" class="t-small t-drill">acknowledged entry 6</text>
+<text x="16" y="244" class="t-small">S4 follower</text>
+<rect x="170" y="225" width="40" height="30" rx="4" class="box"/><text x="190" y="245" text-anchor="middle">1</text>
+<rect x="214" y="225" width="40" height="30" rx="4" class="box"/><text x="234" y="245" text-anchor="middle">1</text>
+<rect x="258" y="225" width="40" height="30" rx="4" class="box"/><text x="278" y="245" text-anchor="middle">2</text>
+<rect x="302" y="225" width="40" height="30" rx="4" class="box"/><text x="322" y="245" text-anchor="middle">3</text>
+<rect x="346" y="225" width="40" height="30" rx="4" class="box"/><text x="366" y="245" text-anchor="middle">3</text>
+<text x="470" y="244" class="t-small t-muted">slow: still has up to 5</text>
+<text x="16" y="294" class="t-small">S5 follower</text>
+<rect x="170" y="275" width="40" height="30" rx="4" class="box"/><text x="190" y="295" text-anchor="middle">1</text>
+<rect x="214" y="275" width="40" height="30" rx="4" class="box"/><text x="234" y="295" text-anchor="middle">1</text>
+<rect x="258" y="275" width="40" height="30" rx="4" class="box"/><text x="278" y="295" text-anchor="middle">2</text>
+<text x="470" y="294" class="t-small t-trap">partitioned away: up to 3</text>
+<rect x="384" y="70" width="52" height="140" rx="6" class="edge-drill dashed"/>
+      <text x="16" y="332" class="t-small t-drill">Entry 6 is on S1, S2 and S3: 3 of 5 is a majority, so it is committed. The leader applies it and</text>
+      <text x="16" y="348" class="t-small t-drill">replies to the client. S4 and S5 will be brought up to date; no future leader can lack entry 6.</text>
+    </svg>
+  </div>
+  <figcaption><b>Commit needs a majority, not everyone.</b> That is why a slow or partitioned minority (S4, S5) cannot block progress, and why a minority can never commit anything on its own. If S5 is cut off and starts an election, it cannot gather 3 votes, so it can never become a leader that disagrees with S1.</figcaption>
+</figure>
+
+<h3 id="why-odd">Why 3 or 5 nodes, and never 4</h3>
+
+<p>A cluster of N nodes needs a majority, ⌊N/2⌋ + 1, to elect a leader or commit. So it tolerates N − majority failures:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th class="num">Nodes</th><th class="num">Majority</th><th class="num">Failures tolerated</th><th>Comment</th></tr></thead>
+  <tbody>
+    <tr><td class="num">1</td><td class="num">1</td><td class="num">0</td><td>No fault tolerance.</td></tr>
+    <tr><td class="num">3</td><td class="num">2</td><td class="num">1</td><td>The usual minimum for production.</td></tr>
+    <tr><td class="num">4</td><td class="num">3</td><td class="num">1</td><td>Same tolerance as 3, one more node to fail, slower commits.</td></tr>
+    <tr><td class="num">5</td><td class="num">3</td><td class="num">2</td><td>Survives a failure during maintenance of another node.</td></tr>
+    <tr><td class="num">7</td><td class="num">4</td><td class="num">3</td><td>Rarely worth the extra replication latency.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Going from 3 to 4 adds cost and a node that can fail, without adding tolerance, because the majority rises from 2 to 3. Worse, an even number can split evenly in a partition (2 and 2), leaving neither side with a majority. Place the nodes across three availability zones so that losing one zone leaves a majority.</p>
+
+<p><b>On a call:</b> “Raft commits once a majority has the entry, so three nodes survive one failure and five survive two. Four is no better than three; it just costs more.”</p>
+
+<details class="think">
+  <summary><span class="q">A team runs a 3-node etcd cluster with two nodes in one AZ and one in another. That AZ with two nodes has an outage. What happens?</span></summary>
+  <div class="a">
+    <p>Only one node survives, and one of three is not a majority. The cluster cannot elect a leader or commit writes, so it becomes unavailable for writes (and for linearizable reads) until a second node returns. The node count was right; the placement was wrong. With one node in each of three AZs, losing any one AZ leaves two of three, a majority. Fault tolerance is about failure domains, not node counts: always ask “which nodes fail together?”</p>
+  </div>
+</details>
+
+<h2 id="split-brain">Split brain, leases and fencing tokens</h2>
+
+<p><em>Split brain</em> is two nodes each believing they are the leader (or the lock holder) at the same time, and both acting on it. It happens because “I am the leader” is a belief formed from old information, and a node can be paused for arbitrarily long between checking its belief and acting on it.</p>
+
+<p>A <strong>lease</strong> is a lock with an expiry: “you hold it for 10 seconds unless you renew”. Leases solve the “holder crashed and never released” problem. They do not solve the paused-holder problem. Martin Kleppmann’s 2016 essay “How to do distributed locking” (a critique of the Redlock algorithm) walks through it with a figure much like this one:</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 380" role="img" aria-label="Timeline with four lanes: client 1, lock service, client 2 and storage. Client 1 gets a lease with token 34, then pauses for 15 seconds. The lease expires at 10 seconds. Client 2 acquires the lock with token 35 and writes to storage, which records 35. Client 1 wakes up and writes with token 34. Storage rejects it because 34 is less than 35. Without the token check, client 1's stale write would silently win.">
+      <defs>
+        <marker id="sys-distributed-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="sys-distributed-f4-drill" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+        <marker id="sys-distributed-f4-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Fencing tokens stop a paused client from writing with a stale lock</text>
+      <text x="16" y="48" class="t-small t-muted">time flows left to right · after Kleppmann (2016)</text>
+      <text x="16" y="104" class="t-small">client 1</text>
+      <text x="16" y="174" class="t-small">lock service</text>
+      <text x="16" y="244" class="t-small">client 2</text>
+      <text x="16" y="314" class="t-small">storage</text>
+      <line x1="150" y1="100" x2="880" y2="100" class="grid-line"/>
+      <line x1="150" y1="170" x2="880" y2="170" class="grid-line"/>
+      <line x1="150" y1="240" x2="880" y2="240" class="grid-line"/>
+      <line x1="150" y1="310" x2="880" y2="310" class="grid-line"/>
+      <line x1="170" y1="104" x2="194" y2="164" class="edge" marker-end="url(#sys-distributed-f4-ah)"/>
+      <line x1="206" y1="166" x2="232" y2="106" class="edge-strong" marker-end="url(#sys-distributed-f4-ah)"/>
+      <text x="244" y="140" class="t-small">lease, token 34</text>
+      <rect x="260" y="88" width="340" height="24" rx="6" class="box-trap"/>
+      <text x="430" y="104" text-anchor="middle" class="t-small t-trap">GC pause: 15 s</text>
+      <line x1="410" y1="164" x2="410" y2="176" class="edge-trap"/>
+      <text x="410" y="158" text-anchor="middle" class="t-small t-trap">lease expires</text>
+      <line x1="440" y1="236" x2="458" y2="176" class="edge" marker-end="url(#sys-distributed-f4-ah)"/>
+      <line x1="470" y1="174" x2="490" y2="234" class="edge-strong" marker-end="url(#sys-distributed-f4-ah)"/>
+      <text x="500" y="205" class="t-small">token 35</text>
+      <line x1="520" y1="244" x2="544" y2="304" class="edge-drill" marker-end="url(#sys-distributed-f4-drill)"/>
+      <text x="556" y="280" class="t-small t-drill">write (35)</text>
+      <text x="546" y="334" text-anchor="middle" class="t-small t-drill">accepted, max = 35</text>
+      <line x1="610" y1="112" x2="716" y2="304" class="edge-trap" marker-end="url(#sys-distributed-f4-trap)"/>
+      <text x="680" y="146" class="t-small t-trap">write (34)</text>
+      <text x="740" y="334" text-anchor="middle" class="t-small t-trap">rejected: 34 &lt; 35</text>
+      <text x="700" y="364" text-anchor="middle" class="t-small t-muted">without the check, this stale write silently wins</text>
+    </svg>
+  </div>
+  <figcaption><b>A lease tells a client when it <em>was</em> the holder; only the storage can enforce who is the holder <em>now</em>.</b> Client 1 cannot notice its own pause, so it writes with confidence after its lease has expired. Because every grant carries a larger token and the storage rejects anything older than the largest it has seen, the stale write bounces instead of corrupting data.</figcaption>
+</figure>
+
+<p>The fix is a <strong>fencing token</strong>: the lock service issues a strictly increasing number with every grant, the client sends it with every write, and the <em>storage</em> rejects writes carrying a token smaller than one it has already accepted. The safety check moves from the client (which cannot know it was paused) to the resource (which sees all writes in order). The token is a fuel gauge again: it only goes up, so stale holders are permanently locked out.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">class LockService:
+    """Grants a lease that expires; every grant carries a strictly larger token.
+    (In practice: a ZooKeeper zxid, an etcd revision, or a DynamoDB counter.)"""
+
+    def __init__(self, lease_s: float):
+        self.lease_s, self.holder, self.expires, self.token = lease_s, None, 0.0, 33
+
+    def acquire(self, client: str, now: float) -&gt; int | None:
+        if self.holder is not None and now &lt; self.expires:
+            return None                      # someone else holds a live lease
+        self.token += 1                      # the fuel gauge only goes up
+        self.holder, self.expires = client, now + self.lease_s
+        return self.token
+
+
+class Storage:
+    def __init__(self, fenced: bool):
+        self.fenced, self.max_token, self.value = fenced, 0, None
+
+    def write(self, value: str, token: int) -&gt; bool:
+        if self.fenced and token &lt; self.max_token:
+            return False                     # a newer lock holder has written: reject
+        self.max_token, self.value = max(self.max_token, token), value
+        return True
+
+
+def scenario(fenced: bool) -&gt; str:
+    locks, store = LockService(lease_s=10), Storage(fenced)
+    t1 = locks.acquire("client-1", now=0)            # token 34
+    # client-1 now pauses for 15 s (GC pause, VM migration, page faults...)
+    assert locks.acquire("client-2", now=5) is None  # lease still live at t=5
+    t2 = locks.acquire("client-2", now=12)           # lease expired at t=10: token 35
+    store.write("written by client-2", t2)
+    store.write("written by client-1", t1)           # client-1 wakes up, still "holding" the lock
+    return store.value
+
+
+if __name__ == "__main__":
+    assert scenario(fenced=False) == "written by client-1"   # stale writer wins: corruption
+    assert scenario(fenced=True) == "written by client-2"    # stale token rejected
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">public class FencingTokens {
+
+    /** Grants expiring leases; each grant carries a strictly larger token. */
+    static final class LockService {
+        final long leaseMs;
+        String holder;
+        long expiresAt, token = 33;
+        LockService(long leaseMs) { this.leaseMs = leaseMs; }
+
+        Long acquire(String client, long now) {
+            if (holder != null &amp;&amp; now &lt; expiresAt) return null;
+            token++;                                 // only ever increases
+            holder = client;
+            expiresAt = now + leaseMs;
+            return token;
+        }
+    }
+
+    static final class Storage {
+        final boolean fenced;
+        long maxToken;
+        String value;
+        Storage(boolean fenced) { this.fenced = fenced; }
+
+        boolean write(String v, long token) {
+            if (fenced &amp;&amp; token &lt; maxToken) return false;   // stale lock holder: reject
+            maxToken = Math.max(maxToken, token);
+            value = v;
+            return true;
+        }
+    }
+
+    static String scenario(boolean fenced) {
+        LockService locks = new LockService(10_000);
+        Storage store = new Storage(fenced);
+        long t1 = locks.acquire("client-1", 0);              // token 34, then a 15 s pause
+        check(locks.acquire("client-2", 5_000) == null);    // lease still live
+        long t2 = locks.acquire("client-2", 12_000);         // expired: token 35
+        store.write("written by client-2", t2);
+        store.write("written by client-1", t1);              // client-1 wakes up and writes
+        return store.value;
+    }
+
+    public static void main(String[] args) {
+        check(scenario(false).equals("written by client-1"));   // corruption
+        check(scenario(true).equals("written by client-2"));    // fenced
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Same scenario, two storages. Without fencing, the paused client’s write lands last and wins. With fencing, it is rejected. In practice the token can be a ZooKeeper transaction ID, an etcd revision, or a version attribute in DynamoDB, and the “storage check” is a conditional write: <code>ConditionExpression: lockVersion &lt;= :myToken</code>, then set <code>lockVersion = :myToken</code>.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: a lock that only the clients respect</p>
+  <p>If the protected resource does not check anything (an S3 object overwritten blindly, an external API with no version field), no lock service can make the system safe against pauses. Ask “what does the resource itself check?” If the answer is “nothing”, either add a version check at the resource, make the operation idempotent and commutative, or accept that the lock is an efficiency optimisation (avoid doing work twice) rather than a correctness guarantee. Kleppmann draws exactly this distinction.</p>
+</aside>
+
+<p><b>On a call:</b> “A lease expiring doesn’t stop a paused client from writing. The storage has to reject stale writers, using a fencing token or a version check. Otherwise the lock only reduces duplicate work; it doesn’t guarantee correctness.”</p>
+
+<h2 id="clocks">Clocks: wall time lies, monotonic time does not jump</h2>
+
+<p>Every machine has (at least) two clocks, and mixing them up causes real outages.</p>
+
+<dl class="terms">
+  <dt>Wall-clock time</dt>
+  <dd>Time of day: <code>System.currentTimeMillis()</code>, <code>Instant.now()</code>, <code>time.time()</code>. Synchronised by NTP, which means it can be <em>stepped</em> forwards or backwards when a correction arrives. Use it for timestamps shown to humans and for coarse ordering you can tolerate being wrong.</dd>
+  <dt>Monotonic time</dt>
+  <dd>A counter that only moves forward, at roughly the right rate: <code>System.nanoTime()</code>, <code>time.monotonic()</code>. Meaningless across machines or reboots. Use it for durations: timeouts, latency measurement, rate limiters, lease expiry on the local machine.</dd>
+</dl>
+
+<p>Clock skew between machines is typically milliseconds with a good time service inside a datacenter, and can be much larger on a misconfigured host or a VM that was paused. AWS offers the Amazon Time Sync Service in every Region for this reason. Leap seconds have caused notable incidents: around the June 2012 leap second, a Linux kernel bug sent many servers into high CPU usage (Java and MySQL processes were widely reported), and on 1 January 2017 Cloudflare’s DNS suffered an outage because code computed a negative duration when time appeared to go backwards. Google and AWS “smear” leap seconds (slowing the clock slightly over many hours) rather than inserting a repeated second, and in 2022 the General Conference on Weights and Measures decided to stop adding leap seconds by 2035.</p>
+
+<p><strong>Google Spanner’s TrueTime</strong> (Corbett et al., OSDI 2012) turned clock uncertainty into an API. Using GPS receivers and atomic clocks in every datacenter, <code>TT.now()</code> returns an interval [earliest, latest] guaranteed to contain the true time; the paper reports the uncertainty usually a few milliseconds (roughly 1–7 ms). When a transaction commits, Spanner waits until the commit timestamp is definitely in the past everywhere (“commit wait”) before making it visible. Waiting out the uncertainty buys externally consistent transactions worldwide. The lesson for the rest of us: if you cannot bound the uncertainty, you cannot use wall time to order events.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: hybrid logical clocks</p>
+  <p>Hybrid logical clocks (Kulkarni, Demirbas and colleagues, 2014) combine a physical timestamp with a Lamport-style counter. The result stays close to wall time (so it is human-meaningful and can be used for “as of 10:05” queries) while still guaranteeing that if a → b then HLC(a) &lt; HLC(b), even when clocks skew. CockroachDB uses them. <b>Use it:</b> when you need timestamps that are both roughly real and causally safe (versioning records across services, ordering audit events), an HLC is a few lines of code and removes a whole class of “the later write had the earlier timestamp” bugs.</p>
+</aside>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: measuring durations with wall-clock time</p>
+  <p>Smallest counterexample: <code>start = System.currentTimeMillis()</code>, NTP steps the clock back 2 seconds, <code>elapsed = now − start</code> is negative. A timeout never fires, a rate limiter hands out a burst, a latency histogram records −1,800 ms. Use <code>System.nanoTime()</code> or <code>time.monotonic()</code> for every duration. Search your codebase for <code>currentTimeMillis</code> subtractions; it is a five-minute audit.</p>
+</aside>
+
+<p><b>On a call:</b> “Wall clocks on different machines can disagree by milliseconds or worse, and can jump. We use them for display, monotonic clocks for durations, and versions or logical clocks for ordering.”</p>
+
+<h2 id="impossibility">Two impossibility results, and what they mean on Monday</h2>
+
+<p><strong>The Two Generals problem</strong> (first described by Akkoyunlu, Ekanadham and Huber in 1975, and named by Jim Gray in 1978). Two armies on opposite hills must attack at the same time or lose. They communicate by messengers who may be captured. General A sends “attack at dawn”. Did it arrive? B sends an acknowledgement. Did <em>that</em> arrive? A acknowledges the acknowledgement, and so on. No finite number of messages makes both sides certain, because the last message could always have been lost. <b>In practice:</b> this is the timeout ambiguity from the start of the page, proved. You will never get two parties to be <em>certain</em> they agree over a lossy network, so you design for acting under uncertainty: retries plus idempotency, and reconciliation afterwards.</p>
+
+<p><strong>The FLP result</strong> (Michael Fischer, Nancy Lynch and Michael Paterson, 1985). In a fully asynchronous system (no bound on message delays or processing speed), no deterministic consensus algorithm can guarantee that it always terminates if even one process may crash. The reason in one line: you cannot tell a crashed process from a slow one. <b>In practice:</b> real systems are not fully asynchronous. Raft and Paxos are always <em>safe</em> (they never decide two different values) and are <em>live</em> whenever the network behaves well enough for timeouts to work (the “partial synchrony” model of Dwork, Lynch and Stockmeyer, 1988). During bad periods they may stall, by design, rather than decide wrongly. When etcd briefly cannot elect a leader during a network storm, that is FLP being honoured, not a bug.</p>
+
+<p><b>On a call:</b> “No protocol can guarantee agreement over a network that loses messages; the best ones stay correct and pause when the network is bad. So we design for retries and reconciliation, not certainty.”</p>
+
+<h2 id="crdts">CRDTs: agreement without coordination</h2>
+
+<p>Sometimes you want every replica to accept writes locally, even while partitioned, and still converge. <strong>Conflict-free replicated data types</strong> (formalised by Marc Shapiro, Nuno Preguiça, Carlos Baquero and Marek Zawirski in 2011) are data types whose merge operation is <em>commutative</em> (order does not matter), <em>associative</em> (grouping does not matter) and <em>idempotent</em> (merging twice is harmless). With those three properties, replicas that have seen the same updates reach the same state regardless of the order, timing or duplication of merges. That is exactly the set of problems the network causes.</p>
+
+<p>The simplest is the <strong>G-counter</strong> (grow-only counter): each replica increments only its own slot in a map, the value is the sum of slots, and merge is the per-slot maximum.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+class GCounter:
+    """Grow-only counter CRDT. Each replica increments only its own slot; merge takes
+    the per-slot max. Max is commutative, associative and idempotent, so replicas
+    converge no matter the order, timing or duplication of merges."""
+
+    def __init__(self, replica: str):
+        self.replica, self.slots = replica, {}
+
+    def increment(self, n: int = 1) -&gt; None:
+        self.slots[self.replica] = self.slots.get(self.replica, 0) + n
+
+    def merge(self, other: "GCounter") -&gt; None:
+        for r, v in other.slots.items():
+            self.slots[r] = max(self.slots.get(r, 0), v)
+
+    def value(self) -&gt; int:
+        return sum(self.slots.values())
+
+
+if __name__ == "__main__":
+    rng = random.Random(4)
+    for _ in range(200):
+        reps = [GCounter(f"r{i}") for i in range(3)]
+        true_total = 0
+        for _ in range(rng.randint(0, 60)):
+            if rng.random() &lt; 0.6:
+                n = rng.randint(1, 5)
+                rng.choice(reps).increment(n)
+                true_total += n
+            else:                                   # gossip in a random direction, sometimes twice
+                a, b = rng.sample(reps, 2)
+                a.merge(b)
+                if rng.random() &lt; 0.3:
+                    a.merge(b)                      # duplicate delivery changes nothing
+        order = list(range(3))                      # final anti-entropy in a random order
+        for _ in range(2):
+            rng.shuffle(order)
+            for i in order:
+                for j in order:
+                    reps[i].merge(reps[j])
+        assert all(r.value() == true_total for r in reps)
+    # Why not one shared number with "take the max"? Concurrent increments get lost:
+    a, b = 5, 5                                     # both replicas saw 5
+    a, b = a + 1, b + 1                             # each counts one new event
+    assert max(a, b) == 6                           # merged: 6, but 7 events happened
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class GCounterCrdt {
+
+    /** Each replica increments only its own slot; merge = per-slot max. */
+    static final class GCounter {
+        final String replica;
+        final Map&lt;String, Long&gt; slots = new HashMap&lt;&gt;();
+        GCounter(String replica) { this.replica = replica; }
+
+        void increment(long n) { slots.merge(replica, n, Long::sum); }
+
+        void merge(GCounter other) {   // commutative, associative, idempotent
+            other.slots.forEach((r, v) -&gt; slots.merge(r, v, Math::max));
+        }
+
+        long value() { return slots.values().stream().mapToLong(Long::longValue).sum(); }
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(4);
+        for (int trial = 0; trial &lt; 200; trial++) {
+            List&lt;GCounter&gt; reps = List.of(new GCounter("r0"), new GCounter("r1"), new GCounter("r2"));
+            long total = 0;
+            int ops = rng.nextInt(61);
+            for (int i = 0; i &lt; ops; i++) {
+                if (rng.nextDouble() &lt; 0.6) {
+                    int n = 1 + rng.nextInt(5);
+                    reps.get(rng.nextInt(3)).increment(n);
+                    total += n;
+                } else {
+                    int a = rng.nextInt(3), b = (a + 1 + rng.nextInt(2)) % 3;
+                    reps.get(a).merge(reps.get(b));
+                    if (rng.nextDouble() &lt; 0.3) reps.get(a).merge(reps.get(b));   // duplicate
+                }
+            }
+            List&lt;Integer&gt; order = new ArrayList&lt;&gt;(List.of(0, 1, 2));
+            for (int round = 0; round &lt; 2; round++) {
+                Collections.shuffle(order, rng);
+                for (int i : order) for (int j : order) reps.get(i).merge(reps.get(j));
+            }
+            for (GCounter r : reps) check(r.value() == total);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Two hundred random runs with increments on random replicas, gossip in random directions and duplicated merges all converge to the true total. The final lines of the Python version show why one shared integer with “take the max” would not work: two replicas that each count one event from 5 both reach 6, and the merge loses an event. One slot per replica is the trick that makes concurrent increments commute. A PN-counter (two G-counters, one for decrements) supports decrements; OR-sets, registers and sequence CRDTs cover sets, values and collaborative text.</p>
+
+<p><strong>Where you meet them.</strong> Riak’s data types, Redis Enterprise’s active-active geo-replication, and collaborative editing libraries such as Automerge and Yjs. <strong>The cost:</strong> not every operation fits (you cannot enforce “balance never goes below zero” with a CRDT alone, because two replicas can each approve a withdrawal), and metadata grows with the number of replicas. <b>On a call:</b> “If each replica can merge in any order and the result is the same, we don’t need coordination. That works for counters and sets; it doesn’t work for invariants like ‘never overdraw’.”</p>
+
+<h2 id="byzantine">Byzantine faults, in one paragraph</h2>
+
+<p>Everything above assumes nodes are honest: they may crash, pause or lose messages, but they do not lie. A <em>Byzantine</em> fault is a node that sends wrong or contradictory information, through bugs, corruption or malice. Leslie Lamport, Robert Shostak and Marshall Pease (1982) showed that tolerating f Byzantine nodes needs at least 3f + 1 nodes, compared with 2f + 1 for crash faults. Byzantine fault-tolerant protocols (PBFT, by Castro and Liskov, 1999, and the protocols behind many blockchains) are much more expensive, so systems inside one organisation almost always assume crash faults and guard against corruption more cheaply, with checksums, authentication and validation. <b>On a call:</b> “We assume crash faults, not lying nodes; we handle corrupted data with checksums and validation, not with Byzantine consensus.”</p>
+
+<h2 id="scenarios">Pause and think: scenarios from real systems</h2>
+
+<p>Each of these is a situation you are likely to meet. Answer before opening; the answers name the invariant at stake.</p>
+
+<details class="think">
+  <summary><span class="q">A Kinesis consumer Lambda writes each record to DynamoDB with <code>PutItem</code>, then increments a <code>daily_total</code> counter with <code>UpdateItem ADD 1</code>. A batch fails halfway and is retried. What is wrong at the end of the day?</span></summary>
+  <div class="a">
+    <p>Kinesis event sources retry the whole batch (unless you report partial failures). The <code>PutItem</code>s are idempotent: the same item written twice is the same item. The <code>ADD 1</code> is not: every record before the failure point is counted again. <code>daily_total</code> is too high, by an amount that depends on how often batches fail, which makes it look like noise. Fixes: compute the total from the stored items (a query or an aggregation job) instead of maintaining a separate counter; or make each increment conditional on a per-record marker (a transaction that writes “record X counted” and adds 1 only if the marker is absent); or report partial batch failures so successful records are not retried. Invariant: <em>every effect of processing a record must be idempotent, not just the main write</em>.</p>
+  </div>
+</details>
+
+<details class="think">
+  <summary><span class="q">Two services both cache a user’s profile. A user changes their email; one service shows the new address, the other the old one for 10 minutes. Is this a bug?</span></summary>
+  <div class="a">
+    <p>It depends on which consistency model the feature needs, which is the right question to ask out loud. If the stale service sends a password-reset link to the old address, it is a security bug: that path needs read-your-writes or a direct read from the source of truth. If it only displays the email on a settings page that the user is not looking at, 10 minutes of staleness may be acceptable. The fix depends on that answer: invalidate caches on change events (the outbox again), shorten TTLs for sensitive fields, or bypass the cache for security-relevant reads. Ask “what would a user see, and does it matter?” before reaching for a fix.</p>
+  </div>
+</details>
+
+<details class="think">
+  <summary><span class="q">A scheduled job runs on two ECS tasks for redundancy. To avoid double processing, each task takes a lock in DynamoDB with a 60-second lease before starting. One run takes 90 seconds because of a slow downstream. What can happen, and what would you change?</span></summary>
+  <div class="a">
+    <p>At 60 seconds the lease expires while task A is still working. Task B acquires the lock and starts the same job. For 30 seconds both run, and both may write. That is split brain from a lease outliving its usefulness. Changes, in order: renew the lease periodically while working (a heartbeat) and stop work if renewal fails; make every write carry the lock’s version as a fencing token checked by a conditional write, so the older holder’s writes bounce; and make the job’s effects idempotent so that a duplicate run is harmless even when everything else fails. The first reduces the chance; the second and third make it safe.</p>
+  </div>
+</details>
+
+<details class="think">
+  <summary><span class="q">An architect proposes “last write wins, using the client’s timestamp” to resolve conflicting updates from mobile apps. What is the smallest counterexample?</span></summary>
+  <div class="a">
+    <p>A phone whose clock is 5 minutes fast makes an update at real time 10:00, stamped 10:05. Another device updates the same record at real time 10:02, stamped 10:02. The earlier edit wins forever, and the later one silently disappears. Worse, the fast phone’s future edits will beat everyone’s for as long as its clock is wrong. Client clocks are untrusted and unsynchronised. Use a server-assigned version (conditional writes with a version number, and reject or merge on conflict), or a CRDT if the data type allows concurrent edits to merge.</p>
+  </div>
+</details>
+
+<details class="think">
+  <summary><span class="q">A webhook provider promises “exactly-once delivery”. Your endpoint takes 12 seconds to process an event; the provider times out at 10 seconds and redelivers. What happens?</span></summary>
+  <div class="a">
+    <p>You receive the event twice. From the provider’s side, a 10-second timeout is indistinguishable from a lost delivery, so it retries: “exactly-once” in marketing is at-least-once in reality. Fixes: acknowledge fast (put the event on a queue and return 200 within a second, then process asynchronously); and deduplicate by the provider’s event ID with a conditional write, because duplicates will still happen for other reasons. Invariant: <em>an endpoint that receives events must tolerate duplicates whatever the sender promises</em>.</p>
+  </div>
+</details>
+
+<details class="think">
+  <summary><span class="q">During a network partition, a 5-node Raft cluster splits 2 and 3. A client connected to the 2-node side keeps sending writes. What does it experience, and is that correct?</span></summary>
+  <div class="a">
+    <p>Its writes cannot commit: a leader on the 2-node side (if the old leader was there) cannot reach a majority, and no new leader can be elected there. The client sees timeouts or errors. Meanwhile the 3-node side elects a leader (if it did not already have one) and continues. This is correct behaviour for a CP system: the minority refuses writes rather than accept ones that could conflict. When the partition heals, the old leader sees a higher term and steps down, and any uncommitted entries it had are overwritten. The client’s failed writes were never acknowledged, so nothing acknowledged is lost.</p>
+  </div>
+</details>
+
+<h2 id="cheat">One-liners for calls</h2>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Topic</th><th>Say it like this</th></tr></thead>
+  <tbody>
+    <tr><td>Delivery</td><td>“Nobody offers exactly-once delivery. At-least-once plus an idempotent consumer gives effectively-once.”</td></tr>
+    <tr><td>Timeouts</td><td>“A timeout means we don’t know. Retry only if the operation is idempotent.”</td></tr>
+    <tr><td>Retries</td><td>“Idempotent, backed off with jitter, capped by a budget, at one layer.”</td></tr>
+    <tr><td>Ordering</td><td>“Ordered per partition key, not globally. The consumer rejects anything older than what it has.”</td></tr>
+    <tr><td>Dual writes</td><td>“Two writes to two systems can always fail in between. Outbox or change stream.”</td></tr>
+    <tr><td>Consistency</td><td>“What would a user see? Can they read their own write? Can time go backwards for them?”</td></tr>
+    <tr><td>CAP</td><td>“During a partition we choose between refusing requests and serving stale data. Day to day, consistency costs latency.”</td></tr>
+    <tr><td>Quorums</td><td>“With R + W &gt; N every read meets the latest write. Concurrent writes still need versions.”</td></tr>
+    <tr><td>Consensus</td><td>“A majority commits. Three nodes survive one failure, five survive two, four is no better than three.”</td></tr>
+    <tr><td>Locks</td><td>“The storage must reject stale holders with a fencing token. A lease alone doesn’t.”</td></tr>
+    <tr><td>Clocks</td><td>“Wall time for display, monotonic time for durations, versions for ordering.”</td></tr>
+    <tr><td>CRDTs</td><td>“If merges commute and repeat safely, replicas converge without coordination, but only for data that allows it.”</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the twice, late, never review (20 minutes, once a week)</p>
+  <p>Take one diagram of a system you work on. For every arrow, write three words: what happens if the message arrives <b>twice</b>, <b>late</b> (after a newer one), or <b>never</b>. Mark each answer “safe”, “bug” or “don’t know”. Every “don’t know” is a question for the team; every “bug” is a ticket. After four weeks, you will start asking the three questions in design reviews without the sheet.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<ul class="checklist" data-key="sys-distributed-practice">
+  <li data-id="idem-audit">Pick one Lambda consumer you own. List every side effect it performs per record. Mark each idempotent or not. <span class="ci-meta">Real world</span></li>
+  <li data-id="retry-config">Find the timeout and retry settings of one SDK client in your code (AWS SDK, HTTP client). Are they explicit? Is there a total budget? <span class="ci-meta">Real world</span></li>
+  <li data-id="clock-audit">Search one repository for durations computed from wall-clock time. Replace with monotonic time. <span class="ci-meta">Real world</span></li>
+  <li data-id="jitter-run">Run the backoff simulation with decorrelated jitter added. Compare calls and finish time. <span class="ci-meta">Code</span></li>
+  <li data-id="idem-crash">Extend the idempotency code to simulate a crash between the side effect and marking COMPLETE. What does a retry see? Fix it. <span class="ci-meta">Code</span></li>
+  <li data-id="raft-viz">Spend 20 minutes with the interactive Raft visualisation linked from the Raft website (raft.github.io): kill the leader, partition nodes, watch terms change. <span class="ci-meta">Explore</span></li>
+  <li data-id="kleppmann">Read Kleppmann’s “How to do distributed locking”. Write down one lock in your systems that is efficiency-only and one that must be correct. <span class="ci-meta">Reading</span></li>
+  <li data-id="vc-impl">Implement a vector clock comparison (≤, concurrent) from memory in your weaker language. <span class="ci-meta">Code</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A call to a payment API times out. What do you know about the payment?</p>
+    <ol class="quiz-options">
+      <li>It failed; retry it.</li>
+      <li>It succeeded but the reply was slow.</li>
+      <li data-correct>Nothing: it may not have arrived, may have succeeded with the reply lost, or may still be running.</li>
+      <li>It will be rolled back automatically by the provider.</li>
+    </ol>
+    <p class="quiz-explain">This is the timeout ambiguity, and the Two Generals problem in miniature. The response is to make retries safe (idempotency key) or to query the status, not to guess.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which pair gives effectively-once processing?</p>
+    <ol class="quiz-options">
+      <li>At-most-once delivery + idempotent consumer.</li>
+      <li data-correct>At-least-once delivery + idempotent consumer.</li>
+      <li>At-least-once delivery + a longer timeout.</li>
+      <li>Exactly-once delivery from the queue.</li>
+    </ol>
+    <p class="quiz-explain">At-least-once guarantees nothing is lost; idempotency makes duplicates harmless. At-most-once loses messages, and a longer timeout reduces duplicates without eliminating them.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An idempotency-key implementation does: read key; if absent, call the card network; then insert the key. What is the bug?</p>
+    <ol class="quiz-options">
+      <li>The key should be a timestamp.</li>
+      <li data-correct>Two concurrent retries can both see “absent” and both charge: the claim must be an atomic conditional insert before the side effect.</li>
+      <li>The key should be stored after a delay.</li>
+      <li>There is no bug if the TTL is 24 hours.</li>
+    </ol>
+    <p class="quiz-explain">Check-then-act across a network has the same race as across threads. Claim the key first with a conditional write (only one attempt can win), then perform the effect.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why does full jitter reduce the total number of calls compared with plain exponential backoff?</p>
+    <ol class="quiz-options">
+      <li>It uses shorter delays on average.</li>
+      <li>It retries fewer times.</li>
+      <li data-correct>It spreads retries randomly across each window, so clients that collided once stop colliding again on every retry.</li>
+      <li>It makes the server faster.</li>
+    </ol>
+    <p class="quiz-explain">Without jitter, clients rejected together retry together, forever in lockstep. Randomness breaks the symmetry. (Symmetry breaking with randomness is also why Raft randomises election timeouts.)</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Event a has Lamport timestamp 5 and event b has Lamport timestamp 9. What can you conclude?</p>
+    <ol class="quiz-options">
+      <li>a happened before b.</li>
+      <li data-correct>b did not happen before a; they may be causally ordered or concurrent.</li>
+      <li>They are concurrent.</li>
+      <li>b happened before a.</li>
+    </ol>
+    <p class="quiz-explain">Lamport clocks guarantee a → b implies L(a) &lt; L(b). The contrapositive: L(a) &lt; L(b) rules out b → a. To distinguish “a before b” from “concurrent”, you need vector clocks.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">With N = 3 replicas, which setting guarantees every read contacts a replica holding the latest acknowledged write?</p>
+    <ol class="quiz-options">
+      <li>W = 1, R = 1</li>
+      <li>W = 2, R = 1</li>
+      <li data-correct>W = 2, R = 2</li>
+      <li>W = 1, R = 2</li>
+    </ol>
+    <p class="quiz-explain">Only W = 2, R = 2 has R + W = 4 &gt; 3. The others leave room for disjoint read and write sets.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">How many node failures does a 4-node Raft cluster tolerate?</p>
+    <ol class="quiz-options">
+      <li>0</li>
+      <li data-correct>1</li>
+      <li>2</li>
+      <li>3</li>
+    </ol>
+    <p class="quiz-explain">The majority of 4 is 3, so only 1 node can be lost: the same as a 3-node cluster, with more hardware and slower commits. That is why clusters have odd sizes.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A client holding a lease pauses for 20 seconds; the lease was for 10. When it resumes, what prevents its write from corrupting data?</p>
+    <ol class="quiz-options">
+      <li>The client checks the lease expiry before writing.</li>
+      <li>A shorter lease.</li>
+      <li data-correct>The storage rejects writes whose fencing token is lower than the highest it has already accepted.</li>
+      <li>NTP synchronisation.</li>
+    </ol>
+    <p class="quiz-explain">The client can check its lease and then pause again before the write lands; shorter leases only narrow the window. Only a check at the resource closes it.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which statement of CAP is correct?</p>
+    <ol class="quiz-options">
+      <li>Pick any two of consistency, availability and partition tolerance.</li>
+      <li data-correct>When a network partition occurs, a system must give up either linearizable consistency or availability.</li>
+      <li>Distributed databases cannot be consistent.</li>
+      <li>CAP describes the latency cost of consistency in normal operation.</li>
+    </ol>
+    <p class="quiz-explain">Partitions are not optional, so “pick two” misleads. The everyday latency trade-off is what PACELC adds.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Networks lose, delay, duplicate and reorder; clocks disagree; failures are partial. Every technique here is an invariant that survives those.</li>
+    <li>For every arrow, ask: twice, late, never?</li>
+    <li>A timeout means “unknown”. Retry only idempotent operations, with jitter, a budget and a deadline.</li>
+    <li>Exactly-once = at-least-once delivery + idempotent processing. Claim idempotency keys atomically, fingerprint the body, keep them longer than any retry.</li>
+    <li>Order is per partition key. Carry versions and reject stale updates with conditional writes.</li>
+    <li>Never dual-write. Use an outbox or the database’s change stream.</li>
+    <li>Describe consistency by what a user can see. CAP is about partitions; PACELC adds the everyday latency cost.</li>
+    <li>R + W &gt; N forces overlap (pigeonhole). Majorities overlap, so Raft never loses a committed entry. Use 3 or 5 nodes across failure domains.</li>
+    <li>Leases expire; paused clients do not notice. Fencing tokens checked by the storage make locks safe.</li>
+    <li>Wall clocks for display, monotonic clocks for durations, logical clocks or versions for ordering.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017), chapters 5, 7, 8 and 9. Replication, transactions, “the trouble with distributed systems”, consistency and consensus. If you read one book on this, read this.</li>
+  <li>Martin Kleppmann, “How to do distributed locking” (2016). Leases, pauses and fencing tokens, with figures.</li>
+  <li>Marc Brooker, “Exponential Backoff And Jitter”, AWS Architecture Blog (2015), and the Amazon Builders’ Library articles on timeouts, retries and backoff.</li>
+  <li>Diego Ongaro and John Ousterhout, “In Search of an Understandable Consensus Algorithm” (USENIX ATC 2014). Readable in an evening; the Raft website has a visualisation.</li>
+  <li>Leslie Lamport, “Time, Clocks, and the Ordering of Events in a Distributed System” (CACM 1978). Short, foundational and surprisingly approachable.</li>
+  <li>Brandur Leach, “Implementing Stripe-like Idempotency Keys in Postgres” (2017).</li>
+  <li>Next in this guide: <a href="sys-aws.html">Your stack: Kinesis, Lambda, DynamoDB, SQS</a>, where every invariant on this page becomes a concrete configuration choice, and <a href="patterns-resilience.html">architecture &amp; resilience patterns</a> for outbox, saga and circuit breakers.</li>
+</ul>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,959 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Thinking during incidents · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="incidents">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 6 · Debugging &amp; delivery</p>
+  <h1>Thinking during incidents</h1>
+  <p class="lede">An incident is debugging with a clock running and an audience watching. After this page you will be able to run the first five minutes, choose a mitigation before you know the root cause, do the backlog arithmetic out loud, write updates a client trusts, and lead a postmortem that changes the system instead of blaming a person.</p>
+  <div class="ch-meta"><span><b>60 min</b> read</span><span><b>1</b> end-to-end incident</span><span><b>12</b> scripts</span><span>Prerequisite: <a href="debugging.html">Debugging as science</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Thursday, 14:18. A CloudWatch alarm fires: <code>IteratorAge</code> on the <code>score-enricher</code> Lambda is above five minutes and climbing. The client’s live dashboard is falling behind the match. Your lead is on leave. In the team channel, three people are posting theories. The client’s product manager messages you directly: “Is something wrong with the scores?”</p>
+  <p>What are the first three things you do? What is the first sentence you send the client? Write both down. We will run this incident end to end later and you can compare.</p>
+</div>
+
+<h2 id="different">Why incidents need a different mode</h2>
+
+<p>On the <a href="debugging.html">debugging page</a> the goal was understanding: find the false belief, fix it, prove the fix. During an incident the goal changes. <strong>The goal is to restore service.</strong> Understanding is welcome when it helps, and it can wait when it does not.</p>
+
+<p>That sounds obvious, and engineers break it constantly, because understanding is what we are trained and rewarded for. A team that spends 40 minutes finding the bug in a deploy, while a rollback would have taken three, has made a decision: it has traded 37 minutes of customer impact for the satisfaction of knowing. Nobody would make that trade on purpose. It happens because nobody made the decision at all.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Debugging</th><th>Incident</th></tr></thead>
+  <tbody>
+    <tr><td>Goal</td><td>Find and fix the cause</td><td>Stop the harm, then find the cause</td></tr>
+    <tr><td>Clock</td><td>Hours or days</td><td>Minutes, and every minute has a cost</td></tr>
+    <tr><td>Information</td><td>You can gather more before acting</td><td>You must act on partial information</td></tr>
+    <tr><td>Actions</td><td>Experiments in a safe place</td><td>Changes to a live, already-unhealthy system</td></tr>
+    <tr><td>People</td><td>You, maybe a pair</td><td>Several engineers, managers, a client, all needing different things</td></tr>
+    <tr><td>Best move when unsure</td><td>Gather more data</td><td>Take the safest reversible action that might help</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>SOLVED still applies, but the steps get a time budget and a different emphasis. <b>S</b> becomes “what is the impact, and is it getting worse?”. <b>O</b> becomes “what changed, and what is the blast radius?”. <b>V</b> is chosen from a menu of mitigations, not invented. <b>E</b> is “what is the worst that happens if this action is wrong, and can I undo it?”. <b>D</b> happens continuously, in updates on a fixed cadence.</p>
+
+<h2 id="first-five">The first five minutes</h2>
+
+<p>Most incidents are lost or won early. The first few minutes decide whether you get a coordinated response or five people each running their own investigation and changing things without telling each other. A short protocol, followed every time, removes the decisions you should not have to make under stress.</p>
+
+<div class="steps">
+  <div class="step"><div class="letter">1</div><div class="name">Assess impact</div><p>Who is affected, how many, since when, and is it getting worse? One minute, from dashboards, not from reading code.</p></div>
+  <div class="step"><div class="letter">2</div><div class="name">Declare</div><p>Say “this is an incident” and pick a severity. Declaring early is cheap; you can downgrade.</p></div>
+  <div class="step"><div class="letter">3</div><div class="name">Assign roles</div><p>Incident commander, communications, operations (and a scribe). Out loud, by name.</p></div>
+  <div class="step"><div class="letter">4</div><div class="name">One place</div><p>One channel or bridge and one running document. All actions are announced there.</p></div>
+  <div class="step"><div class="letter">5</div><div class="name">First update</div><p>Impact, what we are doing, when the next update comes. Even if you know almost nothing.</p></div>
+  <div class="step"><div class="letter">6</div><div class="name">Mitigate</div><p>Pick the safest reversible action from the menu. Root cause can wait.</p></div>
+</div>
+
+<h3 id="assess">1. Assess impact</h3>
+<p>Answer four questions from dashboards and alarms: <strong>who</strong> is affected (all users, one client, one region, one feature), <strong>how badly</strong> (errors, slowness, stale data, wrong data), <strong>since when</strong>, and <strong>is it getting worse</strong>? The last question sets your pace. A stable degradation gives you time to think. A metric climbing steadily means you must act before you understand.</p>
+<p>Wrong data is a special case. Errors and slowness are visible; wrong data spreads silently into reports, downstream systems and decisions. If there is any chance the system is writing <em>incorrect</em> data (not missing, but wrong), treat it as more severe than an outage, and consider stopping writes.</p>
+
+<h3 id="declare">2. Declare, early</h3>
+<p>Declaring an incident is a switch from “a few people looking at something” to “we are coordinating a response”. Google’s SRE book recommends declaring early and is blunt about the reason: a declared incident that turns out to be minor costs a little ceremony, while an undeclared incident that turns out to be major costs coordination exactly when you need it most. Most teams use a severity scale. An example (yours will differ; use the client’s if they have one):</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Severity</th><th>Example criteria</th><th>Response</th><th>Client update cadence</th></tr></thead>
+  <tbody>
+    <tr><td><b>SEV-1</b></td><td>Core feature down for most users, data loss or corruption, security breach</td><td>All hands, incident commander, client notified immediately</td><td>Every 30 min (or as the contract says)</td></tr>
+    <tr><td><b>SEV-2</b></td><td>Major feature degraded, significant subset of users, or a SLO burning fast</td><td>On-call plus named roles</td><td>Every 30–60 min</td></tr>
+    <tr><td><b>SEV-3</b></td><td>Minor feature degraded, workaround exists</td><td>On-call, business hours</td><td>At start and resolution</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="roles">3. Assign roles</h3>
+<p>The roles come from the Incident Command System that US fire services developed in the 1970s to coordinate many agencies at large wildfires, by way of Google’s SRE practice and PagerDuty’s public incident response guide. The point of roles is not hierarchy. It is that <strong>each kind of work has exactly one owner</strong>, so nothing is done twice and nothing is forgotten.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Role</th><th>Does</th><th>Does not</th></tr></thead>
+  <tbody>
+    <tr><td><b>Incident commander (IC)</b></td><td>Owns the response. Keeps the big picture, decides, assigns work, sets update times, decides when it is over.</td><td>Debug. The moment the IC opens a terminal, nobody is watching the whole picture.</td></tr>
+    <tr><td><b>Communications</b></td><td>Writes internal and client updates on cadence. Shields responders from “any update?” messages.</td><td>Speculate about cause or promise times the IC has not agreed.</td></tr>
+    <tr><td><b>Operations</b></td><td>Investigates and executes mitigations. Announces every change before making it.</td><td>Change production without announcing it. Talk to the client directly.</td></tr>
+    <tr><td><b>Scribe</b></td><td>Keeps the timeline: what was observed, decided and done, with timestamps.</td><td>Filter. Write it all down; the postmortem will sort it.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>In a team of five on a client project, one person may hold two roles. The combination that fails is IC plus operations: the person typing commands loses the big picture within minutes. If you are the only one available, you are all the roles, so say so, keep the update cadence anyway, and call for help early.</p>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">When the client runs the bridge</p>
+  <p>In many service engagements the client has its own major-incident process (often ITIL-based) with a major incident manager who runs the bridge, raises a P1 ticket and owns external communication. Your team’s roles then map into theirs: your IC becomes the technical lead on their bridge, your comms person feeds their incident manager, and your scribe’s timeline goes into their ticket. Agree this mapping before the first incident, not during it.</p>
+</aside>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“Guys, IteratorAge is going crazy on the enricher. Can someone check? I’m looking at the logs.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“I’m declaring a SEV-2: live scores are nearly eight minutes behind for all matches and getting worse. I’ll be incident commander. Rahul, you’re on operations: start with what changed in the last two hours. Meera, comms: please tell the client we’re aware and investigating, next update at 14:45. Ankit, please scribe in the incident doc. Everyone else, please stay off production unless Rahul asks.”</p></div>
+</div>
+
+<h3 id="first-update">5. The first update</h3>
+<p>Send it within minutes, even if it says almost nothing. Silence is interpreted as either “they haven’t noticed” or “it’s bad and they’re hiding it”. A first update has three parts: what users are experiencing, what you are doing, and when the next update will come. Do not include a cause unless you are sure, and do not include an ETA unless you have one.</p>
+
+<details class="think">
+  <summary><span class="q">The client asks, “When will it be fixed?” and you have no idea yet. What do you say?</span></summary>
+  <div class="a">
+    <p>Do not invent a time, and do not say “no idea”. Give them the time of your next update and the thing that will let you estimate: “We don’t have a reliable ETA yet. We’re testing a rollback of today’s release, which we’ll know about in about ten minutes. I’ll update you by 14:45 either way, and with an estimate if the rollback works.” A committed update time is a promise you can keep. A guessed fix time is one you probably cannot, and missing it costs more trust than not giving it.</p>
+  </div>
+</details>
+
+<h2 id="stabilise">Stabilise before root cause</h2>
+
+<p>Pilots learn a priority order: <em>aviate, navigate, communicate</em>. Keep the aircraft flying first; work out where you are going second; talk to air traffic control third. The incident version: <strong>stop the harm, then understand it, then fix it properly.</strong> Google’s SRE book says the same in its troubleshooting chapter: in a major outage, resist the instinct to hunt for the root cause, and make the system work as well as it can first.</p>
+
+<p>The most common stabilising action is a <strong>rollback</strong>, because most incidents follow a change, and undoing a change is usually faster and safer than understanding it. If the timeline shows a deploy, a config change or a flag flip shortly before the impact began, roll it back first and investigate afterwards, from the logs, in a calm room.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: “let me just check one thing first”</p>
+  <p>The engineer who wrote the change is often the most resistant to rolling it back, because they are sure their code is not the cause and they can almost see the real problem. Sometimes they are right. But compare the costs: if the rollback was unnecessary, you lose ten minutes and redeploy later. If the investigation takes 40 minutes and the change <em>was</em> the cause, users suffered for 40 minutes. When in doubt, the IC should ask: “Is there any reason we <em>can’t</em> roll back?” If the answer is no, roll back.</p>
+</aside>
+
+<p>Two exceptions to “rollback first”. First, when the change cannot be undone safely: a database migration that dropped a column, a message format already consumed downstream. That is why such changes should be designed to be backwards compatible (expand, migrate, then contract). Second, when there is no recent change. Then stabilising means the rest of the mitigation menu.</p>
+
+<h3 id="evidence">Preserve evidence, cheaply</h3>
+<p>Stabilising can destroy the evidence you will want later: a restart wipes memory state, a rollback replaces the broken version. Before you act, spend thirty seconds capturing what is cheap to capture: note the exact version and config, save a link to the dashboard with the time range, export a sample of error logs, take a thread dump if a JVM is hung. Do not let evidence collection delay mitigation by more than a minute or two. Logs and metrics in CloudWatch will still be there afterwards; in-memory state will not.</p>
+
+<h2 id="ooda">The OODA loop: decide faster than the situation changes</h2>
+
+<p>John Boyd, a US Air Force fighter pilot and strategist, described decision-making in combat as a loop: <strong>Observe</strong>, <strong>Orient</strong>, <strong>Decide</strong>, <strong>Act</strong>. His insight was that the side that cycles through the loop faster, with good orientation, gets inside the other side’s loop and wins. In an incident, your opponent is a deteriorating system. Each pass through the loop should be short, and each action should be chosen so that its result is observable quickly.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 340" role="img" aria-label="The OODA loop applied to an incident: observe the metrics, orient by comparing them with what changed and how the system works, decide on the safest reversible action, act and announce it, then observe the result.">
+      <defs>
+        <marker id="incidents-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="incidents-f1-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="20" y="28" class="t-title">OODA, during an incident</text>
+      <text x="20" y="46" class="t-small t-muted">keep each loop short: act in ways whose effect you can see within minutes</text>
+
+      <path d="M 304 98 C 304 66, 114 66, 114 96" class="edge-accent dashed" marker-end="url(#incidents-f1-acc)"/>
+      <text x="320" y="84" class="t-small t-accent">orientation decides what you look at</text>
+
+      <rect x="21" y="100" width="186" height="70" rx="10" class="box"/>
+      <text x="114" y="132" text-anchor="middle" class="t-body">Observe</text>
+      <text x="114" y="154" text-anchor="middle" class="t-small t-muted">what is happening?</text>
+      <rect x="245" y="100" width="186" height="70" rx="10" class="box-accent"/>
+      <text x="338" y="132" text-anchor="middle" class="t-body">Orient</text>
+      <text x="338" y="154" text-anchor="middle" class="t-small t-muted">what does it mean?</text>
+      <rect x="469" y="100" width="186" height="70" rx="10" class="box"/>
+      <text x="562" y="132" text-anchor="middle" class="t-body">Decide</text>
+      <text x="562" y="154" text-anchor="middle" class="t-small t-muted">which action, who?</text>
+      <rect x="693" y="100" width="186" height="70" rx="10" class="box-drill"/>
+      <text x="786" y="132" text-anchor="middle" class="t-body">Act</text>
+      <text x="786" y="154" text-anchor="middle" class="t-small t-muted">announce, then do</text>
+
+      <line x1="207" y1="135" x2="243" y2="135" class="edge-strong" marker-end="url(#incidents-f1-ah)"/>
+      <line x1="431" y1="135" x2="467" y2="135" class="edge-strong" marker-end="url(#incidents-f1-ah)"/>
+      <line x1="655" y1="135" x2="691" y2="135" class="edge-strong" marker-end="url(#incidents-f1-ah)"/>
+
+      <text x="114" y="196" text-anchor="middle" class="t-small">IteratorAge rising on</text>
+      <text x="114" y="212" text-anchor="middle" class="t-small">all 8 shards; errors 0;</text>
+      <text x="114" y="228" text-anchor="middle" class="t-small">duration 2.4x</text>
+      <text x="338" y="196" text-anchor="middle" class="t-small">all shards evenly =</text>
+      <text x="338" y="212" text-anchor="middle" class="t-small">slow consumer, not one</text>
+      <text x="338" y="228" text-anchor="middle" class="t-small">bad record. Deploy 14:02</text>
+      <text x="562" y="196" text-anchor="middle" class="t-small">roll back the alias</text>
+      <text x="562" y="212" text-anchor="middle" class="t-small">to v56: fast, reversible,</text>
+      <text x="562" y="228" text-anchor="middle" class="t-small">matches the evidence</text>
+      <text x="786" y="196" text-anchor="middle" class="t-small">“Rolling back now,</text>
+      <text x="786" y="212" text-anchor="middle" class="t-small">expect duration to drop</text>
+      <text x="786" y="228" text-anchor="middle" class="t-small">within two minutes”</text>
+
+      <path d="M 786 246 C 786 296, 114 296, 114 248" class="edge-strong" marker-end="url(#incidents-f1-ah)"/>
+      <text x="450" y="312" text-anchor="middle" class="t-small t-muted">observe the effect of the action: did the prediction hold?</text>
+    </svg>
+  </div>
+  <figcaption><b>Orientation is the step that matters most and is easiest to skip.</b> Observations mean nothing until you interpret them against what changed and how the system works. “Rising evenly on all shards” orients you towards a slow consumer; “rising on one shard” would orient you towards a poison record or a hot key. Every action carries a prediction, so the next Observe step tests it.</figcaption>
+</figure>
+
+<p>Boyd considered <em>Orient</em> the most important step, and it maps to <b>O</b> in SOLVED: your model of the system, your knowledge of what changed, your past experience. Two engineers looking at the same graph orient differently, and the one with the better model acts faster and better. That is why knowing your system before the incident matters so much, and why a runbook that says “if IteratorAge rises on all shards evenly, suspect consumer throughput; on one shard, suspect a poison record or a hot partition key” is worth more than one that says “check the logs”.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: act to learn</p>
+  <p>In a fast-moving incident you sometimes cannot work out the cause by observation alone, and the safest way to learn is to take a reversible action and watch what happens. Rolling back a suspect deploy is both a mitigation and an experiment: if the metrics recover, you have learned the deploy was involved. Disabling a feature flag is the same. Cynefin, a sense-making framework by Dave Snowden, calls this the “probe, sense, respond” mode for situations where cause and effect are only clear in hindsight. <b>Use it:</b> when analysis stalls, ask “what reversible action would both reduce harm <em>and</em> tell us something?”, and state the prediction before you take it.</p>
+</aside>
+
+<h2 id="menu">The mitigation menu</h2>
+
+<p>Under stress, people invent mitigations. Inventing is slow and error-prone. A menu is faster: a short list of standard moves, each with known costs, that you scan in order. Most incidents are mitigated by one of these.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Move</th><th>Use when</th><th>Reversible?</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td><b>Roll back</b></td><td>Impact began shortly after a deploy or config change</td><td>Yes, usually in minutes</td><td>Schema or message-format changes that the old version cannot read</td></tr>
+    <tr><td><b>Flag off</b></td><td>The new behaviour is behind a feature flag</td><td>Yes, seconds</td><td>Flags that also gate data migrations; stale flag caches in running instances</td></tr>
+    <tr><td><b>Scale up / out</b></td><td>The system is healthy but saturated (CPU, concurrency, shards)</td><td>Yes</td><td>Moving the bottleneck downstream (a database, a partner API); cost</td></tr>
+    <tr><td><b>Shed load</b></td><td>Demand exceeds capacity and something must give</td><td>Yes</td><td>Shed the least valuable traffic (batch, retries, bots), not the most</td></tr>
+    <tr><td><b>Fail over</b></td><td>One region, zone or dependency is down and a standby exists</td><td>Usually, but failing back is its own operation</td><td>Untested failover paths; data replication lag</td></tr>
+    <tr><td><b>Block bad traffic</b></td><td>A client, bot or attacker is causing the overload</td><td>Yes</td><td>Blocking a legitimate client by mistake; tell them</td></tr>
+    <tr><td><b>Pause consumers</b></td><td>A consumer is writing wrong data, or hammering a struggling dependency</td><td>Yes, if the source retains messages long enough</td><td>Retention limits (Kinesis default 24 h, SQS default 4 days); the backlog you will have to drain</td></tr>
+    <tr><td><b>Drain / redrive</b></td><td>The cause is fixed and a backlog or dead-letter queue remains</td><td>Partly: processed is processed</td><td>Overloading downstream when you release everything at once; duplicates if handlers are not idempotent</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>For your stack, most of these are one command. Keep them in the runbook, with the real function names, so nobody has to remember flag syntax at 2 a.m.</p>
+
+<pre data-norun><code class="language-bash"># Roll back: point the alias the event source uses back at the previous version
+aws lambda update-alias --function-name score-enricher --name live --function-version 56
+
+# Pause a stream or queue consumer (records stay in the stream/queue)
+aws lambda update-event-source-mapping --uuid "$ESM_UUID" --no-enabled
+aws lambda update-event-source-mapping --uuid "$ESM_UUID" --enabled      # resume
+
+# Stop a function entirely (throttles every invocation); undo by deleting the setting
+aws lambda put-function-concurrency --function-name score-enricher --reserved-concurrent-executions 0
+aws lambda delete-function-concurrency --function-name score-enricher
+
+# More concurrent batches per Kinesis shard (1-10); order per partition key is kept
+aws lambda update-event-source-mapping --uuid "$ESM_UUID" --parallelization-factor 2
+
+# Buy time when a consumer is far behind: keep records longer than the default 24 h
+aws kinesis increase-stream-retention-period --stream-name scores --retention-period-hours 72
+
+# After the fix: move messages from a dead-letter queue back to their source queue
+aws sqs start-message-move-task --source-arn "$DLQ_ARN"</code></pre>
+<p class="code-note">Every one of these changes production, so the operations lead announces it in the channel before running it, and the scribe records the time. “Running the alias rollback to v56 now” takes three seconds to type and saves an hour of confusion in the postmortem.</p>
+
+<h2 id="deciding">Deciding under time pressure</h2>
+
+<p>You will rarely have enough information to be sure. Waiting for certainty is itself a decision, usually a bad one. Four questions make the decision tractable:</p>
+
+<ol>
+  <li><strong>What happens if we do nothing for the next ten minutes?</strong> If the answer is “the same”, you have time to think. If it is “it gets worse” or “data is lost”, act now.</li>
+  <li><strong>If this action is wrong, what is the worst case?</strong> A pointless rollback costs a redeploy. A pointless failover can cost hours.</li>
+  <li><strong>How fast can we undo it?</strong> Prefer actions that can be undone in minutes.</li>
+  <li><strong>How will we know it worked?</strong> Name the metric and the time by which it should move. If you cannot, you will not know whether to try the next thing.</li>
+</ol>
+
+<p>The underlying rule is <strong>reversible actions first</strong>. Jeff Bezos’s 2015 letter to Amazon shareholders described two types of decision: one-way doors, which are hard to reverse and deserve slow, careful thought, and two-way doors, which you can walk back through, and should be made quickly by small groups. During an incident, nearly every good first move is a two-way door: rollback, flag off, pause a consumer, add capacity. Irreversible moves (deleting data, running a hand-written fix against production rows, failing over a database without a tested fail-back) need the IC’s explicit decision, and ideally a second pair of eyes.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The IC’s decision sentence</p>
+  <p>“We’re going to <em>action</em> because <em>evidence</em>. We expect <em>metric</em> to <em>move</em> within <em>time</em>. If it doesn’t, we’ll <em>next action</em>.” This is the debugging page’s one-sentence rule with a clock attached. It makes the decision checkable, tells everyone what to watch, and pre-commits the next step so you do not spend five minutes deciding again.</p>
+</aside>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“OK so I think maybe we should try rolling back? Or we could bump the memory first, that might help. What does everyone think?”</p></div>
+  <div class="line after"><div class="who">After (IC)</div><p>“We’re rolling back to v56, because the slowdown started the minute v57 went live, at 14:02, and v57 changed the enrichment path. We expect duration to drop back to about 180 ms within two minutes of the alias switch. If it doesn’t, we pause the consumer and look at DynamoDB. Rahul, go ahead and announce when it’s done.”</p></div>
+</div>
+
+<details class="think">
+  <summary><span class="q">Two engineers disagree on the bridge: one wants to roll back, the other is sure the deploy is innocent and wants to scale up. You are the IC. How do you decide in under a minute?</span></summary>
+  <div class="a">
+    <p>Compare the actions, not the theories. Both are reversible. Ask which one is cheaper if wrong and which one tells you more. A rollback of an innocent deploy costs a redeploy later and proves the deploy innocent. Scaling up when the deploy is guilty may hide the symptom for a while and make the eventual bill and the backlog worse. If both are cheap and independent, you can do both, <em>but one at a time</em>, with a prediction for each, otherwise you will not know which one worked (Agans’ rule 5 still applies under pressure). Then say it out loud: “Rolling back first because it also tests the deploy theory. If duration hasn’t dropped in three minutes, we scale.” The engineer who disagreed now has a clear test of their view, which tends to end the argument.</p>
+  </div>
+</details>
+
+<h2 id="arithmetic">Backlog arithmetic you can do out loud</h2>
+
+<p>When a consumer falls behind a stream or queue, the two questions everyone will ask are “how far behind are we?” and “when will we catch up?”. Both are simple arithmetic, and doing it out loud on the bridge is one of the most credibility-building things you can do.</p>
+
+<p>Think of a bathtub. Water comes in at the arrival rate λ (records per second from producers). The drain removes it at the consumer’s rate μ. If μ &lt; λ, the water level (the backlog) rises at λ − μ per second. Once you fix the consumer and it drains at a higher rate μ<sub>max</sub>, the tap is still running, so <strong>only the surplus drains the backlog</strong>:</p>
+
+<p style="text-align:center"><b>time to drain = backlog ÷ (drain rate − arrival rate)</b></p>
+
+<p>The most common mistake is to divide the backlog by the drain rate alone, forgetting that new records keep arriving. That underestimates the time, sometimes by a lot. If a consumer can do 4,500 records per second, arrivals are 3,000 per second, and the backlog is 1.9 million, the answer is 1.9M ÷ 1,500 ≈ 21 minutes, not 1.9M ÷ 4,500 ≈ 7 minutes. Promise seven and you will be updating the client three times with “a bit longer”.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: little headroom means slow recovery</p>
+  <p>The drain time is inversely proportional to the surplus. A consumer with 10% headroom (μ<sub>max</sub> = 1.1λ) drains a backlog ten times slower than one with 100% headroom. Systems sized “just enough for peak” therefore take a very long time to recover from even a short stall, and if arrivals are at their own peak during recovery, the backlog may not shrink at all. This is the queueing face of a broader rule covered in <a href="sys-napkin.html">Napkin math, queues &amp; latency</a>: as utilisation approaches 100%, waiting time grows without bound.</p>
+</aside>
+
+<p>For Kinesis, the metric you watch is not the backlog but <code>IteratorAge</code>: how old the most recent record read by the consumer was, which is roughly how far behind real time you are. The two are linked: if you have been falling behind, the age is the backlog divided by the arrival rate. While degraded, the age grows by (1 − μ/λ) seconds every second; while draining, it falls by (μ<sub>max</sub>/λ − 1) seconds every second. Those two rates let you predict the whole curve, and the curve is what the client cares about.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">"""Incident arithmetic: backlog growth, drain time, iterator age, error budgets."""
+import math
+
+
+def backlog_after(arrival: float, service: float, seconds: float) -&gt; float:
+    """Records queued after `seconds` when consumers handle `service`/s and
+    producers add `arrival`/s. A queue cannot go below zero."""
+    return max(0.0, (arrival - service) * seconds)
+
+
+def drain_seconds(backlog: float, drain: float, arrival: float) -&gt; float:
+    """Time to empty a backlog. Only the surplus capacity drains it:
+    t = backlog / (drain - arrival). No surplus means it never drains."""
+    surplus = drain - arrival
+    if surplus &lt;= 0:
+        return float("inf")
+    return backlog / surplus
+
+
+def age_after(arrival: float, service: float, seconds: float) -&gt; float:
+    """How far behind (in seconds of event time) a consumer is after falling
+    behind for `seconds`: the backlog divided by the arrival rate."""
+    return backlog_after(arrival, service, seconds) / arrival
+
+
+def error_budget_minutes(slo: float, window_days: int = 30) -&gt; float:
+    """Allowed 'bad' minutes in the window for a time-based SLO."""
+    return (1 - slo) * window_days * 24 * 60
+
+
+def budget_spent(burn_rate: float, hours: float, window_days: int = 30) -&gt; float:
+    """Fraction of the window's budget consumed by burning at `burn_rate`
+    (1.0 = exactly the sustainable pace) for `hours`."""
+    return burn_rate * hours / (window_days * 24)
+
+
+if __name__ == "__main__":
+    lam, healthy, degraded = 3000, 4500, 1800      # records per second
+    behind = 27 * 60                               # deploy 14:02 -&gt; rollback 14:29
+    b = backlog_after(lam, degraded, behind)
+    assert b == 1_944_000
+    assert round(age_after(lam, degraded, behind) / 60, 1) == 10.8   # minutes behind
+    t = drain_seconds(b, healthy, lam)
+    assert t == 1296 and round(t / 60, 1) == 21.6                     # about 22 minutes
+    # A tempting change: double consumer concurrency. The table's write capacity
+    # (5,000/s) caps the real drain rate, so the saving is ~5 minutes, not ~16.
+    assert round(drain_seconds(b, min(2 * healthy, 5000), lam) / 60, 1) == 16.2
+    assert drain_seconds(100, 3000, 3000) == float("inf")             # no surplus, no drain
+    # Near-zero surplus is the trap: 10% headroom drains 10x slower than 100%.
+    assert math.isclose(drain_seconds(b, 1.1 * lam, lam), 10 * drain_seconds(b, 2 * lam, lam))
+
+    assert round(error_budget_minutes(0.999), 1) == 43.2
+    assert round(error_budget_minutes(0.9999), 2) == 4.32
+    assert round(error_budget_minutes(0.995)) == 216
+    assert abs(budget_spent(14.4, 1) - 0.02) &lt; 1e-12                  # page-worthy burn
+    assert abs(budget_spent(1.0, 30 * 24) - 1.0) &lt; 1e-12
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">public class IncidentMath {
+
+    // Records queued after `seconds` of falling behind. A queue cannot go below zero.
+    static double backlogAfter(double arrival, double service, double seconds) {
+        return Math.max(0, (arrival - service) * seconds);
+    }
+
+    // t = backlog / (drain - arrival). Only surplus capacity drains a backlog.
+    static double drainSeconds(double backlog, double drain, double arrival) {
+        double surplus = drain - arrival;
+        return surplus &lt;= 0 ? Double.POSITIVE_INFINITY : backlog / surplus;
+    }
+
+    // Seconds of event time the consumer is behind: backlog / arrival rate.
+    static double ageAfter(double arrival, double service, double seconds) {
+        return backlogAfter(arrival, service, seconds) / arrival;
+    }
+
+    static double errorBudgetMinutes(double slo, int windowDays) {
+        return (1 - slo) * windowDays * 24 * 60;
+    }
+
+    static double budgetSpent(double burnRate, double hours, int windowDays) {
+        return burnRate * hours / (windowDays * 24.0);
+    }
+
+    public static void main(String[] args) {
+        double lam = 3000, healthy = 4500, degraded = 1800;
+        double behind = 27 * 60;
+        double b = backlogAfter(lam, degraded, behind);
+        check(b == 1_944_000);
+        check(close(ageAfter(lam, degraded, behind) / 60, 10.8));
+        double t = drainSeconds(b, healthy, lam);
+        check(t == 1296);
+        check(close(drainSeconds(b, Math.min(2 * healthy, 5000), lam) / 60, 16.2));
+        check(drainSeconds(100, 3000, 3000) == Double.POSITIVE_INFINITY);
+
+        check(close(errorBudgetMinutes(0.999, 30), 43.2));
+        check(close(errorBudgetMinutes(0.995, 30), 216));
+        check(close(budgetSpent(14.4, 1, 30), 0.02));
+        System.out.println("all checks passed");
+    }
+
+    static boolean close(double a, double b) { return Math.abs(a - b) &lt; 1e-9; }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">The numbers are the ones from the <a href="#worked">worked incident</a> below. Note the line that compares drain times with 10% and 100% headroom: the first draft of this check compared two floats with <code>==</code> and failed, because <code>1.1 * 3000</code> is <code>3300.0000000000005</code> in binary floating point. The <a href="debugging.html#catalogue">bug catalogue</a> applies to incident tooling too.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: retention is a deadline</p>
+  <p>A Kinesis stream keeps records for 24 hours by default (configurable up to 365 days); an SQS queue keeps messages for 4 days by default (up to 14). If your consumer is stalled and the iterator age approaches the retention period, records start expiring unread, and an outage becomes data loss. <b>Use it:</b> in any consumer incident, compare iterator age (or <code>ApproximateAgeOfOldestMessage</code> for SQS) against retention early, and say the margin out loud: “We’re 11 minutes behind with 24 hours of retention, so no data is at risk.” If the margin is small, increasing retention is a fast, reversible mitigation that buys time.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">A consumer was down for 20 minutes. Arrivals are 500 messages/s. After the fix it can process 600/s. How long until it has caught up? What would you tell the client?</span></summary>
+  <div class="a">
+    <p>Backlog = 500 × 1,200 s = 600,000 messages. Surplus = 600 − 500 = 100/s. Drain time = 6,000 s, which is 100 minutes. Recovery takes five times as long as the outage did, which surprises everyone who has not done the arithmetic. Tell the client the numbers and the options: “We’re fixed but 20 minutes behind. At current capacity we catch up in about an hour and forty minutes. We can halve that by temporarily adding consumer capacity, which we’re checking is safe for the database.” Then check that the downstream can take the extra rate before you add it.</p>
+  </div>
+</details>
+
+<h2 id="comms">Communication: cadence beats content</h2>
+
+<p>During an incident, the people not on the bridge (your manager, the client, their users) have one fear: that nobody is handling it. A regular update, even one that says “no change”, answers that fear. An irregular update, however detailed, does not. The single most useful rule: <strong>every update ends with the time of the next one, and you never miss it.</strong></p>
+
+<p>Every update, internal or external, has the same three parts:</p>
+<ol>
+  <li><strong>Impact</strong>: what users are experiencing now, in their terms.</li>
+  <li><strong>Status</strong>: what we know and what we are doing.</li>
+  <li><strong>Next update</strong>: a specific time.</li>
+</ol>
+
+<p>The audiences differ in what they need. Engineers want technical detail and actions. The client wants impact in business terms and confidence. Executives want impact, risk and whether they need to do anything.</p>
+
+<div class="tabs">
+  <div class="tabpanel" data-label="Internal (team channel)">
+    <p><b>[SEV-2] score-enricher lagging · update 2 · 14:32</b><br>
+    <b>Impact:</b> live scores about 11 minutes behind for all matches. No data loss (24 h retention).<br>
+    <b>Status:</b> slowdown started at 14:02, as the v57 deploy went live. Rolled the <code>live</code> alias back to v56 at 14:29. Duration per batch back to normal. Backlog draining; at current rates we expect to be caught up around 14:51.<br>
+    <b>Roles:</b> IC Dev · ops Rahul · comms Meera · scribe Ankit.<br>
+    <b>Next update:</b> 14:45 or sooner if anything changes.</p>
+  </div>
+  <div class="tabpanel" data-label="Client">
+    <p><b>Subject: Live scores delayed · update 2 (14:35 IST)</b></p>
+    <p>Live scores on the dashboard are currently running about 11 minutes behind the match. All score data is safe; nothing has been lost, and delayed updates will appear in order.</p>
+    <p>We traced the slowdown to a software update released at 14:02 and reversed it at 14:29. The system is now catching up. We expect scores to be back to real time by about 14:55.</p>
+    <p>Next update at 15:00, or sooner when scores are back to real time.</p>
+  </div>
+  <div class="tabpanel" data-label="Executive">
+    <p><b>Live scores delayed 11 min, recovering. No data loss. No action needed from you.</b></p>
+    <p>A release at 14:02 slowed score processing. We reversed it at 14:29; expected back to real time by about 14:55. Client has been updated twice and is informed of the timeline. A postmortem will follow within five working days.</p>
+  </div>
+</div>
+
+<p>Notice the differences. The client version leads with what they see, avoids internal names (alias, v57, batch duration), and gives a slightly more conservative ETA than the internal one, because the client will remember the time you gave and not the reasoning. The executive version answers “do I need to do anything?” in the first line.</p>
+
+<h3 id="comms-dont">What not to say</h3>
+<ul>
+  <li><strong>A root cause you have not confirmed.</strong> “It was a DynamoDB issue” said at 14:20 and retracted at 14:40 costs more than “we are investigating”.</li>
+  <li><strong>Blame</strong>, of a person, a vendor or another team. It is almost always premature, and the client hears “they are not in control”.</li>
+  <li><strong>An ETA you do not have.</strong> Give the next update time instead.</li>
+  <li><strong>“Should be fixed now.”</strong> Either it is fixed and you have checked the metric, or it is not. Say which.</li>
+  <li><strong>Internal jargon to non-engineers.</strong> “IteratorAge” means nothing to a product manager; “scores are 11 minutes behind” means everything.</li>
+</ul>
+
+<div class="script">
+  <div class="line before"><div class="who">Before (to the client)</div><p>“Hi, yes, there’s some issue with the Kinesis consumer, IteratorAge is high, we think it might be a DynamoDB throttling thing or maybe the deploy. Team is checking. Should be fixed soon.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“Yes: live scores are running about nine minutes behind, and we’re treating it as a priority incident. No score data has been lost. We’re testing a fix now and I’ll update you by 14:45, sooner if it’s resolved.”</p></div>
+</div>
+
+<div class="script">
+  <div class="line before"><div class="who">Before (resolution)</div><p>“Issue is resolved. Root cause was a bad deploy. Sorry for the inconvenience.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“Resolved: live scores have been back to real time since 14:52 and have stayed there for 20 minutes. Between 14:02 and 14:52, scores were delayed by up to 11 minutes; no data was lost. The delay was caused by a software update that slowed score processing; we reversed it at 14:29. We’ll share a written review by Wednesday, including what we’re changing so that a release like this is caught before it reaches you.”</p></div>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When a senior person joins the bridge mid-incident and asks “what’s going on?”, the IC gives a 30-second summary in a fixed order: impact, current hypothesis and evidence, what we have done, what we are doing next, when we expect to know. Then: “Is there anything you need from us, or anything you know that we don’t?” This stops the newcomer from restarting the investigation from scratch, which is the most common way a senior arrival slows an incident down.</p>
+</aside>
+
+<h2 id="pressure">Thinking under pressure</h2>
+
+<p>Stress changes how you think, in predictable ways. Knowing the patterns does not make you immune, but it lets you build habits that compensate.</p>
+
+<h3 id="narrowing">Attention narrows</h3>
+<p>Under stress, attention narrows onto whatever seems most threatening and drops peripheral information. Psychologists have described this since at least J. A. Easterbrook’s “cue utilisation” paper (1959). Aviation has a grim example. In 1972, the crew of Eastern Air Lines Flight 401 became so absorbed in a faulty landing-gear indicator light that nobody noticed that the autopilot’s altitude hold had been switched off by accident and the aircraft was slowly descending. It crashed into the Florida Everglades. The accident is one of those that led airlines to train crew resource management: explicit roles, cross-checking and speaking up.</p>
+<p>The incident version: everyone stares at the error log of one service while the real cause is a metric on a different dashboard that nobody opened. The defences are structural. The IC does not debug, so someone keeps the wide view. And every 15–20 minutes the IC asks the room: <strong>“What are we not looking at?”</strong></p>
+
+<h3 id="checklists">Checklists beat memory</h3>
+<p>Under stress, working memory is one of the first things to suffer, and steps you know perfectly well get skipped. Checklists offload memory. Atul Gawande’s <em>The Checklist Manifesto</em> (2009) popularised the evidence; the best-known study (Haynes and colleagues, <em>New England Journal of Medicine</em>, 2009) found that introducing the WHO’s 19-item surgical safety checklist in eight hospitals was followed by deaths falling from 1.5% to 0.8% and complications from 11% to 7%. Incidents are not surgery, but the mechanism is the same: the checklist is not for the hard thinking, it is for the easy steps that pressure makes you forget. The first-five-minutes protocol above, the mitigation menu and the comms template are your checklists. Put them in the runbook, not in your head.</p>
+
+<h3 id="out-loud">Say hypotheses out loud</h3>
+<p>An incident is a team debugging session where the team cannot see inside each other’s heads. Saying “my working theory is X, because of Y, and if I’m right we should see Z” lets others check your reasoning, contribute evidence you lack, and stop duplicating your work. It also protects against the quiet fixation where one person spends 30 minutes on a theory everyone else could have killed in 30 seconds.</p>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>(Silence for eight minutes while Rahul reads logs.) “Hmm. OK, I’m checking something.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“Working theory: v57 made each batch slower. Evidence: duration went from 180 to 440 milliseconds at 14:02, errors are zero, and age is rising evenly on all eight shards, which fits a slow consumer, not a bad record. If I’m right, v57’s diff should add work per record. Checking the diff now; two minutes.”</p></div>
+</div>
+
+<h3 id="hero">Avoid hero mode</h3>
+<p>Hero mode is one person, usually the most experienced, silently fixing things alone at speed. It sometimes works, and it is how incidents get longer and stranger: changes nobody else knows about, a timeline nobody can reconstruct, a single point of failure who is exhausted by hour three. The fix is not to sideline the expert. It is to give them the operations role, have them announce every action, and keep someone else as IC. Experts are most valuable when their reasoning is visible, because then everyone else learns and can catch their mistakes.</p>
+
+<h3 id="handovers">Handovers</h3>
+<p>Long incidents outlast people. Tired people make worse decisions, so for anything running more than a few hours, set handover times in advance rather than waiting for someone to collapse. A handover takes five minutes and follows a fixed shape:</p>
+<pre data-norun><code class="language-text">HANDOVER  14:00 -&gt; 22:00 shift   (outgoing IC: Dev, incoming IC: Sana)
+Impact now:        scores 2 min behind, recovering; no data loss
+Timeline so far:   link to incident doc (scribe's log is current to 21:55)
+What we believe:   v57 slowed per-record processing; rolled back 14:29
+What we ruled out: Kinesis throttling (ReadProvisionedThroughputExceeded = 0),
+                   DynamoDB throttling (no ThrottledRequests)
+In flight:         backlog drain, ETA 22:20; Rahul watching DLQ
+Open decisions:    whether to raise ParallelizationFactor (decided NO at 14:36, why: doc)
+Next comms due:    client update at 22:30
+Who to call:       Rahul (enricher), Priya (DynamoDB), client MIM: bridge link in doc</code></pre>
+<p>The incoming IC says it back in their own words before the outgoing IC leaves. That “say it back” step catches most handover misunderstandings.</p>
+
+<h2 id="worked">Worked incident, end to end</h2>
+
+<p>Back to the hook. Here is the whole incident, with the reasoning behind each decision and what people actually said. You are Dev, the on-call engineer. The system: a Kinesis stream with 8 shards receiving about 3,000 score events per second during matches; a Java Lambda, <code>score-enricher</code>, triggered through an event source mapping on its <code>live</code> alias; enriched events written to a DynamoDB table that the client’s dashboard reads. Healthy, the enricher processes a 100-record batch in about 180 ms, for roughly 4,500 records per second across the shards.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 370" role="img" aria-label="Timeline of the incident. Iterator age rises linearly from the v57 deploy at 14:02, crosses the five-minute alarm threshold around 14:15, peaks at about 10.8 minutes when the rollback completes at 14:29, then falls to zero by about 14:51. The incident is declared resolved at 15:10.">
+      <text x="20" y="28" class="t-title">The incident on one chart</text>
+      <text x="20" y="46" class="t-small t-muted">IteratorAge, in minutes behind real time · events marked above · phases below</text>
+
+      <!-- event labels: row A y=66, row B y=84 -->
+      <text x="101" y="66" text-anchor="middle" class="t-small t-trap">v57 live 14:02</text>
+      <text x="298" y="66" text-anchor="middle" class="t-small">declared 14:21</text>
+      <text x="606" y="66" text-anchor="middle" class="t-small t-drill">caught up 14:51</text>
+      <text x="236" y="84" text-anchor="middle" class="t-small">alarm 14:15</text>
+      <text x="382" y="84" text-anchor="middle" class="t-small t-accent">rollback 14:29</text>
+      <text x="808" y="84" text-anchor="middle" class="t-small t-drill">resolved 15:10</text>
+
+      <!-- event lines -->
+      <line x1="101" y1="92" x2="101" y2="300" class="edge dashed"/>
+      <line x1="236" y1="92" x2="236" y2="300" class="edge dashed"/>
+      <line x1="298" y1="92" x2="298" y2="300" class="edge dashed"/>
+      <line x1="382" y1="92" x2="382" y2="300" class="edge-accent dashed"/>
+      <line x1="606" y1="92" x2="606" y2="300" class="edge dashed"/>
+      <line x1="808" y1="92" x2="808" y2="300" class="edge dashed"/>
+
+      <!-- axes and grid -->
+      <line x1="80" y1="217" x2="860" y2="217" class="edge-trap dashed"/>
+      <text x="640" y="211" class="t-small t-trap">alarm threshold: 5 min</text>
+      <line x1="80" y1="133" x2="860" y2="133" class="grid-line"/>
+      <line x1="80" y1="300" x2="860" y2="300" class="edge-strong"/>
+      <line x1="80" y1="100" x2="80" y2="300" class="edge-strong"/>
+      <text x="72" y="304" text-anchor="end" class="t-small t-muted">0</text>
+      <text x="72" y="221" text-anchor="end" class="t-small t-muted">5</text>
+      <text x="72" y="137" text-anchor="end" class="t-small t-muted">10</text>
+
+      <!-- the curve -->
+      <path d="M 80 300 L 101 300 L 382 120 L 606 300 L 860 300" class="edge-trap"/>
+      <text x="110" y="140" class="t-small t-trap">falling behind</text>
+      <text x="110" y="156" class="t-small t-trap">+0.4 s per s</text>
+      <text x="392" y="114" class="t-small">peak ≈ 10.8 min</text>
+      <text x="480" y="160" class="t-small t-accent">catching up</text>
+      <text x="480" y="176" class="t-small t-accent">−0.5 s per s</text>
+
+      <!-- x ticks -->
+      <text x="80" y="318" text-anchor="middle" class="t-small t-muted">14:00</text>
+      <text x="236" y="318" text-anchor="middle" class="t-small t-muted">14:15</text>
+      <text x="392" y="318" text-anchor="middle" class="t-small t-muted">14:30</text>
+      <text x="548" y="318" text-anchor="middle" class="t-small t-muted">14:45</text>
+      <text x="704" y="318" text-anchor="middle" class="t-small t-muted">15:00</text>
+      <text x="860" y="318" text-anchor="middle" class="t-small t-muted">15:15</text>
+
+      <!-- phases -->
+      <rect x="101" y="330" width="281" height="24" rx="4" class="box-trap"/>
+      <text x="241" y="346" text-anchor="middle" class="t-small t-trap">impact growing (27 min)</text>
+      <rect x="382" y="330" width="224" height="24" rx="4" class="box-accent"/>
+      <text x="494" y="346" text-anchor="middle" class="t-small t-accent">draining (22 min)</text>
+      <rect x="606" y="330" width="202" height="24" rx="4" class="box-drill"/>
+      <text x="707" y="346" text-anchor="middle" class="t-small t-drill">watching (19 min)</text>
+    </svg>
+  </div>
+  <figcaption><b>The shape of the curve is predictable from two rates.</b> While v57 ran at 1,800 records/s against 3,000 arriving, the consumer fell 0.4 s further behind every second. After the rollback it ran at 4,500/s, recovering 0.5 s every second. Peak lag 10.8 min ÷ 0.5 ≈ 22 minutes of draining. Note that the alarm fired 13 minutes after impact began, because it watched lag, not batch duration.</figcaption>
+</figure>
+
+<h3 id="worked-timeline">The timeline, with what was said</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Time</th><th>Who</th><th>What happened / what was said</th><th>Why it matters</th></tr></thead>
+  <tbody>
+    <tr><td>14:02</td><td>Pipeline</td><td>v57 deployed to the <code>live</code> alias, all at once. It adds a player-profile lookup to the enrichment step.</td><td>The change. Nobody is watching, because it passed staging.</td></tr>
+    <tr><td>14:15</td><td>CloudWatch</td><td>Alarm: <code>IteratorAge</code> maximum above 300,000 ms.</td><td>13 minutes after impact began. Detection gap.</td></tr>
+    <tr><td>14:18</td><td>Dev</td><td>Acknowledges. Dashboard: age rising on all 8 shards evenly; errors 0; batch duration 180 → 440 ms since 14:02.</td><td>Assess impact first: all matches, getting worse, no errors.</td></tr>
+    <tr><td>14:20</td><td>Teammate</td><td>“Kinesis must be throttling us, let’s add shards.”</td><td>A plausible wrong turn. See below.</td></tr>
+    <tr><td>14:21</td><td>Dev</td><td>“I’m declaring a SEV-2: live scores are nearly eight minutes behind for all matches and the gap is growing. I’ll be IC.”</td><td>Declared within 3 minutes of looking.</td></tr>
+    <tr><td>14:23</td><td>Dev</td><td>Assigns Rahul (ops), Meera (comms), Ankit (scribe). “Nobody changes production except Rahul, and he announces first.”</td><td>One owner per kind of work.</td></tr>
+    <tr><td>14:24</td><td>Meera</td><td>First client update: scores delayed, no data lost, next update 14:45.</td><td>Within 10 minutes of the alarm.</td></tr>
+    <tr><td>14:25</td><td>Rahul</td><td>“Working theory: v57 made each batch slower. Duration jumped at exactly 14:02, the deploy time. v57 adds a profile lookup per record.”</td><td>Hypothesis, evidence, out loud.</td></tr>
+    <tr><td>14:26</td><td>Dev</td><td>“We’re rolling back to v56 because the slowdown starts at the v57 deploy. Expect duration back to about 180 ms within two minutes. If not, we pause the consumer and look at DynamoDB.”</td><td>The decision sentence: action, evidence, prediction, next step.</td></tr>
+    <tr><td>14:29</td><td>Rahul</td><td>“Alias <code>live</code> now on v56.” By 14:31, duration back to 180 ms. Age has peaked at about 10.8 minutes and is falling.</td><td>Prediction confirmed: the rollback was also the experiment.</td></tr>
+    <tr><td>14:33</td><td>Dev</td><td>Does the drain arithmetic out loud: “Backlog is about 1.9 million records. We clear 4,500 a second against 3,000 arriving, so 1,500 a second net: about 22 minutes. Caught up around 14:51. Retention is 24 hours, so nothing is at risk.”</td><td>Turns “when?” into a number everyone can check.</td></tr>
+    <tr><td>14:35</td><td>Meera</td><td>Client update 2: cause reversed, catching up, back to real time by about 14:55, next update 15:00.</td><td>A slightly conservative ETA for the client.</td></tr>
+    <tr><td>14:36</td><td>Teammate</td><td>“Can we raise the parallelization factor to catch up faster?”</td><td>A tempting second change. See below.</td></tr>
+    <tr><td>14:51</td><td>Rahul</td><td>Age under one minute on all shards.</td><td>Matches the prediction to the minute.</td></tr>
+    <tr><td>15:10</td><td>Dev</td><td>“Stable for 20 minutes. I’m calling this resolved. Postmortem owner is Rahul, draft by Tuesday.”</td><td>The IC decides when it is over, and assigns the learning.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="worked-decisions">The decisions, and the reasoning</h3>
+
+<ol class="trace">
+  <li><span class="tag">S</span> 14:18. Impact: all matches, live scores delayed, growing. No errors, so no wrong data and no lost data. That makes it SEV-2 rather than SEV-1: degraded, not broken, and no data at risk.</li>
+  <li class="wrong"><span class="tag">V</span> 14:20. “Kinesis is throttling, add shards.” Plausible, because Kinesis does throttle reads. But orientation says otherwise: throttling would show <code>ReadProvisionedThroughputExceeded</code> on the stream (it is zero), and it would not make each <em>batch</em> slower; batch duration is a property of our function. Resharding is also slow and hard to reverse. Rejected in one minute by looking at one metric.</li>
+  <li class="aha"><span class="tag">O</span> 14:25. Age rising evenly on all shards points at the consumer as a whole, not one bad record or a hot key (those show up on one shard). The step change in duration at exactly 14:02 points at the deploy. Two independent observations agree.</li>
+  <li><span class="tag">E</span> 14:26. Rollback is a two-way door: a minute to execute, a minute to undo. Someone objects that v57 also carried a scorecard fix the client asked for. The IC’s answer: “That fix can go out again tomorrow behind a test with production-sized batches. Right now every minute adds lag.” The cost of an unnecessary rollback is small; the cost of waiting is growing.</li>
+  <li><span class="tag">E</span> 14:36. Raise <code>ParallelizationFactor</code> from 1 to 2? Arithmetic first. It would double the consumer’s theoretical capacity to 9,000 records/s, but the DynamoDB table is provisioned for 5,000 writes per second, so the real drain rate is capped at 5,000: drain time drops from 21.6 to 16.2 minutes. Saving five minutes is not worth a second production change on an unstable system, with a real risk of write throttling on the table the dashboard depends on. <b>Decision: no.</b> Without the arithmetic, the instinct “more parallelism, faster recovery” would probably have won.</li>
+  <li><span class="tag">D</span> 15:10. Resolved after 20 minutes of stability, not at the first good reading. Postmortem assigned with a date.</li>
+</ol>
+
+<details class="think">
+  <summary><span class="q">Suppose IteratorAge had been rising on only one of the eight shards, with errors on that shard and none on the others. How would your orientation and first action change?</span></summary>
+  <div class="a">
+    <p>One shard stuck with errors is the signature of a poison record: one record the function cannot process, retried forever because stream sources retry until the record expires by default, blocking everything behind it on that shard. The other shards are fine, so a rollback might not help (if the old version also fails on that record) and scaling is irrelevant. First action: find the failing record from the error logs, and decide whether to skip it. If <code>BisectBatchOnFunctionError</code>, a retry limit and an on-failure destination are configured, Lambda will isolate and divert it for you; if not, setting a maximum retry count and an on-failure destination on the event source mapping is the mitigation. Then fix the code, and replay the diverted record. Same tools, different orientation, different action.</p>
+  </div>
+</details>
+
+<h2 id="postmortems">Blameless postmortems</h2>
+
+<p>A postmortem (also called an incident review or retrospective) is a written analysis of an incident: what happened, why, and what will change. It is the D step of SOLVED for the whole organisation: the debrief that turns one bad afternoon into a lasting improvement. Done badly, it produces a scapegoat and a list of reminders. Done well, it is the cheapest reliability work you will ever do, because the incident already paid for the lesson.</p>
+
+<p>Google’s SRE book (chapter 15, “Postmortem Culture: Learning from Failure”) suggests writing one whenever an incident crosses agreed thresholds, for example: user-visible downtime or degradation beyond a limit, any data loss, an on-call engineer having to intervene (a rollback, rerouting traffic), resolution taking longer than a limit, or a monitoring failure (a human found it before the alerts did). Agree your triggers in advance so that writing one is routine, not an accusation.</p>
+
+<h3 id="blameless">Why blameless</h3>
+<p>In 2012, John Allspaw, then running operations at Etsy, wrote a short post called “Blameless PostMortems and a Just Culture” that shaped how much of the industry thinks about this. The argument is practical, not sentimental. If engineers expect to be punished for mistakes, they stop giving full accounts of what they did and why. The organisation then loses exactly the information it needs to prevent the next incident, and the mistakes keep happening, just less visibly. A blameless postmortem asks people to describe their actions, what they saw, what they expected and what they assumed, without fear, so that the <em>system</em> conditions that made the mistake easy can be found and changed.</p>
+
+<p>Blameless does not mean nobody is accountable. It means accountability takes the form of giving a full account and helping fix the system, rather than absorbing punishment. The question shifts from “who did this?” to “how did our system make this the reasonable thing to do at the time?”</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Local rationality</p>
+  <p>People do what makes sense to them given what they know, what they are trying to achieve and the pressures they are under at the time. Safety researchers (Sidney Dekker’s books are the accessible entry point) call this <em>local rationality</em>. If a competent engineer deployed v57 all at once, the useful question is not “why were they careless?” but “what made all-at-once the normal, sensible choice?” Usually the answer is something like: the pipeline only supports all-at-once, staging passed, and every previous deploy was fine. Those are things you can change.</p>
+</aside>
+
+<div class="script">
+  <div class="line before"><div class="who">Before (postmortem meeting)</div><p>“So basically Karan didn’t test the change properly with real volumes. Karan, going forward please make sure you do performance testing before deploying.”</p></div>
+  <div class="line after"><div class="who">After</div><p>“The change passed every check we have. Our staging stream gets about 1% of production traffic, so its batches hold a handful of records and the per-record lookup cost was invisible. Our pipeline only deploys all at once, and our only alarm was on lag, so it took 13 minutes to notice. Karan, can you walk us through what you checked before merging and what you expected? I want to see where our process gave you no way to see this coming.”</p></div>
+</div>
+
+<h2 id="contributing">Contributing factors, not a root cause</h2>
+
+<p>The phrase “root cause” suggests there is one. For a simple bug there often is. For an incident in a complex system there almost never is. Richard Cook’s short paper “How Complex Systems Fail” (1998), written about medicine and widely read in software, puts it in eighteen numbered points. Several are worth memorising:</p>
+
+<ul>
+  <li><strong>“Catastrophe requires multiple failures – single point failures are not enough.”</strong> Complex systems have many layers of defence. An incident happens when several small failures line up.</li>
+  <li><strong>“Complex systems run in degraded mode.”</strong> There are always latent problems: a misconfigured alarm, a stale runbook, a test environment that does not resemble production. Most of the time they do no harm.</li>
+  <li><strong>“Post-accident attribution to a ‘root cause’ is fundamentally wrong.”</strong> Picking one cause is a social act (it ends the discussion), not a technical finding.</li>
+  <li><strong>“Hindsight biases post-accident assessments of human performance.”</strong> After the fact, the signals look obvious. They were not obvious at the time, buried among hundreds of other signals.</li>
+  <li><strong>“Change introduces new forms of failure.”</strong> Which is why most incidents follow deploys and config changes, and why safer change processes pay off.</li>
+</ul>
+
+<p>The practical replacement for “root cause” is a list of <strong>contributing factors</strong>: conditions without which the incident would not have happened, or would have been smaller. For the worked incident:</p>
+
+<ol>
+  <li><strong>Trigger:</strong> v57 added a synchronous DynamoDB lookup per record (100 sequential calls per batch) instead of one batched call.</li>
+  <li><strong>Test environment:</strong> the staging stream carries about 1% of production traffic, so batches held a few records and the per-record cost did not show.</li>
+  <li><strong>Deployment:</strong> all-at-once, with no gradual rollout or automatic rollback.</li>
+  <li><strong>Detection:</strong> the only alarm was on lag at five minutes; batch duration jumped 2.4× at 14:02 and nothing alerted on it. 13 minutes of impact before anyone knew.</li>
+  <li><strong>Review:</strong> the code review checklist had no prompt for “work per record in a stream consumer”.</li>
+</ol>
+
+<p>Fixing any one of 2, 3 or 4 would have shrunk the incident. Fixing 1 alone would have prevented this incident and nothing else.</p>
+
+<h3 id="swiss">The Swiss cheese model</h3>
+
+<p>The psychologist James Reason (<em>Human Error</em>, 1990, and a widely read 2000 article in the <em>BMJ</em>) described an organisation’s defences as slices of Swiss cheese. Each slice has holes: some from active failures (an engineer’s slip), most from latent conditions (a weak test environment, a missing alarm). Usually a hole in one slice is covered by the next. An accident happens when holes in several slices line up and a hazard passes straight through.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 350" role="img" aria-label="Swiss cheese model of the worked incident: the v57 change passed through holes in four defences, code review, the staging test, the deployment strategy and alerting, and reached the client as an eleven-minute delay.">
+      <defs>
+        <marker id="incidents-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="20" y="28" class="t-title">Four defences, four holes, one incident</text>
+      <text x="20" y="46" class="t-small t-muted">each slice is a defence · holes are weaknesses · the arrow is the hazard getting through</text>
+
+      <text x="228" y="74" text-anchor="middle" class="t-small">review</text>
+      <text x="388" y="74" text-anchor="middle" class="t-small">staging test</text>
+      <text x="548" y="74" text-anchor="middle" class="t-small">deploy</text>
+      <text x="708" y="74" text-anchor="middle" class="t-small">alerting</text>
+
+      <rect x="210" y="84" width="36" height="196" rx="8" class="box-accent"/>
+      <rect x="370" y="84" width="36" height="196" rx="8" class="box-accent"/>
+      <rect x="530" y="84" width="36" height="196" rx="8" class="box-accent"/>
+      <rect x="690" y="84" width="36" height="196" rx="8" class="box-accent"/>
+
+      <circle cx="228" cy="120" r="9" class="fill-bg"/>
+      <circle cx="228" cy="176" r="13" class="fill-bg"/>
+      <circle cx="228" cy="246" r="8" class="fill-bg"/>
+      <circle cx="388" cy="140" r="8" class="fill-bg"/>
+      <circle cx="388" cy="176" r="13" class="fill-bg"/>
+      <circle cx="388" cy="232" r="10" class="fill-bg"/>
+      <circle cx="548" cy="110" r="8" class="fill-bg"/>
+      <circle cx="548" cy="176" r="13" class="fill-bg"/>
+      <circle cx="548" cy="254" r="9" class="fill-bg"/>
+      <circle cx="708" cy="128" r="10" class="fill-bg"/>
+      <circle cx="708" cy="176" r="13" class="fill-bg"/>
+      <circle cx="708" cy="226" r="8" class="fill-bg"/>
+
+      <text x="20" y="172" class="t-small t-trap">v57: one lookup</text>
+      <text x="20" y="188" class="t-small t-trap">per record</text>
+      <line x1="140" y1="176" x2="748" y2="176" class="edge-trap" marker-end="url(#incidents-f3-ah)"/>
+      <text x="758" y="172" class="t-small t-trap">client sees an</text>
+      <text x="758" y="188" class="t-small t-trap">11-min delay</text>
+
+      <text x="228" y="304" text-anchor="middle" class="t-small t-muted">lookup looked</text>
+      <text x="228" y="320" text-anchor="middle" class="t-small t-muted">harmless</text>
+      <text x="388" y="304" text-anchor="middle" class="t-small t-muted">1% of prod traffic,</text>
+      <text x="388" y="320" text-anchor="middle" class="t-small t-muted">tiny batches</text>
+      <text x="548" y="304" text-anchor="middle" class="t-small t-muted">all at once,</text>
+      <text x="548" y="320" text-anchor="middle" class="t-small t-muted">no canary</text>
+      <text x="708" y="304" text-anchor="middle" class="t-small t-muted">lag alarm only,</text>
+      <text x="708" y="320" text-anchor="middle" class="t-small t-muted">at 5 minutes</text>
+    </svg>
+  </div>
+  <figcaption><b>No single slice failed catastrophically; four ordinary weaknesses lined up.</b> Each hole is a latent condition that existed long before 14:02. Closing any one of the middle three would have stopped or shrunk the incident. That is why good action items target slices, not the trigger alone.</figcaption>
+</figure>
+
+<p>The model is a simplification, and its critics (including Cook’s school of thought) point out that real defences are not independent slices and holes move as people adapt. As a thinking tool for postmortems, it does one job well: it stops you from ending the analysis at the first hole.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: normalisation of deviance</p>
+  <p>The sociologist Diane Vaughan, studying the 1986 Challenger disaster (<em>The Challenger Launch Decision</em>, 1996), described how an organisation gradually comes to accept a known anomaly as normal because it has not caused a disaster yet. Each flight with damaged O-rings that returned safely made the next one seem acceptable. In software: the flaky test everyone reruns, the alarm everyone acknowledges without reading, the manual step in the release that “we always remember”. <b>Use it:</b> in postmortems and retrospectives, ask “what warning signs had we learned to ignore?” The answers are your holes in the cheese, found before they line up.</p>
+</aside>
+
+<h2 id="actions">Action items that actually prevent recurrence</h2>
+
+<p>The weakest action item in any postmortem is “be more careful”. It asks a human to be a perfect defence, which humans are not, especially under the same pressures that produced the incident. Safety engineering uses a <em>hierarchy of controls</em>, from most to least effective. A software version:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Level</th><th>What it does</th><th>Example from the worked incident</th></tr></thead>
+  <tbody>
+    <tr><td><b>1. Eliminate</b></td><td>Make the failure impossible</td><td>Enricher uses one <code>BatchGetItem</code> per batch; a lint rule flags SDK calls inside per-record loops in stream handlers.</td></tr>
+    <tr><td><b>2. Engineer a guardrail</b></td><td>Make the failure stop itself or stay small</td><td>Gradual deployment with automatic rollback on a duration or lag alarm; a pipeline performance test with a production-sized batch.</td></tr>
+    <tr><td><b>3. Detect faster</b></td><td>Shrink the time to notice</td><td>Alarm on batch-duration regression; burn-rate alert on a freshness SLO.</td></tr>
+    <tr><td><b>4. Make response easier</b></td><td>Shrink the time to fix</td><td>Runbook entry: “lag on all shards → slow consumer → check last deploy; lag on one shard → poison record”.</td></tr>
+    <tr><td><b>5. Inform and train</b></td><td>Rely on people remembering</td><td>Add “work per record” to the review checklist. Useful, but weakest on its own.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Every action item needs an <strong>owner</strong>, a <strong>due date</strong> and a <strong>ticket</strong> in the same backlog as feature work. Action items stored only in the postmortem document are a well-known way for nothing to happen. A good test for each one: “If this had been done before 14:02, would the incident have been prevented, or shorter, or smaller?” If the answer is no, it is not an action item for this incident.</p>
+
+<div class="compare">
+  <div class="bad"><div class="label">Action items that change nothing</div><p>“Developers to be more careful about performance.” “Improve testing.” “Ensure proper monitoring.” “Review deployment process.” (No owner, no date, no definition of done.)</p></div>
+  <div class="good"><div class="label">Action items that change the system</div><p>“Pipeline step replays a 100-record production-shaped batch and fails if p95 duration regresses by more than 30%. Owner: Karan. Due: sprint 24.” “Alarm on enricher <code>Duration</code> p95 above 300 ms for 3 minutes. Owner: Rahul. Due: Friday.” “Gradual deployment for the enricher with automatic rollback on that alarm. Owner: Dev. Due: sprint 25.”</p></div>
+</div>
+
+<h3 id="template">A postmortem template</h3>
+
+<pre data-norun><code class="language-text">POSTMORTEM: Live scores delayed up to 11 minutes          Status: final
+Date: 2026-10-29   Severity: SEV-2   Authors: Rahul, Dev   Reviewers: Priya
+
+SUMMARY (3 sentences, for someone who reads nothing else)
+  A release at 14:02 slowed score processing 2.4x. Live scores fell up to 11 minutes
+  behind for 49 minutes until a rollback at 14:29 and the backlog drained at 14:51.
+  No data was lost. Detection took 13 minutes; we are adding faster alarms and
+  gradual deployments.
+
+IMPACT
+  Who/what: all live matches on the client dashboard. Data loss: none.
+  Duration: 14:02-14:51 (49 min), lag above 60 s from about 14:04 to 14:49.
+  SLO: about 44 bad minutes, ~20% of the monthly freshness error budget.
+
+TIMELINE (from the scribe's log; times IST)
+  14:02 v57 live ... 14:15 alarm ... 14:21 declared ... 14:29 rollback ...
+
+CONTRIBUTING FACTORS
+  1. Trigger: per-record lookup added in v57.
+  2. Staging traffic too low to show per-record costs.
+  3. All-at-once deployment, no automatic rollback.
+  4. No alarm on duration; lag alarm at 5 min only.
+
+WHAT WENT WELL
+  Declared within 3 min of looking; rollback chosen within 8 min; drain ETA
+  predicted to the minute; client updated every 15-25 min.
+
+WHAT WAS HARD / WHERE WE GOT LUCKY
+  Lucky: a match was live, so the client noticed; overnight, this could have run
+  for hours. Hard: v57 also carried a fix the client wanted.
+
+ACTION ITEMS (owner, due date, ticket; ranked by hierarchy level)
+  [Eliminate]  Batch the lookup ............................ Karan  sprint 24  SCORE-311
+  [Guardrail]  Perf test with prod-sized batch in pipeline .. Karan  sprint 24  SCORE-312
+  [Guardrail]  Gradual deploy + auto-rollback .............. Dev    sprint 25  SCORE-313
+  [Detect]     Duration alarm; freshness burn-rate alert ... Rahul  Friday     SCORE-314
+
+LESSONS (one line each)
+  Stream consumers: cost per record matters more than cost per call.</code></pre>
+
+<p class="code-note">The “where we got lucky” section is the most underrated one. Luck is a hole in the cheese that happened to be covered this time. Writing it down is how you notice the incident that almost happened.</p>
+
+<details class="think">
+  <summary><span class="q">A manager asks you to “just put ‘human error’ as the root cause so we can close this”. What do you say?</span></summary>
+  <div class="a">
+    <p>Agree to close it quickly, and push back on the label with a practical reason, not a philosophical one: “I can have it closed by Wednesday. I’d rather not call it human error, because that gives us no action item that stops it recurring; the next person in the same situation would do the same thing. The real gaps are the staging traffic and the missing alarm, and fixing those is about two sprints of small tickets. Can I put those in?” Managers want closure and recurrence prevention; “human error” gives them the first and not the second.</p>
+  </div>
+</details>
+
+<h2 id="slos">SLOs and error budgets as decision tools</h2>
+
+<p>Three terms that are often mixed up:</p>
+<dl class="terms">
+  <dt>SLI (service level indicator)</dt><dd>A measurement of user experience. “Proportion of score events visible on the dashboard within 60 seconds.” “Proportion of API requests that succeed in under 300 ms.”</dd>
+  <dt>SLO (service level objective)</dt><dd>A target for an SLI over a window. “99.5% of minutes in a rolling 30 days have p99 freshness under 60 s.” Internal, chosen by the team and the product owner.</dd>
+  <dt>SLA (service level agreement)</dt><dd>A contractual promise with consequences (credits, penalties). Usually looser than the SLO, so you breach your own target long before you breach the contract.</dd>
+</dl>
+
+<p>The <strong>error budget</strong> is what the SLO allows to go wrong: 100% minus the target. It turns reliability from an argument into arithmetic. A 99.9% monthly availability SLO allows about 43 minutes of downtime in 30 days; 99.99% allows about 4.3 minutes. Every additional nine costs roughly ten times less room for error, and usually a lot more engineering.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>SLO (30-day window)</th><th class="num">Budget</th><th>What it buys</th></tr></thead>
+  <tbody>
+    <tr><td>99%</td><td class="num">7.2 hours</td><td>Room for a bad deploy or two a month, manual recovery</td></tr>
+    <tr><td>99.5%</td><td class="num">3.6 hours</td><td>One slow incident like the worked example uses about a fifth</td></tr>
+    <tr><td>99.9%</td><td class="num">43.2 minutes</td><td>Needs automated rollback and fast detection</td></tr>
+    <tr><td>99.99%</td><td class="num">4.3 minutes</td><td>Humans are too slow; recovery must be automatic</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Error budgets are decision tools in three places:</p>
+<ol>
+  <li><strong>Release decisions.</strong> Google’s SRE book describes an error budget policy: while budget remains, the team ships freely; when it is spent, releases pause (except fixes) and reliability work takes priority. That converts the endless “speed versus stability” argument between product and engineering into a rule both sides agreed to in advance.</li>
+  <li><strong>Alerting.</strong> Alert on how fast the budget is burning, not on every blip. The SRE Workbook’s recommended starting point is to page when the burn rate would spend 2% of a 30-day budget in one hour (a burn rate of 14.4) or 5% in six hours (a burn rate of 6), and to open a ticket for 10% in three days. Burn rate is the error rate divided by the error rate the SLO allows: 1.0 means you will use exactly the budget by the end of the window.</li>
+  <li><strong>Client conversations.</strong> “We used 20% of this month’s freshness budget in that incident; we have 80% left, so we propose continuing the release plan with the new guardrails” is a far better conversation than “sorry, it won’t happen again”.</li>
+</ol>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When a client asks for “100% uptime”, do not argue that it is impossible in the abstract. Translate it into budget and cost: “At 99.9% we can be down about 43 minutes a month, which our current setup can meet. At 99.99% it’s about 4 minutes a month, which means automatic failover across regions and roughly double the infrastructure. Which matters more to your users: those 39 minutes, or the features that budget would otherwise pay for?” You turn a demand into a trade-off they can decide.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: a 30-minute tabletop exercise</p>
+  <p>With two or three teammates, pick a realistic failure in your system (a stuck shard, a DynamoDB throttle, a bad config push). One person plays the system and reveals metrics only when asked. Others take roles: IC, ops, comms. Run the first five minutes, choose a mitigation, write one internal and one client update, and do the drain arithmetic. Afterwards, list what you did not know how to do (where is the runbook? which command pauses the consumer?). Those gaps are your homework. Teams that rehearse respond faster in real incidents, for the same reason pilots train in simulators.</p>
+</aside>
+
+<ul class="checklist" data-key="incidents-practice">
+  <li data-id="runbook">Write the mitigation commands for one service you own into a runbook, with real names, and test the non-destructive ones in a lower environment. <span class="ci-meta">Real world</span></li>
+  <li data-id="severity">Find (or draft) your team’s severity levels and client-update cadence. Agree the mapping to the client’s incident process. <span class="ci-meta">Real world</span></li>
+  <li data-id="tabletop">Run one tabletop exercise with your team. <span class="ci-meta">Team</span></li>
+  <li data-id="drain">For your busiest stream or queue, write down arrival rate, max consumer rate and retention. Compute how long a 30-minute stall takes to drain. <span class="ci-meta">Arithmetic</span></li>
+  <li data-id="pm-rewrite">Take an old postmortem and rewrite its action items using the hierarchy of controls. <span class="ci-meta">Postmortem</span></li>
+  <li data-id="slo">Propose one SLO for a user-facing feature you own, and compute its 30-day error budget. <span class="ci-meta">SLO</span></li>
+  <li data-id="scripts">Practise the IC opening script and the client first-update script out loud, once each. <span class="ci-meta">Communication</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">An alert fires 6 minutes after a deploy. The engineer who wrote the change is sure it is unrelated and wants 20 minutes to investigate. As IC, what do you do?</p>
+    <ol class="quiz-options">
+      <li>Give them 20 minutes; they know the code best.</li>
+      <li data-correct>Ask whether there is any reason the deploy cannot be rolled back; if not, roll back now and investigate afterwards.</li>
+      <li>Escalate to the client for a decision.</li>
+      <li>Scale up the service to buy time.</li>
+    </ol>
+    <p class="quiz-explain">A rollback is fast and reversible, and it doubles as an experiment. If the deploy was innocent, you lose a redeploy. If it was guilty, you saved 20 minutes of impact. Stabilise first, understand later.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Backlog 900,000 messages, arrivals 1,000/s, consumer capacity 1,500/s. How long to catch up?</p>
+    <ol class="quiz-options">
+      <li>10 minutes</li>
+      <li>15 minutes</li>
+      <li data-correct>30 minutes</li>
+      <li>It will never catch up</li>
+    </ol>
+    <p class="quiz-explain">Only the surplus drains the backlog: 900,000 ÷ (1,500 − 1,000) = 1,800 s = 30 minutes. Dividing by the full 1,500/s gives 10 minutes, the classic underestimate.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which role should not be debugging?</p>
+    <ol class="quiz-options">
+      <li>Operations lead</li>
+      <li data-correct>Incident commander</li>
+      <li>Subject-matter expert</li>
+      <li>The on-call engineer</li>
+    </ol>
+    <p class="quiz-explain">The IC keeps the big picture: decisions, roles, timing, communication. Once the IC is in a terminal, nobody is watching the whole incident.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What must every incident update contain?</p>
+    <ol class="quiz-options">
+      <li>The root cause.</li>
+      <li>An ETA for the fix.</li>
+      <li data-correct>Current impact, current status, and the time of the next update.</li>
+      <li>The names of the engineers working on it.</li>
+    </ol>
+    <p class="quiz-explain">Root cause and ETA are often unknown, and guessing them costs trust. A committed next-update time is always possible and always keepable.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Lag is rising on one Kinesis shard out of eight, with function errors only on that shard. The most likely cause?</p>
+    <ol class="quiz-options">
+      <li>The consumer is too slow overall.</li>
+      <li>Kinesis is throttling the stream.</li>
+      <li data-correct>A record the function cannot process, retried repeatedly and blocking that shard.</li>
+      <li>DynamoDB is throttling.</li>
+    </ol>
+    <p class="quiz-explain">A whole-consumer problem shows on all shards. One shard with errors points at something specific to that shard’s data: a poison record, or a hot partition key. Orientation decides the action.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">According to Richard Cook’s “How Complex Systems Fail”, why is “root cause” a misleading idea for incidents?</p>
+    <ol class="quiz-options">
+      <li>Because root causes are too hard to find.</li>
+      <li data-correct>Because incidents in complex systems need several failures to line up, and choosing one as “the” cause is a social judgement, not a technical finding.</li>
+      <li>Because only humans cause incidents.</li>
+      <li>Because postmortems should not discuss causes.</li>
+    </ol>
+    <p class="quiz-explain">Contributing factors replace the single root cause. Each one is a place where you can strengthen the system, and several of them are usually cheaper to fix than the trigger.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which action item is strongest?</p>
+    <ol class="quiz-options">
+      <li>“Engineers to double-check performance before deploying.”</li>
+      <li>“Add performance to the code review checklist.”</li>
+      <li data-correct>“Pipeline fails the build if p95 duration on a production-sized batch regresses by more than 30%. Owner and date assigned.”</li>
+      <li>“Hold a training session on stream processing.”</li>
+    </ol>
+    <p class="quiz-explain">It is an engineered guardrail with an owner and a date. The others rely on people remembering under pressure, which is the condition that produced the incident.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A 99.9% SLO over 30 days allows roughly how much downtime?</p>
+    <ol class="quiz-options">
+      <li>4.3 minutes</li>
+      <li data-correct>43 minutes</li>
+      <li>7.2 hours</li>
+      <li>8.8 hours</li>
+    </ol>
+    <p class="quiz-explain">0.1% of 43,200 minutes is 43.2 minutes. (8.8 hours is 0.1% of a year.) 4.3 minutes is 99.99%; 7.2 hours is 99%.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>During an incident, the goal is to restore service. Understanding can wait.</li>
+    <li>First five minutes: assess impact, declare, assign roles, one channel, first update, mitigate.</li>
+    <li>The IC does not debug. Operations announces every change before making it.</li>
+    <li>If a change preceded the impact, roll it back first. It is a mitigation and an experiment.</li>
+    <li>Prefer reversible actions. Say the decision sentence: action, evidence, expected effect, time, next step.</li>
+    <li>Time to drain = backlog ÷ (drain rate − arrival rate). Check retention early.</li>
+    <li>Every update: impact, status, next update time. Never miss the next update.</li>
+    <li>Under stress, attention narrows. Ask “what are we not looking at?” every 15–20 minutes.</li>
+    <li>Postmortems are blameless so that people tell the whole story. List contributing factors, not one root cause.</li>
+    <li>Action items: eliminate, guardrail, detect, respond, then train. Owner, date, ticket.</li>
+    <li>Error budgets turn reliability arguments into arithmetic.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Betsy Beyer et al. (eds.), <em>Site Reliability Engineering</em> (2016), chapters 3 (Embracing Risk), 4 (Service Level Objectives), 14 (Managing Incidents) and 15 (Postmortem Culture). Free to read online at Google’s SRE site.</li>
+  <li><em>The Site Reliability Workbook</em> (2018), chapter 5, “Alerting on SLOs”, for burn-rate alerting worked through step by step.</li>
+  <li>Richard I. Cook, “How Complex Systems Fail” (1998). Four pages. Read it twice.</li>
+  <li>John Allspaw, “Blameless PostMortems and a Just Culture”, Etsy Code as Craft blog (2012).</li>
+  <li>Sidney Dekker, <em>The Field Guide to Understanding ‘Human Error’</em> (3rd ed., 2014). The accessible book-length version of the blameless argument.</li>
+  <li>PagerDuty’s open incident response documentation, a practical, freely available set of role descriptions and checklists you can adapt.</li>
+  <li>Next in this guide: <a href="delivery.html">SDLC, CI/CD &amp; Agile, as problem solving</a>, where the guardrails from these action items come from.</li>
+</ul>
+
+</article>
+</body>
+</html>

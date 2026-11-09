@@ -1,0 +1,1313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>India-scale design cases · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="career-hld-india">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 12 · Interviews &amp; career</p>
+  <h1>India-scale design cases</h1>
+  <p class="lede">Three designs that Indian product-company interviewers love because the whole country has used them: a UPI-style payment, Tatkal-style ticket booking, and live cricket streaming at record concurrency. For each you get requirements, estimates, a diagram, the invariants that must hold, the failure modes, what interviewers probe, and a five-minute version you can say out loud.</p>
+  <div class="ch-meta"><span><b>55 min</b> read</span><span><b>3</b> worked designs</span><span>Prerequisite: <a href="sys-design-method.html">Approaching any system design</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">8 pm, the first evening of a festival sale. You pay ₹2,499 by UPI. The app spins for a long time, then says “Payment pending”. Your bank’s SMS says ₹2,499 debited. The merchant says nothing has arrived.</p>
+  <p>Where is the money right now? And what must the system guarantee so that, whatever happens next, it is never lost and never paid twice? Write your answer in two sentences. We answer it inside the first case.</p>
+</div>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">These designs are illustrative</p>
+  <p>Each case is a teaching design built from public information: published rules, official statistics, and what companies have said in public talks. None of it is a claim about the internal architecture of NPCI, any bank, IRCTC, Disney+ Hotstar, JioHotstar or any other organisation. Where a public number is used, its source and date are given; everything else is an explicitly labelled assumption for estimation. Real systems differ, and interviewers know that; what they evaluate is your reasoning.</p>
+</aside>
+
+<h2 id="why">Why these three</h2>
+
+<p>Each case is famous for one hard property, and each property is a different kind of invariant:</p>
+
+<div class="cards">
+  <div class="card"><div class="kicker">Correctness under uncertainty</div><h4>UPI-style payments</h4><p>Money must never be created or destroyed, even when a message is lost and nobody knows whether a debit happened. The hard part is the third state: neither success nor failure.</p></div>
+  <div class="card"><div class="kicker">Contention at an instant</div><h4>Tatkal-style booking</h4><p>Hundreds of thousands of people want a few thousand seats at the same second. The hard parts are admission (who gets in) and inventory (never selling a seat twice).</p></div>
+  <div class="card"><div class="kicker">Throughput at a known moment</div><h4>Live cricket streaming</h4><p>Tens of millions of viewers, with spikes you can predict to the minute. The hard parts are capacity that is ready before it is needed and graceful degradation when it is not enough.</p></div>
+</div>
+
+<p>All three are run through the same loop as every design on <a href="sys-design-method.html">Approaching any system design</a>. If you know that page, notice how the requirements step does most of the work each time: once you say “money must be conserved”, “no seat sold twice” or “the stream must not stop for the final over”, the rest of the design follows from what threatens that sentence.</p>
+
+<h2 id="upi">Case 1: a UPI-style payment flow</h2>
+
+<h3 id="upi-model">How a UPI payment moves (public, simplified)</h3>
+
+<p>UPI (Unified Payments Interface) is operated by NPCI (National Payments Corporation of India). In a typical “pay” transaction, four kinds of parties are involved:</p>
+<dl class="terms">
+  <dt>Payer’s app and PSP</dt><dd>The app you use (a payment service provider, working with a sponsor bank). It collects your intent and PIN and creates the transaction with a unique transaction ID.</dd>
+  <dt>NPCI’s UPI switch</dt><dd>The central switch that routes messages between banks and tracks each transaction’s state.</dd>
+  <dt>Remitter bank</dt><dd>Your bank: it verifies the PIN and debits your account.</dd>
+  <dt>Beneficiary bank</dt><dd>The payee’s bank: it credits the merchant’s or person’s account.</dd>
+</dl>
+
+<p>The order matters: <strong>debit first, then credit</strong>. The switch asks the remitter bank to debit; only on a successful debit does it ask the beneficiary bank to credit; then it reports the outcome back to the apps. Settlement between banks happens later, in cycles, from the switch’s records. Your phone sees one tap; behind it are at least four network hops, three independent databases, and two money movements that cannot be wrapped in one database transaction because they live in different banks.</p>
+
+<h3 id="upi-s">S: requirements</h3>
+<ul>
+  <li><b>F1.</b> A payer pays a payee identified by a UPI ID or account; the payee is notified.</li>
+  <li><b>F2.</b> Either party can see the transaction status at any time.</li>
+  <li><b>N1. Conservation:</b> every rupee debited is either credited to the beneficiary or returned to the payer. Never both, never neither.</li>
+  <li><b>N2. At most one debit</b> per transaction, however many times any message is retried.</li>
+  <li><b>N3. Bounded uncertainty:</b> every transaction reaches a final state (success, failed, or reversed) within a defined time.</li>
+  <li><b>N4. Latency:</b> most payments complete in a few seconds; the payer sees a clear status, including “pending”.</li>
+  <li><b>N5. Peaks:</b> survive the busiest hours of the year without violating N1–N3.</li>
+  <li><b>Not building:</b> the banks’ core systems, fraud scoring, merchant onboarding, collect requests and mandates.</li>
+</ul>
+
+<p>N1 to N3 are the design. N4 and N5 matter, but a slow payment is an annoyance and a lost one is a crisis. Say that ordering out loud in an interview: it shows you know what the system is for.</p>
+
+<h3 id="upi-o">O: estimates</h3>
+
+<p>One verified anchor: NPCI’s published monthly statistics showed UPI crossing <strong>20 billion transactions in a single month for the first time in August 2025</strong>. (NPCI publishes these figures on its website every month; check the latest before quoting them.) The rest of this estimate is assumptions, labelled as such:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Quantity</th><th>Working</th><th class="num">Result</th></tr></thead>
+  <tbody>
+    <tr><td>Average rate</td><td>20 × 10<sup>9</sup> ÷ (30 × 86,400 s)</td><td class="num">≈ 7,700 txn/s</td></tr>
+    <tr><td>Busy-hour rate (assumption: 2–3× average)</td><td>7,700 × 2.5</td><td class="num">≈ 20,000 txn/s</td></tr>
+    <tr><td>Messages per transaction (assumption)</td><td>request, debit, debit response, credit, credit response, responses to apps</td><td class="num">≈ 8–10</td></tr>
+    <tr><td>Switch message rate at busy hour</td><td>20,000 × 9</td><td class="num">≈ 180,000 msg/s</td></tr>
+    <tr><td>In-flight transactions (Little’s Law, assume 2 s each)</td><td>20,000 × 2</td><td class="num">≈ 40,000</td></tr>
+    <tr><td>In-flight if one big bank slows to 15 s and carries 20% of traffic</td><td>(16,000 × 2) + (4,000 × 15)</td><td class="num">≈ 92,000</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The last row is the one to say out loud. Little’s Law shows that a single slow participant more than doubles the work in flight across the whole system, even though its share of traffic is small. Every pool sized for 40,000 (connections, threads, memory for pending state) now overflows. This is why timeouts, per-bank isolation (bulkheads) and fast rejection when a bank is unhealthy are not optional extras in payment systems: they are what keeps one slow bank from becoming everyone’s outage. See <a href="patterns-resilience.html">resilience patterns</a> for the mechanisms.</p>
+
+<h3 id="upi-diagram">The flow, including the unhappy path</h3>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 600" role="img" aria-label="Sequence diagram of an illustrative UPI-style payment. The payer app sends a pay request with a transaction ID to the switch. The switch asks the remitter bank to debit, which succeeds. The switch asks the beneficiary bank to credit, but the response times out. The transaction is marked pending, and status checks with the same transaction ID resolve it. Reconciliation of all three ledgers is the final safety net.">
+      <defs>
+        <marker id="hld-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="hld-f1-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="hld-f1-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">A payment where the credit response is lost</text>
+      <text x="16" y="48" class="t-small t-muted">illustrative sequence · time flows downward · same transaction ID on every message</text>
+
+      <!-- lifeline heads: centres 120, 340, 560, 780 -->
+      <rect x="40" y="66" width="160" height="40" rx="8" class="box"/><text x="120" y="91" text-anchor="middle" class="t-small">Payer app / PSP</text>
+      <rect x="260" y="66" width="160" height="40" rx="8" class="box-accent"/><text x="340" y="91" text-anchor="middle" class="t-small t-accent">Switch</text>
+      <rect x="480" y="66" width="160" height="40" rx="8" class="box"/><text x="560" y="91" text-anchor="middle" class="t-small">Remitter bank</text>
+      <rect x="700" y="66" width="160" height="40" rx="8" class="box"/><text x="780" y="91" text-anchor="middle" class="t-small">Beneficiary bank</text>
+      <line x1="120" y1="106" x2="120" y2="520" class="edge dashed"/>
+      <line x1="340" y1="106" x2="340" y2="520" class="edge dashed"/>
+      <line x1="560" y1="106" x2="560" y2="520" class="edge dashed"/>
+      <line x1="780" y1="106" x2="780" y2="520" class="edge dashed"/>
+
+      <!-- 1 pay -->
+      <line x1="120" y1="140" x2="336" y2="140" class="edge-strong" marker-end="url(#hld-f1-ah)"/>
+      <text x="228" y="132" text-anchor="middle" class="t-small">1 pay (txn T)</text>
+      <!-- 2 debit -->
+      <line x1="340" y1="176" x2="556" y2="176" class="edge-strong" marker-end="url(#hld-f1-ah)"/>
+      <text x="448" y="168" text-anchor="middle" class="t-small">2 debit T</text>
+      <!-- 3 debit ok -->
+      <line x1="560" y1="212" x2="344" y2="212" class="edge-strong" marker-end="url(#hld-f1-ah)"/>
+      <text x="448" y="204" text-anchor="middle" class="t-small">3 debited T</text>
+      <text x="568" y="216" class="t-small t-muted">payer −₹2,499</text>
+      <!-- 4 credit -->
+      <line x1="340" y1="248" x2="776" y2="248" class="edge-strong" marker-end="url(#hld-f1-ah)"/>
+      <text x="670" y="240" text-anchor="middle" class="t-small">4 credit T</text>
+      <!-- 5 response lost -->
+      <line x1="780" y1="284" x2="600" y2="284" class="edge-trap dashed"/>
+      <text x="670" y="276" text-anchor="middle" class="t-small t-trap">✗ 5 reply lost</text>
+      <text x="788" y="288" class="t-small t-muted">credited?</text>
+      <!-- pending -->
+      <rect x="250" y="304" width="180" height="34" rx="6" class="box-trap"/>
+      <text x="340" y="326" text-anchor="middle" class="t-small t-trap">timeout → PENDING</text>
+      <line x1="336" y1="356" x2="124" y2="356" class="edge-strong" marker-end="url(#hld-f1-ah)"/>
+      <text x="228" y="348" text-anchor="middle" class="t-small">6 “pending”</text>
+      <!-- status check -->
+      <line x1="340" y1="396" x2="776" y2="396" class="edge-accent" marker-end="url(#hld-f1-ah-acc)"/>
+      <text x="670" y="388" text-anchor="middle" class="t-small t-accent">7 status of T?</text>
+      <text x="450" y="388" text-anchor="middle" class="t-small t-muted">same T, not a new credit</text>
+      <line x1="780" y1="432" x2="344" y2="432" class="edge-accent" marker-end="url(#hld-f1-ah-acc)"/>
+      <text x="670" y="424" text-anchor="middle" class="t-small t-accent">8 T was credited</text>
+      <line x1="336" y1="468" x2="124" y2="468" class="edge-strong" marker-end="url(#hld-f1-ah)"/>
+      <text x="228" y="460" text-anchor="middle" class="t-small">9 success</text>
+
+      <!-- reconciliation band -->
+      <rect x="40" y="540" width="820" height="46" rx="8" class="box-drill"/>
+      <text x="450" y="561" text-anchor="middle" class="t-small t-drill">safety net: reconciliation compares switch, remitter and beneficiary records for every T</text>
+      <text x="450" y="577" text-anchor="middle" class="t-small t-muted">a mismatch becomes a credit adjustment or an auto-reversal, within a regulated time limit</text>
+    </svg>
+  </div>
+  <figcaption><b>A timeout creates a third state, and the only safe move is to ask about the same transaction.</b> After step 5 the switch does not know whether the credit happened. Sending a new credit could pay twice; reversing the debit could lose the merchant’s money if the credit did happen. Status checks with the same ID resolve most cases; reconciliation catches the rest.</figcaption>
+</figure>
+
+<p>Now the hook. When your app said “pending” and your bank said “debited”, you were at step 6. The money had left your account (step 3). Whether it had reached the merchant was unknown to the switch, because the beneficiary bank’s answer was lost. So the honest answer is: <strong>the money is in exactly one of two places, and the system does not know which yet.</strong> What it must guarantee is that the transaction’s state will converge to one of two outcomes (credited, or returned to you) and never to both or neither. The rest of this case is how.</p>
+
+<h3 id="upi-invariants">The invariants</h3>
+<ol>
+  <li><strong>Conservation.</strong> For every transaction T: (amount debited) = (amount credited) + (amount reversed), once T is final. Before it is final, the difference is “in flight” and is tracked against T, never lost in a generic suspense account.</li>
+  <li><strong>Idempotency by transaction ID.</strong> Every participant records T before acting and treats a repeat of T as a question (“what happened to T?”), not a new instruction. A bank that receives “debit T” twice debits once.</li>
+  <li><strong>Monotone state.</strong> T’s state only moves forward: created → debit pending → debited → credit pending → success, or → failed, or debited → reversed. No transition leaves a final state. This makes concurrent updates (a late response arriving after a status check) safe: apply a transition only if it moves forward.</li>
+  <li><strong>Bounded pending time.</strong> Every pending T has a deadline after which a defined action happens: status check, then reconciliation, then reversal or credit within the regulator’s turnaround time. This is a <a href="moves-proof.html">fuel gauge</a>: the set of unresolved transactions older than the deadline must shrink to zero.</li>
+</ol>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The regulator wrote the fuel gauge down</p>
+  <p>The Reserve Bank of India’s circular on harmonisation of turnaround time (TAT) for failed transactions (September 2019) sets deadlines for exactly this case. For a UPI payment where the customer’s account is debited but the beneficiary is not credited, the TAT is auto-reversal by T+1 (the day after the transaction), with compensation to the customer for each day of delay beyond that. The system design must make that deadline achievable at peak volume: it is a non-functional requirement written by the regulator.</p>
+</aside>
+
+<h3 id="upi-unknown">L: why a timeout cannot be treated as a failure</h3>
+
+<p>Look at the smallest case. One message, “credit T”, sent once. Three things can happen: it is applied and the reply arrives (success); it is never applied (failure); or it is applied and the reply is lost (success, but you do not know). From the sender’s side, the second and third look identical: a timeout. This is the core of the <a href="sys-distributed.html">two generals problem</a>: over an unreliable channel, no finite number of messages lets both sides be certain. You cannot remove the uncertainty. You can only bound it and resolve it later.</p>
+
+<p>So the design has three tools, used in order:</p>
+<ul>
+  <li><strong>Status check (query, do not repeat).</strong> Ask the beneficiary bank “what happened to T?”. Because T is recorded before acting, the answer is definitive if the bank received the original request at all. The status API must be cheap and idempotent, and callers must be rate-limited: a status-check storm during an outage is itself a load spike on the struggling bank. NPCI has, in fact, published rules on how soon and how often status checks may be made, which is the same reasoning applied system-wide.</li>
+  <li><strong>Safe retry (same ID).</strong> Re-sending “credit T” is safe only because the receiver deduplicates on T. Re-sending with a new ID is the classic double-payment bug. Never mint a new transaction ID inside a retry loop.</li>
+  <li><strong>Reconciliation (compare ledgers).</strong> Periodically, every party’s record of every T is compared. A transaction debited at the remitter, absent at the beneficiary, and pending at the switch gets reversed. One credited at the beneficiary but marked failed at the switch gets corrected. Reconciliation is slow and boring, and it is the only mechanism that is correct regardless of which messages were lost, because it compares <em>state</em> rather than trusting <em>messages</em>.</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: reconciliation is a design component, not an ops chore</p>
+  <p>Engineers from non-payment backgrounds often treat reconciliation as a back-office report. In payments it is the correctness mechanism of last resort: the online path optimises for speed and is allowed to be uncertain; reconciliation makes the final state correct. If you design it in from the start, you can make the online path simpler (fewer synchronous guarantees) because you know discrepancies will be found and fixed within a bounded time. <b>Use it:</b> in any system where two parties keep separate records of the same thing (your DynamoDB table and a partner’s API, orders and invoices), design a periodic compare-and-repair job and an alarm on unresolved mismatches. It will catch bugs your tests never imagined.</p>
+</aside>
+
+<h3 id="upi-code">The invariants as code</h3>
+
+<p>The simulation below models the switch with an in-memory remitter and beneficiary that apply instructions idempotently by transaction ID, and a network that can lose replies after the receiver has acted. It runs thousands of random payments with random reply loss, resolves pending ones with status checks and then reconciliation, and asserts conservation and at-most-once debits throughout.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from enum import Enum
+
+
+class State(Enum):
+    DEBIT_PENDING = "debit_pending"
+    CREDIT_PENDING = "credit_pending"
+    SUCCESS = "success"
+    FAILED = "failed"
+    REVERSED = "reversed"
+
+
+FINAL = {State.SUCCESS, State.FAILED, State.REVERSED}
+
+
+class Bank:
+    """Applies each (txn, kind) at most once. Invariant: idempotent by transaction id."""
+
+    def __init__(self, balances: dict[str, int]):
+        self.balances = dict(balances)
+        self.applied: dict[tuple[str, str], bool] = {}
+
+    def apply(self, txn: str, kind: str, account: str, amount: int) -&gt; bool:
+        key = (txn, kind)
+        if key not in self.applied:                     # first time: decide and record
+            ok = kind != "debit" or self.balances[account] &gt;= amount
+            if ok:
+                self.balances[account] += amount if kind in ("credit", "reverse") else -amount
+            self.applied[key] = ok
+        return self.applied[key]
+
+    def status(self, txn: str, kind: str) -&gt; bool | None:
+        return self.applied.get((txn, kind))           # None: never received
+
+
+class Switch:
+    def __init__(self, remitter: Bank, beneficiary: Bank, loss: float, rng: random.Random):
+        self.r, self.b, self.loss, self.rng = remitter, beneficiary, loss, rng
+        self.state: dict[str, State] = {}
+        self.txns: dict[str, tuple[str, str, int]] = {}
+
+    def send(self, bank: Bank, txn: str, kind: str, acct: str, amt: int) -&gt; bool | None:
+        if self.rng.random() &lt; self.loss / 2:
+            return None                                 # request lost: bank never acts
+        result = bank.apply(txn, kind, acct, amt)
+        return None if self.rng.random() &lt; self.loss / 2 else result   # reply lost
+
+    def advance(self, txn: str, new: State) -&gt; None:
+        assert self.state.get(txn) not in FINAL, "final states never change"
+        self.state[txn] = new
+
+    def pay(self, txn: str, payer: str, payee: str, amt: int) -&gt; None:
+        """First call creates T; a retry with the same T continues from its state."""
+        if txn not in self.state:
+            self.txns[txn] = (payer, payee, amt)
+            self.state[txn] = State.DEBIT_PENDING
+        if self.state[txn] in FINAL:
+            return                                      # repeat of a finished T: no-op
+        if self.state[txn] == State.DEBIT_PENDING:
+            debit = self.send(self.r, txn, "debit", payer, amt)
+            if debit is False:
+                return self.advance(txn, State.FAILED)
+            if debit is None:
+                return                                  # unknown: stays DEBIT_PENDING
+            self.advance(txn, State.CREDIT_PENDING)
+        credit = self.send(self.b, txn, "credit", payee, amt)
+        if credit:
+            self.advance(txn, State.SUCCESS)            # None leaves CREDIT_PENDING
+
+    def resolve(self, txn: str) -&gt; None:
+        """Status checks and reconciliation: ask about T, never resend as new."""
+        payer, payee, amt = self.txns[txn]
+        st = self.state[txn]
+        if st == State.DEBIT_PENDING:
+            debited = self.r.status(txn, "debit")
+            if not debited:                             # never received, or declined
+                self.r.applied.setdefault((txn, "debit"), False)   # fence late arrivals
+                return self.advance(txn, State.FAILED)
+            self.state[txn] = State.CREDIT_PENDING
+            st = State.CREDIT_PENDING
+        if st == State.CREDIT_PENDING:
+            if self.b.status(txn, "credit"):
+                return self.advance(txn, State.SUCCESS)
+            self.b.applied.setdefault((txn, "credit"), False)      # fence: no late credit
+            self.r.apply(txn, "reverse", payer, amt)
+            self.advance(txn, State.REVERSED)
+
+
+if __name__ == "__main__":
+    rng = random.Random(2025)
+    payers = {f"p{i}": 10_000 for i in range(50)}
+    payees = {f"m{i}": 0 for i in range(10)}
+    r, b = Bank(payers), Bank(payees)
+    sw = Switch(r, b, loss=0.2, rng=rng)
+    total = sum(payers.values())
+    for i in range(5_000):
+        sw.pay(f"T{i}", rng.choice(list(payers)), rng.choice(list(payees)), rng.randint(1, 3_000))
+        if rng.random() &lt; 0.1:                     # client retry with the same id
+            sw.pay(f"T{i}", *sw.txns[f"T{i}"])
+    assert any(s not in FINAL for s in sw.state.values())   # uncertainty really happened
+    for t in list(sw.state):
+        if sw.state[t] not in FINAL:
+            sw.resolve(t)
+    assert all(s in FINAL for s in sw.state.values())        # bounded pending: all final
+    assert sum(r.balances.values()) + sum(b.balances.values()) == total   # conservation
+    for t, (payer, payee, amt) in sw.txns.items():
+        debited = r.status(t, "debit") is True
+        credited = b.status(t, "credit") is True
+        reversed_ = r.status(t, "reverse") is True
+        assert debited == (credited or reversed_) and not (credited and reversed_), t
+        assert (sw.state[t] == State.SUCCESS) == credited
+    print("final states:", {s.value: list(sw.state.values()).count(s) for s in FINAL})
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+
+public class PaymentSwitchSim {
+    enum State { DEBIT_PENDING, CREDIT_PENDING, SUCCESS, FAILED, REVERSED }
+    static final Set&lt;State&gt; FINAL = EnumSet.of(State.SUCCESS, State.FAILED, State.REVERSED);
+    record Txn(String payer, String payee, int amount) {}
+
+    /** Invariant: each (txn, kind) is decided once and the decision is remembered. */
+    static final class Bank {
+        final Map&lt;String, Integer&gt; balances;
+        final Map&lt;String, Boolean&gt; applied = new HashMap&lt;&gt;();
+        Bank(Map&lt;String, Integer&gt; b) { balances = new HashMap&lt;&gt;(b); }
+
+        boolean apply(String txn, String kind, String acct, int amt) {
+            return applied.computeIfAbsent(txn + "/" + kind, k -&gt; {
+                boolean ok = !kind.equals("debit") || balances.get(acct) &gt;= amt;
+                if (ok) balances.merge(acct, kind.equals("debit") ? -amt : amt, Integer::sum);
+                return ok;
+            });
+        }
+        Boolean status(String txn, String kind) { return applied.get(txn + "/" + kind); }
+        void fence(String txn, String kind) { applied.putIfAbsent(txn + "/" + kind, false); }
+    }
+
+    final Bank r, b;
+    final double loss;
+    final Random rng;
+    final Map&lt;String, State&gt; state = new LinkedHashMap&lt;&gt;();
+    final Map&lt;String, Txn&gt; txns = new HashMap&lt;&gt;();
+
+    PaymentSwitchSim(Bank r, Bank b, double loss, Random rng) { this.r = r; this.b = b; this.loss = loss; this.rng = rng; }
+
+    Boolean send(Bank bank, String txn, String kind, String acct, int amt) {
+        if (rng.nextDouble() &lt; loss / 2) return null;                  // request lost
+        boolean result = bank.apply(txn, kind, acct, amt);
+        return rng.nextDouble() &lt; loss / 2 ? null : result;            // reply lost
+    }
+
+    void advance(String txn, State s) {
+        if (FINAL.contains(state.get(txn))) throw new AssertionError("final states never change");
+        state.put(txn, s);
+    }
+
+    /** First call creates T; a retry with the same T continues from its state. */
+    void pay(String txn, Txn t) {
+        if (!state.containsKey(txn)) {
+            txns.put(txn, t);
+            state.put(txn, State.DEBIT_PENDING);
+        }
+        if (FINAL.contains(state.get(txn))) return;
+        if (state.get(txn) == State.DEBIT_PENDING) {
+            Boolean debit = send(r, txn, "debit", t.payer(), t.amount());
+            if (Boolean.FALSE.equals(debit)) { advance(txn, State.FAILED); return; }
+            if (debit == null) return;
+            advance(txn, State.CREDIT_PENDING);
+        }
+        Boolean credit = send(b, txn, "credit", t.payee(), t.amount());
+        if (Boolean.TRUE.equals(credit)) advance(txn, State.SUCCESS);
+    }
+
+    void resolve(String txn) {
+        Txn t = txns.get(txn);
+        if (state.get(txn) == State.DEBIT_PENDING) {
+            if (!Boolean.TRUE.equals(r.status(txn, "debit"))) {
+                r.fence(txn, "debit");
+                advance(txn, State.FAILED);
+                return;
+            }
+            state.put(txn, State.CREDIT_PENDING);
+        }
+        if (state.get(txn) == State.CREDIT_PENDING) {
+            if (Boolean.TRUE.equals(b.status(txn, "credit"))) { advance(txn, State.SUCCESS); return; }
+            b.fence(txn, "credit");
+            r.apply(txn, "reverse", t.payer(), t.amount());
+            advance(txn, State.REVERSED);
+        }
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(2025);
+        Map&lt;String, Integer&gt; payers = new HashMap&lt;&gt;(), payees = new HashMap&lt;&gt;();
+        for (int i = 0; i &lt; 50; i++) payers.put("p" + i, 10_000);
+        for (int i = 0; i &lt; 10; i++) payees.put("m" + i, 0);
+        Bank r = new Bank(payers), b = new Bank(payees);
+        PaymentSwitchSim sw = new PaymentSwitchSim(r, b, 0.2, rng);
+        int total = 50 * 10_000;
+        for (int i = 0; i &lt; 5_000; i++) {
+            String id = "T" + i;
+            sw.pay(id, new Txn("p" + rng.nextInt(50), "m" + rng.nextInt(10), 1 + rng.nextInt(3_000)));
+            if (rng.nextDouble() &lt; 0.1 &amp;&amp; !FINAL.contains(sw.state.get(id))) sw.pay(id, sw.txns.get(id)); // client retry, same id
+        }
+        check(sw.state.values().stream().anyMatch(s -&gt; !FINAL.contains(s)));
+        for (String id : sw.state.keySet()) if (!FINAL.contains(sw.state.get(id))) sw.resolve(id);
+        check(sw.state.values().stream().allMatch(FINAL::contains));
+        int sum = r.balances.values().stream().mapToInt(Integer::intValue).sum()
+                + b.balances.values().stream().mapToInt(Integer::intValue).sum();
+        check(sum == total);
+        for (String id : sw.txns.keySet()) {
+            boolean debited = Boolean.TRUE.equals(r.status(id, "debit"));
+            boolean credited = Boolean.TRUE.equals(b.status(id, "credit"));
+            boolean reversed = Boolean.TRUE.equals(r.status(id, "reverse"));
+            check(debited == (credited || reversed) &amp;&amp; !(credited &amp;&amp; reversed));
+            check((sw.state.get(id) == State.SUCCESS) == credited);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Two details carry the correctness. Banks remember every decision by (transaction, kind), so a retry with the same ID returns the original outcome instead of acting again. And before giving up on a leg, the resolver <em>fences</em> it: it records “not done” at the bank so that a delayed original request arriving later cannot apply. Without the fence, a credit could arrive after the reversal and the money would be paid twice. Real systems implement the fence with the same idempotency record and a state check at the receiver.</p>
+
+<h3 id="upi-why-not-2pc">V: why not a distributed transaction?</h3>
+
+<p>An interviewer will often ask: “Why not two-phase commit across the two banks?” Two-phase commit (2PC) makes several databases commit or abort together by having a coordinator ask each to prepare (lock and promise), then tell all to commit. It is the right tool inside one organisation’s databases. Across independent banks it fails on three counts. Each bank would have to hold locks on a customer’s account while waiting for an external coordinator, and a coordinator failure would leave those locks held. Banks are independent institutions with their own core systems and would not hand that control to a third party. And the latency of the slowest participant becomes everyone’s lock time.</p>
+
+<p>The alternative is the shape you have already seen: a sequence of local steps (debit, then credit), each idempotent, with a compensating step (reversal) if a later step cannot complete, plus reconciliation. In pattern language this is a <strong>saga</strong>, covered in <a href="patterns-resilience.html">resilience patterns</a>. Its price is that intermediate states are visible (you saw “pending”), so the design must make them honest and short-lived.</p>
+
+<h3 id="upi-e">E: failure modes and mitigations</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Failure</th><th>What it threatens</th><th>Mitigation</th></tr></thead>
+  <tbody>
+    <tr><td>User taps “Pay” twice; app retries after a network blip</td><td>N2 (one debit)</td><td>Transaction ID created once, before the first send; every retry reuses it; banks deduplicate on it.</td></tr>
+    <tr><td>Retry loop mints a new ID</td><td>N2, N1</td><td>Code review rule and test: ID generation happens outside any retry loop. Treat it as a security bug.</td></tr>
+    <tr><td>Credit reply lost</td><td>N3 (bounded pending)</td><td>Pending state, status check with the same ID after a delay, reconciliation, reversal within the TAT.</td></tr>
+    <tr><td>Late reply arrives after the transaction was resolved</td><td>N1</td><td>Monotone states and fencing: a final state never changes; the receiver refuses to act on a fenced leg.</td></tr>
+    <tr><td>One bank becomes slow</td><td>N4, N5 for everyone</td><td>Per-bank timeouts and connection pools (bulkheads), fast rejection when its error rate crosses a threshold (circuit breaker), clear “bank unavailable, try another account” message.</td></tr>
+    <tr><td>Status-check storm during an outage</td><td>The recovering bank</td><td>Status checks on a backoff schedule with a cap per transaction; rate limits per PSP.</td></tr>
+    <tr><td>Switch node crashes mid-transaction</td><td>N1, N3</td><td>Write the transaction state durably (replicated log or database) before sending each instruction; on restart, resume from state; idempotency makes resends safe.</td></tr>
+    <tr><td>Settlement figures disagree</td><td>N1</td><td>Reconciliation per cycle with alerting on unresolved breaks and an owner for each.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><strong>Peaks.</strong> UPI traffic is not flat. Salary days and the start of the month bring rent, bills and loan instalments; festival sales and big shopping days concentrate payments into evenings; merchant activity has daily peaks. The useful move in an interview is not to quote a specific peak number you cannot source, but to say: “I’ll size for a busy hour at two to three times the monthly average and confirm with real data; the more dangerous peak is a slow bank during a busy hour, because Little’s Law multiplies in-flight work by its latency.” That sentence shows both estimation and the right worry.</p>
+
+<details class="think">
+  <summary><span class="q">Where should the transaction ID be generated: in the payer’s app, at the PSP, or at the switch? What goes wrong with each?</span></summary>
+  <div class="a">
+    <p>It must be generated <em>before the first network hop whose response can be lost</em>, by the party that will retry. If the switch generated it, the app’s first request has no ID; if that request’s response is lost, the app’s retry is a new payment. So the ID must exist at (or before) the payer’s PSP, which is consistent with UPI’s model of the payer’s PSP creating the transaction. Within the app, a client-generated request ID for the app-to-PSP hop protects the first mile in the same way. The general rule: the retrier owns the idempotency key, and it creates the key once, before trying.</p>
+  </div>
+</details>
+
+<h3 id="upi-probe">What interviewers probe</h3>
+<ul>
+  <li>“The credit times out. What do you do?” They want to hear “pending, status check with the same ID, reconciliation, reversal within a deadline”, and not “retry the credit” or “reverse immediately”.</li>
+  <li>“How do you make the debit idempotent?” Idempotency record keyed by transaction ID, written atomically with the debit; repeats return the stored outcome.</li>
+  <li>“Why not 2PC?” Independent institutions, lock holding across a slow network, coordinator failure.</li>
+  <li>“A bank is slow. What happens to everyone else?” Little’s Law, bulkheads, circuit breakers.</li>
+  <li>“How do you scale the switch?” Stateless routing tier; transaction state partitioned by transaction ID (no cross-transaction coordination needed); durable log; per-bank queues.</li>
+  <li>“What does the user see?” An honest pending state with a time expectation, never a false failure that invites a second payment.</li>
+</ul>
+
+<h3 id="upi-summary">The five-minute version</h3>
+
+<div class="script">
+  <div class="line after"><div class="who">Say this</div><p>“The core requirement is conservation: every rupee debited is either credited to the payee or returned, never both, never neither, and every transaction reaches a final state within a deadline; the regulator sets that deadline at the day after for this case. The flow is debit at the payer’s bank, then credit at the payee’s bank, routed through a central switch, with a unique transaction ID created by the payer’s side before anything is sent. Every participant is idempotent on that ID. The hard part is the timeout: if the credit reply is lost, the switch cannot know whether the money arrived, so we don’t retry blindly or reverse blindly. We mark it pending, tell the user honestly, query the beneficiary bank for the same transaction on a backoff schedule, and if that fails, reconciliation of all three ledgers decides: credit confirmed, or debit reversed. States only move forward, and before reversing we fence the credit so a late message can’t pay twice. For scale: around 20 billion transactions a month is roughly 8,000 a second on average; I’d plan for two to three times that in busy hours. The bigger risk is one slow bank, because in-flight work grows with latency, so each bank gets its own timeouts and pools, and a circuit breaker rejects quickly when it is unhealthy. 2PC is out because banks are independent and can’t hold locks for an external coordinator, so this is a saga with reconciliation as the safety net.”</p></div>
+</div>
+
+<h2 id="tatkal">Case 2: Tatkal-style ticket booking</h2>
+
+<h3 id="tatkal-model">What makes it hard (public facts)</h3>
+
+<p>Indian Railways’ Tatkal scheme sells a quota of seats on each train for booking one day before the date of travel (excluding that date, counted from the train’s originating station). Booking opens at <strong>10:00 for AC classes and 11:00 for non-AC classes</strong>. In 2025 the rules were tightened: from 1 July 2025, online Tatkal bookings require Aadhaar-authenticated users, and authorised agents may not book during the first 30 minutes after each window opens. Those rule changes are themselves design decisions, aimed at bots and touts, and they are worth mentioning in an interview because they show that fairness is part of the system, not an afterthought.</p>
+
+<p>The defining shape: a large, known crowd arriving at one known second, competing for a small inventory split into many independent buckets (each train, date and class), with the hottest buckets (popular routes before holidays) oversubscribed many times over.</p>
+
+<h3 id="tatkal-s">S: requirements</h3>
+<ul>
+  <li><b>F1.</b> Search availability for a train, date and class; book seats for up to the allowed number of passengers; pay; receive a confirmed booking (PNR).</li>
+  <li><b>N1. No overselling:</b> confirmed bookings for a bucket never exceed its quota.</li>
+  <li><b>N2. No charge without a ticket:</b> every successful payment ends in a confirmed booking or a refund, within a bounded time (the payment case’s invariants, reused).</li>
+  <li><b>N3. The site stays up at 10:00:00.</b> Users waiting is acceptable; errors and timeouts are not.</li>
+  <li><b>N4. Fairness:</b> people get in roughly in order of arrival; bots and scripts gain little.</li>
+  <li><b>N5. Bounded holds:</b> a seat held for a user who abandons payment returns to stock within minutes.</li>
+  <li><b>Not building:</b> train schedules, the fare engine, refunds and cancellations workflow, chart preparation.</li>
+</ul>
+
+<h3 id="tatkal-o">O: estimates (all assumptions)</h3>
+
+<p>There is no official public figure for Tatkal traffic per second that I can cite with confidence, so every number here is an assumption for reasoning, and you should say so in an interview.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Assumption</th><th>Working</th><th class="num">Result</th></tr></thead>
+  <tbody>
+    <tr><td>Users trying at the 10:00 window</td><td>assume</td><td class="num">1,000,000</td></tr>
+    <tr><td>Arrival spread</td><td>assume half arrive within the first 60 s</td><td class="num">≈ 8,300 new users/s</td></tr>
+    <tr><td>HTTP requests per booking attempt</td><td>assume search, form, captcha, review, payment redirect, polling</td><td class="num">≈ 20</td></tr>
+    <tr><td>Edge request rate, first minute</td><td>8,300 × 20</td><td class="num">≈ 170,000 req/s</td></tr>
+    <tr><td>Hottest bucket</td><td>assume 10,000 users want one train’s 3A Tatkal quota of 100 berths</td><td class="num">100 : 1 contention</td></tr>
+    <tr><td>Bookings per second the core can confirm (assume)</td><td>inventory + payment initiation</td><td class="num">a few thousand/s</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Two conclusions fall out. The edge sees two orders of magnitude more traffic than the booking core can serve, so something must stand between them and decide who gets in: a waiting room. And the hottest inventory bucket is a hot key in the sense of <a href="sys-aws.html">your own stack’s DynamoDB partitions</a>: thousands of writers aimed at one counter. Those are the two hard parts.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 520" role="img" aria-label="Illustrative Tatkal-style booking design. Users reach a CDN that serves static pages and the waiting room. Bot defences filter at the edge. The waiting room issues signed tokens and admits users at a fixed rate the booking tier can handle. The booking API reserves seats in an inventory partition per train, date and class using an atomic conditional decrement, creating a hold with a time limit. Payment success confirms the hold; expiry returns the seat.">
+      <defs>
+        <marker id="hld-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="hld-f2-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+        <marker id="hld-f2-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Admission first, then contention per bucket</text>
+      <text x="16" y="48" class="t-small t-muted">illustrative design · left of the waiting room: the burst · right of it: a steady admitted rate</text>
+
+      <!-- users -->
+      <rect x="16" y="90" width="120" height="120" rx="10" class="box"/>
+      <text x="76" y="122" text-anchor="middle" class="t-body">Users</text>
+      <text x="76" y="146" text-anchor="middle" class="t-small t-muted">logged in</text>
+      <text x="76" y="162" text-anchor="middle" class="t-small t-muted">before 10:00</text>
+      <text x="76" y="190" text-anchor="middle" class="t-small t-trap">+ bots</text>
+      <line x1="136" y1="150" x2="184" y2="150" class="edge-strong" marker-end="url(#hld-f2-ah)"/>
+
+      <!-- edge -->
+      <rect x="186" y="80" width="170" height="140" rx="10" class="box-2"/>
+      <text x="271" y="106" text-anchor="middle" class="t-body">Edge / CDN</text>
+      <text x="271" y="132" text-anchor="middle" class="t-small t-muted">static pages</text>
+      <text x="271" y="150" text-anchor="middle" class="t-small t-muted">waiting page</text>
+      <text x="271" y="168" text-anchor="middle" class="t-small t-muted">rate limits</text>
+      <text x="271" y="186" text-anchor="middle" class="t-small t-muted">bot checks</text>
+      <line x1="356" y1="150" x2="404" y2="150" class="edge-strong" marker-end="url(#hld-f2-ah)"/>
+
+      <!-- waiting room -->
+      <rect x="406" y="80" width="190" height="140" rx="10" class="box-accent"/>
+      <text x="501" y="106" text-anchor="middle" class="t-body t-accent">Waiting room</text>
+      <text x="501" y="132" text-anchor="middle" class="t-small t-muted">signed queue token</text>
+      <text x="501" y="150" text-anchor="middle" class="t-small t-muted">position + wait estimate</text>
+      <text x="501" y="176" text-anchor="middle" class="t-small t-accent">admit R users/s</text>
+      <text x="501" y="196" text-anchor="middle" class="t-small t-muted">R = core capacity</text>
+      <line x1="596" y1="150" x2="644" y2="150" class="edge-accent" marker-end="url(#hld-f2-ah-acc)"/>
+      <text x="620" y="140" text-anchor="middle" class="t-small t-accent">R/s</text>
+
+      <!-- booking API -->
+      <rect x="646" y="80" width="238" height="140" rx="10" class="box"/>
+      <text x="765" y="106" text-anchor="middle" class="t-body">Booking API</text>
+      <text x="765" y="132" text-anchor="middle" class="t-small t-muted">verifies admission token</text>
+      <text x="765" y="150" text-anchor="middle" class="t-small t-muted">idempotent booking request id</text>
+      <text x="765" y="176" text-anchor="middle" class="t-small t-muted">non-essential features off</text>
+      <text x="765" y="194" text-anchor="middle" class="t-small t-muted">under load</text>
+
+      <!-- inventory partitions -->
+      <line x1="765" y1="220" x2="765" y2="266" class="edge-strong" marker-end="url(#hld-f2-ah)"/>
+      <text x="775" y="248" class="t-small">reserve n seats</text>
+      <rect x="406" y="268" width="478" height="110" rx="10" class="box-drill"/>
+      <text x="645" y="292" text-anchor="middle" class="t-body t-drill">Inventory, one partition per (train, date, class)</text>
+      <rect x="424" y="306" width="140" height="56" rx="6" class="box-2"/>
+      <text x="494" y="328" text-anchor="middle" class="t-small">12951 · 3A</text>
+      <text x="494" y="348" text-anchor="middle" class="t-small t-muted">avail 37 · held 51</text>
+      <rect x="575" y="306" width="140" height="56" rx="6" class="box-trap"/>
+      <text x="645" y="328" text-anchor="middle" class="t-small t-trap">12301 · 2A (hot)</text>
+      <text x="645" y="348" text-anchor="middle" class="t-small t-muted">avail 0 · held 40</text>
+      <rect x="726" y="306" width="140" height="56" rx="6" class="box-2"/>
+      <text x="796" y="328" text-anchor="middle" class="t-small">… · SL</text>
+      <text x="796" y="348" text-anchor="middle" class="t-small t-muted">avail 210 · held 9</text>
+
+      <!-- payment & expiry -->
+      <rect x="16" y="268" width="340" height="110" rx="10" class="box"/>
+      <text x="186" y="292" text-anchor="middle" class="t-body">Payment + confirmation</text>
+      <text x="30" y="318" class="t-small t-muted">paid before hold expiry → confirm, issue PNR</text>
+      <text x="30" y="338" class="t-small t-muted">paid after expiry → confirm if seat free,</text>
+      <text x="30" y="354" class="t-small t-muted">else automatic refund (reconciled)</text>
+      <line x1="404" y1="323" x2="358" y2="323" class="edge-strong" marker-end="url(#hld-f2-ah)"/>
+      <text x="381" y="314" text-anchor="middle" class="t-small">hold</text>
+
+      <!-- expiry sweeper -->
+      <rect x="406" y="410" width="478" height="54" rx="10" class="box-unknown"/>
+      <text x="645" y="434" text-anchor="middle" class="t-small t-unknown">hold expiry: unpaid holds return to “available” after the time limit</text>
+      <text x="645" y="452" text-anchor="middle" class="t-small t-muted">invariant: available + held + sold = quota, always</text>
+      <line x1="645" y1="408" x2="645" y2="380" class="edge-accent dashed" marker-end="url(#hld-f2-ah-acc)"/>
+
+      <!-- time strip -->
+      <text x="16" y="500" class="t-small t-muted">before 10:00: log in, verify identity · 10:00 AC opens · 11:00 non-AC opens · agents barred first 30 min</text>
+    </svg>
+  </div>
+  <figcaption><b>Two separate controls: admission limits how many reach the core, and atomic holds stop overselling within each bucket.</b> The waiting room turns an unbounded arrival burst into a steady rate R the core can serve. Inside the core, each train-date-class bucket is an independent counter, so contention is per bucket and the hottest bucket does not slow the rest.</figcaption>
+</figure>
+
+<h3 id="tatkal-admission">The waiting room: turning a spike into a queue</h3>
+
+<p>A <strong>virtual waiting room</strong> is a cheap layer that holds users before the expensive part of the system and admits them at a controlled rate. Mechanically: a user arriving at the booking flow gets a signed token (an HMAC over their position, the window and an expiry), and a lightweight page that polls for “is it my turn?”. The poll responses can be served from a cache keyed by the current admitted position, so millions of waiting users cost almost nothing. When the admitted position passes a user’s number, their token is upgraded to an admission token valid for a few minutes, which the booking API checks on every call.</p>
+
+<p>Why this is the right shape: Little’s Law says the core can hold only so many sessions in flight (sessions = admission rate × session duration). Without admission, the arrival burst exceeds that, every request slows, timeouts trigger retries, and the retries make it worse. That is the metastable collapse from the <a href="sys-design-method.html">design method</a> page. With admission, the core runs at a steady, efficient load and the excess waits in the one place designed for waiting.</p>
+
+<p>Fairness is a design choice, not a given. Strict first-come-first-served by arrival timestamp rewards whoever’s request lands first at 10:00:00.000, which favours scripts and low-latency connections. An alternative offered by some waiting-room products is to randomise order among everyone who arrived in an initial window (say, the first minute), then serve later arrivals in order. Either is defensible; the point is to choose deliberately and say why.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: auto-scaling as the answer to a known spike</p>
+  <p>Auto-scaling reacts to load after it arrives: metrics take a minute or more to show the rise, new instances take minutes to start and warm. A spike that goes from zero to peak in seconds is over, or has already caused a collapse, before scaling helps. For a spike you know to the second, scale <em>before</em> it (scheduled capacity) and put admission control in front for the excess. Auto-scaling is for unexpected drift, not for 10:00:00.</p>
+</aside>
+
+<h3 id="tatkal-inventory">Inventory: holds, TTLs and the right kind of lock</h3>
+
+<p>Each bucket keeps three numbers: <code>available</code>, <code>held</code> and <code>sold</code>, with the invariant <strong>available + held + sold = quota</strong>, and all three non-negative. Booking is two steps:</p>
+<ol>
+  <li><strong>Hold</strong>: atomically move n seats from available to held, only if available ≥ n, and record a hold with an expiry time (say, a few minutes for payment) and the booking request ID.</li>
+  <li><strong>Confirm or expire</strong>: on payment success, move the hold’s seats from held to sold; on expiry, move them back to available. Exactly one of these happens to each hold, decided by an atomic state change on the hold itself.</li>
+</ol>
+
+<p>How to make step 1 atomic under 100-to-1 contention is the interesting decision. Three options:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Pessimistic lock</th><th>Optimistic (read, then compare-and-set on version)</th><th>Atomic conditional decrement</th></tr></thead>
+  <tbody>
+    <tr><td>Mechanism</td><td><code>SELECT … FOR UPDATE</code> on the bucket row, update, commit</td><td>Read row and version; write if version unchanged; else retry</td><td>One statement: “decrement available by n where available ≥ n”</td></tr>
+    <tr><td>Under heavy contention</td><td>Requests queue on the lock; throughput = 1 ÷ lock hold time per bucket</td><td>Most attempts fail and retry; wasted work grows with contenders</td><td>Each request succeeds or gets “sold out” in one step</td></tr>
+    <tr><td>Throughput per hot bucket</td><td>Lock held 20 ms → at most ~50 bookings/s</td><td>Collapses as contenders grow</td><td>Limited by one partition’s write rate (high)</td></tr>
+    <tr><td>Best when</td><td>Complex multi-row logic, low contention</td><td>Low contention, read-heavy</td><td>A counter-like resource with many contenders</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The conditional decrement is optimistic concurrency done right for a counter: it has no read-then-write window, so it never needs a retry except when the answer is genuinely “no seats”. In DynamoDB it is an <code>UpdateItem</code> with <code>ConditionExpression: available &gt;= :n</code>; in Redis an atomic script; in SQL an <code>UPDATE … SET available = available − n WHERE id = ? AND available &gt;= n</code> and a check of the affected row count. Assigning specific berths (which coach, which seat number) can happen after the count is secured, off the contended path.</p>
+
+<p>The code below implements the bucket with holds, expiry and idempotent requests, checks the invariant through a long random simulation, and measures the contention claim: how many attempts an optimistic read-modify-write needs compared with a conditional decrement when many buyers race for few seats.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from dataclasses import dataclass
+
+
+@dataclass
+class Hold:
+    request_id: str
+    seats: int
+    expires_at: float
+    state: str = "held"               # held -&gt; sold | expired, exactly once
+
+
+class Bucket:
+    """One (train, date, class). Invariant: available + held + sold == quota, all &gt;= 0."""
+
+    def __init__(self, quota: int):
+        self.quota, self.available, self.held, self.sold = quota, quota, 0, 0
+        self.holds: dict[str, Hold] = {}
+
+    def check(self) -&gt; None:
+        assert self.available + self.held + self.sold == self.quota
+        assert min(self.available, self.held, self.sold) &gt;= 0
+
+    def hold(self, request_id: str, seats: int, now: float, ttl: float) -&gt; Hold | None:
+        if request_id in self.holds:              # idempotent: a retry gets the same hold
+            return self.holds[request_id]
+        if self.available &lt; seats:                # conditional decrement: one atomic step
+            return None
+        self.available -= seats
+        self.held += seats
+        h = self.holds[request_id] = Hold(request_id, seats, now + ttl)
+        return h
+
+    def confirm(self, request_id: str, now: float) -&gt; bool:
+        h = self.holds.get(request_id)
+        if h is None or h.state == "expired":
+            return False
+        if h.state == "sold":
+            return True                           # repeat confirmation: same answer
+        if now &gt;= h.expires_at:
+            self.expire_due(now)
+            return False
+        h.state = "sold"
+        self.held -= h.seats
+        self.sold += h.seats
+        return True
+
+    def expire_due(self, now: float) -&gt; None:
+        for h in self.holds.values():
+            if h.state == "held" and now &gt;= h.expires_at:
+                h.state = "expired"
+                self.held -= h.seats
+                self.available += h.seats
+
+
+def optimistic_attempts(buyers: int, stock: int, rng: random.Random) -&gt; int:
+    """Rounds where every remaining buyer reads the same version, then all try CAS."""
+    attempts, version, remaining = 0, 0, buyers
+    while remaining and stock:
+        readers = remaining                       # all read version v
+        attempts += readers
+        version += 1                              # first CAS wins, the rest see a new version
+        stock -= 1
+        remaining -= 1
+    return attempts + remaining                   # sold-out answers for the rest
+
+
+if __name__ == "__main__":
+    rng = random.Random(10)
+    b = Bucket(quota=100)
+    now = 0.0
+    for i in range(20_000):
+        now += rng.random() * 0.05
+        op = rng.random()
+        rid = f"r{rng.randrange(3_000)}"          # reused ids exercise idempotency
+        if op &lt; 0.5:
+            b.hold(rid, rng.randint(1, 4), now, ttl=5.0)
+        elif op &lt; 0.85:
+            b.confirm(rid, now + rng.random() * 6)  # some payments arrive after expiry
+        else:
+            b.expire_due(now)
+        b.check()
+    assert b.sold &lt;= b.quota
+
+    # Contention: 10,000 buyers, 100 seats.
+    opt = optimistic_attempts(10_000, 100, rng)
+    conditional = 10_000                          # one attempt each: success or sold out
+    assert opt &gt; 50 * conditional                 # about 100x the work for the same outcome
+    print(f"optimistic attempts: {opt:,}  conditional decrement: {conditional:,}")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.HashMap;
+import java.util.Map;
+import java.util.Random;
+
+public class TatkalInventory {
+    static final class Hold {
+        final String requestId;
+        final int seats;
+        final double expiresAt;
+        String state = "held";                 // held -&gt; sold | expired, exactly once
+        Hold(String id, int seats, double expiresAt) { this.requestId = id; this.seats = seats; this.expiresAt = expiresAt; }
+    }
+
+    /** Invariant: available + held + sold == quota, all non-negative. */
+    static final class Bucket {
+        final int quota;
+        int available, held = 0, sold = 0;
+        final Map&lt;String, Hold&gt; holds = new HashMap&lt;&gt;();
+        Bucket(int quota) { this.quota = quota; this.available = quota; }
+
+        void check() {
+            if (available + held + sold != quota || available &lt; 0 || held &lt; 0 || sold &lt; 0)
+                throw new AssertionError("inventory invariant broken");
+        }
+
+        Hold hold(String id, int seats, double now, double ttl) {
+            Hold existing = holds.get(id);
+            if (existing != null) return existing;          // idempotent retry
+            if (available &lt; seats) return null;             // conditional decrement
+            available -= seats;
+            held += seats;
+            Hold h = new Hold(id, seats, now + ttl);
+            holds.put(id, h);
+            return h;
+        }
+
+        boolean confirm(String id, double now) {
+            Hold h = holds.get(id);
+            if (h == null || h.state.equals("expired")) return false;
+            if (h.state.equals("sold")) return true;
+            if (now &gt;= h.expiresAt) { expireDue(now); return false; }
+            h.state = "sold";
+            held -= h.seats;
+            sold += h.seats;
+            return true;
+        }
+
+        void expireDue(double now) {
+            for (Hold h : holds.values()) {
+                if (h.state.equals("held") &amp;&amp; now &gt;= h.expiresAt) {
+                    h.state = "expired";
+                    held -= h.seats;
+                    available += h.seats;
+                }
+            }
+        }
+    }
+
+    static long optimisticAttempts(int buyers, int stock) {
+        long attempts = 0;
+        int remaining = buyers;
+        while (remaining &gt; 0 &amp;&amp; stock &gt; 0) {
+            attempts += remaining;             // everyone read the same version
+            stock--;                           // one CAS wins
+            remaining--;
+        }
+        return attempts + remaining;
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(10);
+        Bucket b = new Bucket(100);
+        double now = 0;
+        for (int i = 0; i &lt; 20_000; i++) {
+            now += rng.nextDouble() * 0.05;
+            double op = rng.nextDouble();
+            String rid = "r" + rng.nextInt(3_000);
+            if (op &lt; 0.5) b.hold(rid, 1 + rng.nextInt(4), now, 5.0);
+            else if (op &lt; 0.85) b.confirm(rid, now + rng.nextDouble() * 6);
+            else b.expireDue(now);
+            b.check();
+        }
+        check(b.sold &lt;= b.quota);
+        long opt = optimisticAttempts(10_000, 100);
+        long conditional = 10_000;
+        check(opt &gt; 50 * conditional);
+        System.out.printf("optimistic attempts: %,d  conditional decrement: %,d%n", opt, conditional);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The simulation is single-threaded on purpose: it checks the bookkeeping invariant across every interleaving of operations it generates, which is where most real bugs live. In production the atomicity of <code>hold</code> comes from the store (a conditional update), not from the language. The optimistic model is deliberately simple (all remaining buyers race each round); it shows the shape: about a million attempts for 100 seats against 10,000 for the conditional decrement.</p>
+
+<details class="think">
+  <summary><span class="q">A user’s payment succeeds 30 seconds after their hold expired, and the seat has already gone to someone else. What should the system do, and which invariant decides it?</span></summary>
+  <div class="a">
+    <p>N1 (no overselling) forbids confirming the seat. N2 (no charge without a ticket) requires that the money be returned, automatically and within a bounded time, without the user having to ask. So: mark the booking as failed-after-payment, trigger a refund keyed by the payment’s ID (idempotent, so retries do not refund twice), notify the user, and let reconciliation with the payment gateway verify that every such payment was refunded. If seats are still available at confirmation time, confirming is a reasonable kindness, and the code above could be extended to try a fresh hold first. The design lesson: holds must be long enough for most payments to finish (measure payment duration percentiles and set the TTL above the p99), and the late-payment path must exist, because some payments will always be slower than any TTL.</p>
+  </div>
+</details>
+
+<h3 id="tatkal-bots">Fairness and bots</h3>
+
+<p>Bots matter because they convert speed into seats, and speed is exactly what a Tatkal window rewards. Defences come in layers, each raising the cost of automation:</p>
+<ul>
+  <li><strong>Identity:</strong> verified accounts (the 2025 Aadhaar authentication rule is this layer), limits on bookings per account per window.</li>
+  <li><strong>Timing rules:</strong> the agent embargo in the first 30 minutes moves bulk bookers out of the hottest period.</li>
+  <li><strong>Rate limits:</strong> per account, per device, per IP range, at the edge before the waiting room, using token buckets (see the <a href="sys-design-method.html#ratelimiter">rate limiter design</a>).</li>
+  <li><strong>Challenges and signals:</strong> CAPTCHAs, device and behaviour signals (form-fill speed far beyond human ability).</li>
+  <li><strong>Order randomisation:</strong> randomising order within the first arrival window removes the advantage of the fastest script.</li>
+</ul>
+
+<h3 id="tatkal-degrade">Graceful degradation</h3>
+
+<p>Under extreme load the system should get slower and simpler, not fail. In priority order:</p>
+<ol>
+  <li>Serve availability from a cache refreshed every few seconds and label it as approximate; the hold step is the source of truth anyway.</li>
+  <li>Switch off non-essential features (seat-map previews, recommendations, optional preferences) with feature flags prepared in advance.</li>
+  <li>Lower the admission rate R so the core stays efficient, and show honest wait estimates.</li>
+  <li>Protect users already in the payment step: their requests get priority over new searches.</li>
+</ol>
+
+<h3 id="tatkal-probe">What interviewers probe</h3>
+<ul>
+  <li>“How do you prevent overselling?” Atomic conditional decrement per bucket; holds with TTL; the three-number invariant.</li>
+  <li>“Pessimistic or optimistic locking?” Neither in the naive form under heavy contention; explain why, then the conditional decrement.</li>
+  <li>“What happens at exactly 10:00?” Waiting room, pre-scaled capacity, login before the window, static assets on the CDN.</li>
+  <li>“What if payment succeeds after the hold expired?” Refund path, idempotent by payment ID, reconciled.</li>
+  <li>“How do you stop bots?” Layers, and the honest admission that no single layer is enough.</li>
+  <li>“How do you scale inventory?” Partition by (train, date, class): buckets are independent, so there is no cross-bucket transaction on the hot path.</li>
+</ul>
+
+<h3 id="tatkal-summary">The five-minute version</h3>
+
+<div class="script">
+  <div class="line after"><div class="who">Say this</div><p>“Two requirements dominate: never sell a seat twice, and stay up at 10:00:00 when a crowd far larger than capacity arrives in the same minute. So there are two controls. First, admission: users log in and verify identity before the window; at the opening, a waiting room gives each user a signed position and admits them at the rate the booking core can sustain, with honest wait estimates. That turns an unbounded spike into a steady load and keeps retries from collapsing the system. Capacity is scaled before the window, because auto-scaling reacts too late for a spike we know to the second. Second, inventory: each train, date and class is an independent bucket with three numbers, available, held and sold, which always add up to the quota. A booking is an atomic conditional decrement into a hold with a time limit, then either confirmation on payment or expiry back to available. Under heavy contention I avoid row locks and read-then-write versioning, because both waste throughput on the hottest buckets. Payments reuse the payment invariants: no charge without a ticket, so a late payment either confirms if seats remain or is refunded automatically. Fairness comes from identity checks, per-account limits, rate limits at the edge, the agent embargo, and possibly randomising order within the first arrival window. Under extreme load we degrade: cached availability, non-essential features off, a lower admission rate, priority for users already paying.”</p></div>
+</div>
+
+<h2 id="stream">Case 3: live cricket streaming at record concurrency</h2>
+
+<h3 id="stream-model">The scale, from public numbers</h3>
+
+<p>One verified anchor: Disney+ Hotstar reported a peak of <strong>5.9 crore (59 million) concurrent viewers</strong> during the 2023 ICC Men’s Cricket World Cup final between India and Australia (19 November 2023). “Concurrent” is the important word: platforms also publish cumulative “views” or “reach” figures for later tournaments, which are much larger and measure something else. For capacity, only concurrency matters, so check which one a headline reports before you use it.</p>
+
+<p>Live streaming at this scale works like this, in outline. Cameras and production produce one programme feed (or several: languages, camera angles). An <strong>encoder</strong> turns each feed into several renditions at different bitrates and resolutions, called the <strong>bitrate ladder</strong> (for example, from a low-resolution, low-bitrate rung for weak mobile connections up to full HD). A <strong>packager</strong> cuts each rendition into short segments of a few seconds and writes playlists (HLS or DASH manifests) that list them. Players download the playlist, then the segments, and pick a rung based on their measured bandwidth: <strong>adaptive bitrate</strong> (ABR) streaming. The segments are ordinary HTTP objects, which is why a CDN can serve them.</p>
+
+<h3 id="stream-s">S: requirements</h3>
+<ul>
+  <li><b>F1.</b> Live video and audio of the match on phones, TVs and browsers, with multiple language feeds.</li>
+  <li><b>F2.</b> Scorecard, key-moment notifications, ads in breaks.</li>
+  <li><b>N1. Continuity:</b> a viewer who is watching keeps watching; rebuffering is the worst outcome.</li>
+  <li><b>N2. Start:</b> new viewers start quickly, even at peak (but continuity of existing viewers comes first).</li>
+  <li><b>N3. Latency:</b> the stream is within a target delay of real time (assume a few tens of seconds is acceptable; lower is a premium feature).</li>
+  <li><b>N4. Peaks:</b> survive the highest concurrency of the year, and the spikes within a match.</li>
+  <li><b>N5. Cost:</b> bandwidth is the dominant cost, so every bit counts.</li>
+  <li><b>Not building:</b> production, rights management details, recommendations, the payments system.</li>
+</ul>
+
+<h3 id="stream-o">O: estimates</h3>
+
+<p>Anchor: 59 million concurrent viewers. Everything else is an assumption, labelled.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Quantity</th><th>Working (assumptions in italics)</th><th class="num">Result</th></tr></thead>
+  <tbody>
+    <tr><td>Egress bandwidth</td><td>59 × 10<sup>6</sup> × <em>1.5 Mbps average (mobile-heavy audience)</em></td><td class="num">≈ 89 Tbps</td></tr>
+    <tr><td>Saving from capping the ladder</td><td>average drops to <em>1.0 Mbps</em></td><td class="num">≈ 30 Tbps less</td></tr>
+    <tr><td>Edge requests</td><td><em>4 s segments</em>, one segment + one playlist fetch per segment: 0.5 req/s per viewer</td><td class="num">≈ 30 M req/s</td></tr>
+    <tr><td>Distinct objects per 4 s</td><td><em>6 rungs × 10 feeds</em>, segments + playlists</td><td class="num">≈ 120</td></tr>
+    <tr><td>Origin load without shielding</td><td><em>2,000 edge caches</em> each fetching each object: 2,000 × 120 ÷ 4 s</td><td class="num">≈ 60,000 req/s</td></tr>
+    <tr><td>Origin load with an origin shield</td><td>one mid-tier cache fetches each object once: 120 ÷ 4 s</td><td class="num">≈ 30 req/s</td></tr>
+    <tr><td>App API spike after a wicket</td><td><em>10% of viewers</em> reopen the app within 60 s, <em>5 API calls</em> each</td><td class="num">≈ 500,000 req/s</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Three things to say from this table. First, the video itself is a bandwidth problem solved by CDNs and the ladder; the ladder is also the biggest cost lever you control during the match. Second, the origin must be protected by a shield layer, or a cache-miss wave at each new segment multiplies into an origin overload. Third, and least obvious: the part most likely to fall over is not the video but the <strong>app’s API tier</strong> (login, entitlement checks, home page, scorecard, ad decisions), because human behaviour synchronises: everyone does the same thing at the toss, the innings break and after a wicket.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 470" role="img" aria-label="Illustrative live streaming architecture. Production feeds an encoder that creates a bitrate ladder, then a packager that writes segments and playlists to the origin. An origin shield sits between the origin and many CDN edges, which serve players that choose a bitrate adaptively. A separate control plane serves login, entitlement, home page, scorecard and ad decisions, protected by caches and feature flags, and a notification service sends alerts in waves.">
+      <defs>
+        <marker id="hld-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="hld-f3-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Two planes: video (bandwidth) and control (spikes)</text>
+      <text x="16" y="48" class="t-small t-muted">illustrative · top: the media path, cacheable · bottom: the API path, where synchronised spikes land</text>
+
+      <!-- media path y 80..170 -->
+      <rect x="16" y="90" width="110" height="70" rx="10" class="box"/>
+      <text x="71" y="120" text-anchor="middle" class="t-small">Production</text>
+      <text x="71" y="140" text-anchor="middle" class="t-small t-muted">feeds</text>
+      <line x1="126" y1="125" x2="154" y2="125" class="edge-strong" marker-end="url(#hld-f3-ah)"/>
+      <rect x="156" y="90" width="120" height="70" rx="10" class="box"/>
+      <text x="216" y="120" text-anchor="middle" class="t-small">Encoder</text>
+      <text x="216" y="140" text-anchor="middle" class="t-small t-muted">bitrate ladder</text>
+      <line x1="276" y1="125" x2="304" y2="125" class="edge-strong" marker-end="url(#hld-f3-ah)"/>
+      <rect x="306" y="90" width="120" height="70" rx="10" class="box"/>
+      <text x="366" y="120" text-anchor="middle" class="t-small">Packager</text>
+      <text x="366" y="140" text-anchor="middle" class="t-small t-muted">segments</text>
+      <line x1="426" y1="125" x2="454" y2="125" class="edge-strong" marker-end="url(#hld-f3-ah)"/>
+      <rect x="456" y="90" width="100" height="70" rx="10" class="box-drill"/>
+      <text x="506" y="130" text-anchor="middle" class="t-small t-drill">Origin</text>
+      <line x1="556" y1="125" x2="584" y2="125" class="edge-strong" marker-end="url(#hld-f3-ah)"/>
+      <rect x="586" y="90" width="110" height="70" rx="10" class="box-accent"/>
+      <text x="641" y="120" text-anchor="middle" class="t-small t-accent">Origin</text>
+      <text x="641" y="140" text-anchor="middle" class="t-small t-accent">shield</text>
+      <line x1="696" y1="125" x2="724" y2="125" class="edge-strong" marker-end="url(#hld-f3-ah)"/>
+      <rect x="726" y="76" width="158" height="98" rx="10" class="box-2"/>
+      <text x="805" y="100" text-anchor="middle" class="t-small">CDN edges</text>
+      <text x="805" y="120" text-anchor="middle" class="t-small t-muted">many PoPs,</text>
+      <text x="805" y="136" text-anchor="middle" class="t-small t-muted">often multi-CDN</text>
+      <text x="805" y="158" text-anchor="middle" class="t-small t-muted">~all video bytes</text>
+
+      <!-- players -->
+      <line x1="805" y1="174" x2="805" y2="222" class="edge-strong" marker-end="url(#hld-f3-ah)"/>
+      <text x="815" y="204" class="t-small">segments</text>
+      <rect x="640" y="224" width="244" height="64" rx="10" class="box"/>
+      <text x="762" y="250" text-anchor="middle" class="t-body">Players (tens of millions)</text>
+      <text x="762" y="272" text-anchor="middle" class="t-small t-muted">ABR: choose rung by bandwidth</text>
+
+      <!-- control plane -->
+      <line x1="700" y1="288" x2="560" y2="338" class="edge-accent" marker-end="url(#hld-f3-ah-acc)"/>
+      <text x="606" y="304" text-anchor="end" class="t-small t-accent">login, home, score, ads</text>
+      <rect x="16" y="340" width="600" height="110" rx="10" class="box-unknown"/>
+      <text x="316" y="364" text-anchor="middle" class="t-body t-unknown">Control plane (APIs)</text>
+      <text x="30" y="390" class="t-small">entitlement · home page · scorecard · ad decisions · comments</text>
+      <text x="30" y="410" class="t-small t-muted">caches with long TTLs and static fallbacks · feature flags for shedding</text>
+      <text x="30" y="430" class="t-small t-muted">capacity pre-scaled on forecast concurrency, not CPU</text>
+      <rect x="640" y="340" width="244" height="110" rx="10" class="box"/>
+      <text x="762" y="366" text-anchor="middle" class="t-body">Notifications</text>
+      <text x="654" y="392" class="t-small t-muted">sent in waves, not all at once</text>
+      <text x="654" y="412" class="t-small t-muted">every tap lands on the API</text>
+      <text x="654" y="432" class="t-small t-muted">tier: budget for it</text>
+    </svg>
+  </div>
+  <figcaption><b>The video path is a caching problem; the control path is a synchronised-spike problem.</b> Segments are identical for everyone on a rung, so CDNs and an origin shield absorb almost all video traffic. Login, home page, scorecard and ad calls are per user and arrive in bursts at the toss, breaks and wickets, so that tier needs pre-scaling, caches and switches for shedding load.</figcaption>
+</figure>
+
+<h3 id="stream-l">L: the spikes you can predict</h3>
+
+<p>Cricket traffic is unusual because its peaks are partly scheduled and partly random within a window. The match start and toss are scheduled; the innings break is roughly predictable; a famous batter walking out, a wicket in a tight chase or the final overs are random in timing but certain to happen during the match. Viewers join in waves, leave during breaks (and come back together), and pile in when a close finish approaches. Notifications (“India need 12 off 6”) add their own spikes, because each one makes many people open the app within seconds.</p>
+
+<p>That shape decides the scaling strategy. Reactive auto-scaling waits for load to appear in metrics, then adds capacity that takes minutes to start and warm. The spike from a wicket arrives in seconds. So the only safe policy, if a spike can land at any moment in the next L minutes (where L is your scale-up lead time), is to <strong>already hold capacity for the largest demand you forecast within the next L minutes</strong>. Scaling decisions are made on a business metric (concurrent viewers, from player heartbeats) rather than CPU, and they run ahead of the match on a plan. Hotstar’s engineers have spoken publicly about this approach: scaling ahead of matches on a concurrency-driven plan rather than relying on reactive auto-scaling, and switching off non-essential features when load exceeds the plan. Treat the specific numbers in this case as illustrative, not as theirs.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="Forecast concurrency over a seven-hour match, with toss, innings break and final overs marked. The capacity line is a step function that stays at or above the highest forecast demand in the next scaling lead time, so it rises before each surge and falls only after it.">
+      <text x="16" y="28" class="t-title">Hold capacity for the next L minutes, not for now</text>
+      <text x="16" y="48" class="t-small t-muted">forecast concurrent viewers (millions) · L = 30 min scale-up lead time</text>
+      <line x1="80" y1="280" x2="600" y2="280" class="edge"/>
+      <line x1="80" y1="80" x2="80" y2="280" class="edge"/>
+      <line x1="80" y1="180" x2="600" y2="180" class="grid-line"/>
+      <line x1="80" y1="80" x2="600" y2="80" class="grid-line"/>
+      <text x="70" y="284" text-anchor="end" class="t-small t-muted">0</text>
+      <text x="70" y="184" text-anchor="end" class="t-small t-muted">30</text>
+      <text x="70" y="84" text-anchor="end" class="t-small t-muted">60</text>
+      <text x="80" y="300" text-anchor="middle" class="t-small t-muted">0 h</text>
+      <text x="340" y="300" text-anchor="middle" class="t-small t-muted">3.5 h</text>
+      <text x="600" y="300" text-anchor="middle" class="t-small t-muted">7 h</text>
+      <!-- event markers -->
+      <line x1="131" y1="80" x2="131" y2="280" class="grid-line dashed"/>
+      <line x1="277" y1="80" x2="277" y2="280" class="grid-line dashed"/>
+      <line x1="460" y1="80" x2="460" y2="280" class="grid-line dashed"/>
+      <text x="131" y="70" text-anchor="middle" class="t-small t-muted">toss</text>
+      <text x="277" y="70" text-anchor="middle" class="t-small t-muted">innings break</text>
+      <text x="460" y="70" text-anchor="middle" class="t-small t-muted">final overs</text>
+      <!-- capacity (step) -->
+      <polyline fill="none" class="edge-accent" points="80,250 93,250 93,233 105,233 105,207 118,207 118,200 131,200 143,200 143,197 156,197 156,193 169,193 169,190 181,190 181,187 194,187 194,180 207,180 207,177 258,177 258,180 270,180 270,187 283,187 283,180 296,180 296,173 308,173 308,167 321,167 321,160 334,160 334,153 346,153 346,147 359,147 359,137 372,137 372,127 384,127 384,113 397,113 397,103 410,103 410,90 422,90 422,83 473,83 473,97 486,97 486,147 499,147 499,197 511,197 511,230 524,230 524,253 537,253 537,263 549,263 549,270 562,270 562,273 600,273"/>
+      <!-- demand -->
+      <polyline fill="none" class="edge-strong" points="80,273 93,270 105,263 118,250 131,233 143,207 156,200 169,203 181,197 194,193 207,190 220,187 232,180 245,177 258,180 270,207 283,220 296,197 308,187 321,180 334,173 346,167 359,160 372,153 384,147 397,137 410,127 422,113 435,103 448,90 460,83 473,97 486,147 499,197 511,230 524,253 537,263 549,270 562,273 575,273 587,273 600,273"/>
+      <!-- legend -->
+      <line x1="620" y1="120" x2="650" y2="120" class="edge-strong"/>
+      <text x="660" y="124" class="t-small">forecast demand</text>
+      <line x1="620" y1="150" x2="650" y2="150" class="edge-accent"/>
+      <text x="660" y="154" class="t-small t-accent">capacity held</text>
+      <text x="620" y="190" class="t-small t-muted">capacity(t) = max demand</text>
+      <text x="620" y="208" class="t-small t-muted">over [t, t + L], plus headroom</text>
+      <text x="620" y="236" class="t-small t-muted">rises before each surge,</text>
+      <text x="620" y="254" class="t-small t-muted">falls only after it</text>
+    </svg>
+  </div>
+  <figcaption><b>Capacity leads demand by the scale-up lead time.</b> The accent line is the sliding-window maximum of the forecast over the next L minutes (headroom omitted for clarity). It rises before every surge and drops only once a surge can no longer arrive before new capacity could. Note the innings break: capacity stays high through the dip because the second innings returns within L.</figcaption>
+</figure>
+
+<p>That policy is a classic algorithm in disguise: <strong>capacity at time t is the maximum of the forecast over the window [t, t + L]</strong>, which is the sliding-window maximum from <a href="dsa-stacks.html">monotonic structures</a> (LeetCode 239), computed in O(n) with a monotonic deque. This is <a href="moves-search.html">reduce to a known problem</a> at work: a capacity-planning question became a DSA question you can solve and test.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">from collections import deque
+import random
+
+
+def capacity_plan(demand: list[int], lead: int, headroom: float = 0.0) -&gt; list[int]:
+    """capacity[t] = ceil((1 + headroom) * max(demand[t : t + lead + 1])).
+
+    Monotonic deque of indices with decreasing demand. Invariant: the front is
+    the index of the maximum in the current look-ahead window.
+    """
+    n, out, dq = len(demand), [0] * len(demand), deque()
+    # Walk t from right to left so the window [t, t + lead] is to the right of t.
+    for t in range(n - 1, -1, -1):
+        while dq and demand[dq[-1]] &lt;= demand[t]:
+            dq.pop()                       # dominated: smaller and further away
+        dq.append(t)
+        while dq[0] &gt; t + lead:
+            dq.popleft()                   # fell out of the look-ahead window
+        peak = demand[dq[0]]
+        out[t] = -(-int(peak * (100 + round(headroom * 100))) // 100)
+    return out
+
+
+def brute(demand: list[int], lead: int, headroom: float = 0.0) -&gt; list[int]:
+    return [-(-int(max(demand[t:t + lead + 1]) * (100 + round(headroom * 100))) // 100)
+            for t in range(len(demand))]
+
+
+if __name__ == "__main__":
+    # Forecast in millions per 10-minute step (the curve in the figure), lead = 3 steps.
+    d = [2, 3, 5, 9, 14, 22, 24, 23, 25, 26, 27, 28, 30, 31, 30, 22, 18, 25, 28, 30, 32,
+         34, 36, 38, 40, 43, 46, 50, 53, 57, 59, 55, 40, 25, 15, 8, 5, 3, 2, 2, 2, 2]
+    plan = capacity_plan(d, lead=3)
+    assert plan == brute(d, lead=3)
+    assert plan[16] == 30 and d[16] == 18        # innings break: hold for the return
+    for t in range(len(d)):                        # any surge within L is already covered
+        assert all(plan[t] &gt;= d[u] for u in range(t, min(len(d), t + 4)))
+    rng = random.Random(4)
+    for _ in range(500):
+        arr = [rng.randint(0, 100) for _ in range(rng.randint(1, 60))]
+        lead, h = rng.randint(0, 10), rng.choice([0.0, 0.1, 0.25])
+        assert capacity_plan(arr, lead, h) == brute(arr, lead, h)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.Random;
+
+public class CapacityPlan {
+    static long scaled(int peak, int headroomPct) {
+        long num = (long) peak * (100 + headroomPct);
+        return (num + 99) / 100;                       // ceiling division
+    }
+
+    /** capacity[t] = ceil(peak of demand[t..t+lead] * (1 + headroom)). */
+    static long[] plan(int[] demand, int lead, int headroomPct) {
+        int n = demand.length;
+        long[] out = new long[n];
+        Deque&lt;Integer&gt; dq = new ArrayDeque&lt;&gt;();         // indices, decreasing demand
+        for (int t = n - 1; t &gt;= 0; t--) {
+            while (!dq.isEmpty() &amp;&amp; demand[dq.peekLast()] &lt;= demand[t]) dq.pollLast();
+            dq.addLast(t);
+            while (dq.peekFirst() &gt; t + lead) dq.pollFirst();
+            out[t] = scaled(demand[dq.peekFirst()], headroomPct);
+        }
+        return out;
+    }
+
+    static long[] brute(int[] demand, int lead, int headroomPct) {
+        long[] out = new long[demand.length];
+        for (int t = 0; t &lt; demand.length; t++) {
+            int m = 0;
+            for (int u = t; u &lt; Math.min(demand.length, t + lead + 1); u++) m = Math.max(m, demand[u]);
+            out[t] = scaled(m, headroomPct);
+        }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        int[] d = {2, 3, 5, 9, 14, 22, 24, 23, 25, 26, 27, 28, 30, 31, 30, 22, 18, 25, 28, 30, 32,
+                   34, 36, 38, 40, 43, 46, 50, 53, 57, 59, 55, 40, 25, 15, 8, 5, 3, 2, 2, 2, 2};
+        long[] p = plan(d, 3, 0);
+        check(Arrays.equals(p, brute(d, 3, 0)));
+        check(p[16] == 30 &amp;&amp; d[16] == 18);
+        Random rng = new Random(4);
+        for (int i = 0; i &lt; 500; i++) {
+            int[] arr = new int[1 + rng.nextInt(60)];
+            for (int j = 0; j &lt; arr.length; j++) arr[j] = rng.nextInt(101);
+            int lead = rng.nextInt(11), h = new int[]{0, 10, 25}[rng.nextInt(3)];
+            check(Arrays.equals(plan(arr, lead, h), brute(arr, lead, h)));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Headroom is applied as an integer percentage to keep the arithmetic exact; floating-point multiplication like <code>59 * 1.1</code> produces 64.9000…01 and a ceiling of 65 instead of the intended value, a classic source of off-by-one capacity. The forecast is the hard part in practice (match importance, teams, time of day, history); the algorithm that turns it into a plan is the easy, testable part.</p>
+
+<details class="think">
+  <summary><span class="q">The plan says to hold 30 million capacity during the innings break, when demand drops to 18 million. Your finance team asks why you are paying for idle servers. What is the one-sentence answer?</span></summary>
+  <div class="a">
+    <p>“The second innings starts within our scale-up lead time, so if we scale down now we cannot get the capacity back before viewers return, and the cost of 20 idle minutes is much smaller than the cost of the stream failing at the start of the chase.” If finance pushes further, the lever is the lead time itself: faster scale-up (pre-built images, warm pools, pre-initialised runtimes) shrinks L, and the plan automatically holds less idle capacity. That reframes the conversation from “why so many servers” to “what would it cost to make scaling faster”.</p>
+  </div>
+</details>
+
+<h3 id="stream-degrade">E: degrading gracefully</h3>
+
+<p>Plans are wrong sometimes. A system at this scale needs a prepared <strong>degradation ladder</strong>: a sequence of switches, each trading something less important for continuity of the stream, rehearsed before the match and operable in seconds. An illustrative ladder, in order:</p>
+<ol>
+  <li><strong>Trim the bitrate ladder.</strong> Remove the top rung or two. Viewers on fast connections see slightly lower quality; total egress drops substantially (the estimate above: about a third). This protects CDN capacity and cost.</li>
+  <li><strong>Turn off non-essential features.</strong> Live comments, personalised rows on the home page, rich animations, polls. Each one is an API call per user that the stream does not need.</li>
+  <li><strong>Serve static fallbacks.</strong> A cached, non-personalised home page; scorecard served from the CDN with a short TTL instead of per-user API calls.</li>
+  <li><strong>Protect existing sessions.</strong> If the entitlement or login tier saturates, let viewers who are already watching continue (their tokens remain valid) and queue new logins, rather than failing everyone.</li>
+  <li><strong>Pace notifications.</strong> Send key-moment alerts in waves over tens of seconds, and add client-side jitter before the app fetches anything after a tap.</li>
+</ol>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: your own notification can take you down</p>
+  <p>A push notification is a load test you send to yourself. If 20 million devices receive an alert and 5% tap within ten seconds, that is 100,000 app opens per second, each making several API calls, arriving at the moment the match is most exciting. Teams that pre-scale carefully for the video sometimes forget that the marketing or product team has scheduled a “come back and watch the finish!” notification. <b>Use it:</b> treat outbound notifications as a capacity event: send them in waves, coordinate them with the scaling plan, and give the client a random delay before its first request after opening from a notification.</p>
+</aside>
+
+<p><strong>Origin shielding</strong> deserves one more sentence because it is often missed. Without it, every CDN edge cache that misses a new segment fetches it from the origin, so each new segment triggers a burst of identical requests (a thundering herd) proportional to the number of edge caches. A shield (a mid-tier cache in front of the origin; CloudFront calls it Origin Shield) collapses those into one fetch per object, and request coalescing at the edges collapses concurrent misses for the same object into one. The estimate table shows the effect: from tens of thousands of origin requests per second to tens.</p>
+
+<h3 id="stream-ads">Ad breaks: the synchronised request</h3>
+
+<p>An over ends, and tens of millions of players reach an ad break at nearly the same moment. If each player asks an ad server for a personalised decision at that moment, the ad tier receives a spike shaped like the audience. Two standard answers: decide ads ahead of the break (pre-fetch decisions during the over and cache them on the client), and group viewers into cohorts that receive the same ad pod, so decisions are made per cohort rather than per viewer, with server-side ad insertion stitching ads into the stream. Either way, the principle is the same as the waiting room in Tatkal: do not let human synchrony become request synchrony.</p>
+
+<h3 id="stream-probe">What interviewers probe</h3>
+<ul>
+  <li>“How do you handle 50 million concurrent viewers?” CDN and ABR for video; the real risk is the API tier; pre-scaling on a concurrency forecast.</li>
+  <li>“Why not just auto-scale?” Lead time versus spike rise time, with numbers.</li>
+  <li>“What happens when the CDN or origin struggles?” Origin shield, request coalescing, multi-CDN, trimming the ladder.</li>
+  <li>“What do you turn off first?” A prepared degradation ladder, in priority order, with existing viewers protected.</li>
+  <li>“How do you know it’s working?” Viewer-side metrics: start time, rebuffering ratio, bitrate distribution, error rate by device and network, not just server CPU.</li>
+  <li>“How do you test it?” Load tests on the API tier with realistic synchronised spikes, game days, rehearsing the degradation switches.</li>
+</ul>
+
+<h3 id="stream-summary">The five-minute version</h3>
+
+<div class="script">
+  <div class="line after"><div class="who">Say this</div><p>“The top requirement is continuity: someone watching the final over must not buffer. Publicly reported peaks for Indian cricket streaming have reached tens of millions of concurrent viewers; Disney+ Hotstar reported 5.9 crore for the 2023 World Cup final. I split the system into two planes. The video plane is a caching problem: an encoder produces a bitrate ladder, a packager writes short segments, an origin protected by a shield serves a CDN, often several CDNs, and players adapt bitrate to their connection. At around 1.5 megabits average that is on the order of 90 terabits per second, so the ladder is my main cost and capacity lever: trimming the top rungs saves a large fraction. The control plane, meaning login, entitlement, home page, scorecard and ads, is where outages happen, because viewers act in sync at the toss, breaks and wickets, and our own notifications create spikes. Auto-scaling reacts too slowly for spikes that arrive in seconds, so I pre-scale on a forecast of concurrent viewers: at every moment I hold capacity for the biggest forecast demand within my scale-up lead time, which is a sliding-window maximum. When the plan is wrong, a rehearsed degradation ladder kicks in: trim the ladder, switch off non-essential features, serve static fallbacks, protect existing sessions over new ones, and pace notifications. Ads are decided before the break, per cohort, so the break does not become a request spike.”</p></div>
+</div>
+
+<h2 id="across">Across the three cases</h2>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>UPI-style payment</th><th>Tatkal-style booking</th><th>Live streaming</th></tr></thead>
+  <tbody>
+    <tr><td>The sentence that drives the design</td><td>Money is conserved; every transaction becomes final within a deadline.</td><td>No seat sold twice; the site stays up at the opening second.</td><td>A watching viewer keeps watching.</td></tr>
+    <tr><td>Invariant</td><td>debited = credited + reversed</td><td>available + held + sold = quota</td><td>capacity(t) ≥ demand over [t, t + L]</td></tr>
+    <tr><td>Hot spot</td><td>A slow bank (latency, via Little’s Law)</td><td>The most wanted bucket (contention)</td><td>Synchronised API calls (toss, wicket, notification)</td></tr>
+    <tr><td>Key move</td><td>Query, do not repeat; reconcile</td><td>Admit at a rate; conditional decrement</td><td>Scale ahead; cache identical bytes; degrade by plan</td></tr>
+    <tr><td>Thinking move</td><td>Fuel gauge (bounded pending)</td><td>Invariant (three numbers)</td><td>Reduce to a known problem (sliding max)</td></tr>
+    <tr><td>Where it connects to your stack</td><td>Idempotent consumers, DLQs, reconciliation jobs</td><td>DynamoDB conditional writes, hot partitions</td><td>Lambda concurrency, scaling rate, Little’s Law</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Notice the last row. None of these cases needs knowledge you do not already use. A UPI switch is a pipeline with idempotent consumers and a reconciliation job; Tatkal inventory is a DynamoDB conditional update on a hot key; streaming capacity is concurrency planning with a lead time. Your daily work on <a href="sys-aws.html">Kinesis, Lambda and DynamoDB</a> is the same physics at a smaller scale, and saying so in an interview (“in my current system, the same problem shows up as…”) is one of the most credible things you can do.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call (or in the interview): when you don’t know how the real system works</p>
+  <p>You will be asked “how does NPCI actually do this?” or “what does Hotstar use?”. Do not invent. Say: “I don’t know their internal design. What’s public is X. If I were designing it, I would do Y, because of Z.” Then continue. Interviewers at good companies are testing reasoning, and a candidate who separates known facts from assumptions is showing exactly the judgement they want. A confident fabrication, once caught, costs more than any amount of “I don’t know”.</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the five-minute version, out loud, recorded</p>
+  <p>Pick one case. Without notes, say its five-minute version into your phone’s recorder. Listen once. Count three things: did you state the driving sentence in the first 20 seconds; did you give one number with its source or label it an assumption; did you name a failure mode and its mitigation? Re-record until all three happen naturally. Then do the same for a system you built at work. This is the single most transferable preparation for design rounds.</p>
+</aside>
+
+<ul class="checklist" data-key="career-hld-india-practice">
+  <li data-id="upi-say">Say the UPI five-minute version, recorded; check the three criteria. <span class="ci-meta">Speaking</span></li>
+  <li data-id="tatkal-say">Say the Tatkal five-minute version, recorded. <span class="ci-meta">Speaking</span></li>
+  <li data-id="stream-say">Say the streaming five-minute version, recorded. <span class="ci-meta">Speaking</span></li>
+  <li data-id="npci-check">Look up the latest NPCI monthly UPI statistics and redo the estimate table with them. <span class="ci-meta">Estimation</span></li>
+  <li data-id="variant-food">Variant: design order placement for a food-delivery flash sale (one restaurant, huge demand). Which case’s invariant transfers? <span class="ci-meta">Design</span></li>
+  <li data-id="variant-ipo">Variant: an IPO application window closing at 5 pm on the last day. Admission, idempotency, reconciliation? <span class="ci-meta">Design</span></li>
+  <li data-id="own-system">Write the “driving sentence” and invariant for one system you run at work. <span class="ci-meta">Transfer</span></li>
+  <li data-id="hook-check">Answer the hook again in two sentences and compare with your first answer. <span class="ci-meta">Self-check</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A UPI-style credit request times out. What should the switch do first?</p>
+    <ol class="quiz-options">
+      <li>Reverse the debit immediately so the payer is not out of pocket.</li>
+      <li>Send the credit again with a new transaction ID.</li>
+      <li data-correct>Mark the transaction pending and query the beneficiary bank about the same transaction ID.</li>
+      <li>Mark it failed and ask the payer to try again.</li>
+    </ol>
+    <p class="quiz-explain">A timeout means unknown, not failed. Reversing immediately risks paying twice if the credit did happen; a new ID risks a double credit; telling the user it failed invites a second payment. Query with the same ID, then reconcile, then reverse within the deadline if the credit never happened.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">If one bank carrying 20% of traffic slows from 2 s to 15 s per transaction, what happens to in-flight transactions across the switch (all else equal)?</p>
+    <ol class="quiz-options">
+      <li>They rise by about 20%.</li>
+      <li data-correct>They more than double.</li>
+      <li>They stay the same; only that bank is affected.</li>
+      <li>They fall, because fewer transactions complete.</li>
+    </ol>
+    <p class="quiz-explain">Little’s Law: in-flight = rate × time. 0.8 × 2 + 0.2 × 15 = 4.6 transaction-seconds per unit of rate, against 2 before: 2.3 times as many in flight. That is why per-bank isolation matters.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which inventory approach suits 10,000 buyers racing for 100 seats in one bucket?</p>
+    <ol class="quiz-options">
+      <li>Read the row with its version, then compare-and-set, retrying on conflict.</li>
+      <li>Lock the row with SELECT … FOR UPDATE for the whole booking flow, including payment.</li>
+      <li data-correct>An atomic conditional decrement (“decrement if available ≥ n”) into a hold with a time limit.</li>
+      <li>Allow overbooking and cancel extras later.</li>
+    </ol>
+    <p class="quiz-explain">The conditional decrement has no read-then-write window, so it never retries except when sold out. Versioned compare-and-set wastes most attempts under heavy contention; a row lock held across payment serialises the bucket for seconds per booking.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why is a virtual waiting room better than letting everyone hit the booking service at 10:00?</p>
+    <ol class="quiz-options">
+      <li>It makes the booking service faster.</li>
+      <li data-correct>It turns an arrival burst far above capacity into a steady admitted rate, so the core stays efficient and retries do not snowball.</li>
+      <li>It stops all bots.</li>
+      <li>It removes the need for inventory locking.</li>
+    </ol>
+    <p class="quiz-explain">Overloaded services slow down, which triggers timeouts and retries, which add load: a collapse that can persist after the burst. Admission control keeps the work in flight within what the core can sustain. It does not replace bot defences or atomic inventory updates.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Scale-up takes 10 minutes. A wicket can cause a surge at any time. What capacity should you hold now?</p>
+    <ol class="quiz-options">
+      <li>Enough for current demand plus 10%.</li>
+      <li>Enough for the average demand of the match.</li>
+      <li data-correct>Enough for the highest forecast demand in the next 10 minutes, plus headroom.</li>
+      <li>Enough for the highest demand of the whole match, all the time.</li>
+    </ol>
+    <p class="quiz-explain">Anything that can happen before new capacity could arrive must already be covered: a sliding-window maximum over the lead time. Holding the whole-match peak all the time is safe but wasteful; holding only current demand fails on every surge.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In live streaming, which tier is usually most at risk during a synchronised spike such as an innings break ending?</p>
+    <ol class="quiz-options">
+      <li>The encoder.</li>
+      <li>The CDN edges serving video segments.</li>
+      <li data-correct>The per-user API tier: login, entitlement, home page, scorecard, ad decisions.</li>
+      <li>The origin storage.</li>
+    </ol>
+    <p class="quiz-explain">Video segments are identical across viewers on a rung and cache extremely well. API calls are per user, harder to cache, and arrive in bursts when human behaviour synchronises.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An interviewer asks how NPCI’s switch is actually built, and you don’t know. Best response?</p>
+    <ol class="quiz-options">
+      <li>Describe a plausible architecture as if it were the real one.</li>
+      <li>Say you don’t know and stop.</li>
+      <li data-correct>Say you don’t know the internals, state what is public, and design it yourself with labelled assumptions.</li>
+      <li>Change the subject to a system you know.</li>
+    </ol>
+    <p class="quiz-explain">Separating facts from assumptions is a core senior skill. It keeps you credible and moves the conversation to what is being evaluated: your reasoning.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Start each case with its driving sentence: conservation, no double sale, uninterrupted viewing.</li>
+    <li>Payments: a timeout is a third state. Query with the same ID, reconcile, reverse within a deadline; never retry with a new ID.</li>
+    <li>Idempotency keys are created once, by the party that retries, before the first send.</li>
+    <li>A slow participant multiplies in-flight work (Little’s Law); isolate participants with bulkheads and circuit breakers.</li>
+    <li>Ticketing: admission control for the crowd, atomic conditional decrements and timed holds for the inventory; available + held + sold = quota.</li>
+    <li>Streaming: video is caching (CDN, shield, ABR); outages come from synchronised API spikes.</li>
+    <li>Known spikes need capacity ahead of time: hold the maximum forecast demand within the scale-up lead time.</li>
+    <li>Prepare a degradation ladder and rehearse it; protect existing users before new ones.</li>
+    <li>Use public numbers only with source and date; label everything else as an assumption.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>NPCI’s UPI product statistics page (monthly volumes and values) and its published circulars on UPI. Read one circular end to end to see how operational rules encode system invariants.</li>
+  <li>Reserve Bank of India, “Harmonisation of Turn Around Time (TAT) and customer compensation for failed transactions using authorised Payment Systems” (September 2019).</li>
+  <li>Indian Railways and IRCTC notices on Tatkal booking rules, including the 2025 changes to authentication and agent timing.</li>
+  <li>Public engineering talks by Disney+ Hotstar engineers on scaling for live cricket. Watch for how they describe scaling ahead of demand and shedding non-essential features.</li>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017), chapters 7 to 9, for transactions, the trouble with distributed systems, and consistency.</li>
+  <li>In this guide: <a href="sys-design-method.html">Approaching any system design</a> for the method, <a href="sys-distributed.html">Distributed invariants</a> for idempotency and the two generals, <a href="patterns-resilience.html">Architecture &amp; resilience patterns</a> for sagas and circuit breakers, and <a href="career-interviews.html">The interview playbook</a> for the round itself.</li>
+</ul>
+
+</article>
+</body>
+</html>

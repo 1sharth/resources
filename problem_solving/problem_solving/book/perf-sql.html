@@ -1,0 +1,1808 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Performance &amp; SQL investigations · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="perf-sql">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 6 · Debugging &amp; delivery</p>
+  <h1>Performance &amp; SQL investigations</h1>
+  <p class="lede">How to find out why something is slow before changing anything: which numbers to read, how to read a profile and a query plan, and the database mistakes (N+1 queries, unusable indexes, deep pagination, lock waits, oversized pools) behind most slow endpoints.</p>
+  <div class="ch-meta"><span><b>50 min</b> read</span><span><b>6</b> worked investigations</span><span>Prerequisite: <a href="debugging.html">Debugging as science</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Release 7.3 of the orders API went out at 14:00 on a Tuesday. By 15:00, p99 latency at peak is up from 180 ms to 2.4 s, while p50 has barely moved (38 ms to 44 ms). Timeouts rose from 0.1% to 0.6% of requests. CPU is 35% on the application pods and 30% on the database. The release had fourteen changes, including a Hibernate patch and a new “last seen” timestamp on customers.</p>
+  <p>The incident channel offers three fixes: “scale out to 12 pods”, “add an index on <code>orders.customer_id</code>”, “raise the connection pool to 50”. Which would you try first, and what would you measure before trying any? Write it down; the answer at the end is none of the three.</p>
+</div>
+
+<h2 id="loop">Performance work is the loop with a stopwatch</h2>
+
+<p>When something gets slow, most engineers reach for last time’s fix: an index, a cache, more instances. Performance punishes guessing, because many parts <em>could</em> be slow and usually one <em>is</em>. The <a href="method.html">SOLVED loop</a> maps onto the work directly:</p>
+
+<ul>
+  <li><b>S, state it.</b> “Slow” is not a symptom. “p99 of <code>GET /orders</code> went from 180 ms to 2.4 s at peak since the 14:00 deploy; p50 unchanged” is.</li>
+  <li><b>O, organise a model.</b> A request runs on a CPU, waits on the database or another service, waits for a resource (connection, thread, lock), or is paused by GC. Name the boxes before opening any.</li>
+  <li><b>L, look at small and extreme cases.</b> Every request or some? Only big customers? Only at peak? The shape of the slowness eliminates boxes for free.</li>
+  <li><b>V, venture a hypothesis</b> that could be wrong: “requests for large accounts wait on a row lock”.</li>
+  <li><b>E, examine it</b> with the cheapest measurement that could kill it. Then change <em>one</em> thing.</li>
+  <li><b>D, deliver.</b> Verify on the same percentile and load against a recorded baseline; report it in one line.</li>
+</ul>
+
+<p>Underneath all six is Agans’ <a href="debugging.html#rule-look">“quit thinking and look”</a>: <strong>measure before you guess</strong>.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 470" role="img" aria-label="Investigation flow. A symptom leads to RED metrics on the service, then to a latency breakdown that asks where the time goes. Three branches: running on CPU leads to a profiler and flame graph; waiting on the database leads to EXPLAIN, query counts and locks; waiting for a resource leads to the USE method on pools, threads and GC. All branches merge into a one-sentence hypothesis, the cheapest test that could kill it, then changing one thing and verifying on the same percentile and load. If not fixed or the bottleneck moved, measure again.">
+      <defs>
+        <marker id="perf-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="perf-f1-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="20" y="30" class="t-title">From symptom to verified fix</text>
+      <text x="20" y="50" class="t-small t-muted">measure first, then narrow, then change exactly one thing</text>
+
+      <!-- row 1 -->
+      <rect x="30" y="76" width="240" height="70" rx="10" class="box-accent"/>
+      <text x="150" y="105" text-anchor="middle" class="t-body t-accent">Symptom, stated</text>
+      <text x="150" y="127" text-anchor="middle" class="t-small t-muted">p99 doubled after a release</text>
+
+      <rect x="330" y="76" width="240" height="70" rx="10" class="box"/>
+      <text x="450" y="105" text-anchor="middle" class="t-body">RED on the service</text>
+      <text x="450" y="127" text-anchor="middle" class="t-small t-muted">rate? errors? duration?</text>
+
+      <rect x="630" y="76" width="240" height="70" rx="10" class="box"/>
+      <text x="750" y="105" text-anchor="middle" class="t-body">Where does the time go?</text>
+      <text x="750" y="127" text-anchor="middle" class="t-small t-muted">trace waterfall, per span</text>
+
+      <line x1="270" y1="111" x2="328" y2="111" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+      <line x1="570" y1="111" x2="628" y2="111" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+
+      <!-- fan out -->
+      <line x1="750" y1="146" x2="750" y2="176" class="edge-strong"/>
+      <line x1="150" y1="176" x2="750" y2="176" class="edge-strong"/>
+      <line x1="150" y1="176" x2="150" y2="204" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+      <line x1="450" y1="176" x2="450" y2="204" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+      <line x1="750" y1="176" x2="750" y2="204" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+
+      <!-- row 2 -->
+      <rect x="20" y="206" width="260" height="76" rx="10" class="box-2"/>
+      <text x="150" y="237" text-anchor="middle" class="t-body">Running on CPU</text>
+      <text x="150" y="261" text-anchor="middle" class="t-small t-muted">→ profiler, flame graph</text>
+
+      <rect x="320" y="206" width="260" height="76" rx="10" class="box-2"/>
+      <text x="450" y="237" text-anchor="middle" class="t-body">Waiting on the database</text>
+      <text x="450" y="261" text-anchor="middle" class="t-small t-muted">→ EXPLAIN, query count, locks</text>
+
+      <rect x="620" y="206" width="260" height="76" rx="10" class="box-2"/>
+      <text x="750" y="237" text-anchor="middle" class="t-body">Waiting for a resource</text>
+      <text x="750" y="261" text-anchor="middle" class="t-small t-muted">→ USE: pools, threads, GC</text>
+
+      <!-- merge -->
+      <line x1="150" y1="282" x2="150" y2="310" class="edge-strong"/>
+      <line x1="450" y1="282" x2="450" y2="310" class="edge-strong"/>
+      <line x1="750" y1="282" x2="750" y2="310" class="edge-strong"/>
+      <line x1="150" y1="310" x2="750" y2="310" class="edge-strong"/>
+      <line x1="150" y1="310" x2="150" y2="334" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+
+      <!-- row 3 -->
+      <rect x="30" y="336" width="240" height="70" rx="10" class="box"/>
+      <text x="150" y="365" text-anchor="middle" class="t-body">Hypothesis</text>
+      <text x="150" y="387" text-anchor="middle" class="t-small t-muted">one sentence, can be wrong</text>
+
+      <rect x="330" y="336" width="240" height="70" rx="10" class="box"/>
+      <text x="450" y="365" text-anchor="middle" class="t-body">Cheapest test to kill it</text>
+      <text x="450" y="387" text-anchor="middle" class="t-small t-muted">before writing any fix</text>
+
+      <rect x="630" y="336" width="240" height="70" rx="10" class="box-drill"/>
+      <text x="750" y="365" text-anchor="middle" class="t-body t-drill">Change one thing</text>
+      <text x="750" y="387" text-anchor="middle" class="t-small t-muted">same percentile, same load</text>
+
+      <line x1="270" y1="371" x2="328" y2="371" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+      <line x1="570" y1="371" x2="628" y2="371" class="edge-strong" marker-end="url(#perf-f1-ah)"/>
+
+      <!-- return path -->
+      <path d="M 750 406 L 750 430 L 10 430 L 10 111 L 28 111" fill="none" class="edge-trap dashed" marker-end="url(#perf-f1-ah-trap)"/>
+      <text x="380" y="452" text-anchor="middle" class="t-small t-trap">not fixed, or the bottleneck moved: measure again</text>
+    </svg>
+  </div>
+  <figcaption><b>Locate first, then hypothesise.</b> Find which kind of waiting dominates before theorising: a CPU profiler is useless against a lock wait, and EXPLAIN is useless against slow serialisation. The dashed path is normal; fixing one bottleneck often reveals the next.</figcaption>
+</figure>
+
+<h2 id="measure">Measure before you guess</h2>
+
+<h3 id="percentiles">Percentiles, and why the average lies</h3>
+
+<p>A thousand requests take 20–60 ms, except twenty stuck for 1.5–2.5 s. The mean is 78 ms; no request took anywhere near that. Percentiles describe real requests: p50 (the median) is 41 ms, p95 is 59 ms, p99 is 1,907 ms. Tail latency in depth is in <a href="sys-napkin.html#percentiles">Napkin math</a>; here is the computation, which you will run on exported samples more often than you expect.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import math
+import random
+
+
+def percentile(samples: list[float], p: float) -&gt; float:
+    """Nearest-rank percentile: the smallest sample with at least p% of samples at or below it."""
+    if not samples:
+        raise ValueError("no samples")
+    ordered = sorted(samples)
+    rank = max(1, math.ceil(p * len(ordered) / 100))
+    return ordered[rank - 1]
+
+
+def synthetic_latencies(n: int = 1000) -&gt; list[int]:
+    """Deterministic: 98% fast requests (20-60 ms), 2% stuck behind something (1.5-2.5 s)."""
+    return [1500 + (i * 7) % 1000 if i % 100 &lt; 2 else 20 + (i * 37) % 41 for i in range(n)]
+
+
+if __name__ == "__main__":
+    lat = synthetic_latencies()
+    mean = sum(lat) / len(lat)
+    p50, p95, p99 = (percentile(lat, p) for p in (50, 95, 99))
+    print(f"mean={mean:.1f}  p50={p50}  p95={p95}  p99={p99}  max={max(lat)}")
+    assert (p50, p95, p99) == (41, 59, 1907)
+    assert p95 &lt; mean &lt; p99      # the mean describes no request that actually happened
+    assert 60 &lt; mean &lt; 1500 and not any(60 &lt; x &lt; 1500 for x in lat)   # it falls in an empty gap
+
+    # You cannot average percentiles: merge the raw samples (or histograms) instead.
+    host_a = [10] * 99 + [1000]       # p99 = 10, one awful request
+    host_b = [10] * 50 + [900] * 50   # p99 = 900
+    avg_of_p99 = (percentile(host_a, 99) + percentile(host_b, 99)) / 2
+    true_p99 = percentile(host_a + host_b, 99)
+    assert (avg_of_p99, true_p99) == (455.0, 900)
+
+    # Edge cases and a randomised check of the definition.
+    assert percentile([7], 99) == 7 and percentile([3, 1, 2], 0) == 1
+    rng = random.Random(3)
+    for _ in range(300):
+        xs = [rng.randint(0, 50) for _ in range(rng.randint(1, 30))]
+        p = rng.choice([1, 50, 90, 99, 100])
+        v = percentile(xs, p)
+        rank = max(1, math.ceil(p * len(xs) / 100))
+        assert sum(x &lt;= v for x in xs) &gt;= rank      # at least p% of samples are at or below v
+        assert sum(x &lt; v for x in xs) &lt; rank        # and no smaller sample qualifies
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class LatencyPercentiles {
+
+    // Nearest-rank percentile: the smallest sample with at least p% of samples at or below it.
+    static long percentile(long[] samples, double p) {
+        if (samples.length == 0) throw new IllegalArgumentException("no samples");
+        long[] sorted = samples.clone();
+        Arrays.sort(sorted);
+        int rank = Math.max(1, (int) Math.ceil(p * sorted.length / 100.0));
+        return sorted[rank - 1];
+    }
+
+    // Deterministic: 98% fast requests (20-60 ms), 2% stuck behind something (1.5-2.5 s).
+    static long[] syntheticLatencies(int n) {
+        long[] out = new long[n];
+        for (int i = 0; i &lt; n; i++) out[i] = (i % 100 &lt; 2) ? 1500 + (i * 7L) % 1000 : 20 + (i * 37L) % 41;
+        return out;
+    }
+
+    static long[] concat(long[] a, long[] b) {
+        long[] out = Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    static long[] repeat(long value, int times) {
+        long[] out = new long[times];
+        Arrays.fill(out, value);
+        return out;
+    }
+
+    public static void main(String[] args) {
+        long[] lat = syntheticLatencies(1000);
+        double mean = Arrays.stream(lat).average().orElseThrow();
+        long p50 = percentile(lat, 50), p95 = percentile(lat, 95), p99 = percentile(lat, 99);
+        System.out.printf("mean=%.1f  p50=%d  p95=%d  p99=%d%n", mean, p50, p95, p99);
+        check(p50 == 41 &amp;&amp; p95 == 59 &amp;&amp; p99 == 1907);
+        check(p95 &lt; mean &amp;&amp; mean &lt; p99);
+        check(Arrays.stream(lat).noneMatch(x -&gt; x &gt; 60 &amp;&amp; x &lt; 1500));   // the mean sits in an empty gap
+
+        // You cannot average percentiles: merge raw samples or histograms instead.
+        long[] hostA = concat(repeat(10, 99), repeat(1000, 1));
+        long[] hostB = concat(repeat(10, 50), repeat(900, 50));
+        double avgOfP99 = (percentile(hostA, 99) + percentile(hostB, 99)) / 2.0;
+        long trueP99 = percentile(concat(hostA, hostB), 99);
+        check(avgOfP99 == 455.0 &amp;&amp; trueP99 == 900);
+
+        check(percentile(new long[]{7}, 99) == 7 &amp;&amp; percentile(new long[]{3, 1, 2}, 0) == 1);
+        Random rng = new Random(3);
+        for (int t = 0; t &lt; 300; t++) {                 // randomised check of the definition
+            long[] xs = new long[1 + rng.nextInt(30)];
+            for (int i = 0; i &lt; xs.length; i++) xs[i] = rng.nextInt(51);
+            double p = new double[]{1, 50, 90, 99, 100}[rng.nextInt(5)];
+            long v = percentile(xs, p);
+            int rank = Math.max(1, (int) Math.ceil(p * xs.length / 100.0));
+            check(Arrays.stream(xs).filter(x -&gt; x &lt;= v).count() &gt;= rank);
+            check(Arrays.stream(xs).filter(x -&gt; x &lt; v).count() &lt; rank);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">This is the <em>nearest-rank</em> definition. NumPy interpolates by default and HdrHistogram reports bucket boundaries, so tools can disagree slightly on the same data; that never matters for diagnosis. The second check matters: the average of two hosts’ p99s was 455 ms, the true p99 across both was 900 ms. Merge samples or histograms, never percentiles.</p>
+
+<div class="misfit" id="ff-average-latency">
+  <p class="misfit-head"><span>Looks like it fits</span>Tracking “average latency” to decide whether a change helped</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is many dashboards’ default.</dd>
+    <dt class="fail">Why it fails</dt><dd>The mean blends normal and stuck requests into a number that describes neither. On the samples above, halving the tail lowers the mean by about 20 ms; adding 20 ms to every request raises it by exactly 20 ms. Same movement, opposite stories.</dd>
+    <dt>Breaking input</dt><dd>Halve the 20 slow requests: the mean drops from 78 ms to 59 ms (a modest-looking win), while p99 drops from 1,907 ms to 954 ms (the real story).</dd>
+    <dt class="instead">Use instead</dt><dd>p50 and p99 (p99.9 at high volume) side by side, from merged histograms, over the same window and load.</dd>
+    <dt>Tell-tale sign</dt><dd>p99 is many times p50: two populations, and the mean hides the one you care about.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">Your dashboard’s “p99” is the average of six pods’ p99s. One pod has a bad disk. What does the chart show?</span></summary>
+  <div class="a"><p>A diluted signal. If the bad pod’s p99 is 3 s and the others are 150 ms, the chart shows about (5 × 150 + 3,000) ÷ 6 ≈ 625 ms: a mild regression, not one broken pod. Compute percentiles over merged histograms, and add a per-pod breakdown: “one of six” is the best clue you have.</p></div>
+</details>
+
+<h3 id="where-time-goes">Where the time goes: the latency breakdown</h3>
+
+<p>A percentile says <em>how slow</em>, not <em>where</em>. For that you need a <strong>latency breakdown</strong>, and the best form is a <strong>trace waterfall</strong>: each bar is a <em>span</em> (one timed operation, such as a handler, a SQL statement or an outbound call) drawn at its start time with its duration. X-Ray, Jaeger, Zipkin and every APM tool draw it. Ask three questions. <b>Which span is wide?</b> One 2.1 s statement in a 2.3 s request ends the search. <b>Are there gaps?</b> Uncovered time is your own code or something uninstrumented (a pool, a lock, GC). <b>Is there a staircase?</b> Fifty short identical database spans is an N+1 query. Without tracing, log four timestamps per request; they beat a week of theories.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone says “the API is slow”, turn it into a symptom: “For everyone, or at p99? Since when, and which endpoint?” Then ask for a measurement with an owner: “Can someone pull one slow trace from the last hour? I want to see which span is wide before we change anything.” Neither needs the answer. Both stop three fixes shipping at once.</p>
+</aside>
+
+<h3 id="golden-red">Golden signals and RED: health of a service</h3>
+
+<p><strong>The four golden signals</strong>, from the “Monitoring Distributed Systems” chapter of Google’s <em>Site Reliability Engineering</em> (Beyer, Jones, Petoff and Murphy, eds., 2016), are <b>latency</b> (with successes and failures measured separately: a fast error is not a fast success), <b>traffic</b>, <b>errors</b> and <b>saturation</b>. <strong>The RED method</strong>, named by Tom Wilkie while at Weaveworks, trims this to three per-service numbers from the caller’s view: <b>R</b>ate, <b>E</b>rrors, <b>D</b>uration (as percentiles). Duration broken down by endpoint, tenant and pod tells you <em>who</em> is slow, often the best clue you will get.</p>
+
+<h3 id="use">USE: health of a resource</h3>
+
+<p><strong>The USE method</strong> (Brendan Gregg, 2012) looks inside: for every resource, check <b>U</b>tilisation (fraction of time busy), <b>S</b>aturation (work waiting because it is busy) and <b>E</b>rrors. Saturation is the column people skip and the one that hurts. A pool at 100% utilisation may be fine; a pool with forty threads waiting for a connection is your incident. Walking the list finds bottlenecks intuition misses; a pool is a resource, and so is a lock.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Resource</th><th>Utilisation</th><th>Saturation (the one that hurts)</th><th>Where to look</th></tr></thead>
+  <tbody>
+    <tr><td><b>CPU</b></td><td>% busy</td><td>Run-queue length; container CPU throttling</td><td><code>vmstat 1</code> (column <code>r</code>), cgroup throttled time, <code>CPUUtilization</code></td></tr>
+    <tr><td><b>Memory</b></td><td>Heap / RSS used</td><td>GC frequency and pause time; near the container limit</td><td>GC logs, JFR; Lambda <code>Max Memory Used</code></td></tr>
+    <tr><td><b>Disk</b></td><td>% time busy</td><td>Queue depth, await time</td><td><code>iostat -x 1</code>; RDS <code>DiskQueueDepth</code></td></tr>
+    <tr><td><b>Network</b></td><td>Throughput vs capacity</td><td>Retransmits, socket backlog</td><td><code>sar -n DEV,TCP,ETCP 1</code>, <code>ss -s</code></td></tr>
+    <tr><td><b>Connection pool</b></td><td>Active ÷ maximum</td><td><b>Threads waiting for a connection</b></td><td>HikariCP pending/active; Agroal (Quarkus) awaiting/active</td></tr>
+    <tr><td><b>Thread pool</b></td><td>Busy ÷ workers</td><td>Task queue length</td><td>Executor metrics; Lambda <code>ConcurrentExecutions</code> vs limit</td></tr>
+    <tr><td><b>Locks</b></td><td>Time held</td><td><b>Waiters and wait time</b></td><td>JFR monitor events; <code>pg_stat_activity</code> (<code>wait_event_type = 'Lock'</code>); <code>sys.innodb_lock_waits</code></td></tr>
+    <tr><td><b>Database</b></td><td>CPU, IOPS</td><td>Active sessions by wait type</td><td>RDS Performance Insights; <code>pg_stat_statements</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>In the hook, RED says p99 up with rate flat, and USE says CPU is low on both tiers. When nothing is busy but things are slow, someone is <em>waiting</em>.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: “nothing is busy” is a strong clue</p>
+  <p>Low CPU is read as “not a performance problem”. It means requests are waiting, almost always in a queue you have not measured (a lock, a pool, a rate limit, a retry sleep). Gregg calls looking only where your familiar tools already shine the “streetlight anti-method”. <b>Use it:</b> when latency rises and CPU does not, stop profiling CPU and ask who is waiting, and for what.</p>
+</aside>
+
+<h2 id="profiling">Profiling: where the CPU and the wall clock go</h2>
+
+<p>A trace says which <em>operation</em> is slow; a profiler says which <em>code</em>, inside one process.</p>
+
+<dl class="terms">
+  <dt>Sampling profiler</dt><dd>Interrupts the program at a fixed rate, records each thread’s stack, and counts how often each stack appears. A function in 30% of samples was on the stack about 30% of the time. Low, steady overhead, so it is safe in production; cannot count calls. Examples: async-profiler, JFR, py-spy.</dd>
+  <dt>Instrumenting profiler</dt><dd>Hooks every function entry and exit, giving exact call counts. The hooks cost time per call, which inflates tiny, frequent functions. Use it on a dev box. Example: <code>cProfile</code>.</dd>
+  <dt>On-CPU versus wall-clock</dt><dd>On-CPU sampling sees only running threads; a thread blocked on a socket, lock or pool is invisible. Wall-clock sampling sees threads whether they run or wait. If a request is slow because it waits, only wall-clock shows why.</dd>
+</dl>
+
+<h3 id="flame-graphs">Flame graphs, and how to read one</h3>
+
+<p>Brendan Gregg invented the flame graph in 2011. Each box is a function (a <em>frame</em>), sitting on top of its caller, so the y-axis is stack depth. Width is the share of samples in which the function was on the stack. The x-axis is <strong>not time</strong>: frames are sorted alphabetically at each level so identical stacks merge. Colours usually mean nothing.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 410" role="img" aria-label="A flame graph of 100 wall-clock samples from one request thread. The bottom frame, handle, spans 100 percent. Above it, AuthFilter.check takes 10 percent and OrderResource.list 90 percent. Above OrderResource.list, Json.write takes 22 percent and OrderService.list 66 percent, leaving a 2 percent gap of self time. Above OrderService.list, Mapper.toDto takes 8 percent and Session.load 58 percent. Above Session.load, Hibernate.hydrate takes 6 percent and Jdbc.execute 52 percent, with Socket.read on top at 52 percent: the widest top edge.">
+      <defs>
+        <marker id="perf-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="perf-f2-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="20" y="30" class="t-title">Reading a flame graph</text>
+      <text x="20" y="50" class="t-small t-muted">100 wall-clock samples of one request thread (the data from the code below)</text>
+
+      <text x="20" y="86" class="t-small">width = share of samples (here: wall-clock time)</text>
+      <text x="20" y="106" class="t-small">a frame sits on top of its caller</text>
+      <text x="20" y="126" class="t-small">x-axis is alphabetical per level, NOT time</text>
+
+      <text x="880" y="160" text-anchor="end" class="t-small t-muted">gap = self time of OrderResource.list (2%)</text>
+      <line x1="872" y1="168" x2="872" y2="296" class="edge-strong" marker-end="url(#perf-f2-ah)"/>
+
+      <text x="639" y="196" text-anchor="middle" class="t-small t-trap">widest top edge: where the time actually goes</text>
+      <line x1="639" y1="203" x2="639" y2="219" class="edge-trap" marker-end="url(#perf-f2-ah-trap)"/>
+
+      <rect x="20.0" y="352" width="859.0" height="24" rx="3" class="box"/>
+      <text x="26.0" y="368" class="t-small">handle (100%)</text>
+      <rect x="20.0" y="326" width="85.0" height="24" rx="3" class="box"/>
+      <text x="26.0" y="342" class="t-small">AuthFil…</text>
+      <rect x="106.0" y="326" width="773.0" height="24" rx="3" class="box"/>
+      <text x="112.0" y="342" class="t-small">OrderResource.list (90%)</text>
+      <rect x="106.0" y="300" width="188.2" height="24" rx="3" class="box"/>
+      <text x="112.0" y="316" class="t-small">Json.write (22%)</text>
+      <rect x="295.2" y="300" width="566.6" height="24" rx="3" class="box"/>
+      <text x="301.2" y="316" class="t-small">OrderService.list (66%)</text>
+      <rect x="295.2" y="274" width="67.8" height="24" rx="3" class="box"/>
+      <text x="301.2" y="290" class="t-small">Mapper…</text>
+      <rect x="364.0" y="274" width="497.8" height="24" rx="3" class="box-2"/>
+      <text x="370.0" y="290" class="t-small">Session.load (58%)</text>
+      <rect x="364.0" y="248" width="50.6" height="24" rx="3" class="box"/>
+      <text x="370.0" y="264" class="t-small">Hib…</text>
+      <rect x="415.6" y="248" width="446.2" height="24" rx="3" class="box-2"/>
+      <text x="421.6" y="264" class="t-small">Jdbc.execute (52%)</text>
+      <rect x="415.6" y="222" width="446.2" height="24" rx="3" class="box-trap"/>
+      <text x="421.6" y="238" class="t-small t-trap">Socket.read (52%)</text>
+
+      <text x="450" y="400" text-anchor="middle" class="t-small t-muted">← frames merged and sorted alphabetically at each level; width ∝ samples →</text>
+    </svg>
+  </div>
+  <figcaption><b>Look for wide plateaus at the top.</b> A frame’s total width is its <em>inclusive</em> time (it plus everything it called). The part of its top edge with nothing above it is its <em>self</em> time, the time spent in that function’s own code. Here 52% is <code>Socket.read</code> under JDBC: the thread waits for the database, and an on-CPU profile would not show that tower at all.</figcaption>
+</figure>
+
+<p>Scan the top edge for wide plateaus, then walk <em>down</em> the tower to the first frame that is your code. Compare widths, not heights: a tall thin tower cost little. Search to total a function across call sites, and diff before/after graphs of a release.</p>
+
+<p>Flame-graph tools (Gregg’s <code>flamegraph.pl</code>, speedscope) read one line per distinct stack, frames joined by semicolons, then a count. Writing that aggregation once is the fastest way to understand “width”.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">from collections import Counter
+
+
+def fold(samples: list[tuple[str, ...]]) -&gt; Counter[str]:
+    """Collapse sampled stacks (root first) into the 'folded' format that
+    flame-graph tools read: 'a;b;c' -&gt; number of samples with exactly that stack."""
+    return Counter(";".join(stack) for stack in samples)
+
+
+def inclusive(folded: Counter[str]) -&gt; Counter[str]:
+    """Samples in which a frame appears anywhere on the stack (its width in a flame graph)."""
+    out: Counter[str] = Counter()
+    for stack, n in folded.items():
+        for frame in set(stack.split(";")):   # set: a recursive frame counts once per sample
+            out[frame] += n
+    return out
+
+
+def self_time(folded: Counter[str]) -&gt; Counter[str]:
+    """Samples in which a frame was the one running (top of the stack)."""
+    out: Counter[str] = Counter()
+    for stack, n in folded.items():
+        out[stack.split(";")[-1]] += n
+    return out
+
+
+REQUEST = ("handle", "OrderResource.list")
+SAMPLES = (                                     # 100 wall-clock samples of one request thread
+    [REQUEST + ("OrderService.list", "Session.load", "Jdbc.execute", "Socket.read")] * 52
+    + [REQUEST + ("OrderService.list", "Session.load", "Hibernate.hydrate")] * 6
+    + [REQUEST + ("OrderService.list", "Mapper.toDto")] * 8
+    + [REQUEST + ("Json.write",)] * 22
+    + [REQUEST] * 2
+    + [("handle", "AuthFilter.check")] * 10
+)
+CALLS = {"Mapper.toDto": 5_000, "Socket.read": 51, "Json.write": 1}   # from an instrumenting profiler
+
+if __name__ == "__main__":
+    folded = fold(SAMPLES)
+    for line in sorted(f"{s} {n}" for s, n in folded.items()):
+        print(line)                              # paste into flamegraph.pl or speedscope
+    inc, slf = inclusive(folded), self_time(folded)
+    assert sum(folded.values()) == len(SAMPLES) == 100
+    assert inc["handle"] == 100 and inc["OrderService.list"] == 66 and inc["Session.load"] == 58
+    assert slf.most_common(1) == [("Socket.read", 52)]       # the widest plateau
+    assert slf["OrderResource.list"] == 2                     # frames can have self time too
+    # The most-called function is not where the time goes.
+    assert max(CALLS, key=CALLS.get) == "Mapper.toDto" and inc["Mapper.toDto"] == 8
+    # Recursion: a frame that appears twice in one stack still counts once.
+    assert inclusive(fold([("a", "b", "a"), ("a",)]))["a"] == 2
+    assert fold([]) == Counter() and inclusive(Counter()) == Counter()
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class FoldedStacks {
+
+    // Collapse sampled stacks (root first) into the folded format flame-graph tools read:
+    // "a;b;c" -&gt; number of samples with exactly that stack. TreeMap keeps output sorted.
+    static SortedMap&lt;String, Integer&gt; fold(List&lt;List&lt;String&gt;&gt; samples) {
+        SortedMap&lt;String, Integer&gt; out = new TreeMap&lt;&gt;();
+        for (List&lt;String&gt; stack : samples) out.merge(String.join(";", stack), 1, Integer::sum);
+        return out;
+    }
+
+    // Samples in which a frame appears anywhere on the stack: its width in a flame graph.
+    static Map&lt;String, Integer&gt; inclusive(Map&lt;String, Integer&gt; folded) {
+        Map&lt;String, Integer&gt; out = new HashMap&lt;&gt;();
+        folded.forEach((stack, n) -&gt; {
+            for (String frame : new HashSet&lt;&gt;(Arrays.asList(stack.split(";")))) {  // recursion counts once
+                out.merge(frame, n, Integer::sum);
+            }
+        });
+        return out;
+    }
+
+    // Samples in which a frame was the one running: the top of the stack.
+    static Map&lt;String, Integer&gt; selfTime(Map&lt;String, Integer&gt; folded) {
+        Map&lt;String, Integer&gt; out = new HashMap&lt;&gt;();
+        folded.forEach((stack, n) -&gt; {
+            String[] frames = stack.split(";");
+            out.merge(frames[frames.length - 1], n, Integer::sum);
+        });
+        return out;
+    }
+
+    static void add(List&lt;List&lt;String&gt;&gt; samples, int times, String... stack) {
+        for (int i = 0; i &lt; times; i++) samples.add(List.of(stack));
+    }
+
+    public static void main(String[] args) {
+        List&lt;List&lt;String&gt;&gt; samples = new ArrayList&lt;&gt;();   // 100 wall-clock samples of one request thread
+        add(samples, 52, "handle", "OrderResource.list", "OrderService.list", "Session.load", "Jdbc.execute", "Socket.read");
+        add(samples, 6, "handle", "OrderResource.list", "OrderService.list", "Session.load", "Hibernate.hydrate");
+        add(samples, 8, "handle", "OrderResource.list", "OrderService.list", "Mapper.toDto");
+        add(samples, 22, "handle", "OrderResource.list", "Json.write");
+        add(samples, 2, "handle", "OrderResource.list");
+        add(samples, 10, "handle", "AuthFilter.check");
+        Map&lt;String, Integer&gt; calls = Map.of("Mapper.toDto", 5_000, "Socket.read", 51, "Json.write", 1);
+
+        SortedMap&lt;String, Integer&gt; folded = fold(samples);
+        folded.forEach((s, n) -&gt; System.out.println(s + " " + n));
+        Map&lt;String, Integer&gt; inc = inclusive(folded), self = selfTime(folded);
+
+        check(folded.values().stream().mapToInt(Integer::intValue).sum() == 100);
+        check(inc.get("handle") == 100 &amp;&amp; inc.get("OrderService.list") == 66 &amp;&amp; inc.get("Session.load") == 58);
+        String widest = Collections.max(self.entrySet(), Map.Entry.comparingByValue()).getKey();
+        check(widest.equals("Socket.read") &amp;&amp; self.get("Socket.read") == 52);
+        check(self.get("OrderResource.list") == 2);
+        String mostCalled = Collections.max(calls.entrySet(), Map.Entry.comparingByValue()).getKey();
+        check(mostCalled.equals("Mapper.toDto") &amp;&amp; inc.get("Mapper.toDto") == 8);   // most calls, little time
+        check(inclusive(fold(List.of(List.of("a", "b", "a"), List.of("a")))).get("a") == 2);
+        check(fold(List.of()).isEmpty());
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Inclusive counts use a set per stack so a recursive function counts once per sample, as flame-graph tools do. <code>CALLS</code> stands in for what an instrumenting profiler adds: <code>Mapper.toDto</code> ran 5,000 times and owns 8% of the time. Sampling cannot see call counts at all, which is why the two kinds of profiler complement each other.</p>
+
+<div class="misfit" id="ff-most-calls">
+  <p class="misfit-head"><span>Looks like it fits</span>Optimising the function with the most calls</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“5,000 calls per request” sounds like the target.</dd>
+    <dt class="fail">Why it fails</dt><dd>Cost is calls × time per call, and per-call hook overhead makes frequent functions look worse than they are.</dd>
+    <dt>Breaking input</dt><dd>The cProfile demo below: <code>normalise</code> runs 15,000 times in a few milliseconds total; <code>checksum</code> runs 3 times and takes about ten times as long.</dd>
+    <dt class="instead">Use instead</dt><dd>Sort by cumulative time to find the expensive subtree, then self time to find the hot function. In a flame graph, read width.</dd>
+    <dt>Tell-tale sign</dt><dd>You are reading <code>ncalls</code> before <code>cumtime</code>.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: safepoint bias</p>
+  <p>Older JVM sampling profilers can only capture a stack when a thread reaches a <em>safepoint</em> (a method return, a loop back-edge). Hot code between safepoints is under-sampled and its samples land on the next safepoint, so the profile blames the wrong method. Mytkowicz, Diwan, Hauswirth and Sweeney (PLDI 2010, “Evaluating the accuracy of Java profilers”) found popular Java profilers disagreeing about the hottest method on the same program. async-profiler and JFR avoid this. <b>Use it:</b> if a profile blames something implausible, check with a differently built profiler, then confirm with an experiment (remove the suspect code, measure).</p>
+</aside>
+
+<h3 id="java-profiling">Java: async-profiler, JFR and GC logs</h3>
+
+<p><b>async-profiler</b> (Linux and macOS) samples Java and native frames without safepoint bias and writes an HTML flame graph; its modes are the point: <code>cpu</code>, <code>wall</code> (includes waiting threads), <code>alloc</code>, <code>lock</code>. <b>JDK Flight Recorder</b> is built into the JDK (open-sourced in JDK 11, backported to later 8 updates) and records samples, GC pauses, lock contention and socket reads cheaply enough for continuous production use. <b>GC logs</b> answer “when did the JVM pause, and for how long?”; they cost almost nothing, so keep them on everywhere, because they are how you rule GC in or out after the fact.</p>
+
+<pre data-norun><code class="language-bash"># async-profiler (recent releases: `asprof`; older ones: profiler.sh)
+asprof -e cpu  -d 30 -f /tmp/cpu.html  &lt;pid&gt;    # on-CPU flame graph, 30 s
+asprof -e wall -d 30 -f /tmp/wall.html &lt;pid&gt;    # wall clock: threads waiting on I/O and locks too
+
+# JFR on a running JVM (or at launch: -XX:StartFlightRecording=duration=60s,filename=rec.jfr)
+jcmd &lt;pid&gt; JFR.start duration=60s filename=/tmp/rec.jfr
+jfr view hot-methods /tmp/rec.jfr        # JDK 21+ summary views; also gc-pauses, contention-by-site
+
+# GC log, JDK 9+ unified logging
+java -Xlog:gc*:file=/tmp/gc.log:time,uptime -jar app.jar</code></pre>
+
+
+<h3 id="python-profiling">Python: py-spy and cProfile</h3>
+
+<p><b>py-spy</b> samples a running process from outside: no code change, no restart (it needs permission to attach; in containers, usually the <code>SYS_PTRACE</code> capability). <code>top</code> is a live view, <code>record</code> writes a flame graph, <code>dump</code> prints every thread’s stack once, which is often all a hung worker needs. It shows only running threads unless you pass <code>--idle</code>. <b>cProfile</b> ships with Python and instruments every call: right for a script, a test or one slow function. Sort by cumulative time first.</p>
+
+<pre data-norun><code class="language-bash">py-spy top    --pid 1234
+py-spy record --pid 1234 -d 30 -o profile.svg
+py-spy dump   --pid 1234
+python -m cProfile -s cumulative my_job.py</code></pre>
+
+<pre><code class="language-python">import cProfile
+import pstats
+
+
+def normalise(code: str) -&gt; str:          # cheap, called for every row
+    return code.strip().upper()
+
+
+def checksum(rows: int) -&gt; int:           # expensive, called rarely
+    total = 0
+    for i in range(rows):
+        total += i * i % 7
+    return total
+
+
+def handle_request(codes: list[str]) -&gt; int:
+    cleaned = [normalise(c) for c in codes]
+    return len(cleaned) + checksum(400_000)
+
+
+def by_function(stats: pstats.Stats) -&gt; dict[str, tuple[int, float, float]]:
+    """name -&gt; (calls, self seconds, cumulative seconds)."""
+    out = {}
+    for (_file, _line, name), (_cc, ncalls, tottime, cumtime, _callers) in stats.stats.items():
+        out[name] = (ncalls, tottime, cumtime)
+    return out
+
+
+if __name__ == "__main__":
+    codes = [" ab1 "] * 5_000
+    prof = cProfile.Profile()
+    prof.enable()
+    for _ in range(3):
+        handle_request(codes)
+    prof.disable()
+
+    stats = pstats.Stats(prof)
+    stats.sort_stats("cumulative").print_stats(6)     # what you would read in a terminal
+    f = by_function(stats)
+    assert f["normalise"][0] == 15_000 and f["checksum"][0] == 3
+    # 5,000x fewer calls, yet several times more time: rank by time, not by calls.
+    assert f["checksum"][2] &gt; 3 * f["normalise"][2], (f["checksum"], f["normalise"])
+    print("all checks passed")</code></pre>
+<p class="code-note">In the printed table, <code>checksum</code> (3 calls) sits near the top by cumulative time and <code>normalise</code> (15,000 calls) far below. The assertion allows a 3× margin because timings vary; on a typical laptop the gap is about 10×.</p>
+
+<details class="think">
+  <summary><span class="q">An on-CPU flame graph of a 2-second request shows nothing wider than 5%. What have you learned?</span></summary>
+  <div class="a"><p>That the request is probably not slow because of CPU. A flat on-CPU profile on a slow request means the thread spent its time <em>off</em> the CPU, waiting on the database, a service, a lock or a pool. Next: a wall-clock profile (<code>asprof -e wall</code>, <code>py-spy --idle</code>) or a trace. Hunting for a hot loop in a request that mostly waits is the most common profiling mistake in backend services.</p></div>
+</details>
+
+<h3 id="lambda-perf">Lambda: memory is also CPU</h3>
+
+<p>Lambda has no CPU setting. You choose memory (128 MB to 10,240 MB) and CPU is allocated in proportion: AWS documents one vCPU’s worth at 1,769 MB and up to six at the maximum, so 512 MB is roughly 29% of a vCPU. You pay duration × memory, so for CPU-bound work doubling memory can halve duration at about the same cost; for waiting, it buys little. Check three things:</p>
+<ol>
+  <li><b>Cold starts?</b> <code>Init Duration</code> appears in the <code>REPORT</code> line only when a new execution environment was created. Compare cold and warm Duration percentiles separately. Mitigations are in <a href="sys-aws.html#lambda-cold">Your stack: cold starts</a>.</li>
+  <li><b>CPU-starved?</b> Java at low memory suffers twice: JIT threads compete with your code for a fraction of a CPU. If Duration drops sharply with more memory, CPU was the bottleneck. The open-source <em>AWS Lambda Power Tuning</em> tool runs a function at several memory sizes and plots duration against cost.</li>
+  <li><b>Where inside?</b> With active tracing, X-Ray shows initialisation and invocation subsegments and, with instrumented SDK clients, one subsegment per DynamoDB or HTTP call: the waterfall, for Lambda.</li>
+</ol>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: initialising inside the handler</p>
+  <p>An SDK client, HTTP client or connection pool created <em>inside</em> the handler is paid for on every invocation, not just cold ones. A Python handler calling <code>boto3.client("dynamodb")</code> per invocation pays construction and a fresh TLS connection every time; one created at module level is reused by every warm invocation. Symptom: warm invocations almost as slow as cold ones.</p>
+</aside>
+
+<h3 id="load-testing">Load testing without fooling yourself</h3>
+
+<ul>
+  <li><b>Coordinated omission.</b> A generator that waits for each response stops sending exactly when the server stalls, so stalls are barely sampled and p99 looks wonderful. Use an open-loop generator and measure from when each request <em>should</em> have been sent (details in <a href="sys-napkin.html#percentiles">Napkin math</a>).</li>
+  <li><b>No warm-up.</b> JIT, pools, caches and Lambda environments all start cold. Discard a warm-up period or report cold and warm separately.</li>
+  <li><b>A different environment.</b> Staging has 20,000 rows, production 50 million: every query fits in memory and the planner may pick different plans. Evenly spread synthetic load never produces production’s one hot account.</li>
+  <li><b>The generator is the bottleneck.</b> Check it with USE too.</li>
+</ul>
+
+<p>Then verify like a scientist: baseline first, change one thing, rerun the <em>same</em> load and compare the <em>same</em> percentiles over enough requests. An improvement smaller than the gap between two identical baseline runs is not one. (For Java microbenchmarks, use JMH; a <code>nanoTime</code> loop measures the JIT as much as your code.)</p>
+
+<details class="think">
+  <summary><span class="q">Roughly how many requests do you need before a p99.9 means anything?</span></summary>
+  <div class="a"><p>One request in 1,000 is above p99.9. With 1,000 requests it rests on one sample: essentially the maximum. Rule of thumb: at least 10 ÷ (1 − p) requests, so the tail rests on ten samples (1,000 for p99, 10,000 for p99.9).</p></div>
+</details>
+
+<h2 id="sql">SQL investigations</h2>
+
+<p>In most backend services the database is where the time goes, and where the biggest wins are: a bad plan can be a thousand times slower than a good one for the same answer.</p>
+
+<h3 id="query-life">How a query runs: parse, plan, execute</h3>
+
+<p>The <strong>parser</strong> turns SQL text into a tree and resolves names and types; a rewrite step expands views. The <strong>planner</strong> enumerates ways to run it (which index or a full scan, which join order, which join algorithm), <em>estimates</em> each one’s cost from statistics, and picks the cheapest estimate. The <strong>executor</strong> runs the chosen plan, a tree of operators in which rows flow from the scans at the leaves up through joins and sorts to the root.</p>
+
+<p>The word that matters is <em>estimates</em>. The planner never runs the alternatives; it guesses row counts from statistics gathered by <code>ANALYZE</code> (PostgreSQL) or <code>ANALYZE TABLE</code> (MySQL). When the guesses are badly wrong, it picks a plan for a table you do not have. Many “the database got slow” incidents are a misinformed planner, not small hardware.</p>
+
+<h3 id="explain">Reading EXPLAIN and EXPLAIN ANALYZE</h3>
+
+<p><code>EXPLAIN</code> shows the plan and its estimates without running the query. <code>EXPLAIN ANALYZE</code> runs it and adds what actually happened. You want the second, because the gap between estimate and actual is the diagnosis.</p>
+
+<pre data-norun><code class="language-sql">-- PostgreSQL. ANALYZE really executes the statement: wrap writes in a transaction you roll back.
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT o.id, o.total_paise, c.name
+  FROM orders o
+  JOIN customer c ON c.id = o.customer_id
+ WHERE o.status = 'PENDING';
+
+BEGIN;
+EXPLAIN ANALYZE UPDATE orders SET status = 'PAID' WHERE id = 42;
+ROLLBACK;
+
+-- MySQL 8.0.18+: EXPLAIN ANALYZE prints a tree with estimates and actuals.
+-- Plain EXPLAIN (tabular) shows type, possible_keys, key, rows and Extra per table.
+EXPLAIN ANALYZE SELECT ... ;
+EXPLAIN FORMAT=TREE SELECT ... ;</code></pre>
+
+<p>A PostgreSQL plan for that query, abridged, in the output format of versions up to 17 (version 18 prints fractional row counts and includes buffer statistics by default). The numbers are illustrative but consistent with each other.</p>
+
+<pre data-norun><code class="language-text">Nested Loop  (cost=0.42..19937.40 rows=10 width=36) (actual time=0.061..412.337 rows=4980 loops=1)
+  -&gt;  Seq Scan on orders o  (cost=0.00..19853.00 rows=10 width=24) (actual time=0.020..381.904 rows=4980 loops=1)
+        Filter: ((status)::text = 'PENDING'::text)
+        Rows Removed by Filter: 995020
+  -&gt;  Index Scan using customer_pkey on customer c  (cost=0.42..8.44 rows=1 width=20) (actual time=0.005..0.005 rows=1 loops=4980)
+        Index Cond: (id = o.customer_id)
+Planning Time: 0.214 ms
+Execution Time: 412.902 ms</code></pre>
+
+<dl class="terms">
+  <dt><code>cost=0.42..19937.40</code></dt><dd>Planner estimate in arbitrary units (first row..all rows). Only for comparing plans; never convert to milliseconds.</dd>
+  <dt><code>rows=10</code></dt><dd>Estimated rows per loop.</dd>
+  <dt><code>actual time=0.005..0.005 rows=1 loops=4980</code></dt><dd>Real milliseconds and rows, <strong>averaged per loop</strong>. This node ran 4,980 times: about 0.005 × 4,980 ≈ 25 ms in total. Forgetting <code>loops</code> is the most common misreading.</dd>
+  <dt><code>Rows Removed by Filter</code></dt><dd>Rows read and thrown away. A million read to keep five thousand says an index would help.</dd>
+  <dt><code>BUFFERS</code></dt><dd>Pages found in memory (<code>shared hit</code>) versus read: why a query is slow once and fast the second time.</dd>
+</dl>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="The plan as a tree. The root, Nested Loop, estimated 10 rows and produced 4,980 in 412 milliseconds. Its outer child, a sequential scan on orders run once, estimated 10 rows, produced 4,980, removed 995,020 rows by filter and took 382 milliseconds. Its inner child, an index scan on the customer primary key, returned one row per loop and ran 4,980 times, about 25 milliseconds in total. Rows flow upward. The lowest node where the estimate and the actual diverge is the sequential scan.">
+      <defs>
+        <marker id="perf-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="20" y="30" class="t-title">The same plan, as a tree</text>
+      <text x="20" y="50" class="t-small t-muted">read from the leaves up: rows flow upward, each node consumes its children’s output</text>
+
+      <rect x="300" y="76" width="300" height="82" rx="10" class="box"/>
+      <text x="450" y="102" text-anchor="middle" class="t-body">Nested Loop</text>
+      <text x="450" y="124" text-anchor="middle" class="t-small t-trap">est 10 rows · actual 4,980</text>
+      <text x="450" y="144" text-anchor="middle" class="t-small t-muted">412 ms in total</text>
+
+      <rect x="40" y="240" width="360" height="104" rx="10" class="box-trap"/>
+      <text x="220" y="266" text-anchor="middle" class="t-body">Seq Scan on orders o</text>
+      <text x="220" y="288" text-anchor="middle" class="t-small t-trap">est 10 rows · actual 4,980</text>
+      <text x="220" y="308" text-anchor="middle" class="t-small">Rows Removed by Filter: 995,020</text>
+      <text x="220" y="328" text-anchor="middle" class="t-small t-muted">loops = 1 · 382 ms</text>
+
+      <rect x="500" y="240" width="360" height="104" rx="10" class="box"/>
+      <text x="680" y="266" text-anchor="middle" class="t-body">Index Scan using customer_pkey</text>
+      <text x="680" y="288" text-anchor="middle" class="t-small">est 1 row · actual 1 per loop</text>
+      <text x="680" y="308" text-anchor="middle" class="t-small">loops = 4,980</text>
+      <text x="680" y="328" text-anchor="middle" class="t-small t-muted">0.005 ms × 4,980 ≈ 25 ms</text>
+
+      <line x1="220" y1="240" x2="378" y2="160" class="edge-strong" marker-end="url(#perf-f3-ah)"/>
+      <line x1="680" y1="240" x2="522" y2="160" class="edge-strong" marker-end="url(#perf-f3-ah)"/>
+      <text x="290" y="196" text-anchor="end" class="t-small t-muted">outer (runs once)</text>
+      <text x="610" y="196" class="t-small t-muted">inner (once per outer row)</text>
+
+      <text x="450" y="380" text-anchor="middle" class="t-small">The lowest node where estimate and actual diverge is where the planner was misinformed:</text>
+      <text x="450" y="400" text-anchor="middle" class="t-small t-trap">it expected 10 pending orders, so a nested loop looked cheap. Fix the estimate first.</text>
+    </svg>
+  </div>
+  <figcaption><b>Read plans bottom-up, and compare estimate with actual at every node.</b> The planner chose a nested loop because it believed the outer side would return 10 rows; at 4,980 rows a hash join might have been better. Most of the 412 ms is the sequential scan reading a million rows to keep half a percent of them. Two separate findings: the statistics are stale, and the filter has no good access path.</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Operator (PostgreSQL)</th><th>What it does</th><th>Bad sign when</th></tr></thead>
+  <tbody>
+    <tr><td><b>Seq Scan</b></td><td>Reads every row in storage order; right for large fractions or small tables</td><td>Big table, high <code>Rows Removed by Filter</code></td></tr>
+    <tr><td><b>Index Scan</b></td><td>Walks the B-tree, then fetches each matching row from the table</td><td>Many rows match: one random table visit per row</td></tr>
+    <tr><td><b>Index Only Scan</b></td><td>Answers from the index alone</td><td><code>Heap Fetches</code> near rows returned: visibility map stale, table visited anyway</td></tr>
+    <tr><td><b>Bitmap Index → Heap Scan</b></td><td>Collects matching locations, reads each page once; combines indexes for <code>OR</code>/<code>AND</code></td><td>Many rows removed by recheck (lossy bitmap under low <code>work_mem</code>)</td></tr>
+    <tr><td><b>Nested Loop</b></td><td>For each outer row, look up inner rows; right for a small outer side and indexed inner</td><td>Outer side far larger than estimated</td></tr>
+    <tr><td><b>Hash Join</b></td><td>Hashes one input, probes with the other; right for large equality joins</td><td>Spills to disk (<code>Batches</code> &gt; 1)</td></tr>
+    <tr><td><b>Merge Join</b></td><td>Walks two inputs sorted on the key</td><td>An expensive sort feeding it</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>In MySQL’s tabular <code>EXPLAIN</code>, <code>type</code> runs roughly best to worst as <code>const</code>, <code>eq_ref</code>, <code>ref</code>, <code>range</code>, <code>index</code> (full index scan), <code>ALL</code> (full table scan); <code>key: NULL</code> means no index. SQLite, used in the demos below, prints <code>SEARCH</code> for a seek and <code>SCAN</code> for a full read.</p>
+
+<div class="misfit" id="ff-explain-estimates">
+  <p class="misfit-head"><span>Looks like it fits</span>Trusting plain EXPLAIN to say whether a query is fine</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is safe and shows a plausible plan.</dd>
+    <dt class="fail">Why it fails</dt><dd>Every number is a guess from statistics. With stale statistics or skewed data the plan looks cheap while the real query reads a million rows.</dd>
+    <dt>Breaking input</dt><dd>The plan above: plain EXPLAIN shows 10 estimated rows and a reasonable-looking nested loop. Only ANALYZE reveals 4,980 rows, 995,020 removed by the filter, and 412 ms.</dd>
+    <dt class="instead">Use instead</dt><dd><code>EXPLAIN (ANALYZE, BUFFERS)</code> with realistic parameters on production-sized data; compare estimate and actual at every node.</dd>
+    <dt>Tell-tale sign</dt><dd>You are reasoning about a plan with no <code>actual</code> numbers in it.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">A node shows <code>actual time=0.040..0.052 rows=3 loops=20000</code>. How long did it take, and what next?</span></summary>
+  <div class="a"><p>About 0.052 × 20,000 ≈ 1,040 ms, behind a tiny-looking number. Next, its parent: probably a nested loop whose outer side produced 20,000 rows. If the planner expected 200, fix that estimate and it will likely switch to a hash join itself.</p></div>
+</details>
+
+<h3 id="btree">Indexes are sorted trees</h3>
+
+<p>A database index is almost always a <strong>B-tree</strong>: a shallow, wide tree whose leaves hold the indexed values in sorted order, each pointing to its row. Each page holds hundreds of keys, so three or four levels cover hundreds of millions of rows (mechanics in <a href="sys-structures.html#btree">Data structures inside real systems</a>). For tuning, one consequence matters: <strong>an index is a sorted copy of some columns</strong>, and it helps exactly when that order lets the database jump to a starting point and read a contiguous range.</p>
+
+<p>Think of a phone book sorted by (surname, first name). Fast for “Sharma”, for “Sharma, Priya”, for surnames from “Sh” to “Si”. Useless for “everyone called Priya”, “surnames ending in -ma”, or “surnames whose uppercase form is SHARMA”. Per row, an index is not free: PostgreSQL indexes point into an unordered heap (one table visit per match); InnoDB secondary indexes store the primary key, so a lookup walks two trees. Hence selectivity matters.</p>
+
+<h3 id="composite">Composite indexes: column order and the leftmost prefix</h3>
+
+<p>An index on <code>(customer_id, created_at)</code> is sorted by customer, and by date only <em>within</em> each customer. It serves <code>customer_id = ?</code>, <code>customer_id = ? AND created_at &gt;= ?</code>, and <code>customer_id = ? ORDER BY created_at DESC LIMIT 20</code> (no sort; stop after 20). It cannot seek for <code>created_at &gt;= ?</code> alone, because matching dates are scattered across every customer. That is the <strong>leftmost-prefix rule</strong>. (MySQL from 8.0.13 and PostgreSQL from 18 can sometimes <em>skip-scan</em> when the leading column has few distinct values. Treat that as a bonus, not a design.)</p>
+
+<p>Order columns as <strong>equality conditions first, then the one range or sort column</strong>. After a range condition, later columns cannot narrow the seek; they are only checked entry by entry. Among equality columns, pick the order that lets one index serve the most queries.</p>
+
+<p>A <strong>covering index</strong> contains every column the query reads, so the table is never visited: PostgreSQL’s <code>Index Only Scan</code> (payload columns via <code>INCLUDE</code>, version 11+; pages vacuum has not marked all-visible still cost <code>Heap Fetches</code>), MySQL’s <code>Using index</code>.</p>
+
+<pre><code class="language-python">import random
+import sqlite3
+
+
+def plan(conn: sqlite3.Connection, sql: str, params: tuple = ()) -&gt; str:
+    """EXPLAIN QUERY PLAN rows joined into one line; the 4th column is the detail."""
+    rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+    return " | ".join(r[3] for r in rows)
+
+
+def build(n: int = 50_000) -&gt; sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("""CREATE TABLE orders (
+        id          INTEGER PRIMARY KEY,
+        customer_id INTEGER NOT NULL,
+        status      TEXT    NOT NULL,
+        created_at  TEXT    NOT NULL,
+        total_paise INTEGER NOT NULL)""")
+    rng = random.Random(42)
+    statuses = ["PAID"] * 90 + ["SHIPPED"] * 9 + ["PENDING"]
+    rows = [(i, rng.randint(1, 5_000), rng.choice(statuses),
+             f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}",
+             rng.randint(100, 500_000)) for i in range(1, n + 1)]
+    conn.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", rows)
+    conn.execute("ANALYZE")   # give the planner statistics, as a real DB would have
+    return conn
+
+
+if __name__ == "__main__":
+    conn = build()
+    q = "SELECT id, total_paise FROM orders WHERE customer_id = ? AND created_at &gt;= ?"
+    args = (42, "2026-06-01")
+
+    before = plan(conn, q, args)
+    print("no index:        ", before)
+    assert before.startswith("SCAN orders")          # reads every row
+
+    conn.execute("CREATE INDEX idx_cust_created ON orders(customer_id, created_at)")
+    after = plan(conn, q, args)
+    print("composite index: ", after)
+    assert "SEARCH orders USING INDEX idx_cust_created (customer_id=? AND created_at&gt;?)" in after
+
+    # Leftmost-prefix rule: the index is sorted by customer_id first, so a filter
+    # on created_at alone cannot jump to a starting point.
+    only_date = plan(conn, "SELECT id FROM orders WHERE created_at &gt;= ?", ("2026-06-01",))
+    print("created_at only: ", only_date)
+    assert "SEARCH" not in only_date
+
+    # Covering index: every column the query needs is in the index, so the
+    # table itself is never touched.
+    conn.execute("CREATE INDEX idx_cover ON orders(customer_id, created_at, total_paise)")
+    covered = plan(conn, "SELECT created_at, total_paise FROM orders WHERE customer_id = ?", (42,))
+    print("covering index:  ", covered)
+    assert "COVERING INDEX" in covered
+
+    # Selectivity: with statistics, the planner seeks for a rare value and
+    # scans for a common one. Same index, same SQL shape, different plan.
+    conn.execute("CREATE INDEX idx_status ON orders(status)")
+    conn.execute("ANALYZE")
+    rare = plan(conn, "SELECT sum(total_paise) FROM orders WHERE status = ?", ("PENDING",))  # ~1% of rows
+    common = plan(conn, "SELECT sum(total_paise) FROM orders WHERE status = ?", ("PAID",))   # ~90%
+    print("status=PENDING:  ", rare)
+    print("status=PAID:     ", common)
+    assert rare.startswith("SEARCH")
+    has_stat4 = conn.execute("SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat4'").fetchone()[0]
+    if has_stat4:   # per-value histograms are a compile-time option in SQLite
+        assert common.startswith("SCAN")
+
+    # Same results with and without the index (an index changes speed, never answers).
+    with_idx = conn.execute(q, args).fetchall()
+    no_idx = conn.execute(q.replace("FROM orders", "FROM orders NOT INDEXED"), args).fetchall()
+    assert sorted(with_idx) == sorted(no_idx) and len(with_idx) &gt; 0
+    print("all checks passed")</code></pre>
+<p class="code-note">Expected plans: <code>SCAN orders</code> without an index; <code>SEARCH ... (customer_id=? AND created_at&gt;?)</code> with the composite one; for the date-only filter, <code>SCAN ... USING COVERING INDEX idx_cust_created</code>, the leftmost-prefix rule in action (it reads the <em>whole</em> index because it is smaller than the table, but cannot seek); <code>COVERING INDEX</code> when every column is in <code>idx_cover</code>. The selectivity assertion needs SQLite’s per-value statistics (STAT4), a compile-time option, so the code checks for them first.</p>
+
+<h3 id="selectivity">Selectivity: when the planner is right to ignore your index</h3>
+
+<p><strong>Selectivity</strong> is the fraction of rows a condition matches: <code>status = 'PENDING'</code> at 1% is selective, <code>status = 'PAID'</code> at 90% is not. A seek costs a few page reads plus (unless covering) one, often random, table visit per match. A sequential scan reads every page once, in order. For a small fraction the index wins by orders of magnitude; for a large one the scan wins, and a good planner refuses your index, as SQLite did for <code>PAID</code>. The crossover depends on row width, physical ordering, caching and storage, often somewhere between a few percent and a few tens of percent. “Add an index” is a hypothesis to test.</p>
+
+<p>Indexes also cost writes: every <code>INSERT</code>, and every <code>UPDATE</code> of an indexed column, maintains every affected index. An unused index on a write-heavy table is pure cost (find them with PostgreSQL’s <code>pg_stat_user_indexes.idx_scan</code> or MySQL’s <code>sys.schema_unused_indexes</code>). When only a rare value matters, PostgreSQL’s <strong>partial indexes</strong> index just those rows; MySQL has none, so use a composite index that leads with the status column.</p>
+
+<pre data-norun><code class="language-sql">-- PostgreSQL: index only the 1% of rows the hot query asks for.
+CREATE INDEX CONCURRENTLY idx_orders_pending
+    ON orders (created_at)
+ WHERE status = 'PENDING';
+-- Used by: SELECT ... FROM orders WHERE status = 'PENDING' ORDER BY created_at LIMIT 100;
+-- CONCURRENTLY avoids blocking writes during the build (it cannot run inside a transaction).
+
+-- PostgreSQL: which indexes have never been used since stats were reset?
+SELECT relname AS table_name, indexrelname AS index_name, idx_scan,
+       pg_size_pretty(pg_relation_size(indexrelid)) AS size
+  FROM pg_stat_user_indexes
+ WHERE idx_scan = 0
+ ORDER BY pg_relation_size(indexrelid) DESC;</code></pre>
+
+<div class="misfit" id="ff-index-low-selectivity">
+  <p class="misfit-head"><span>Looks like it fits</span>“Just add an index” on a low-selectivity column or a write-heavy table</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The slow query filters on an unindexed <code>status</code>.</dd>
+    <dt class="fail">Why it fails</dt><dd>An index helps only selective conditions. For a common value it does more random I/O than a scan, so the planner ignores it, while every write still pays to maintain it.</dd>
+    <dt>Breaking input</dt><dd>The demo: with an index on <code>status</code>, SQLite seeks for <code>PENDING</code> (1%) and still scans for <code>PAID</code> (90%). If the slow query asks for <code>PAID</code>, the index changes nothing but write cost.</dd>
+    <dt class="instead">Use instead</dt><dd>Check the distribution first (<code>GROUP BY status</code>). Rare value: a partial index. Common value: change the query (a selective column, pagination, pre-aggregation) or the schema.</dd>
+    <dt>Tell-tale sign</dt><dd>A column with a handful of values (status, type, flags, country), or a table with far more writes than reads.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">The hot query is <code>WHERE status = 'PENDING' AND created_at &lt; now() - interval '1 hour' ORDER BY created_at</code>. Index <code>(status, created_at)</code> or <code>(created_at, status)</code>?</span></summary>
+  <div class="a"><p><code>(status, created_at)</code>: equality first. It jumps to the <code>PENDING</code> section and reads it in date order up to the cut-off, with no sort. With <code>(created_at, status)</code> the range comes first, so it reads every order older than an hour (nearly the whole table) and checks status on each. If pending orders are rare, a PostgreSQL partial index on <code>(created_at) WHERE status = 'PENDING'</code> is smaller still.</p></div>
+</details>
+
+<h3 id="index-killers">Things that silently stop an index being used</h3>
+
+<p>The index is sorted by the column’s <em>stored value</em>. A condition on anything else gives the B-tree no starting point:</p>
+<ul>
+  <li><b>A function on the column:</b> <code>lower(email) = ?</code>, <code>DATE(created_at) = ?</code>, <code>YEAR(created_at) = 2026</code>. Rewrite as a range on the raw column, or build an expression index on exactly that expression.</li>
+  <li><b>Arithmetic on the column:</b> <code>id + 0 = ?</code>, <code>price * 1.18 &gt; ?</code>. Move it to the constant side.</li>
+  <li><b>Implicit conversion of the column.</b> In MySQL, comparing a string column with a number (<code>phone = 9876543210</code> on a <code>VARCHAR</code>) converts every row’s value, and the manual states the index cannot be used for the lookup; a numeric column compared with a string converts the constant and is fine. PostgreSQL is stricter: <code>text = integer</code> is an error, but a <code>bigint</code> column compared with a <code>numeric</code> value casts the column and loses the index.</li>
+  <li><b>A leading wildcard:</b> <code>LIKE 'abc%'</code> has a starting point, <code>LIKE '%abc'</code> does not. (In PostgreSQL with a non-C collation, the prefix form needs a <code>text_pattern_ops</code> index; for substring search use <code>pg_trgm</code>.)</li>
+  <li><b><code>OR</code> across columns.</b> Engines can combine indexes (PostgreSQL <code>BitmapOr</code>, MySQL <code>index_merge</code>, SQLite <code>MULTI-INDEX OR</code>) only if <em>every</em> branch has one; one unindexed branch forces a scan. A <code>UNION</code> of indexed queries is the portable rewrite.</li>
+  </ul>
+
+<pre><code class="language-python">import random
+import sqlite3
+
+
+def plan(conn: sqlite3.Connection, sql: str, params: tuple = ()) -&gt; str:
+    rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+    return " | ".join(r[3] for r in rows)
+
+
+def build(n: int = 20_000) -&gt; sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("""CREATE TABLE customer (
+        id         INTEGER PRIMARY KEY,
+        email      TEXT NOT NULL,
+        ref        TEXT NOT NULL,      -- digits, but stored as text
+        tier       TEXT NOT NULL,
+        created_at TEXT NOT NULL)""")
+    rng = random.Random(1)
+    conn.executemany("INSERT INTO customer VALUES (?, ?, ?, ?, ?)", [
+        (i, f"User{i}@Example.com", str(100_000 + i), rng.choice(["GOLD", "BASIC"]),
+         f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d} 10:00:00")
+        for i in range(1, n + 1)])
+    for col in ("email", "ref", "created_at"):
+        conn.execute(f"CREATE INDEX idx_{col} ON customer({col})")
+    conn.execute("ANALYZE")
+    return conn
+
+
+def uses_index_seek(p: str) -&gt; bool:
+    # SEARCH = seek into a B-tree. SCAN = read all of it (table or index).
+    return p.startswith("SEARCH") or "MULTI-INDEX OR" in p
+
+
+if __name__ == "__main__":
+    c = build()
+    cases = [
+        # (label, sql, params, expect a seek?)
+        ("plain equality",          "SELECT id FROM customer WHERE email = ?", ("User42@Example.com",), True),
+        ("function on column",      "SELECT id FROM customer WHERE lower(email) = ?", ("user42@example.com",), False),
+        ("date() on column",        "SELECT id FROM customer WHERE date(created_at) = ?", ("2026-03-05",), False),
+        ("same filter as a range",  "SELECT id FROM customer WHERE created_at &gt;= ? AND created_at &lt; ?",
+                                    ("2026-03-05", "2026-03-06"), True),
+        ("cast on column",          "SELECT id FROM customer WHERE CAST(ref AS INTEGER) = ?", (100_042,), False),
+        ("arithmetic on column",    "SELECT id FROM customer WHERE id + 0 = ?", (42,), False),
+        ("OR, both sides indexed",  "SELECT id FROM customer WHERE email = ? OR ref = ?",
+                                    ("User42@Example.com", "100042"), True),
+        ("OR, one side unindexed",  "SELECT id FROM customer WHERE email = ? OR tier = ?",
+                                    ("User42@Example.com", "GOLD"), False),
+    ]
+    for label, sql, params, expect_seek in cases:
+        p = plan(c, sql, params)
+        print(f"{label:24} {p}")
+        assert uses_index_seek(p) == expect_seek, (label, p)
+
+    # SQLite converts the *parameter* to the column's TEXT affinity, so this still seeks.
+    # MySQL does the opposite for a string column compared with a number: it converts
+    # every row's value, and the index cannot be used. Same SQL, different engine.
+    assert uses_index_seek(plan(c, "SELECT id FROM customer WHERE ref = ?", (100_042,)))
+
+    # Fix 1: an expression index matches the expression exactly.
+    c.execute("CREATE INDEX idx_email_lower ON customer(lower(email))")
+    assert uses_index_seek(plan(c, "SELECT id FROM customer WHERE lower(email) = ?", ("user42@example.com",)))
+
+    # LIKE: a fixed prefix can seek (here via a NOCASE index, because SQLite's LIKE
+    # is case-insensitive); a leading wildcard has no starting point in sorted order.
+    c.execute("CREATE INDEX idx_email_nocase ON customer(email COLLATE NOCASE)")
+    assert uses_index_seek(plan(c, "SELECT id FROM customer WHERE email LIKE 'User42@%'"))
+    assert not uses_index_seek(plan(c, "SELECT id FROM customer WHERE email LIKE '%@Example.com'"))
+
+    # Rewrites must return the same rows as the originals.
+    a = c.execute("SELECT id FROM customer NOT INDEXED WHERE date(created_at) = '2026-03-05'").fetchall()
+    b = c.execute("SELECT id FROM customer WHERE created_at &gt;= '2026-03-05' "
+                  "AND created_at &lt; '2026-03-06'").fetchall()
+    assert sorted(a) == sorted(b) and a
+    print("all checks passed")</code></pre>
+<p class="code-note"><code>SCAN ... USING COVERING INDEX</code> is a full read of the index: cheaper than the table, still proportional to its size. The <code>ref = 100042</code> check is why engine claims need hedging: SQLite applies the column’s text affinity to the bound integer and keeps the index, while MySQL would convert the column; the explicit <code>CAST</code> case shows what MySQL does implicitly. The last assertion checks the date rewrite returns the same rows: a faster query with different answers is a bug.</p>
+
+<pre data-norun><code class="language-sql">-- PostgreSQL: expression index matching the query's expression exactly.
+CREATE INDEX CONCURRENTLY idx_customer_email_lower ON customer (lower(email));
+-- Prefix LIKE under a non-C collation:
+CREATE INDEX CONCURRENTLY idx_customer_email_pattern ON customer (email text_pattern_ops);
+
+-- MySQL 8.0.13+: functional key part (note the double parentheses).
+CREATE INDEX idx_customer_email_lower ON customer ((lower(email)));
+-- MySQL implicit conversion: compare like with like.
+SELECT id FROM customer WHERE ref = '100042';   -- uses the index on the VARCHAR column
+SELECT id FROM customer WHERE ref = 100042;     -- converts every row: no index lookup</code></pre>
+
+<h3 id="n-plus-one">N+1 queries: the ORM’s favourite trap</h3>
+
+<p>You load 50 orders with one query, then map them to JSON and touch <code>order.getItems()</code> in the loop. Each touch fires a lazy load. Fifty orders, fifty-one queries: the <strong>N+1 problem</strong>. Each query is fast; the request is slow because every statement costs a network round trip plus driver and ORM overhead, typically around a millisecond within one AWS region. At 1 ms each, 51 queries cost 51 ms before the database does any real work; 500 orders, half a second.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 400" role="img" aria-label="Two sequence diagrams. Left: lazy loading. The application sends SELECT orders, then one SELECT for items per order, order 1, order 2, then 47 more, then order 50: 51 round trips, about 51 milliseconds at 1 millisecond each before the database does real work. Right: one query with a join fetch returns orders and items in one result: one round trip.">
+      <defs>
+        <marker id="perf-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="perf-f4-ah-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="perf-f4-ah-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="20" y="30" class="t-title">Same rows, different number of conversations</text>
+
+      <!-- left panel -->
+      <text x="230" y="66" text-anchor="middle" class="t-body t-trap">Lazy loading: 1 + N round trips</text>
+      <text x="90" y="96" text-anchor="middle" class="t-small t-muted">app</text>
+      <text x="370" y="96" text-anchor="middle" class="t-small t-muted">database</text>
+      <line x1="90" y1="104" x2="90" y2="322" class="edge dashed"/>
+      <line x1="370" y1="104" x2="370" y2="322" class="edge dashed"/>
+
+      <text x="230" y="124" text-anchor="middle" class="t-small">SELECT … FROM orders</text>
+      <line x1="90" y1="130" x2="368" y2="130" class="edge-strong" marker-end="url(#perf-f4-ah)"/>
+      <line x1="370" y1="144" x2="92" y2="144" class="edge dashed" marker-end="url(#perf-f4-ah-m)"/>
+
+      <text x="230" y="168" text-anchor="middle" class="t-small">SELECT … WHERE order_id = 1</text>
+      <line x1="90" y1="174" x2="368" y2="174" class="edge-trap" marker-end="url(#perf-f4-ah)"/>
+      <line x1="370" y1="188" x2="92" y2="188" class="edge dashed" marker-end="url(#perf-f4-ah-m)"/>
+
+      <text x="230" y="212" text-anchor="middle" class="t-small">SELECT … WHERE order_id = 2</text>
+      <line x1="90" y1="218" x2="368" y2="218" class="edge-trap" marker-end="url(#perf-f4-ah)"/>
+      <line x1="370" y1="232" x2="92" y2="232" class="edge dashed" marker-end="url(#perf-f4-ah-m)"/>
+
+      <text x="230" y="258" text-anchor="middle" class="t-small t-muted">⋮ 47 more, one at a time ⋮</text>
+
+      <text x="230" y="288" text-anchor="middle" class="t-small">SELECT … WHERE order_id = 50</text>
+      <line x1="90" y1="294" x2="368" y2="294" class="edge-trap" marker-end="url(#perf-f4-ah)"/>
+      <line x1="370" y1="308" x2="92" y2="308" class="edge dashed" marker-end="url(#perf-f4-ah-m)"/>
+
+      <text x="230" y="352" text-anchor="middle" class="t-small t-trap">51 round trips × ~1 ms ≈ 51 ms</text>
+      <text x="230" y="372" text-anchor="middle" class="t-small t-muted">before the database does any real work</text>
+
+      <!-- divider -->
+      <line x1="450" y1="64" x2="450" y2="380" class="grid-line"/>
+
+      <!-- right panel -->
+      <text x="670" y="66" text-anchor="middle" class="t-body t-drill">Join fetch: 1 round trip</text>
+      <text x="530" y="96" text-anchor="middle" class="t-small t-muted">app</text>
+      <text x="810" y="96" text-anchor="middle" class="t-small t-muted">database</text>
+      <line x1="530" y1="104" x2="530" y2="322" class="edge dashed"/>
+      <line x1="810" y1="104" x2="810" y2="322" class="edge dashed"/>
+
+      <text x="670" y="124" text-anchor="middle" class="t-small">SELECT … JOIN FETCH o.items</text>
+      <line x1="530" y1="130" x2="808" y2="130" class="edge-drill" marker-end="url(#perf-f4-ah-d)"/>
+      <line x1="810" y1="148" x2="532" y2="148" class="edge-strong" marker-end="url(#perf-f4-ah)"/>
+      <text x="670" y="168" text-anchor="middle" class="t-small t-muted">orders + items in one result</text>
+
+      <text x="670" y="352" text-anchor="middle" class="t-small t-drill">1 round trip ≈ 1 ms + transfer</text>
+      <text x="670" y="372" text-anchor="middle" class="t-small t-muted">the database joins; the network is crossed once</text>
+    </svg>
+  </div>
+  <figcaption><b>N+1 is a round-trip problem, not a slow-query problem.</b> Every query on the left is fast and indexed, which is why N+1 hides from slow-query logs. In a trace it shows up as a staircase of identical short spans. The batch-fetch middle ground (not drawn) sends one <code>IN (...)</code> query per batch of parents: 1 + ⌈N ÷ batch size⌉ round trips.</figcaption>
+</figure>
+
+<p>The code makes round trips countable. Python uses SQLite’s trace callback, which records every statement executed. The JDK has no embedded SQL database, so the Java version uses a fake repository where each method call is one round trip; the shape is identical.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import sqlite3
+from dataclasses import dataclass
+
+
+@dataclass
+class OrderView:
+    order_id: int
+    customer_name: str
+    item_count: int
+
+
+def build(orders: int = 50) -&gt; sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE orders (id INTEGER PRIMARY KEY,
+                             customer_id INTEGER NOT NULL REFERENCES customer(id));
+        CREATE TABLE item (id INTEGER PRIMARY KEY,
+                           order_id INTEGER NOT NULL REFERENCES orders(id));
+        CREATE INDEX idx_item_order ON item(order_id);
+    """)
+    conn.executemany("INSERT INTO customer VALUES (?, ?)", [(i, f"cust-{i}") for i in range(1, 11)])
+    conn.executemany("INSERT INTO orders VALUES (?, ?)", [(i, 1 + i % 10) for i in range(1, orders + 1)])
+    conn.executemany("INSERT INTO item (order_id) VALUES (?)",
+                     [(o,) for o in range(1, orders + 1) for _ in range(o % 4)])
+    return conn
+
+
+def count_statements(conn: sqlite3.Connection) -&gt; list[str]:
+    """Every statement the driver sends ends up in this list: one round trip each
+    on a networked database."""
+    seen: list[str] = []
+    conn.set_trace_callback(seen.append)
+    return seen
+
+
+def list_orders_lazy(conn: sqlite3.Connection) -&gt; list[OrderView]:
+    # What lazy loading does behind a loop that looks innocent. The dict plays the
+    # ORM's persistence context: a parent already loaded is not fetched again.
+    out = []
+    session: dict[int, str] = {}
+    for oid, cid in conn.execute("SELECT id, customer_id FROM orders ORDER BY id"):
+        if cid not in session:                       # many-to-one: once per distinct customer
+            session[cid] = conn.execute("SELECT name FROM customer WHERE id = ?", (cid,)).fetchone()[0]
+        name = session[cid]
+        # one-to-many: one query per order, every time
+        n = conn.execute("SELECT count(*) FROM item WHERE order_id = ?", (oid,)).fetchone()[0]
+        out.append(OrderView(oid, name, n))
+    return out
+
+
+def list_orders_joined(conn: sqlite3.Connection) -&gt; list[OrderView]:
+    rows = conn.execute("""
+        SELECT o.id, c.name, count(i.id)
+          FROM orders o
+          JOIN customer c ON c.id = o.customer_id
+          LEFT JOIN item i ON i.order_id = o.id
+         GROUP BY o.id, c.name
+         ORDER BY o.id""")
+    return [OrderView(*r) for r in rows]
+
+
+def list_orders_batched(conn: sqlite3.Connection, batch: int = 16) -&gt; list[OrderView]:
+    # What a batch fetch size does: one IN (...) query per batch of parents.
+    orders = conn.execute("SELECT id, customer_id FROM orders ORDER BY id").fetchall()
+    names: dict[int, str] = {}
+    counts: dict[int, int] = {}
+    for start in range(0, len(orders), batch):
+        chunk = orders[start:start + batch]
+        cids = sorted({cid for _, cid in chunk} - names.keys())
+        if cids:
+            marks = ",".join("?" * len(cids))
+            names.update(conn.execute(f"SELECT id, name FROM customer WHERE id IN ({marks})", cids))
+        oids = [oid for oid, _ in chunk]
+        marks = ",".join("?" * len(oids))
+        counts.update(conn.execute(
+            f"SELECT order_id, count(*) FROM item WHERE order_id IN ({marks}) GROUP BY order_id", oids))
+    return [OrderView(oid, names[cid], counts.get(oid, 0)) for oid, cid in orders]
+
+
+if __name__ == "__main__":
+    for n in (0, 1, 50):
+        conn = build(n)
+        log = count_statements(conn)
+        lazy = list_orders_lazy(conn)
+        lazy_trips = len(log)
+        log.clear()
+        joined = list_orders_joined(conn)
+        join_trips = len(log)
+        log.clear()
+        batched = list_orders_batched(conn)
+        batch_trips = len(log)
+        assert lazy == joined == batched        # same answer, different cost
+        assert lazy_trips == 1 + n + min(n, 10)  # 1 + N for items, + distinct customers
+        assert join_trips == 1
+        assert batch_trips &lt;= 1 + 2 * -(-n // 16)   # ceil(n / 16) batches, two queries each
+        print(f"orders={n:3}  lazy={lazy_trips:4}  batched={batch_trips:3}  join={join_trips}")
+    # At 1 ms per round trip, 50 orders cost ~61 ms lazily and ~1 ms joined,
+    # before the database has done any real work.
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+import java.util.stream.*;
+
+public class NPlusOneRoundTrips {
+
+    record Item(long id, long orderId) {}
+    record OrderView(long orderId, int itemCount) {}
+
+    // In-memory stand-in for the database. Every public method is one round trip.
+    static final class FakeDb {
+        final List&lt;Long&gt; orderIds = new ArrayList&lt;&gt;();
+        final Map&lt;Long, List&lt;Item&gt;&gt; itemsByOrder = new HashMap&lt;&gt;();
+        int roundTrips = 0;
+        int rowsReturned = 0;
+
+        List&lt;Long&gt; findOrderIds() {                                  // SELECT id FROM orders
+            roundTrips++; rowsReturned += orderIds.size();
+            return List.copyOf(orderIds);
+        }
+        List&lt;Item&gt; findItems(long orderId) {                         // what order.getItems() fires, lazily
+            roundTrips++;
+            List&lt;Item&gt; items = itemsByOrder.getOrDefault(orderId, List.of());
+            rowsReturned += items.size();
+            return items;
+        }
+        Map&lt;Long, List&lt;Item&gt;&gt; findItemsIn(Collection&lt;Long&gt; ids) {     // batch fetch: WHERE order_id IN (...)
+            roundTrips++;
+            Map&lt;Long, List&lt;Item&gt;&gt; out = new HashMap&lt;&gt;();
+            for (long id : ids) {
+                List&lt;Item&gt; items = itemsByOrder.getOrDefault(id, List.of());
+                out.put(id, items);
+                rowsReturned += items.size();
+            }
+            return out;
+        }
+        List&lt;OrderView&gt; findViewsJoined() {                          // JOIN FETCH or a DTO projection
+            roundTrips++;
+            rowsReturned += Math.max(1, itemsByOrder.values().stream().mapToInt(List::size).sum());
+            return orderIds.stream()
+                .map(id -&gt; new OrderView(id, itemsByOrder.getOrDefault(id, List.of()).size())).toList();
+        }
+    }
+
+    static FakeDb seed(int nOrders) {
+        FakeDb db = new FakeDb();
+        long itemId = 1;
+        for (long o = 1; o &lt;= nOrders; o++) {
+            db.orderIds.add(o);
+            List&lt;Item&gt; items = new ArrayList&lt;&gt;();
+            for (int k = 0; k &lt; o % 4; k++) items.add(new Item(itemId++, o));
+            db.itemsByOrder.put(o, items);
+        }
+        return db;
+    }
+
+    static List&lt;OrderView&gt; lazy(FakeDb db) {
+        List&lt;OrderView&gt; out = new ArrayList&lt;&gt;();
+        for (long id : db.findOrderIds()) out.add(new OrderView(id, db.findItems(id).size()));
+        return out;
+    }
+
+    static List&lt;OrderView&gt; batched(FakeDb db, int batchSize) {
+        List&lt;Long&gt; ids = db.findOrderIds();
+        Map&lt;Long, List&lt;Item&gt;&gt; loaded = new HashMap&lt;&gt;();
+        for (int i = 0; i &lt; ids.size(); i += batchSize) {
+            loaded.putAll(db.findItemsIn(ids.subList(i, Math.min(i + batchSize, ids.size()))));
+        }
+        return ids.stream().map(id -&gt; new OrderView(id, loaded.get(id).size())).toList();
+    }
+
+    // Napkin model: each round trip pays the network RTT; each row pays a little transfer and mapping.
+    static double modelledMillis(FakeDb db, double rttMs, double perRowMs) {
+        return db.roundTrips * rttMs + db.rowsReturned * perRowMs;
+    }
+
+    public static void main(String[] args) {
+        for (int n : new int[]{0, 1, 50, 500}) {
+            FakeDb a = seed(n), b = seed(n), c = seed(n);
+            List&lt;OrderView&gt; viaLazy = lazy(a), viaBatch = batched(b, 16), viaJoin = c.findViewsJoined();
+            check(viaLazy.equals(viaJoin) &amp;&amp; viaBatch.equals(viaJoin));     // same answer
+            check(a.roundTrips == n + 1);                                   // the N+1
+            check(b.roundTrips == 1 + (n + 15) / 16);                       // 1 + ceil(N / 16)
+            check(c.roundTrips == 1);
+            System.out.printf("orders=%3d  lazy=%3d trips ~%5.1f ms | batch(16)=%2d trips ~%4.1f ms | join=1 trip ~%4.1f ms%n",
+                n, a.roundTrips, modelledMillis(a, 1.0, 0.01),
+                b.roundTrips, modelledMillis(b, 1.0, 0.01), modelledMillis(c, 1.0, 0.01));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Python counts 61 statements for 50 orders, not 101: the <code>session</code> dict plays Hibernate’s persistence context, so each of the 10 distinct customers loads once, while the item collection costs one query per order every time. Hibernate behaves the same way: many-to-one N+1s are bounded by distinct parents, collection N+1s are not. The Java model prices a round trip at 1 ms and a row at 0.01 ms: 500 orders cost about 514 ms lazily, 46 ms with batch size 16, 9 ms with one join.</p>
+
+<p><strong>Fixes in Hibernate and Panache</strong>, in order of preference. <b>Fetch what the use case needs</b> with <code>join fetch</code> or an entity graph (Hibernate 6 de-duplicates collection-join results, so <code>distinct</code> is optional). <b>Project to a DTO</b> (Panache <code>.project(OrderSummary.class)</code>) when the endpoint needs a few columns: no entities, proxies or dirty checking. <b>Batch fetching</b> is the safety net: <code>@BatchSize</code> or a global default makes Hibernate load uninitialised proxies and collections in <code>IN (...)</code> groups. Quarkus sets a default (16 in recent versions, <code>quarkus.hibernate-orm.fetch.batch-size</code>; check your version), which is why a Quarkus N+1 often looks like 1 + N/16. Batching does nothing for an explicit query inside a loop.</p>
+
+<p>Two traps. Join-fetching a collection while paginating (<code>setMaxResults</code>, Panache <code>.page()</code>) makes Hibernate load <em>all</em> matching rows and paginate in memory, with a warning containing “firstResult/maxResults specified with collection fetch; applying in memory”; paginate parent IDs first, then fetch those parents with children. And join-fetching two <code>List</code> collections at once throws <code>MultipleBagFetchException</code> (with <code>Set</code>s it silently multiplies rows); fetch them separately.</p>
+
+<pre data-norun><code class="language-java">// Panache entity: the association is LAZY, the use case decides what to fetch.
+@Entity
+@Table(name = "orders")                         // ORDER is a reserved word in SQL
+public class Order extends PanacheEntity {
+    @OneToMany(mappedBy = "order", fetch = FetchType.LAZY)
+    @BatchSize(size = 50)                       // safety net if something still touches it lazily
+    public List&lt;Item&gt; items;
+
+    @ManyToOne(fetch = FetchType.LAZY)          // JPA's default for to-one is EAGER: override it
+    public Customer customer;
+
+    public static List&lt;Order&gt; forCustomerWithItems(long customerId) {
+        return find("select distinct o from Order o left join fetch o.items where o.customer.id = ?1",
+                    customerId).list();
+    }
+}
+
+# application.properties: see every statement while investigating (not in production)
+quarkus.hibernate-orm.log.sql=true
+quarkus.hibernate-orm.fetch.batch-size=16</code></pre>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: to-one associations are EAGER by default</p>
+  <p>In JPA, <code>@ManyToOne</code> and <code>@OneToOne</code> default to <code>EAGER</code>; only to-many associations default to <code>LAZY</code>. EAGER does not mean joined: after running your JPQL query, Hibernate issues extra selects to initialise every EAGER association the query did not fetch. A query for 200 order lines with a default <code>@ManyToOne Product</code> can fire up to 200 more queries (bounded by distinct products) <em>even if nothing calls <code>getProduct()</code></em>. <b>Use it:</b> mark every to-one association <code>LAZY</code> and fetch per use case.</p>
+</aside>
+
+<p><strong>Catch it in tests</strong> by counting statements (Hibernate statistics, a <code>StatementInspector</code>, or datasource-proxy): “listing 50 orders runs at most 3 statements” stops the N+1 returning with the next DTO field.</p>
+
+<h3 id="pagination">Pagination: OFFSET versus keyset</h3>
+
+<p><code>LIMIT 20 OFFSET 80000</code> reads like “jump to row 80,000”, but there is no index from result position to row. The database produces 80,020 rows in order and discards 80,000. Cost grows linearly with depth, and crawlers, exports and “load more” buttons all reach deep pages. <strong>Keyset pagination</strong> (the <em>seek method</em>) remembers the last row’s sort key and asks for rows after it: <code>WHERE (created_at, id) &gt; (:t, :id) ORDER BY created_at, id LIMIT 20</code>. With an index on <code>(created_at, id)</code> that is a seek plus 20 rows at any depth. The key must be unique, so add the primary key as a tie-breaker. You lose “jump to page 517”, which cursors and infinite scroll never needed.</p>
+
+<pre><code class="language-python">import sqlite3
+
+PAGE = 20
+
+
+def build(n: int = 100_000) -&gt; sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE event (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, body TEXT)")
+    # Several events can share a timestamp, so id breaks ties: the sort key must be unique.
+    conn.executemany("INSERT INTO event VALUES (?, ?, ?)", ((i, i // 3, f"e{i}") for i in range(1, n + 1)))
+    conn.execute("CREATE INDEX idx_event_time ON event(created_at, id)")
+    return conn
+
+
+def work(conn: sqlite3.Connection, sql: str, params: tuple) -&gt; tuple[list, int]:
+    """Run a query and count SQLite VM steps (in units of 100 opcodes): a
+    deterministic stand-in for 'rows the database had to walk through'."""
+    ticks = [0]
+
+    def tick() -&gt; int:
+        ticks[0] += 1
+        return 0                                   # 0 = keep going
+
+    conn.set_progress_handler(tick, 100)
+    rows = conn.execute(sql, params).fetchall()
+    conn.set_progress_handler(None, 100)
+    return rows, ticks[0]
+
+
+def offset_page(conn, page_no: int):
+    return work(conn, "SELECT id, created_at FROM event ORDER BY created_at, id LIMIT ? OFFSET ?",
+                (PAGE, page_no * PAGE))
+
+
+def keyset_page(conn, after: tuple[int, int]):
+    # "Give me the next 20 after the last row I saw." Row-value comparison:
+    # SQLite 3.15+, PostgreSQL, MySQL 8 (check its plan; older MySQL did not use the index well).
+    return work(conn, "SELECT id, created_at FROM event WHERE (created_at, id) &gt; (?, ?) "
+                      "ORDER BY created_at, id LIMIT ?", (*after, PAGE))
+
+
+if __name__ == "__main__":
+    conn = build()
+    deep = 4_000                                   # page 4,000: rows 80,001..80,020
+    off_rows, off_cost = offset_page(conn, deep)
+    prev, _ = offset_page(conn, deep - 1)
+    last_id, last_time = prev[-1]
+    key_rows, key_cost = keyset_page(conn, (last_time, last_id))
+    print(f"page {deep}: OFFSET cost={off_cost}  keyset cost={key_cost}")
+    assert off_rows == key_rows and len(off_rows) == PAGE      # same page either way
+    assert off_cost &gt; 100 * max(key_cost, 1)                   # depth costs OFFSET, not keyset
+
+    first_rows, first_cost = offset_page(conn, 0)
+    assert first_cost &lt; off_cost / 100                         # shallow OFFSET is fine
+
+    # Correctness, not only speed: a row inserted at the front while a user pages
+    # shifts every OFFSET page by one, so the user sees a duplicate.
+    page1, _ = offset_page(conn, 0)
+    conn.execute("INSERT INTO event VALUES (0, -1, 'late arrival')")   # sorts first
+    page2_offset, _ = offset_page(conn, 1)
+    page2_keyset, _ = keyset_page(conn, (page1[-1][1], page1[-1][0]))
+    assert page2_offset[0] == page1[-1]                        # duplicate across pages
+    assert page2_keyset[0] != page1[-1] and page2_keyset[0][0] == page1[-1][0] + 1
+    print("all checks passed")</code></pre>
+<p class="code-note">SQLite’s progress handler counts virtual-machine instructions, so “work done” is deterministic instead of timing-based: page 4,000 costs about 1,600 units with OFFSET and 2 with keyset; the assertion only requires 100×. The last block shows a correctness bug too: one row inserted at the front shifts every OFFSET page, so the user sees a duplicate. Keyset pages are anchored to values, not positions.</p>
+
+<pre data-norun><code class="language-sql">-- PostgreSQL (row-value comparison uses a composite index on (created_at, id)):
+SELECT id, created_at, total_paise
+  FROM orders
+ WHERE (created_at, id) &lt; (:last_created_at, :last_id)      -- newest first, so "&lt;"
+ ORDER BY created_at DESC, id DESC
+ LIMIT 20;
+-- MySQL 8 accepts the same syntax; if EXPLAIN shows a full scan on your version, expand it:
+--   WHERE created_at &lt; :t OR (created_at = :t AND id &lt; :id)</code></pre>
+
+<div class="misfit" id="ff-offset-depth">
+  <p class="misfit-head"><span>Looks like it fits</span>LIMIT/OFFSET for an endpoint that clients page through deeply</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Every framework supports it, and tests only read page 1.</dd>
+    <dt class="fail">Why it fails</dt><dd>Skipped rows are produced and discarded, so cost grows with page number; concurrent inserts shift pages, causing duplicates and skips.</dd>
+    <dt>Breaking input</dt><dd>The demo: page 4,000 of 100,000 rows takes about 800 times the work of keyset, and one insert makes page 2 repeat page 1’s last row.</dd>
+    <dt class="instead">Use instead</dt><dd>Keyset pagination with a unique sort key and matching composite index, exposed as an opaque cursor.</dd>
+    <dt>Tell-tale sign</dt><dd>Latency that grows with the <code>page</code> parameter; exports that slow as they progress; reports of duplicate items.</dd>
+  </dl>
+</div>
+
+<h3 id="plan-regressions">Stale statistics and plan regressions</h3>
+
+<p>A <strong>plan regression</strong> is a query that was fast yesterday and is slow today with no code change: the planner switched plans because its picture of the data changed, or the data did. Common causes: <b>stale statistics</b> after a bulk load or backfill (the EXPLAIN example); <b>skew</b> statistics cannot express (one customer with two million orders; correlated columns, for which PostgreSQL offers <code>CREATE STATISTICS</code>); <b>plan caching</b> (below); <b>upgrades or configuration changes</b>.</p>
+
+<p>The investigation has a fixed shape. Find the query that got slower (<code>pg_stat_statements</code> by total time, RDS Performance Insights, MySQL’s statement digests or slow log). Get <code>EXPLAIN (ANALYZE, BUFFERS)</code> with the <em>slow</em> parameter values and compare with a known-good plan (keep <code>auto_explain</code> logging slow plans). Find the lowest node where estimate and actual diverge, run <code>ANALYZE</code> on that table, and see whether the plan changes. Only then rewrite or add indexes. Sort by <em>total</em> time, not mean: a 2 ms query run 3 million times a day costs the database more than a 4-second report run twice.</p>
+
+<pre data-norun><code class="language-sql">-- PostgreSQL (pg_stat_statements must be in shared_preload_libraries, then CREATE EXTENSION):
+-- where does the database's time actually go, across all queries?
+SELECT calls,
+       round(total_exec_time)        AS total_ms,
+       round(mean_exec_time::numeric, 2) AS mean_ms,
+       rows,
+       left(query, 80)               AS query
+  FROM pg_stat_statements
+ ORDER BY total_exec_time DESC
+ LIMIT 10;
+
+-- When were statistics last refreshed, and how much has changed since?
+SELECT relname, last_analyze, last_autoanalyze, n_mod_since_analyze, n_live_tup
+  FROM pg_stat_user_tables
+ WHERE relname = 'orders';
+
+ANALYZE orders;   -- refresh statistics for one table (cheap: it samples)</code></pre>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: automatic statistics wait for 10% of the table to change</p>
+  <p>PostgreSQL’s autovacuum re-analyses a table after <code>autovacuum_analyze_threshold</code> (default 50) plus <code>autovacuum_analyze_scale_factor</code> (default 0.1) × row count rows have changed: about 10 million rows on a 100-million-row table. A backfill of 5 million rows can leave the planner on the old distribution indefinitely. <b>Use it:</b> run <code>ANALYZE</code> after bulk loads, and lower the scale factor on large, fast-changing tables (<code>ALTER TABLE orders SET (autovacuum_analyze_scale_factor = 0.01)</code>).</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the generic plan that arrives after a few executions</p>
+  <p>PostgreSQL plans the first five executions of a prepared statement with the actual parameter values. After that it may switch to a cached “generic” plan, built without them, if its estimated cost is not much worse. The PostgreSQL JDBC driver only starts using server-side prepared statements after <code>prepareThreshold</code> executions (default 5). Symptom: slow from the application for some parameter values, fast when pasted into psql with literals. <b>Use it:</b> reproduce with <code>PREPARE</code> and repeated <code>EXECUTE</code>; consider <code>plan_cache_mode = force_custom_plan</code> (PostgreSQL 12+) for the affected role.</p>
+</aside>
+
+<h3 id="round-trips">Round trips and batch writes</h3>
+
+<p>N+1 is the read-side case of a general rule: <strong>when statements are small, per-statement overhead dominates</strong>. Ten thousand single-row inserts at 1 ms per round trip spend 10 seconds mostly on the network, plus a durable commit each if autocommit is on. One transaction removes the commits, not the round trips. A JDBC batch of 500, rewritten into multi-row inserts (pgjdbc <code>reWriteBatchedInserts=true</code>, MySQL Connector/J <code>rewriteBatchedStatements=true</code>), needs 20 round trips: about 20 ms. Bulk loads: <code>COPY</code> or <code>LOAD DATA</code>.</p>
+
+<p>In Hibernate, set a JDBC batch size (Quarkus: <code>quarkus.hibernate-orm.jdbc.statement-batch-size</code>); note it cannot batch inserts for <code>GenerationType.IDENTITY</code> IDs, since it must run each insert to learn the ID, so use a sequence. In Python, <code>executemany</code> (psycopg2’s <code>execute_values</code> builds multi-row inserts). DynamoDB <code>BatchWriteItem</code> takes 25 items and may return <code>UnprocessedItems</code> to retry.</p>
+
+<h3 id="caching">Caching: a fix only when reads repeat</h3>
+
+<p>A cache pays off when the same answer is read many times and may be slightly stale; it costs memory and invalidation bugs (first in the <a href="debugging.html#catalogue-cache">bug catalogue</a>). Ask how often the <em>same key</em> is read within the TTL.</p>
+
+<div class="misfit" id="ff-cache-per-user">
+  <p class="misfit-head"><span>Looks like it fits</span>Caching the result of a slow query that returns per-user data</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It avoids touching SQL.</dd>
+    <dt class="fail">Why it fails</dt><dd>The key includes the user, so each entry serves one person. Unless they repeat the request within the TTL, every request misses, still pays the slow query, and adds a cache round trip.</dd>
+    <dt>Breaking input</dt><dd>200,000 users each open their order history about twice a day; TTL 60 s. A hit needs the same user’s second view within a minute. If 5% of views qualify, 95% still run the 2-second query and p99 does not move.</dd>
+    <dt class="instead">Use instead</dt><dd>Fix the query (EXPLAIN ANALYZE, a <code>(customer_id, created_at)</code> index, keyset pagination). Cache data shared across users, and measure the hit rate after shipping.</dd>
+    <dt>Tell-tale sign</dt><dd>The cache key contains a user or session ID and nobody can state the expected hit rate.</dd>
+  </dl>
+</div>
+
+<h3 id="locks">Lock waits and deadlocks</h3>
+
+<p>A transaction that updates a row holds its lock <strong>until commit or rollback</strong>. So what others pay is not how long the <code>UPDATE</code> takes but how long the transaction <em>keeps running after it</em>. A <code>@Transactional</code> method that updates a row and then calls a 300 ms pricing service holds the lock for 300 ms, and every other request for that row queues. The signature: latency up, CPU flat, sessions active but waiting. Slow-query logs show the victims, not the holder. Look at both directly:</p>
+
+<pre data-norun><code class="language-sql">-- PostgreSQL: who is waiting, on whom, and for how long?
+SELECT pid,
+       pg_blocking_pids(pid)   AS blocked_by,
+       wait_event_type, wait_event,
+       now() - xact_start      AS xact_age,
+       state,
+       left(query, 60)         AS query
+  FROM pg_stat_activity
+ WHERE wait_event_type = 'Lock'
+    OR pid IN (SELECT unnest(pg_blocking_pids(pid)) FROM pg_stat_activity)
+ ORDER BY xact_start;
+-- A holder in state 'idle in transaction' is a transaction that took locks and then went
+-- off to do something else (often an HTTP call). That is your culprit.
+
+-- Guard rails worth setting per role (values are examples):
+--   SET lock_timeout = '2s';                          -- fail instead of queueing forever
+--   SET idle_in_transaction_session_timeout = '30s';
+--   log_lock_waits = on (server setting; logs waits longer than deadlock_timeout)
+
+-- MySQL 8: current lock waits, with blocking and waiting statements.
+SELECT * FROM sys.innodb_lock_waits\G
+-- Most recent deadlock (set innodb_print_all_deadlocks = ON to log all of them):
+SHOW ENGINE INNODB STATUS\G</code></pre>
+
+<p>A <strong>deadlock</strong> is two transactions each holding a lock the other needs: A locks order 7 and wants inventory row 3; B holds row 3 and wants order 7. The database detects the cycle (PostgreSQL after <code>deadlock_timeout</code>, 1 s by default; InnoDB immediately) and aborts one transaction (SQLSTATE <code>40P01</code>; MySQL error 1213). Your code must <strong>retry the whole transaction</strong>, but the fix is removing the cycle; the theory is in <a href="conc-foundations.html#deadlock">Races, visibility &amp; deadlock</a>. For databases: <b>lock in a consistent order</b> (ascending key, or <code>SELECT ... ORDER BY id FOR UPDATE</code> up front); <b>lock less</b> (one atomic <code>UPDATE ... SET qty = qty - 1 WHERE id = ? AND qty &gt; 0</code>); <b>lock briefly</b> (no network calls after a write inside a transaction); and <b>index the <code>WHERE</code> of updates</b>, because InnoDB locks the index records it scans, so an unindexed update can lock far more rows than it changes, especially under <code>REPEATABLE READ</code>.</p>
+
+<h3 id="isolation">Isolation levels, at a glance</h3>
+
+<p>Stronger isolation costs more locking (MySQL) or more aborted transactions to retry (PostgreSQL). Details are in <a href="conc-foundations.html#isolation">Database isolation anomalies</a>. Defaults: PostgreSQL <code>READ COMMITTED</code>, MySQL InnoDB <code>REPEATABLE READ</code>.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Anomaly</th><th>What you observe</th><th>READ COMMITTED</th><th>PostgreSQL REPEATABLE READ</th><th>MySQL InnoDB REPEATABLE READ</th></tr></thead>
+  <tbody>
+    <tr><td><b>Dirty read</b></td><td>You read another transaction’s uncommitted change</td><td>Prevented</td><td>Prevented</td><td>Prevented</td></tr>
+    <tr><td><b>Non-repeatable read</b></td><td>The same row read twice gives different values</td><td>Possible</td><td>Prevented (one snapshot per transaction)</td><td>Prevented for plain reads; locking reads see the latest data</td></tr>
+    <tr><td><b>Phantom</b></td><td>The same query returns new rows the second time</td><td>Possible</td><td>Prevented (snapshot)</td><td>Plain reads use the snapshot; locking reads take gap locks</td></tr>
+    <tr><td><b>Lost update</b></td><td>Two read-modify-writes; one overwrites the other</td><td>Possible</td><td>Detected: one transaction fails with a serialisation error (retry)</td><td>Possible</td></tr>
+    <tr><td><b>Write skew</b></td><td>Two transactions read overlapping data and write different rows, together breaking a rule</td><td>Possible</td><td>Possible (prevented only by <code>SERIALIZABLE</code>)</td><td>Possible (prevented by <code>SERIALIZABLE</code>, at a locking cost)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>(PostgreSQL treats <code>READ UNCOMMITTED</code> as <code>READ COMMITTED</code>.) A targeted fix (an atomic <code>UPDATE</code>, <code>FOR UPDATE</code> on specific rows, a version column) usually beats raising isolation globally.</p>
+
+<h3 id="pool-sizing">Connection pools: Little’s Law and the smaller-is-faster lesson</h3>
+
+<p>A pool is a resource with a queue in front, so <a href="sys-napkin.html#little">Little’s Law</a> sizes it: <strong>connections in use = request rate × time each request holds a connection</strong>. At 600 requests per second and 15 ms held per request, 9 connections are busy on average across the fleet; six pods with pools of 20 have ample headroom. If hold time rises to 150 ms (a slower query, a lock wait, an HTTP call inside a transaction), the same traffic needs 90: 15 of 20 per pod, with bursts above. The wait lands on <em>every</em> request, including unrelated ones. <strong>Pool exhaustion is usually a symptom of hold time, not a cause</strong>; the first question is “why are connections held longer?”, not “how do I get more?”.</p>
+
+<p>The database sets the other limit. A server with 8 vCPUs runs about 8 queries on CPU at once. Past saturation, more concurrent queries add switching, memory and contention, and every query slows. The HikariCP wiki page “About Pool Sizing” makes this case, offers a starting formula attributed to the PostgreSQL community, <code>connections = (core_count × 2) + effective_spindle_count</code> (the database server’s cores), and cites an Oracle Real-World Performance demonstration in which shrinking a pool from thousands of connections to under a hundred cut response times dramatically. It is a starting point for connections busy doing database work.</p>
+
+<ul>
+  <li><b>Pools multiply.</b> Twelve pods × 50 is 600 connections; PostgreSQL’s <code>max_connections</code> defaults to 100.</li>
+  <li><b>Lambda has no shared pool.</b> Each concurrent environment opens its own connections. Use RDS Proxy, cap reserved concurrency, or move the access pattern to DynamoDB.</li>
+  <li><b>Timeouts matter as much as size.</b> HikariCP defaults to 10 connections and a 30-second <code>connectionTimeout</code>; Quarkus’s Agroal defaults to a maximum of 50 in current releases (20 in older ones) and a 5-second acquisition timeout (check yours). Set acquisition timeout below your latency budget, and export the <em>waiting</em> count: the pool’s saturation metric.</li>
+</ul>
+
+<div class="misfit" id="ff-pool-size">
+  <p class="misfit-head"><span>Looks like it fits</span>Raising the pool size when requests wait for connections</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is one config line.</dd>
+    <dt class="fail">Why it fails</dt><dd>If the database is saturated, or connections are held long by locks or slow queries, more connections add work to the bottleneck or more waiters to the same locks. Hold time rises and the bigger pool fills again.</dd>
+    <dt>Breaking input</dt><dd>An 8-vCPU database at 95% CPU serving 6 pods × 20 connections. Raise pools to 50: up to 300 concurrent queries on 8 cores, throughput flat, per-query latency up, p99 worse.</dd>
+    <dt class="instead">Use instead</dt><dd>Little’s Law first. If hold time rose, find why (EXPLAIN, lock waits, calls inside transactions). If the database is saturated, reduce its work.</dd>
+    <dt>Tell-tale sign</dt><dd>Database CPU or active sessions already high, or many sessions waiting on locks.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-scale-out-db">
+  <p class="misfit-head"><span>Looks like it fits</span>Adding application instances when the bottleneck is the database</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is the standard answer to load.</dd>
+    <dt class="fail">Why it fails</dt><dd>Each instance brings a pool and its share of queries to the same database. If the database, a hot row or a shared lock is the bottleneck, more instances add load to the one thing that cannot absorb it.</dd>
+    <dt>Breaking input</dt><dd>Six pods at 35% CPU, database at 90%. Scaling to 12 doubles connections (120 to 240) and concurrent queries; the database saturates further and p99 rises.</dd>
+    <dt class="instead">Use instead</dt><dd>USE on the database first; scale whichever tier is saturated.</dd>
+    <dt>Tell-tale sign</dt><dd>Application CPU moderate or low while latency rises; more instances lower CPU without lowering latency.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">400 requests per second across 4 pods, each holding a connection for 40 ms; pool 20 per pod. Is the pool the problem? What if a release raises hold time to 250 ms?</span></summary>
+  <div class="a"><p>At 40 ms: 400 × 0.04 = 16 busy across the fleet, 4 per pod of 20. Not the problem. At 250 ms: 400 × 0.25 = 100 busy on average, 25 per pod, more than 20. Requests queue, and queueing raises hold time further. Find what added 210 ms; bigger pools help only if the database is not where that time went.</p></div>
+</details>
+
+<h3 id="dynamodb">DynamoDB: Query versus Scan, and design by access pattern</h3>
+
+<p>DynamoDB has no planner, which makes it easier to reason about. A <strong>Query</strong> reads one partition key’s items, optionally narrowed by a sort-key condition (<code>=</code>, <code>&lt;</code>, <code>BETWEEN</code>, <code>begins_with</code>), in sort-key order; cost is proportional to data read. A <strong>Scan</strong> reads the whole table or index, up to 1 MB per page; cost is proportional to table size. So DynamoDB design runs <strong>access pattern first</strong>: list every question the application asks (“orders for a customer, newest first”), then choose keys and GSIs so each is a Query or GetItem. Hot partitions and capacity are in <a href="sys-aws.html#ddb-model">Your stack: DynamoDB</a>.</p>
+
+<pre data-norun><code class="language-python"># boto3: the same question asked two ways.
+import boto3
+from boto3.dynamodb.conditions import Attr, Key
+
+table = boto3.resource("dynamodb").Table("orders")
+
+# Query: reads only customer 42's items, newest first, stops after 20.
+page = table.query(
+    KeyConditionExpression=Key("customer_id").eq("42") &amp; Key("created_at").gte("2026-10-01"),
+    ScanIndexForward=False,
+    Limit=20,
+)
+
+# Scan + filter: reads (and bills) every item in the table, then discards non-matching ones.
+page = table.scan(FilterExpression=Attr("customer_id").eq("42"))   # do not ship this</code></pre>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: filter expressions do not reduce what you pay</p>
+  <p>A <code>FilterExpression</code> is applied <em>after</em> items are read, so you consume capacity for everything read. <code>Limit</code> also applies before the filter, so a page can come back empty with a <code>LastEvaluatedKey</code>, which code that stops on an empty page misreads as “done”. Scanning 2 GB with eventually consistent reads costs about 2 × 1,048,576 KB ÷ 4 KB × 0.5 ≈ 262,000 read capacity units, whatever the filter keeps. <b>Use it:</b> a filter trims a few items from an already narrow Query; if you need one to <em>find</em> data, you are missing a key or a GSI.</p>
+</aside>
+
+<h2 id="investigations">Worked investigations</h2>
+
+<p>Written as the thinking goes, wrong turns included. Watch three habits: the <em>shape</em> of the slowness narrows the search; each hypothesis gets the cheapest killing test; one change at a time.</p>
+
+<h3 id="inv-n-plus-one">Investigation 1: the order history endpoint after a “small” DTO change</h3>
+
+<p>A Quarkus service with Panache entities. A release adds <code>itemCount</code> and <code>lastItemName</code> to <code>GET /customers/{id}/orders</code>. p50 goes from 35 ms to 240 ms, p99 from 120 ms to 1.4 s.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> One endpoint; p50 and p99 both moved, so every request got slower, not just the tail.</li>
+  <li><span class="tag">L</span> Break down by customer: 3 orders, 40 ms; 200 orders, 1.4 s. <b>Latency grows with the number of orders</b>: per-row work somewhere.</li>
+  <li class="wrong"><span class="tag">V</span> “The new fields made serialisation slow.” An on-CPU flame graph shows Jackson at 6% and nothing wide.</li>
+  <li><span class="tag">E</span> A flat CPU profile on a slow request means waiting, not working. Wrong tool; open the trace.</li>
+  <li class="aha"><span class="tag">O</span> The trace is a staircase: one orders query, then 400 short identical statements. The mapper calls <code>Item.count("order.id", o.id)</code> for <code>itemCount</code> and touches the lazy <code>items</code> list for <code>lastItemName</code>. 1 + 2N.</li>
+  <li><span class="tag">V</span> The count is an explicit query in a loop, so batch fetching cannot help it. Replace both with one aggregate query (orders left-joined to items, grouped by order) projected into a DTO.</li>
+  <li><span class="tag">E</span> A test asserting at most 2 statements for 100 orders fails with 201, then passes with 1. EXPLAIN ANALYZE on production-sized data: an index scan on <code>item(order_id)</code> under a hash aggregate, 18 ms for 200 orders.</li>
+  <li><span class="tag">D</span> p50 38 ms, p99 130 ms. Debrief: “Per-row query in a mapper. Latency scaling with N pointed at it; the CPU profile was the wrong tool for a waiting request.”</li>
+</ol>
+
+<h3 id="inv-implicit-cast">Investigation 2: the index that exists and is ignored</h3>
+
+<p><code>GET /customers/by-ref/{ref}</code> goes from 3 ms to 900 ms after a release, and MySQL 8 CPU from 20% to 70%. The slow log fills with <code>SELECT ... FROM customer WHERE ref = 100042</code>. The table has 2 million rows and an index on <code>ref</code>.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Every call slow, database CPU up: more work per query, not waiting.</li>
+  <li><span class="tag">O</span> <code>EXPLAIN</code>: <code>type: ALL</code>, <code>key: NULL</code>, about 2 million rows. <code>SHOW INDEX</code> confirms <code>idx_ref</code> exists.</li>
+  <li class="wrong"><span class="tag">V</span> “Stale statistics.” <code>ANALYZE TABLE customer</code>: plan unchanged. One hypothesis dead.</li>
+  <li class="aha"><span class="tag">L</span> Read the literal: <code>100042</code>, no quotes, against a <code>VARCHAR(20)</code>. The release changed the repository parameter from <code>String</code> to <code>Long</code> “because refs are numeric”. MySQL now converts every row’s value to a number.</li>
+  <li><span class="tag">E</span> Cheapest separating test: <code>EXPLAIN</code> with <code>'100042'</code> quoted gives <code>type: ref</code>, <code>key: idx_ref</code>, 1 row. Also a correctness bug: as numbers, <code>'0100042'</code> matches too.</li>
+  <li><span class="tag">D</span> Revert to <code>String</code>, convert at the API boundary, and add a review rule: bind parameters with the column’s type. Debrief: “Implicit cast on the column side; reading the actual predicate in the log found it. PostgreSQL would have raised an error instead.”</li>
+</ol>
+
+<h3 id="inv-p99-spikes">Investigation 3: p99 spikes every few minutes, GC or pool?</h3>
+
+<p>A Quarkus service in JVM mode. p99 spikes to about 3 s for 20 seconds, roughly every five minutes; p50 is unaffected; a few requests fail with connection-acquisition timeouts during spikes.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Periodic, tail-only. <b>Periodicity is a clue</b>: something scheduled or cyclic.</li>
+  <li><span class="tag">L</span> Does it happen at 3 a.m. with almost no traffic? Yes. Not load-driven: something periodic does work.</li>
+  <li class="wrong"><span class="tag">V</span> “Java plus periodic pauses equals GC.”</li>
+  <li><span class="tag">E</span> The GC log for the last hour: G1 young pauses of 8–25 ms, no full collections, nothing aligned with spikes. Falsified in five minutes.</li>
+  <li class="aha"><span class="tag">V</span> Pool metrics: the waiting count jumps to about 40 at exactly the spike times, active at the maximum of 20. A JFR recording across one spike shows 16 of the 20 connections held by a <code>@Scheduled(every = "5m")</code> reconciliation job whose workers stream rows and call an external API inside transactions. The job and the API share one pool.</li>
+  <li class="wrong"><span class="tag">V</span> Someone raises the pool to 60. Spikes shorten, but the job now runs more parallel queries, database CPU hits 90%, and p99 during the job is still 1.5 s.</li>
+  <li><span class="tag">V</span> A bulkhead instead: give the job its own named datasource capped at 4 connections, and stop holding transactions across external calls (read a keyset page, commit, call the API, write in a short transaction).</li>
+  <li><span class="tag">D</span> Across ten runs, p99 flat at about 200 ms, no timeouts; the job takes 70 s instead of 20 s. Debrief: “Periodic and present at low traffic meant scheduled work. A bigger pool made it worse; isolation fixed it.”</li>
+</ol>
+
+<h3 id="inv-lambda">Investigation 4: a Lambda that got slow after a deploy</h3>
+
+<p>A Java 21 Lambda using DynamoDB. After a deploy, p50 Duration goes from 120 ms to 260 ms and p99 from 900 ms to 4.2 s. The deploy bundled an SDK minor upgrade, a memory change from 1,024 MB to 512 MB (“cost saving”), and a feature that builds a <code>DynamoDbEnhancedClient</code> with a table schema.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Three changes, one deploy, everything slower.</li>
+  <li><span class="tag">L</span> Split cold from warm with Logs Insights (<code>REPORT</code> lines with and without <code>Init Duration</code>): warm p50 doubled, and Init Duration rose from about 3.1 s to 5.8 s.</li>
+  <li class="wrong"><span class="tag">V</span> “DynamoDB is throttling.” <code>ThrottledRequests</code> is zero; <code>SuccessfulRequestLatency</code> for <code>GetItem</code> is unchanged at about 5 ms. Falsified.</li>
+  <li class="aha"><span class="tag">O</span> Halving memory halved CPU: about 58% of a vCPU became 29%. Class loading, JIT and JSON parsing are CPU-bound, so init and warm work both roughly doubled. X-Ray adds a second cause: about 140 ms per warm invocation before the first DynamoDB call, because the enhanced client and its schema are built <em>inside</em> the handler.</li>
+  <li><span class="tag">V</span> Two causes, two changes, one at a time: restore 1,024 MB, then move client construction to a static field.</li>
+  <li><span class="tag">E</span> Memory restored: warm p50 125 ms. Client moved: 70 ms. Lambda Power Tuning shows 1,024 MB has the lowest cost per invocation for this function.</li>
+  <li><span class="tag">D</span> The “cost saving” cost money: 0.5 GB × 260 ms = 130 GB-ms per invocation, against 1 GB × 70 ms = 70 GB-ms now. Debrief: “Memory is CPU on Lambda; build clients outside the handler; don’t ship three changes in one deploy.”</li>
+</ol>
+
+<h3 id="inv-deadlock">Investigation 5: “deadlock detected” twice an hour</h3>
+
+<p>An order service on PostgreSQL logs about two of these an hour, more during sales:</p>
+
+<pre data-norun><code class="language-text">ERROR:  deadlock detected
+DETAIL:  Process 18211 waits for ShareLock on transaction 7712093; blocked by process 18240.
+         Process 18240 waits for ShareLock on transaction 7712088; blocked by process 18211.
+HINT:  See server log for query details.
+CONTEXT:  while updating tuple (412,9) in relation "inventory"</code></pre>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Two transactions waiting for each other while updating <code>inventory</code>. (“ShareLock on transaction” is how PostgreSQL reports waiting for another transaction’s row lock.) With <code>log_lock_waits</code> on, the server log shows both ran <code>UPDATE inventory SET reserved = reserved + $1 WHERE sku = $2</code>.</li>
+  <li><span class="tag">O</span> Checkout reserves stock line by line in cart order. Cart A has SKUs X then Y; cart B has Y then X. A locks X, B locks Y, each wants the other’s: a cycle.</li>
+  <li><span class="tag">L</span> Smallest reproduction: two <code>psql</code> sessions, two SKUs, opposite order. Deadlock every time.</li>
+  <li class="wrong"><span class="tag">V</span> “It is rare; retry on 40P01 and move on.” The retry is necessary, but in a sale popular SKUs sit in most carts, deadlocks grow faster than traffic, and each costs up to a second before detection.</li>
+  <li class="aha"><span class="tag">V</span> Remove the cycle: lock in one global order. Sort lines by SKU before updating, or lock up front with <code>SELECT ... WHERE sku = ANY($1) ORDER BY sku FOR UPDATE</code>. With a global order a cycle is impossible (<a href="conc-foundations.html#order-proof">the two-line proof</a>).</li>
+  <li><span class="tag">E</span> A single multi-row <code>UPDATE ... FROM (VALUES ...)</code> would not guarantee it: it locks rows in whatever order its plan visits them. With sorted updates the repro no longer deadlocks, and an hour’s sale-like load test shows zero 40P01 errors against about forty before.</li>
+  <li><span class="tag">D</span> Keep a bounded retry on 40P01 and 40001 as a safety net. Debrief: “Inconsistent lock order. Two sessions and two rows made it deterministic; the fix is ordering, not retrying.”</li>
+</ol>
+
+<h2 id="hook-answer">The hook, answered: release 7.3</h2>
+
+<p>Back to the orders API: p99 from 180 ms to 2.4 s, p50 nearly flat, timeouts from 0.1% to 0.6%, CPU at 35% and 30%, three proposed fixes.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> The tail moved, the median did not: most requests are fine, some are very slow. Rate is flat, so not load. Errors are timeouts: slow requests hitting a deadline.</li>
+  <li><span class="tag">O</span> USE: nothing is busy. High latency with idle resources means <b>waiting</b>, so the saturation column: pool waiters, lock waits, downstream calls.</li>
+  <li><span class="tag">L</span> Break p99 down by customer. Almost all slow requests belong to about thirty B2B accounts that send many concurrent requests for the same customer ID. Retail customers are unaffected. That points at contention on something per customer.</li>
+  <li class="wrong"><span class="tag">V</span> The channel’s fixes, checked against the evidence in a minute each. The index: EXPLAIN shows the order queries already use one and take 20–30 ms. Scaling out: CPU is 35%, and more pods mean more concurrent requests competing for whatever is contended. Pool to 50: if requests wait while holding connections, more connections means more waiters. None fits, and two would make contention worse.</li>
+  <li class="aha"><span class="tag">E</span> One slow trace (below): 2.14 s of the 2.38 s request is one span, <code>UPDATE customer SET last_seen_at = ? WHERE id = ?</code>. <code>pg_stat_activity</code> at peak shows dozens of sessions with <code>wait_event_type = 'Lock'</code> on that statement, blocked by the same service.</li>
+  <li><span class="tag">O</span> The new “last seen” feature updates the customer row at the <em>start</em> of the <code>@Transactional</code> order method, which then reads orders and calls the pricing service before committing. Each request holds its customer’s row lock for about 220 ms, so concurrent requests for one customer form a queue: ten in flight, and the last waits about ten times 220 ms. Retail customers never send two at once, hence the flat p50.</li>
+  <li><span class="tag">V</span> Take the write out of the order transaction and coalesce it: record “seen” in memory and flush at most once a minute per customer in its own short transaction (or emit an event).</li>
+  <li><span class="tag">E</span> Behind a feature flag on half the pods: flagged pods’ p99 drops to 190 ms, lock waits on <code>customer</code> vanish, timeouts return to 0.1%; unflagged pods unchanged.</li>
+  <li><span class="tag">D</span> “The 7.3 p99 regression was row-lock contention on <code>customer</code>, from the new last-seen update inside the order transaction, affecting only accounts with concurrent requests. Moved out of the transaction; p99 back to 190 ms. Follow-ups: a review rule against writes to shared rows inside long transactions, and a lock-wait graph on the database dashboard.”</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 420" role="img" aria-label="Trace waterfall of one slow request, 2,380 milliseconds in total. The auth filter takes 6 milliseconds. Inside the transactional method, the UPDATE of customer last_seen_at takes 2,140 milliseconds, almost all of it waiting for another request's row lock. Then SELECT orders takes 28 milliseconds, the POST to the pricing service 168 milliseconds, and COMMIT 16 milliseconds; during these roughly 220 milliseconds this request holds the row lock itself while the next request waits. Serialising JSON takes 8 milliseconds.">
+      <defs>
+        <marker id="perf-f5-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="20" y="30" class="t-title">One slow request from release 7.3</text>
+      <text x="20" y="50" class="t-small t-muted">trace waterfall: each bar is a span at its start time; width = duration</text>
+
+      <text x="20" y="98" class="t-small">GET /orders (root span)</text>
+      <rect x="260.0" y="84" width="595.0" height="20" rx="3" class="box"/>
+      <text x="36" y="130" class="t-small">auth filter</text>
+      <rect x="260.0" y="116" width="3.0" height="20" rx="3" class="box"/>
+      <text x="36" y="162" class="t-small">@Transactional method</text>
+      <rect x="262.0" y="148" width="590.0" height="20" rx="3" class="box-2"/>
+      <text x="52" y="194" class="t-small">UPDATE customer last_seen_at</text>
+      <rect x="262.5" y="180" width="535.0" height="20" rx="3" class="box-trap"/>
+      <text x="280" y="194" class="t-small t-trap">waiting for another request’s row lock: 2,140 ms</text>
+      <text x="52" y="226" class="t-small">SELECT orders …</text>
+      <rect x="798.0" y="212" width="7.0" height="20" rx="3" class="box"/>
+      <text x="52" y="258" class="t-small">POST pricing-service</text>
+      <rect x="805.5" y="244" width="42.0" height="20" rx="3" class="box"/>
+      <text x="52" y="290" class="t-small">COMMIT</text>
+      <rect x="848.0" y="276" width="4.0" height="20" rx="3" class="box"/>
+      <text x="36" y="322" class="t-small">serialise JSON</text>
+      <rect x="852.5" y="308" width="3.0" height="20" rx="3" class="box"/>
+
+      <line x1="797.5" y1="342" x2="852" y2="342" class="edge-trap"/>
+      <line x1="797.5" y1="336" x2="797.5" y2="348" class="edge-trap"/>
+      <line x1="852" y1="336" x2="852" y2="348" class="edge-trap"/>
+      <text x="860" y="364" text-anchor="end" class="t-small t-trap">then it holds the lock itself for ~220 ms while the next request waits</text>
+
+      <line x1="260" y1="384" x2="860" y2="384" class="edge"/>
+      <text x="260" y="402" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="385" y="402" text-anchor="middle" class="t-small t-muted">500</text>
+      <text x="510" y="402" text-anchor="middle" class="t-small t-muted">1,000</text>
+      <text x="635" y="402" text-anchor="middle" class="t-small t-muted">1,500</text>
+      <text x="760" y="402" text-anchor="middle" class="t-small t-muted">2,000 ms</text>
+    </svg>
+  </div>
+  <figcaption><b>One wide span ends the search.</b> The UPDATE itself takes microseconds; the 2.14 s is queueing for a row lock held by another request for the same customer. The bracket shows why the queue forms: once this request gets the lock, it keeps it through the order query, the pricing call and the commit. Lock hold time, not statement time, is what other requests pay.</figcaption>
+</figure>
+
+<p>Each channel fix was a reasonable reflex for <em>some</em> slow API; none came from measuring <em>this</em> one. The answer came from the order of operations: state the symptom, find what is saturated (nothing, which was the clue), locate the time with one trace, then form a hypothesis that explains every observation, including the flat p50.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: the update that stops three fixes shipping at once</p>
+  <p>“Update on the 7.3 latency. The median is fine; the p99 is concentrated in about thirty B2B accounts that send concurrent requests. CPU is low everywhere, so requests are waiting rather than working. Let’s hold the scaling and pool changes, since both add waiters if this is contention. I’m pulling one slow trace now and will have the answer or the next test in fifteen minutes.”</p>
+</aside>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>Each fix below is right in some situation, which is why it gets applied in the wrong one: chosen from the <em>category</em> of the problem (“slow query”, “pool exhausted”) instead of a measurement of <em>this</em> problem. Rows link to the full entries.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-index-low-selectivity">“Just add an index” on a low-selectivity column or write-heavy table</a></td><td>Helps selective predicates only; writes always pay</td><td>Index on <code>status</code>: seek for <code>PENDING</code> (1%), full scan for <code>PAID</code> (90%)</td><td>Check selectivity; partial index; change the query or schema</td></tr>
+    <tr><td><a href="#ff-scale-out-db">Adding instances when the database is the bottleneck</a></td><td>Adds pools and queries to the saturated tier</td><td>6 → 12 pods: 120 → 240 connections, database saturates further, p99 rises</td><td>USE on the database first; scale the tier that is saturated</td></tr>
+    <tr><td><a href="#ff-pool-size">Raising the pool size when requests wait for connections</a></td><td>More work on a saturated database, or more lock waiters</td><td>8-vCPU database at 95% CPU, pools raised to 300 connections: p99 worsens</td><td>Little’s Law: find why hold time rose</td></tr>
+    <tr><td><a href="#ff-cache-per-user">Caching a slow query that returns per-user data</a></td><td>Each key serves one user; most requests miss</td><td>200,000 users, 60 s TTL, ~5% hit rate: p99 unchanged</td><td>Fix the query; cache shared or genuinely repeated reads</td></tr>
+    <tr><td><a href="#ff-average-latency">Tracking average latency</a></td><td>Blends fast and stuck requests into neither</td><td>Mean 78 ms; no request took between 61 and 1,499 ms</td><td>p50 and p99 from merged histograms</td></tr>
+    <tr><td><a href="#ff-offset-depth">LIMIT/OFFSET for deep pagination</a></td><td>Cost grows linearly with depth; pages shift under inserts</td><td>Page 4,000 of 100,000 rows: ~800× the work of keyset; duplicate row after one insert</td><td>Keyset (seek) pagination with a unique sort key</td></tr>
+    <tr><td><a href="#ff-most-calls">Optimising the function with the most calls</a></td><td>Cost is calls × time per call</td><td>15,000 calls of <code>normalise</code> take about a tenth of the time of 3 calls of <code>checksum</code></td><td>Sort by cumulative time, then self time; read widths, not counts</td></tr>
+    <tr><td><a href="#ff-explain-estimates">Trusting EXPLAIN estimates without ANALYZE</a></td><td>Estimates can be stale or blind to skew</td><td>Estimated 10 rows, actual 4,980, with 995,020 removed by the filter</td><td><code>EXPLAIN (ANALYZE, BUFFERS)</code> on realistic data and parameters</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: one plan a day (10 minutes, two weeks)</p>
+  <p>Take a real query (the top of <code>pg_stat_statements</code> by total time is a good source) and run <code>EXPLAIN (ANALYZE, BUFFERS)</code> on production-sized data. Write three lines: the lowest node where estimate and actual diverge, the node with the most total time (time × loops), and the change you would test first. Do not make it. The goal is reading plans as fluently as stack traces.</p>
+</aside>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: the four questions</p>
+  <p>Whenever someone reports “it’s slow”, ask before anything else: which percentile, since when, for whom, what changed. After ten reports, count how often those four answers alone pointed at the cause.</p>
+</aside>
+
+<ul class="checklist" data-key="perf-sql-practice">
+  <li data-id="run-demos">Run every code block here, then add a case to the index-killers demo (say <code>substr(email, 1, 4) = ?</code>) and predict the plan first. <span class="ci-meta">Code</span></li>
+  <li data-id="use-pool">Walk the USE table for one service; if the pool’s waiting count is not a metric, add it. <span class="ci-meta">Measure</span></li>
+  <li data-id="wall-profile">Capture a wall-clock flame graph of a service under load (non-production) and name the widest top edge. <span class="ci-meta">Profile</span></li>
+  <li data-id="stmt-count">Add a statement-count assertion to one list endpoint’s integration test. <span class="ci-meta">N+1</span></li>
+  <li data-id="lazy-audit">Check every to-one association in one Quarkus service for an explicit <code>LAZY</code>. <span class="ci-meta">N+1</span></li>
+  <li data-id="littles-law">For one service, compare rate × hold time, pool size × instances, and <code>max_connections</code>. <span class="ci-meta">Pools</span></li>
+  <li data-id="deadlock-repro">Reproduce a deadlock with two <code>psql</code> sessions, then remove it with a consistent lock order. <span class="ci-meta">Locks</span></li>
+  <li data-id="hook-compare">Compare your hook answer with the investigation. Which step did you skip? <span class="ci-meta">Self-check</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">p99 rises sharply after a release, p50 is flat, CPU is 35% (app) and 30% (database). Most likely class of cause?</p>
+    <ol class="quiz-options">
+      <li>Too few application instances.</li>
+      <li>A query lost its index.</li>
+      <li data-correct>Some requests wait on a contended resource: a lock, a pool or a downstream call.</li>
+      <li>Garbage collection.</li>
+    </ol>
+    <p class="quiz-explain">High latency with low utilisation means waiting, not working. A lost index would raise database CPU and usually p50. More instances cannot help when nothing is busy. GC would show in GC logs and hit every endpoint on the pod. Go to the saturation column of USE.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A node shows <code>actual time=0.005..0.005 rows=1 loops=4980</code>. Total time?</p>
+    <ol class="quiz-options">
+      <li>0.005 ms</li>
+      <li>5 ms</li>
+      <li data-correct>About 25 ms</li>
+      <li>Unknowable from the plan.</li>
+    </ol>
+    <p class="quiz-explain">Actual times and rows are per loop: 0.005 ms × 4,980 ≈ 25 ms. Forgetting <code>loops</code> hides exactly the nodes a bad nested loop makes expensive.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Index on <code>(customer_id, created_at)</code>. Which query <em>cannot</em> seek with it?</p>
+    <ol class="quiz-options">
+      <li><code>WHERE customer_id = ?</code></li>
+      <li><code>WHERE customer_id = ? AND created_at &gt;= ?</code></li>
+      <li data-correct><code>WHERE created_at &gt;= ?</code></li>
+      <li><code>WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20</code></li>
+    </ol>
+    <p class="quiz-explain">Leftmost prefix: sorted by <code>customer_id</code> first, so matching dates are scattered across every customer. The engine may scan the whole index (SQLite did), but cannot jump to a starting point. Skip scans exist in some engines; do not rely on them.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">MySQL, indexed <code>VARCHAR</code> column <code>ref</code>, query <code>WHERE ref = 100042</code> (a number). What happens?</p>
+    <ol class="quiz-options">
+      <li>The number is converted once; the index is used.</li>
+      <li>A type error.</li>
+      <li data-correct>Each row’s value is converted to a number, so no index lookup; <code>'0100042'</code> matches too.</li>
+      <li>Nothing; types do not affect indexes.</li>
+    </ol>
+    <p class="quiz-explain">MySQL compares a string column with a number as numbers, converting the column, so the index cannot be used for the lookup. PostgreSQL raises an error for <code>text = integer</code>; SQLite applies the column’s affinity to the value and keeps the index. Same SQL, three behaviours.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">50 orders loaded, then each lazy <code>items</code> collection touched, batch fetch size 16. How many statements?</p>
+    <ol class="quiz-options">
+      <li>51</li>
+      <li data-correct>5</li>
+      <li>2</li>
+      <li>1</li>
+    </ol>
+    <p class="quiz-explain">One for the orders, then one <code>IN (...)</code> query per batch of 16 collections: ⌈50 ÷ 16⌉ = 4, so 5 in total, as the Java demo counts. Better than 51, worse than one join fetch or projection.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Checkouts deadlock because each updates <code>inventory</code> rows in cart order. Best fix?</p>
+    <ol class="quiz-options">
+      <li>Retry on the deadlock error, nothing else.</li>
+      <li>Use <code>SERIALIZABLE</code>.</li>
+      <li data-correct>Lock rows in a consistent order (ascending SKU), plus a bounded retry.</li>
+      <li>Increase <code>deadlock_timeout</code>.</li>
+    </ol>
+    <p class="quiz-explain">A deadlock needs a cycle, and a global lock order makes one impossible. Retrying alone leaves the cause, which grows with load; stronger isolation adds aborts or locking; a longer <code>deadlock_timeout</code> only delays detection.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A 2-second request has a flat on-CPU flame graph. Next step?</p>
+    <ol class="quiz-options">
+      <li>Profile longer.</li>
+      <li>Optimise the widest frame anyway.</li>
+      <li data-correct>A wall-clock profile or a trace: the time is spent waiting.</li>
+      <li>An instrumenting profiler for call counts.</li>
+    </ol>
+    <p class="quiz-explain">On-CPU profilers sample only running threads. A slow request with a flat CPU profile is waiting, which only a wall-clock profile or a trace shows.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Scan with a <code>FilterExpression</code> returns 10 items from a 2 GB table. Read capacity used?</p>
+    <ol class="quiz-options">
+      <li>Enough to read 10 items.</li>
+      <li>Nothing extra; filters are free.</li>
+      <li data-correct>The whole 2 GB: about 262,000 RCUs, eventually consistent.</li>
+      <li>One RCU per page of results.</li>
+    </ol>
+    <p class="quiz-explain">Filters run after items are read, so you pay for everything read: 2 GB is 524,288 blocks of 4 KB at half a unit each for eventually consistent reads. If you need a filter to find data, design a key or GSI.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>State the symptom: which percentile, which endpoint, since when, for whom, what changed.</li>
+    <li>RED finds the slow service; USE finds the saturated resource. High latency with low utilisation means waiting.</li>
+    <li>Locate the time with a trace before theorising. On-CPU profilers cannot see waiting.</li>
+    <li>In a flame graph, width is time and the x-axis is not. Find wide top edges, walk down to your code.</li>
+    <li>Read plans with ANALYZE: estimate versus actual at every node, times loops; fix the lowest divergence first.</li>
+    <li>An index is a sorted copy: equality first, then one range. Functions, casts and leading wildcards defeat it; selectivity decides if it helps.</li>
+    <li>Count round trips: N+1 reads, row-by-row writes and deep OFFSET pages are “fast queries, slow request”.</li>
+    <li>Pool exhaustion is usually a hold-time symptom. Bigger pools and more pods feed a saturated database.</li>
+    <li>Change one thing; verify on the same percentile and load against a recorded baseline.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Brendan Gregg, <em>Systems Performance: Enterprise and the Cloud</em>, 2nd edition (2020). The reference on methodology and profiling; his pages on the <a href="https://www.brendangregg.com/usemethod.html">USE method</a> and <a href="https://www.brendangregg.com/flamegraphs.html">flame graphs</a> are short versions.</li>
+  <li>Markus Winand, <a href="https://use-the-index-luke.com/"><em>Use The Index, Luke</em></a> (free online; in print as <em>SQL Performance Explained</em>). Indexes, column order and pagination across the major databases.</li>
+  <li>PostgreSQL documentation, <a href="https://www.postgresql.org/docs/current/using-explain.html">“Using EXPLAIN”</a>.</li>
+  <li>Google, <em>Site Reliability Engineering</em> (2016), chapter <a href="https://sre.google/sre-book/monitoring-distributed-systems/">“Monitoring Distributed Systems”</a>.</li>
+  <li>HikariCP wiki, <a href="https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing">“About Pool Sizing”</a>.</li>
+  <li>Vlad Mihalcea, <em>High-Performance Java Persistence</em>. Hibernate fetching, batching and locking in depth.</li>
+  <li>Next in this guide: <a href="incidents.html">Thinking during incidents</a>.</li>
+</ul>
+
+</article>
+</body>
+</html>

@@ -1,0 +1,2541 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Heaps, sorting &amp; intervals · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="dsa-heaps">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 2 · DSA through the method</p>
+  <h1>Heaps, sorting &amp; intervals</h1>
+  <p class="lede">After this page you will recognise the problems that only need “the smallest one right now”, write a heap-based solution from memory in Python and Java, choose between a heap, a sort, quickselect and a sweep line with a reason, and handle any interval problem with one of four templates. You will also see the same ideas running inside schedulers, databases and timer libraries you already use.</p>
+  <div class="ch-meta"><span><b>55 min</b> read</span><span><b>6</b> worked examples</span><span>Prerequisite: <a href="method.html">SOLVED</a>, <a href="dsa-arrays.html">Arrays &amp; two pointers</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">You have 64 files. Each holds about 30 GB of events, already sorted by timestamp (one file per Kinesis shard, say). You have one machine with 16 GB of RAM. Produce a single file of all the events in timestamp order.</p>
+  <p>A colleague suggests loading everything into a database and running <code>ORDER BY</code>. Before you agree: how much memory does the job really need, and how many times must you read the data? Write a number for each. We will answer it in the k-way merge section.</p>
+</div>
+
+<h2 id="recognise">Recognise it first</h2>
+
+<p>This page covers three families that share one idea: <strong>you rarely need everything in order; you need the right thing next</strong>. A full sort puts all n items in order. A heap only promises that the smallest (or largest) item is on top, and that weaker promise is cheaper to keep. Interval problems usually start with one sort and then a single pass. Knowing which of these the problem wants is most of the work.</p>
+
+<p>Read the problem statement for cues. Each row below is a sentence you will meet in problems and in production, and the tool it points to.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Cue in the problem</th><th>What it is really asking</th><th>Reach for</th></tr></thead>
+  <tbody>
+    <tr><td>“k largest / k smallest / k closest / top k”</td><td>Keep a small set of winners while scanning</td><td>Heap of size k (or quickselect, or bucket count)</td></tr>
+    <tr><td>“kth largest in a stream”, “after each insertion”</td><td>Answer repeatedly while data arrives</td><td>Heap of size k</td></tr>
+    <tr><td>“merge k sorted lists / files / streams”</td><td>The next output is one of k candidates</td><td>Min-heap of k heads</td></tr>
+    <tr><td>“median of a stream”, “balance two halves”</td><td>Track the boundary between two halves</td><td>Two heaps (max-heap low, min-heap high)</td></tr>
+    <tr><td>“schedule”, “cooldown”, “most urgent next”, “earliest deadline”</td><td>Repeatedly pick the best available item</td><td>Heap keyed by priority or time</td></tr>
+    <tr><td>“minimum rooms / platforms / servers”, “max overlap”</td><td>Peak concurrency over time</td><td>Sweep line of +1/−1 events, or a heap of end times</td></tr>
+    <tr><td>“merge / insert / remove overlapping intervals”</td><td>Order by one endpoint, then one pass</td><td>Sort, then a linear scan with one invariant</td></tr>
+    <tr><td>“how far from sorted”, “pairs out of order”</td><td>Count inversions</td><td>Merge sort that counts during the merge</td></tr>
+    <tr><td>Values in a small range (ages, scores 0–100, lowercase letters)</td><td>Comparison sorting is overkill</td><td>Counting or bucket sort, O(n + range)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>A useful constraint check, from <a href="dsa-reading.html">Reading a problem</a>: if n is up to 10<sup>5</sup> and you need repeated “minimum so far” answers, O(n log n) is the target, which is exactly what n heap operations cost. If n is 10<sup>7</sup> and you only need the top 10, O(n log k) with k = 10 is close to linear.</p>
+
+<h2 id="heap">The heap: one invariant, two repairs</h2>
+
+<p>Start with an example. You run a support queue. Tickets arrive with a priority number, and agents always take the most urgent open ticket (lowest number). You could keep the tickets sorted, but every new ticket would then cost O(n) to slot into place. You do not care whether ticket 40 is ahead of ticket 41. You only care what is on top.</p>
+
+<p>A <strong>binary min-heap</strong> is a complete binary tree (every level full except possibly the last, which fills left to right) with one rule:</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The heap invariant</p>
+  <p>Every parent is less than or equal to its children. That is all. It says nothing about siblings, or about cousins on different branches. Because the rule chains downward, the root is the minimum of the whole tree.</p>
+</aside>
+
+<p>Because the tree is complete, it packs into an array with no pointers. Write the levels left to right, top to bottom. The node at index <code>i</code> has children at <code>2i + 1</code> and <code>2i + 2</code>, and its parent at <code>(i − 1) // 2</code>. The figure shows one heap both ways.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 456" role="img" aria-label="A min-heap of eight values drawn as a tree and as an array. Level order of the tree is exactly the array order. Index i has children 2i+1 and 2i+2 and parent (i-1)//2.">
+      <text x="16" y="30" class="t-title">One heap, two views</text>
+      <text x="16" y="50" class="t-small t-muted">tree view for reasoning · array view for storage · level order = array order</text>
+
+      <!-- edges -->
+      <line x1="450" y1="95" x2="270" y2="160" class="edge"/>
+      <line x1="450" y1="95" x2="630" y2="160" class="edge"/>
+      <line x1="270" y1="160" x2="180" y2="225" class="edge"/>
+      <line x1="270" y1="160" x2="360" y2="225" class="edge"/>
+      <line x1="630" y1="160" x2="540" y2="225" class="edge"/>
+      <line x1="630" y1="160" x2="720" y2="225" class="edge"/>
+      <line x1="180" y1="225" x2="130" y2="290" class="edge"/>
+
+      <!-- nodes -->
+      <circle cx="450" cy="95" r="20" class="box-accent"/><text x="450" y="100" text-anchor="middle" class="t-accent">1</text>
+      <text x="450" y="129" text-anchor="middle" class="t-small t-muted">i=0</text>
+      <circle cx="270" cy="160" r="20" class="box"/><text x="270" y="165" text-anchor="middle">3</text>
+      <text x="270" y="194" text-anchor="middle" class="t-small t-muted">i=1</text>
+      <circle cx="630" cy="160" r="20" class="box"/><text x="630" y="165" text-anchor="middle">2</text>
+      <text x="630" y="194" text-anchor="middle" class="t-small t-muted">i=2</text>
+      <circle cx="180" cy="225" r="20" class="box"/><text x="180" y="230" text-anchor="middle">7</text>
+      <text x="180" y="259" text-anchor="middle" class="t-small t-muted">i=3</text>
+      <circle cx="360" cy="225" r="20" class="box"/><text x="360" y="230" text-anchor="middle">4</text>
+      <text x="360" y="259" text-anchor="middle" class="t-small t-muted">i=4</text>
+      <circle cx="540" cy="225" r="20" class="box"/><text x="540" y="230" text-anchor="middle">5</text>
+      <text x="540" y="259" text-anchor="middle" class="t-small t-muted">i=5</text>
+      <circle cx="720" cy="225" r="20" class="box"/><text x="720" y="230" text-anchor="middle">9</text>
+      <text x="720" y="259" text-anchor="middle" class="t-small t-muted">i=6</text>
+      <circle cx="130" cy="290" r="20" class="box"/><text x="130" y="295" text-anchor="middle">8</text>
+      <text x="130" y="324" text-anchor="middle" class="t-small t-muted">i=7</text>
+
+      <!-- sibling note -->
+      <text x="800" y="150" text-anchor="middle" class="t-small t-trap">siblings 3 and 2:</text>
+      <text x="800" y="166" text-anchor="middle" class="t-small t-trap">no order between them</text>
+
+      <!-- level brackets over the array -->
+      <text x="254" y="318" text-anchor="middle" class="t-small t-muted">level 0</text>
+      <text x="338" y="318" text-anchor="middle" class="t-small t-muted">level 1</text>
+      <text x="506" y="318" text-anchor="middle" class="t-small t-muted">level 2</text>
+      <text x="646" y="318" text-anchor="middle" class="t-small t-muted">level 3</text>
+      <line x1="228" y1="328" x2="280" y2="328" class="edge-accent"/>
+      <line x1="284" y1="328" x2="392" y2="328" class="edge"/>
+      <line x1="396" y1="328" x2="616" y2="328" class="edge"/>
+      <line x1="620" y1="328" x2="672" y2="328" class="edge"/>
+
+      <!-- array cells -->
+      <rect x="226" y="340" width="56" height="44" class="box-accent"/><text x="254" y="367" text-anchor="middle" class="t-accent">1</text>
+      <rect x="282" y="340" width="56" height="44" class="box"/><text x="310" y="367" text-anchor="middle">3</text>
+      <rect x="338" y="340" width="56" height="44" class="box"/><text x="366" y="367" text-anchor="middle">2</text>
+      <rect x="394" y="340" width="56" height="44" class="box"/><text x="422" y="367" text-anchor="middle">7</text>
+      <rect x="450" y="340" width="56" height="44" class="box"/><text x="478" y="367" text-anchor="middle">4</text>
+      <rect x="506" y="340" width="56" height="44" class="box"/><text x="534" y="367" text-anchor="middle">5</text>
+      <rect x="562" y="340" width="56" height="44" class="box"/><text x="590" y="367" text-anchor="middle">9</text>
+      <rect x="618" y="340" width="56" height="44" class="box"/><text x="646" y="367" text-anchor="middle">8</text>
+      <text x="254" y="402" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="310" y="402" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="366" y="402" text-anchor="middle" class="t-small t-muted">2</text>
+      <text x="422" y="402" text-anchor="middle" class="t-small t-muted">3</text>
+      <text x="478" y="402" text-anchor="middle" class="t-small t-muted">4</text>
+      <text x="534" y="402" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="590" y="402" text-anchor="middle" class="t-small t-muted">6</text>
+      <text x="646" y="402" text-anchor="middle" class="t-small t-muted">7</text>
+      <text x="200" y="367" text-anchor="end" class="t-small t-muted">array</text>
+
+      <text x="450" y="438" text-anchor="middle" class="t-body">children of i: 2i + 1 and 2i + 2 · parent of i: (i − 1) // 2 · minimum: index 0</text>
+    </svg>
+  </div>
+  <figcaption><b>A heap is a sorted path, not a sorted array.</b> Every root-to-leaf path is non-decreasing (1 → 3 → 7 → 8), but siblings and cousins are unordered: 2 sits to the right of 3. The array stores the tree level by level, so index arithmetic replaces pointers.</figcaption>
+</figure>
+
+<p>Two operations break the invariant in exactly one place, and each has a matching repair.</p>
+
+<dl class="terms">
+  <dt>Push (insert)</dt>
+  <dd>Append the new value at the end of the array (the next free leaf). The only edge that can now be wrong is between the new leaf and its parent. <strong>Sift up</strong>: while the value is smaller than its parent, swap them. At most one swap per level, so O(log n).</dd>
+  <dt>Pop (remove the minimum)</dt>
+  <dd>Take the root. Move the last array element into the root’s place and shrink the array. Now only the root can be wrong. <strong>Sift down</strong>: swap it with its <em>smaller</em> child while it is bigger than that child. Again at most one swap per level, O(log n).</dd>
+  <dt>Peek</dt>
+  <dd>Read index 0. O(1).</dd>
+  <dt>Heapify (build from an unsorted array)</dt>
+  <dd>Sift down every internal node, from the last one back to the root. O(n), not O(n log n). See the unknown unknown below.</dd>
+</dl>
+
+<p>Why swap with the <em>smaller</em> child when sifting down? Run the Counterexample hunt move from <a href="moves-proof.html">certainty moves</a>: root 9 with children 3 and 2. Swap 9 with 3 and the new root 3 sits above 2. The invariant breaks at the root you just fixed. Swap with the smaller child, 2, and the new parent is no bigger than either child by construction.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">class MinHeap:
+    """Array-backed binary min-heap.
+
+    Invariant: for every index i &gt; 0, a[(i - 1) // 2] &lt;= a[i]
+    (every parent is no larger than its children), so a[0] is the minimum.
+    """
+
+    def __init__(self) -&gt; None:
+        self.a: list[int] = []
+
+    def push(self, x: int) -&gt; None:
+        a = self.a
+        a.append(x)                      # may break the invariant at the new leaf only
+        i = len(a) - 1
+        while i &gt; 0:                     # sift up: fix the one broken parent-child edge
+            p = (i - 1) // 2
+            if a[p] &lt;= a[i]:
+                break
+            a[p], a[i] = a[i], a[p]
+            i = p
+
+    def pop(self) -&gt; int:
+        a = self.a
+        top = a[0]                       # IndexError on empty, like heapq
+        last = a.pop()
+        if a:
+            a[0] = last                  # the hole at the root is now the only violation
+            i, n = 0, len(a)
+            while True:                  # sift down: swap with the smaller child
+                l, r, m = 2 * i + 1, 2 * i + 2, i
+                if l &lt; n and a[l] &lt; a[m]:
+                    m = l
+                if r &lt; n and a[r] &lt; a[m]:
+                    m = r
+                if m == i:
+                    break
+                a[i], a[m] = a[m], a[i]
+                i = m
+        return top
+
+    def __len__(self) -&gt; int:
+        return len(self.a)
+
+
+def is_heap(a: list[int]) -&gt; bool:
+    return all(a[(i - 1) // 2] &lt;= a[i] for i in range(1, len(a)))
+
+
+if __name__ == "__main__":
+    import random
+    h = MinHeap()
+    for x in [5, 3, 8, 1, 9, 2]:
+        h.push(x)
+        assert is_heap(h.a)
+    assert [h.pop() for _ in range(6)] == [1, 2, 3, 5, 8, 9]
+    rng = random.Random(1)
+    for _ in range(300):              # random interleavings of push and pop vs a sorted list
+        h, ref = MinHeap(), []
+        for _ in range(rng.randint(0, 40)):
+            if ref and rng.random() &lt; 0.4:
+                ref.sort()
+                assert h.pop() == ref.pop(0)
+            else:
+                x = rng.randint(-5, 5)
+                h.push(x)
+                ref.append(x)
+            assert is_heap(h.a) and len(h) == len(ref)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+
+public class HeapFromScratch {
+
+    // Invariant: for every index i &gt; 0, a[(i - 1) / 2] &lt;= a[i], so a[0] is the minimum.
+    static final class MinHeap {
+        private int[] a = new int[8];
+        private int n = 0;
+
+        void push(int x) {
+            if (n == a.length) a = java.util.Arrays.copyOf(a, 2 * n);
+            a[n] = x;
+            int i = n++;
+            while (i &gt; 0) {                       // sift up
+                int p = (i - 1) / 2;
+                if (a[p] &lt;= a[i]) break;
+                swap(p, i);
+                i = p;
+            }
+        }
+
+        int pop() {
+            if (n == 0) throw new IllegalStateException("empty heap");
+            int top = a[0];
+            a[0] = a[--n];
+            int i = 0;
+            while (true) {                        // sift down: swap with the smaller child
+                int l = 2 * i + 1, r = 2 * i + 2, m = i;
+                if (l &lt; n &amp;&amp; a[l] &lt; a[m]) m = l;
+                if (r &lt; n &amp;&amp; a[r] &lt; a[m]) m = r;
+                if (m == i) break;
+                swap(i, m);
+                i = m;
+            }
+            return top;
+        }
+
+        int size() { return n; }
+
+        boolean isHeap() {
+            for (int i = 1; i &lt; n; i++) if (a[(i - 1) / 2] &gt; a[i]) return false;
+            return true;
+        }
+
+        private void swap(int i, int j) { int t = a[i]; a[i] = a[j]; a[j] = t; }
+    }
+
+    public static void main(String[] args) {
+        MinHeap h = new MinHeap();
+        for (int x : new int[]{5, 3, 8, 1, 9, 2}) { h.push(x); check(h.isHeap()); }
+        int[] want = {1, 2, 3, 5, 8, 9};
+        for (int w : want) check(h.pop() == w);
+        Random rng = new Random(1);
+        for (int t = 0; t &lt; 300; t++) {           // random interleavings vs a sorted list
+            MinHeap hp = new MinHeap();
+            List&lt;Integer&gt; ref = new ArrayList&lt;&gt;();
+            int ops = rng.nextInt(41);
+            for (int k = 0; k &lt; ops; k++) {
+                if (!ref.isEmpty() &amp;&amp; rng.nextDouble() &lt; 0.4) {
+                    Collections.sort(ref);
+                    check(hp.pop() == ref.remove(0));
+                } else {
+                    int x = rng.nextInt(11) - 5;
+                    hp.push(x);
+                    ref.add(x);
+                }
+                check(hp.isHeap() &amp;&amp; hp.size() == ref.size());
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">You will almost never write this in production or interviews; you will use <code>heapq</code> or <code>PriorityQueue</code>. Write it once anyway. The two loops are the whole data structure, and once you have written them, the library’s behaviour (and its traps) stops being mysterious. The randomised test interleaves pushes and pops against a plain sorted list, which is the brute force for “give me the minimum”.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: building a heap is linear</p>
+  <p>Pushing n items one at a time costs O(n log n). Calling <code>heapify</code> on the whole array costs O(n). The reason is a counting argument: sift-down cost is proportional to a node’s height, and most nodes have almost no height. Half the nodes are leaves (height 0, no work), a quarter have height 1, an eighth height 2, and so on. The total is n × (0/2 + 1/4 + 2/8 + 3/16 + …), and that series sums to n. (Robert Floyd published this bottom-up construction in 1964, the same year J. W. J. Williams introduced the binary heap and heapsort.) <b>Use it:</b> when you already have all the items, heapify them in one call rather than pushing in a loop. In Python, <code>heapq.heapify(list)</code>; in Java, <code>new PriorityQueue&lt;&gt;(collection)</code> builds from the whole collection at once (OpenJDK heapifies it rather than inserting one by one).</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">In a min-heap of n items, where can the maximum be? How fast can you find it?</span></summary>
+  <div class="a"><p>Every parent is ≤ its children, so a node with a child is never larger than that child. A maximum therefore always sits at a leaf (or ties with one). Leaves are the indices from <code>n // 2</code> to <code>n − 1</code>, about half the array. Finding the max is therefore O(n): you must scan half the heap. This is the Extremes move in action, and it is why “I need both min and max fast” calls for two heaps, a balanced tree (Java <code>TreeMap</code>) or a double-ended structure, not one heap.</p></div>
+</details>
+
+<h2 id="libraries">Heaps in Python and Java, with their traps</h2>
+
+<p>The two standard libraries differ in ways that cause real bugs. Learn the differences once.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Python <code>heapq</code></th><th>Java <code>PriorityQueue</code></th></tr></thead>
+  <tbody>
+    <tr><td>What it is</td><td>Functions that treat a plain <code>list</code> as a heap</td><td>A class wrapping an array-backed heap</td></tr>
+    <tr><td>Default order</td><td>Min-heap only (until 3.14, see below)</td><td>Min-heap by natural order, or any <code>Comparator</code></td></tr>
+    <tr><td>Max-heap</td><td>Push <code>-x</code>, negate on pop</td><td><code>new PriorityQueue&lt;&gt;(Comparator.reverseOrder())</code></td></tr>
+    <tr><td>Peek / push / pop</td><td><code>h[0]</code> / <code>heappush</code> / <code>heappop</code></td><td><code>peek()</code> / <code>offer()</code> / <code>poll()</code></td></tr>
+    <tr><td>Combined push+pop</td><td><code>heappushpop</code>, <code>heapreplace</code> (one sift instead of two)</td><td>None; <code>poll()</code> then <code>offer()</code></td></tr>
+    <tr><td>Remove an arbitrary item</td><td>Not provided</td><td><code>remove(Object)</code> exists but is O(n)</td></tr>
+    <tr><td>Thread safety</td><td>None (guard with a lock, or use <code>queue.PriorityQueue</code>)</td><td>None (use <code>PriorityBlockingQueue</code>)</td></tr>
+    <tr><td>Iteration order</td><td>Array order, not sorted</td><td>Array order, not sorted</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="tuple-trap">The tuple tie-break crash</h3>
+
+<p>In Python you usually push tuples: <code>(priority, task)</code>. Tuples compare element by element, so the heap orders by priority. That works until two items have the same priority. Then Python compares the second elements, and if those are dicts, dataclasses without ordering, or any object without <code>&lt;</code>, you get <code>TypeError: '&lt;' not supported between instances of 'dict' and 'dict'</code>. The bug hides in tests (priorities happen to differ) and appears in production on the first tie.</p>
+
+<p>The fix, which the Python documentation itself recommends, is a third field between the two: a counter from <code>itertools.count()</code>. Counters never tie, so the payload is never compared, and equal priorities come out in insertion order (FIFO), which is usually what you wanted anyway.</p>
+
+<h3 id="comparator-trap">The comparator overflow</h3>
+
+<p>Java has the mirror-image bug. A comparator written as <code>(a, b) -&gt; a - b</code> looks correct and passes every small test. But <code>int</code> subtraction overflows. Take <code>a = 2,000,000,000</code> and <code>b = −2,000,000,000</code>. The true difference is 4 × 10<sup>9</sup>, which does not fit in an <code>int</code> (max about 2.1 × 10<sup>9</sup>); it wraps to a negative number, and the comparator reports <code>a &lt; b</code>. Your heap is now silently wrong. Use <code>Integer.compare(a, b)</code>, <code>Comparator.comparingInt(...)</code>, or <code>Comparator.naturalOrder()</code>, which never subtract.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import itertools
+
+# 1. heapq is a min-heap over a plain list.
+nums = [5, 1, 8, 3]
+heapq.heapify(nums)                 # O(n), in place
+assert nums[0] == 1                 # peek is just index 0
+assert heapq.heappop(nums) == 1
+
+# 2. Max-heap by negation: push -x, pop and negate back.
+mx: list[int] = []
+for x in [5, 1, 8, 3]:
+    heapq.heappush(mx, -x)
+assert -heapq.heappop(mx) == 8
+
+# 3. Tuples compare left to right, so (priority, payload) orders by priority...
+jobs: list[tuple[int, str]] = []
+heapq.heappush(jobs, (2, "email"))
+heapq.heappush(jobs, (1, "page"))
+assert heapq.heappop(jobs) == (1, "page")
+
+# ...until two priorities tie and the payloads cannot be compared.
+bad: list[tuple[int, dict]] = []
+heapq.heappush(bad, (1, {"id": "a"}))
+try:
+    heapq.heappush(bad, (1, {"id": "b"}))   # tie on 1 -&gt; compares the dicts
+    crashed = False
+except TypeError:                           # '&lt;' not supported between 'dict' and 'dict'
+    crashed = True
+assert crashed
+
+# The fix: a strictly increasing counter as the second field.
+# Ties on priority are broken by insertion order (FIFO), and the payload is never compared.
+counter = itertools.count()
+good: list[tuple[int, int, dict]] = []
+for job in ({"id": "a"}, {"id": "b"}, {"id": "c"}):
+    heapq.heappush(good, (1, next(counter), job))
+assert [heapq.heappop(good)[2]["id"] for _ in range(3)] == ["a", "b", "c"]
+
+# 4. Library helpers you should know exist.
+data = [7, 2, 9, 4, 4, 1]
+assert heapq.nlargest(2, data) == [9, 7]
+assert heapq.nsmallest(3, data) == [1, 2, 4]
+assert list(heapq.merge([1, 4, 9], [2, 3, 10])) == [1, 2, 3, 4, 9, 10]
+
+# heappushpop: push then pop in one sift (cheaper than two calls).
+h = [3, 5, 7]
+assert heapq.heappushpop(h, 1) == 1          # 1 is smaller than the top, so it comes straight back
+assert heapq.heappushpop(h, 6) == 3 and sorted(h) == [5, 6, 7]
+
+print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.PriorityQueue;
+
+public class HeapIdioms {
+
+    record Job(String id, int priority, long seq) {}
+
+    public static void main(String[] args) {
+        // 1. PriorityQueue is a min-heap by natural order.
+        PriorityQueue&lt;Integer&gt; min = new PriorityQueue&lt;&gt;(List.of(5, 1, 8, 3));
+        check(min.peek() == 1);
+
+        // 2. Max-heap: reverse the comparator.
+        PriorityQueue&lt;Integer&gt; max = new PriorityQueue&lt;&gt;(Comparator.reverseOrder());
+        max.addAll(List.of(5, 1, 8, 3));
+        check(max.poll() == 8);
+
+        // 3. The overflow trap: (a, b) -&gt; a - b is NOT a safe comparator.
+        Comparator&lt;Integer&gt; subtract = (a, b) -&gt; a - b;
+        int big = 2_000_000_000, small = -2_000_000_000;
+        // big - small = 4e9, which overflows int to a negative number,
+        // so the comparator claims big &lt; small.
+        check(subtract.compare(big, small) &lt; 0);          // wrong answer, silently
+        check(Integer.compare(big, small) &gt; 0);           // right answer
+
+        PriorityQueue&lt;Integer&gt; broken = new PriorityQueue&lt;&gt;(subtract);
+        broken.addAll(List.of(big, small, 0));
+        PriorityQueue&lt;Integer&gt; fixed = new PriorityQueue&lt;&gt;(Integer::compare);
+        fixed.addAll(List.of(big, small, 0));
+        check(fixed.peek() == small);
+        check(broken.peek() != small);                    // the broken heap's "minimum" is wrong
+
+        // 4. Multi-key comparators compose without arithmetic.
+        PriorityQueue&lt;Job&gt; jobs = new PriorityQueue&lt;&gt;(
+            Comparator.comparingInt(Job::priority).thenComparingLong(Job::seq));
+        long seq = 0;
+        jobs.add(new Job("a", 1, seq++));
+        jobs.add(new Job("b", 0, seq++));
+        jobs.add(new Job("c", 1, seq++));
+        List&lt;String&gt; order = new ArrayList&lt;&gt;();
+        while (!jobs.isEmpty()) order.add(jobs.poll().id());
+        check(order.equals(List.of("b", "a", "c")));     // priority first, then FIFO
+
+        // 5. Iteration order is the internal array order, not sorted order.
+        PriorityQueue&lt;Integer&gt; pq = new PriorityQueue&lt;&gt;(List.of(4, 1, 3, 2));
+        List&lt;Integer&gt; iterated = new ArrayList&lt;&gt;(pq);
+        check(iterated.get(0) == 1);                      // only the head is guaranteed
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">Both blocks demonstrate the bug and then the fix, so you can see each failure happen. In Java, <code>record</code> plus <code>Comparator.comparingInt(...).thenComparingLong(...)</code> is the cleanest way to express “priority, then arrival order”. The same <code>seq</code> trick as Python’s counter gives FIFO among equals, which <code>PriorityQueue</code> does not promise on its own.</p>
+
+<div class="misfit" id="ff-heap-negate-java">
+  <p class="misfit-head"><span>Looks like it fits</span>Python’s negation trick for a max-heap, ported to Java <code>int</code>s</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Pushing <code>-x</code> is the standard max-heap idiom in Python, and it saves writing a comparator.</dd>
+    <dt class="fail">Why it fails</dt><dd>Python integers have no fixed width; Java’s do. <code>-Integer.MIN_VALUE</code> overflows back to <code>Integer.MIN_VALUE</code>, so after negation the most negative value looks like the largest.</dd>
+    <dt>Breaking input</dt><dd>Offer <code>-0</code> and <code>-Integer.MIN_VALUE</code> to a <code>PriorityQueue&lt;Integer&gt;</code> and negate the head: the “maximum” is −2147483648. The real maximum is 0.</dd>
+    <dt class="instead">Use instead</dt><dd><code>new PriorityQueue&lt;&gt;(Comparator.reverseOrder())</code>, or <code>(a, b) -&gt; Integer.compare(b, a)</code>.</dd>
+    <dt>Tell-tale sign</dt><dd>Java, a max-heap, and inputs that span the full <code>int</code> range (constraints like −2<sup>31</sup> ≤ x ≤ 2<sup>31</sup> − 1).</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-heap-array-sorted">
+  <p class="misfit-head"><span>Looks like it fits</span>Reading the heap’s array as if it were sorted</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>You print <code>pq</code>, iterate it or call <code>toArray()</code> on a small test and see <code>[1, 2, 3, 4]</code>. So <code>h[1]</code> looks like the second smallest, and iteration looks like a sorted walk.</dd>
+    <dt class="fail">Why it fails</dt><dd>The heap invariant orders each parent against its children only. Siblings and cousins are unordered, so only index 0 has a known rank.</dd>
+    <dt>Breaking input</dt><dd>Push 1, 3, 2 with <code>heapq</code>: the array is <code>[1, 3, 2]</code>, and <code>h[1]</code> is 3, not the second smallest (2). The heap in the figure above stores <code>[1, 3, 2, 7, 4, 5, 9, 8]</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Pop k times (on a copy if you still need the heap), <code>heapq.nsmallest(k, h)</code>, or <code>sorted(h)</code> when debugging. If you need ranks often, use a sorted structure (<code>TreeMap</code>, <code>SortedList</code>).</dd>
+    <dt>Tell-tale sign</dt><dd>You need anything other than the single best item: the second best, the top three, “print the queue in order”.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Python 3.14 has a max-heap API</p>
+  <p>For most of Python’s life, <code>heapq</code> was min-only and the negation trick was the standard answer. Python 3.14 (released October 2025) added public <code>heapify_max</code>, <code>heappush_max</code>, <code>heappop_max</code>, <code>heapreplace_max</code> and <code>heappushpop_max</code>. Negation still works everywhere and is what you should write in interviews and on any runtime older than 3.14 (check your Lambda runtime version before reaching for the new names). <b>Use it:</b> if your service runs on 3.14+, the <code>_max</code> functions remove a class of bugs where one forgotten minus sign flips the order. Negation also fails for values that cannot be negated (strings, tuples of strings); for those, wrap them in a small class with a reversed <code>__lt__</code>.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">You want to change the priority of a task already inside the heap (say an incident is escalated). Neither library supports “decrease key”. What do you do?</span></summary>
+  <div class="a">
+    <p>Use <strong>lazy deletion</strong>. Keep a dict (or <code>HashMap</code>) from task id to its current priority or a version number. To change a priority, push a new entry and update the map; do not touch the old entry. When you pop, check whether the popped entry still matches the map. If it is stale, discard it and pop again.</p>
+    <p>Each entry is pushed once and popped at most once, so the total cost stays O(log n) amortised per operation, at the price of extra memory for stale entries. The Python documentation’s “priority queue implementation notes” describe exactly this pattern (mark removed entries and skip them). You will see it again in Dijkstra’s algorithm on <a href="dsa-graphs.html">Graphs</a>, where “skip if this distance is outdated” is the same idea.</p>
+  </div>
+</details>
+
+<div class="misfit" id="ff-heap-arbitrary-delete">
+  <p class="misfit-head"><span>Looks like it fits</span>A heap when items must be cancelled or updated by id</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Order books, job queues and timers all want “the best item next”, and Java’s <code>PriorityQueue</code> even has <code>remove(Object)</code>.</dd>
+    <dt class="fail">Why it fails</dt><dd>A heap knows where its top is and nothing else. Finding any other item is a linear scan: <code>remove(Object)</code> is O(n), and <code>heapq</code> has no remove at all.</dd>
+    <dt>Breaking input</dt><dd>10<sup>5</sup> orders, each cancelled in random order before it reaches the top: each removal scans about half the array, roughly n²/4 = 2.5 × 10<sup>9</sup> comparisons in total, where an ordered map needs about 10<sup>5</sup> × 17.</dd>
+    <dt class="instead">Use instead</dt><dd>Lazy deletion (above), which leaves cancelled entries in place until they surface; or an ordered set keyed by (priority, id): Java <code>TreeSet</code>/<code>TreeMap</code>, Python’s third-party <code>sortedcontainers.SortedList</code>, both O(log n) per removal; or an indexed heap that tracks each item’s position.</dd>
+    <dt>Tell-tale sign</dt><dd>“Cancel”, “update the priority”, “remove order X”, “decrease key”.</dd>
+  </dl>
+</div>
+
+<h2 id="top-k">Top-k: keep a bouncer, not a leaderboard</h2>
+
+<p><strong>Problem (LeetCode 215).</strong> Return the kth largest element of an unsorted array. Variants: the k most frequent words, the k closest points to the origin, the k slowest API endpoints from a day of logs. The thinking is the same each time, so we trace it once carefully.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Output is one value, the kth largest counting duplicates (so in <code>[3, 3, 2]</code> the 2nd largest is 3). n up to 10<sup>5</sup>. Not asked to sort, only to find one position in sorted order.</li>
+  <li><span class="tag">V</span> Brute force: sort descending, return index k − 1. O(n log n). Correct and fine for 10<sup>5</sup>. Keep it as the test oracle.</li>
+  <li><span class="tag">O</span> Can we avoid ordering the losers? We only need to know which k items are the winners. Model: a club with k seats. Each new item either earns a seat or does not.</li>
+  <li class="wrong"><span class="tag">V</span> “Largest” suggests a max-heap. Keep a max-heap of size k; when it grows to k + 1, pop the top.</li>
+  <li class="wrong"><span class="tag">L</span> Try <code>[3, 2, 1, 5, 6, 4]</code>, k = 2. The heap pops 3, then 5, then 6, then 4… it is throwing out the biggest items. It ends holding <code>{1, 2}</code> and answers 2. The true answer is 5. <b>Counterexample found.</b></li>
+  <li class="aha"><span class="tag">O</span> The item to evict is the <em>weakest</em> member of the club, the smallest of the current top k. So the heap must make the smallest easy to find: a <strong>min-heap</strong> of size k. Its top is the bouncer: a newcomer gets in only if it beats the bouncer, and then the bouncer leaves.</li>
+  <li><span class="tag">E</span> <b>Invariant:</b> after processing any prefix, the heap holds the k largest values of that prefix, so its top is the kth largest of the prefix. Adding x either leaves the top k unchanged (x ≤ top) or replaces the smallest of them with x. At the end, the prefix is the whole array. <b>Cost:</b> n pushes or replaces on a heap of size k, O(n log k) time and O(k) memory.</li>
+  <li><span class="tag">D</span> “Min-heap of size k: O(n log k), O(k) memory, works on a stream. If the whole array is in memory and we only need one answer, quickselect is expected O(n).”</li>
+</ol>
+
+<p>The direction flip is the single most common heap mistake, so say the rule out loud until it sticks: <strong>to keep the k largest, use a min-heap; to keep the k smallest, use a max-heap.</strong> The heap’s top is always the candidate for eviction.</p>
+
+<h3 id="quickselect">Quickselect, and what “expected O(n)” means</h3>
+
+<p>Quickselect (Tony Hoare, 1961) is quicksort that only recurses into the side that contains the answer. Pick a pivot, partition into smaller, equal and larger groups, and check which group holds the target position. Discard the other two. Each round throws away a chunk of the array, so the total work is roughly n + n/2 + n/4 + … ≈ 2n on a typical run.</p>
+
+<p>“Typical” is doing work in that sentence. If the pivot is always the smallest element (pick the first element as pivot on already-sorted input), each round removes only one item and the cost is n + (n − 1) + … = O(n<sup>2</sup>). Choosing the pivot at random makes this astronomically unlikely, which is what <strong>expected O(n)</strong> means: averaged over the algorithm’s own coin flips, for every input. There is a deterministic O(n) worst-case method (median of medians, Blum, Floyd, Pratt, Rivest and Tarjan, 1973), but its constant factor is large and it is rarely used on its own; libraries that care, such as introselect implementations, start with quickselect and fall back to a guaranteed method only if progress is poor.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+
+
+def kth_largest_heap(nums: list[int], k: int) -&gt; int:
+    """Keep the k largest seen so far in a min-heap of size k.
+
+    Invariant: after processing a prefix, heap holds the k largest values of
+    that prefix, and heap[0] is the smallest of them, i.e. the kth largest.
+    O(n log k) time, O(k) memory, works on a stream.
+    """
+    heap: list[int] = []
+    for x in nums:
+        if len(heap) &lt; k:
+            heapq.heappush(heap, x)
+        elif x &gt; heap[0]:
+            heapq.heapreplace(heap, x)      # pop the smallest, push x, one sift
+    return heap[0]
+
+
+def kth_largest_select(nums: list[int], k: int, rng: random.Random | None = None) -&gt; int:
+    """Quickselect with a random pivot and three-way partition.
+
+    Expected O(n): each round discards a constant fraction on average.
+    Worst case O(n^2) if pivots are repeatedly terrible (unlikely with random pivots).
+    """
+    rng = rng or random.Random()
+    a = list(nums)
+    target = len(a) - k                     # index of the answer in ascending order
+    lo, hi = 0, len(a) - 1
+    while True:
+        pivot = a[rng.randint(lo, hi)]
+        # Partition a[lo..hi] into &lt; pivot | == pivot | &gt; pivot (Dutch national flag).
+        lt, i, gt = lo, lo, hi
+        while i &lt;= gt:
+            if a[i] &lt; pivot:
+                a[lt], a[i] = a[i], a[lt]
+                lt += 1
+                i += 1
+            elif a[i] &gt; pivot:
+                a[gt], a[i] = a[i], a[gt]
+                gt -= 1
+            else:
+                i += 1
+        # Now a[lo..lt-1] &lt; pivot, a[lt..gt] == pivot, a[gt+1..hi] &gt; pivot.
+        if target &lt; lt:
+            hi = lt - 1
+        elif target &gt; gt:
+            lo = gt + 1
+        else:
+            return pivot
+
+
+if __name__ == "__main__":
+    assert kth_largest_heap([3, 2, 1, 5, 6, 4], 2) == 5
+    assert kth_largest_select([3, 2, 3, 1, 2, 4, 5, 5, 6], 4) == 4
+    assert kth_largest_heap([7], 1) == 7 == kth_largest_select([7], 1)
+    rng = random.Random(3)
+    for _ in range(2000):
+        nums = [rng.randint(-4, 4) for _ in range(rng.randint(1, 15))]
+        k = rng.randint(1, len(nums))
+        want = sorted(nums, reverse=True)[k - 1]
+        assert kth_largest_heap(nums, k) == want, (nums, k)
+        assert kth_largest_select(nums, k, rng) == want, (nums, k)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class TopK {
+
+    // Invariant: heap holds the k largest values seen so far; heap.peek() is the kth largest.
+    static int kthLargestHeap(int[] nums, int k) {
+        PriorityQueue&lt;Integer&gt; heap = new PriorityQueue&lt;&gt;();
+        for (int x : nums) {
+            if (heap.size() &lt; k) heap.offer(x);
+            else if (x &gt; heap.peek()) { heap.poll(); heap.offer(x); }
+        }
+        return heap.peek();
+    }
+
+    // Quickselect, random pivot, three-way partition. Expected O(n), worst case O(n^2).
+    static int kthLargestSelect(int[] nums, int k, Random rng) {
+        int[] a = nums.clone();
+        int target = a.length - k, lo = 0, hi = a.length - 1;
+        while (true) {
+            int pivot = a[lo + rng.nextInt(hi - lo + 1)];
+            int lt = lo, i = lo, gt = hi;
+            while (i &lt;= gt) {
+                if (a[i] &lt; pivot) swap(a, lt++, i++);
+                else if (a[i] &gt; pivot) swap(a, i, gt--);
+                else i++;
+            }
+            // a[lo..lt-1] &lt; pivot, a[lt..gt] == pivot, a[gt+1..hi] &gt; pivot
+            if (target &lt; lt) hi = lt - 1;
+            else if (target &gt; gt) lo = gt + 1;
+            else return pivot;
+        }
+    }
+
+    static void swap(int[] a, int i, int j) { int t = a[i]; a[i] = a[j]; a[j] = t; }
+
+    public static void main(String[] args) {
+        Random rng = new Random(3);
+        check(kthLargestHeap(new int[]{3, 2, 1, 5, 6, 4}, 2) == 5);
+        check(kthLargestSelect(new int[]{3, 2, 3, 1, 2, 4, 5, 5, 6}, 4, rng) == 4);
+        for (int t = 0; t &lt; 2000; t++) {
+            int[] nums = new int[1 + rng.nextInt(15)];
+            for (int i = 0; i &lt; nums.length; i++) nums[i] = rng.nextInt(9) - 4;
+            int k = 1 + rng.nextInt(nums.length);
+            int[] s = nums.clone();
+            Arrays.sort(s);
+            int want = s[s.length - k];
+            check(kthLargestHeap(nums, k) == want);
+            check(kthLargestSelect(nums, k, rng) == want);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The partition is three-way (less, equal, greater), the Dutch national flag scheme from <a href="dsa-arrays.html">Arrays &amp; two pointers</a>. A two-way partition degrades to O(n<sup>2</sup>) on arrays with many equal values, which the random test (values from −4 to 4) would expose. <code>heapreplace</code> pops then pushes in one sift; in Java, <code>poll()</code> then <code>offer()</code> does the same in two.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Approach</th><th>Time</th><th>Extra memory</th><th>Works on a stream?</th><th>Choose it when</th></tr></thead>
+  <tbody>
+    <tr><td>Sort, then index</td><td>O(n log n)</td><td>O(n) or in place</td><td>No</td><td>n is modest and you want the simplest correct code</td></tr>
+    <tr><td>Min-heap of size k</td><td>O(n log k)</td><td>O(k)</td><td>Yes</td><td>Data arrives over time, or does not fit in memory, or k ≪ n</td></tr>
+    <tr><td>Heapify all, pop k</td><td>O(n + k log n)</td><td>O(n)</td><td>No</td><td>You need the top k in order and already hold everything</td></tr>
+    <tr><td>Quickselect (random pivot)</td><td>Expected O(n), worst O(n<sup>2</sup>)</td><td>O(1) if in place</td><td>No</td><td>One-off query on an in-memory array, order of the top k not needed</td></tr>
+    <tr><td>Bucket by count</td><td>O(n)</td><td>O(n)</td><td>No</td><td>Ranking by frequency: counts are bounded by n</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="misfit" id="ff-heap-k-near-n">
+  <p class="misfit-head"><span>Looks like it fits</span>A min-heap of size k when k is close to n</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“kth largest” is the textbook heap cue, and O(n log k) sounds better than sorting.</dd>
+    <dt class="fail">Why it fails</dt><dd>The heap’s advantage is that k is small: O(k) memory and log k per step. When k ≈ n the heap holds almost everything, costs O(n log n) like a sort, and you wrote more code to get there.</dd>
+    <dt>Breaking input</dt><dd>The 999,990th largest of 10<sup>6</sup> values: the heap grows to 999,990 entries. The same element is the 11th smallest, which a max-heap of size 11 finds.</dd>
+    <dt class="instead">Use instead</dt><dd>Flip it: the kth largest is the (n − k + 1)th smallest, so keep a max-heap of size n − k + 1. Or sort, or quickselect.</dd>
+    <dt>Tell-tale sign</dt><dd>k is a large fraction of n, or the constraints only say 1 ≤ k ≤ n.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-heap-quickselect-order">
+  <p class="misfit-head"><span>Looks like it fits</span>Quickselect for a leaderboard, a stream or a latency-critical path</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Expected O(n) beats O(n log k), and quickselect leaves the top k items together at one end of the array.</dd>
+    <dt class="fail">Why it fails</dt><dd>Quickselect only promises a partition: the k items are the right ones, in no particular order. It also needs the whole array in memory, and its O(n) is expected, not worst case.</dd>
+    <dt>Breaking input</dt><dd>A Lomuto quickselect (last element as pivot) on <code>[5, 1, 4, 2, 3]</code> with k = 3 leaves the top three as <code>[3, 5, 4]</code>. A leaderboard needs <code>[5, 4, 3]</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>A size-k heap, then sort the k survivors: O(n log k + k log k), and it works on a stream. <code>heapq.nlargest(k, xs)</code> does exactly this and returns them sorted.</dd>
+    <dt>Tell-tale sign</dt><dd>“In order”, “ranked”, data that arrives over time, or a hard latency bound.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">“Top k frequent elements” (LeetCode 347) asks for the k most common values in an array. Counting is O(n). Can you finish in O(n) without a heap?</span></summary>
+  <div class="a"><p>Yes. Every count is between 1 and n. Make an array of n + 1 buckets, put each value into <code>bucket[count]</code>, then walk the buckets from n downward, collecting values until you have k. That is the Constraints as hints move: a bounded key range turns a comparison problem into an indexing problem. In practice <code>Counter(nums).most_common(k)</code> in Python is fine; it uses <code>heapq.nlargest</code> under the hood, so it is O(n log k) after counting.</p></div>
+</details>
+
+<h2 id="k-way-merge">K-way merge: the frontier is small</h2>
+
+<p><strong>Problem (LeetCode 23).</strong> Merge k sorted lists into one sorted list. N items in total.</p>
+
+<p>The brute force is to concatenate and sort, O(N log N). The Organise step asks what the next output item can be. It must be the smallest item not yet output. Every list is sorted, so the smallest unmerged item in each list is that list’s head. The global next item is therefore <em>the smallest of the k heads</em>. We only ever need to compare k things, and a heap of size k gives us the smallest in O(log k).</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 380" role="img" aria-label="Three sorted lists with their current heads highlighted. The heap holds exactly one head per list. Popping the heap's minimum appends it to the output and pushes the next item from the same list.">
+      <defs>
+        <marker id="dsa-heaps-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="dsa-heaps-f2-ah-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Merging three sorted lists, mid-way</text>
+      <text x="16" y="50" class="t-small t-muted">grey = already output · highlighted = current head (in the heap) · plain = not yet seen</text>
+
+      <!-- list rows -->
+      <text x="60" y="108" text-anchor="end" class="t-body">L0</text>
+      <rect x="80" y="80" width="44" height="44" class="box-2"/><text x="102" y="107" text-anchor="middle" class="t-muted">1</text>
+      <rect x="124" y="80" width="44" height="44" class="box-accent"/><text x="146" y="107" text-anchor="middle" class="t-accent">4</text>
+      <rect x="168" y="80" width="44" height="44" class="box"/><text x="190" y="107" text-anchor="middle">5</text>
+
+      <text x="60" y="168" text-anchor="end" class="t-body">L1</text>
+      <rect x="80" y="140" width="44" height="44" class="box-2"/><text x="102" y="167" text-anchor="middle" class="t-muted">1</text>
+      <rect x="124" y="140" width="44" height="44" class="box-accent"/><text x="146" y="167" text-anchor="middle" class="t-accent">3</text>
+      <rect x="168" y="140" width="44" height="44" class="box"/><text x="190" y="167" text-anchor="middle">4</text>
+
+      <text x="60" y="228" text-anchor="end" class="t-body">L2</text>
+      <rect x="80" y="200" width="44" height="44" class="box-2"/><text x="102" y="227" text-anchor="middle" class="t-muted">2</text>
+      <rect x="124" y="200" width="44" height="44" class="box-accent"/><text x="146" y="227" text-anchor="middle" class="t-accent">6</text>
+
+      <!-- arrow lists to heap -->
+      <line x1="236" y1="162" x2="456" y2="162" class="edge-strong" marker-end="url(#dsa-heaps-f2-ah)"/>
+      <text x="346" y="152" text-anchor="middle" class="t-small">heads enter the heap</text>
+
+      <!-- heap -->
+      <rect x="470" y="70" width="400" height="190" rx="12" class="box-2"/>
+      <text x="490" y="94" class="t-small t-muted">min-heap of (value, list): one entry per list</text>
+      <line x1="670" y1="134" x2="580" y2="190" class="edge"/>
+      <line x1="670" y1="134" x2="760" y2="190" class="edge"/>
+      <rect x="630" y="104" width="80" height="34" rx="6" class="box-accent"/><text x="670" y="126" text-anchor="middle" class="t-accent">3 · L1</text>
+      <rect x="540" y="190" width="80" height="34" rx="6" class="box"/><text x="580" y="212" text-anchor="middle">4 · L0</text>
+      <rect x="720" y="190" width="80" height="34" rx="6" class="box"/><text x="760" y="212" text-anchor="middle">6 · L2</text>
+
+      <!-- output row -->
+      <text x="60" y="328" text-anchor="end" class="t-body">out</text>
+      <rect x="80" y="300" width="44" height="44" class="box-2"/><text x="102" y="327" text-anchor="middle">1</text>
+      <rect x="124" y="300" width="44" height="44" class="box-2"/><text x="146" y="327" text-anchor="middle">1</text>
+      <rect x="168" y="300" width="44" height="44" class="box-2"/><text x="190" y="327" text-anchor="middle">2</text>
+      <rect x="212" y="300" width="44" height="44" class="box-accent dashed"/><text x="234" y="327" text-anchor="middle" class="t-accent">3</text>
+
+      <path d="M 560 262 C 520 300, 380 322, 262 322" class="edge-accent" marker-end="url(#dsa-heaps-f2-ah-acc)"/>
+      <text x="440" y="350" text-anchor="middle" class="t-small t-accent">pop min, append it, push its successor (4 from L1)</text>
+    </svg>
+  </div>
+  <figcaption><b>The heap never holds more than k items, however long the lists are.</b> After 1, 1 and 2 have been output, the heap holds the three heads 4, 3 and 6. Popping 3 (from L1) appends it and pushes L1’s next item, 4. Memory is O(k); each of the N items is pushed and popped once, so time is O(N log k).</figcaption>
+</figure>
+
+<p><b>Invariant:</b> the heap holds exactly one entry, the next unmerged item, for every list that still has items. Since every list is sorted, the smallest unmerged item overall is one of those heads, so popping the heap always yields the correct next output. <b>Fuel gauge:</b> each pop permanently consumes one of N items, so the loop runs exactly N times.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+
+
+def merge_k_sorted(lists: list[list[int]]) -&gt; list[int]:
+    """Merge k sorted lists in O(N log k), N = total elements.
+
+    Invariant: the heap holds exactly one entry (the next unmerged element)
+    for each list that still has elements left. The global minimum of all
+    unmerged elements must be one of these heads, so popping is always safe.
+    """
+    heap = [(lst[0], i, 0) for i, lst in enumerate(lists) if lst]
+    heapq.heapify(heap)
+    out: list[int] = []
+    while heap:
+        val, i, j = heapq.heappop(heap)      # i breaks ties, so we never compare lists
+        out.append(val)
+        if j + 1 &lt; len(lists[i]):
+            heapq.heappush(heap, (lists[i][j + 1], i, j + 1))
+    return out
+
+
+if __name__ == "__main__":
+    assert merge_k_sorted([[1, 4, 5], [1, 3, 4], [2, 6]]) == [1, 1, 2, 3, 4, 4, 5, 6]
+    assert merge_k_sorted([]) == []
+    assert merge_k_sorted([[], []]) == []
+    rng = random.Random(5)
+    for _ in range(500):
+        lists = [sorted(rng.randint(-9, 9) for _ in range(rng.randint(0, 6)))
+                 for _ in range(rng.randint(0, 6))]
+        want = sorted(x for lst in lists for x in lst)
+        assert merge_k_sorted(lists) == want
+        assert list(heapq.merge(*lists)) == want      # the library version
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class KWayMerge {
+
+    // A heap entry: value, which list it came from, and its index in that list.
+    record Head(int val, int list, int idx) {}
+
+    // Invariant: the heap holds the next unmerged element of every non-empty list.
+    static List&lt;Integer&gt; mergeKSorted(List&lt;List&lt;Integer&gt;&gt; lists) {
+        PriorityQueue&lt;Head&gt; heap = new PriorityQueue&lt;&gt;((a, b) -&gt; Integer.compare(a.val(), b.val()));
+        for (int i = 0; i &lt; lists.size(); i++)
+            if (!lists.get(i).isEmpty()) heap.offer(new Head(lists.get(i).get(0), i, 0));
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        while (!heap.isEmpty()) {
+            Head h = heap.poll();
+            out.add(h.val());
+            List&lt;Integer&gt; src = lists.get(h.list());
+            if (h.idx() + 1 &lt; src.size()) heap.offer(new Head(src.get(h.idx() + 1), h.list(), h.idx() + 1));
+        }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check(mergeKSorted(List.of(List.of(1, 4, 5), List.of(1, 3, 4), List.of(2, 6)))
+              .equals(List.of(1, 1, 2, 3, 4, 4, 5, 6)));
+        check(mergeKSorted(List.of()).isEmpty());
+        Random rng = new Random(5);
+        for (int t = 0; t &lt; 500; t++) {
+            List&lt;List&lt;Integer&gt;&gt; lists = new ArrayList&lt;&gt;();
+            List&lt;Integer&gt; all = new ArrayList&lt;&gt;();
+            int k = rng.nextInt(7);
+            for (int i = 0; i &lt; k; i++) {
+                List&lt;Integer&gt; l = new ArrayList&lt;&gt;();
+                int len = rng.nextInt(7);
+                for (int j = 0; j &lt; len; j++) l.add(rng.nextInt(19) - 9);
+                Collections.sort(l);
+                lists.add(l);
+                all.addAll(l);
+            }
+            Collections.sort(all);
+            check(mergeKSorted(lists).equals(all));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The list index <code>i</code> in the Python tuple does two jobs: it tells us where to fetch the successor, and it breaks ties so that two equal values never cause a comparison of the third field. On LeetCode the inputs are linked lists, so push <code>(node.val, i, node)</code> and advance with <code>node.next</code>; the shape is identical. Python’s <code>heapq.merge</code> is this algorithm, lazily, as a generator.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The hook, answered</p>
+  <p>Sixty-four sorted files is a 64-way merge. The heap holds 64 entries. Memory is one read buffer per file plus one write buffer: with 64 buffers of 64 MB each, about 4 GB, well inside 16 GB (smaller buffers work too; they just mean more, smaller disk reads). Every event is read once and written once: <strong>one pass</strong>. Each event costs about log<sub>2</sub> 64 = 6 comparisons, so CPU is negligible and the job is disk-bound. At a sustained few hundred MB/s, reading about 1.9 TB takes on the order of an hour or two. The <code>ORDER BY</code> plan would first load all 1.9 TB, then the database would itself sort it with an external merge sort, because it cannot fit in memory either. If the files had <em>not</em> been sorted, you would sort memory-sized chunks first (about 160 chunks of 12 GB), write each as a sorted run, then do one 160-way merge: two passes in total. That is <strong>external sorting</strong>, and it is how databases and big-data tools sort data larger than RAM.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">An alternative is to merge the lists in pairs: L0 with L1, L2 with L3, and so on, then merge the results in pairs, like the top half of merge sort. What does that cost, and when would you prefer it?</span></summary>
+  <div class="a"><p>Each round of pairwise merging touches all N items and halves the number of lists, so there are log<sub>2</sub> k rounds: O(N log k), the same as the heap. It needs no heap and has good cache behaviour on in-memory arrays. The heap version wins when the data is on disk or arriving over the network, because it makes a <em>single</em> pass. Pairwise merging makes log<sub>2</sub> k passes, which for 64 files on disk means reading and writing 1.9 TB six times. Same Big-O, very different bill. The lesson generalises: Big-O counts operations, but in systems you must also count passes over slow storage.</p></div>
+</details>
+
+<div class="misfit" id="ff-heap-kway-unsorted">
+  <p class="misfit-head"><span>Looks like it fits</span>A k-way merge over inputs that are only roughly sorted</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Kinesis shards, per-host log files and per-partition exports are “in time order”, and a heap of heads is cheap.</dd>
+    <dt class="fail">Why it fails</dt><dd>The merge relies on each list’s head being its smallest remaining item. If one input has a single out-of-order item, the heap emits it late and nothing complains: the output simply is not sorted.</dd>
+    <dt>Breaking input</dt><dd><code>heapq.merge([1, 5, 3], [2, 4])</code> returns <code>[1, 2, 4, 5, 3]</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Sort each input first if the data is finite. For streams ordered by arrival rather than event time, buffer with a bounded lateness and emit up to a watermark (the “Can we just merge the shards?” call box below).</dd>
+    <dt>Tell-tale sign</dt><dd>“Mostly sorted”, “ordered by arrival”, “sequence number”, when the merge key is an event timestamp.</dd>
+  </dl>
+</div>
+
+<h2 id="median">Running median: two heaps facing each other</h2>
+
+<p><strong>Problem (LeetCode 295).</strong> Numbers arrive one at a time. After each, report the median of everything seen so far. Real versions: a dashboard showing median latency since deploy, or the middle bid in an order book.</p>
+
+<p>The Organise move: the median is the boundary between the lower half and the upper half. We need the largest of the lower half and the smallest of the upper half, fast, while items keep arriving. “The largest of a set, updated often” is a max-heap. “The smallest of a set” is a min-heap. So keep two heaps whose tops face each other across the middle.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 360" role="img" aria-label="Seen values in sorted order, split into a lower half held in a max-heap and an upper half held in a min-heap. The median is read from the two tops. After adding 6, the halves rebalance and the median becomes 5.5.">
+      <defs>
+        <marker id="dsa-heaps-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">Two heaps around the median</text>
+      <text x="16" y="50" class="t-small t-muted">values drawn in sorted order for clarity · each heap only knows its own top</text>
+
+      <!-- row 1 labels -->
+      <text x="16" y="118" class="t-small t-muted">seen: 2 5 8 1 9 3 7</text>
+      <rect x="225" y="64" width="220" height="26" rx="6" class="box-accent"/>
+      <text x="335" y="82" text-anchor="middle" class="t-small t-accent">low: max-heap, top 5, size 4</text>
+      <rect x="495" y="64" width="220" height="26" rx="6" class="box-drill"/>
+      <text x="605" y="82" text-anchor="middle" class="t-small t-drill">high: min-heap, top 7, size 3</text>
+
+      <!-- row 1 cells: x start 250, width 50 -->
+      <rect x="250" y="100" width="50" height="44" class="box-accent"/><text x="275" y="127" text-anchor="middle">1</text>
+      <rect x="300" y="100" width="50" height="44" class="box-accent"/><text x="325" y="127" text-anchor="middle">2</text>
+      <rect x="350" y="100" width="50" height="44" class="box-accent"/><text x="375" y="127" text-anchor="middle">3</text>
+      <rect x="400" y="100" width="50" height="44" class="box-accent"/><text x="425" y="127" text-anchor="middle" class="t-accent">5</text>
+      <rect x="500" y="100" width="50" height="44" class="box-drill"/><text x="525" y="127" text-anchor="middle" class="t-drill">7</text>
+      <rect x="550" y="100" width="50" height="44" class="box-drill"/><text x="575" y="127" text-anchor="middle">8</text>
+      <rect x="600" y="100" width="50" height="44" class="box-drill"/><text x="625" y="127" text-anchor="middle">9</text>
+      <line x1="475" y1="96" x2="475" y2="150" class="edge-strong dashed"/>
+      <text x="740" y="127" class="t-body">median = 5</text>
+      <text x="740" y="145" class="t-small t-muted">low has one extra</text>
+
+      <!-- step label -->
+      <text x="16" y="200" class="t-small">add(6):</text>
+      <text x="16" y="218" class="t-small t-muted">push 6 into low,</text>
+      <text x="16" y="234" class="t-small t-muted">move low's top (6)</text>
+      <text x="16" y="250" class="t-small t-muted">to high; sizes 4 and 4</text>
+
+      <!-- row 2 cells -->
+      <rect x="250" y="200" width="50" height="44" class="box-accent"/><text x="275" y="227" text-anchor="middle">1</text>
+      <rect x="300" y="200" width="50" height="44" class="box-accent"/><text x="325" y="227" text-anchor="middle">2</text>
+      <rect x="350" y="200" width="50" height="44" class="box-accent"/><text x="375" y="227" text-anchor="middle">3</text>
+      <rect x="400" y="200" width="50" height="44" class="box-accent"/><text x="425" y="227" text-anchor="middle" class="t-accent">5</text>
+      <rect x="500" y="200" width="50" height="44" class="box-drill"/><text x="525" y="227" text-anchor="middle" class="t-drill">6</text>
+      <rect x="550" y="200" width="50" height="44" class="box-drill"/><text x="575" y="227" text-anchor="middle">7</text>
+      <rect x="600" y="200" width="50" height="44" class="box-drill"/><text x="625" y="227" text-anchor="middle">8</text>
+      <rect x="650" y="200" width="50" height="44" class="box-drill"/><text x="675" y="227" text-anchor="middle">9</text>
+      <line x1="475" y1="196" x2="475" y2="250" class="edge-strong dashed"/>
+      <text x="740" y="227" class="t-body">median = 5.5</text>
+      <text x="740" y="245" class="t-small t-muted">equal sizes: average</text>
+
+      <!-- invariants -->
+      <rect x="250" y="286" width="460" height="52" rx="8" class="box"/>
+      <text x="480" y="308" text-anchor="middle" class="t-small">1. order: every value in low ≤ every value in high</text>
+      <text x="480" y="326" text-anchor="middle" class="t-small">2. balance: size(low) − size(high) is 0 or 1</text>
+    </svg>
+  </div>
+  <figcaption><b>The median lives at the gap between the two tops.</b> Keep the order invariant (low below high) and the balance invariant (sizes differ by at most one, low may be bigger), and the median is either low’s top or the average of both tops. Each add is a constant number of heap operations, O(log n).</figcaption>
+</figure>
+
+<ol class="trace">
+  <li><span class="tag">V</span> Two heaps. To add x: put it in whichever heap is smaller, so the sizes stay balanced.</li>
+  <li class="wrong"><span class="tag">E</span> Small case: low = {1}, high = {5}. Add 10. Sizes are equal, so 10 goes to low. Now low = {1, 10}, its top is 10, and the “median” reported is 10. The true median of {1, 5, 10} is 5. Balancing by size alone broke the <em>order</em> invariant.</li>
+  <li class="aha"><span class="tag">O</span> Two invariants need two repairs. Route every new value through low first, then move low’s maximum to high: that guarantees order, because whatever crosses is the largest thing on the low side. Then fix balance: if high is now bigger, move its minimum back to low.</li>
+  <li><span class="tag">E</span> Replay: low = {1}, high = {5}. Add 10: low = {1, 10}, move 10 to high: low = {1}, high = {5, 10}. High is bigger, move 5 back: low = {1, 5}, high = {10}. Median = top of low = 5. Correct.</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+
+
+class MedianFinder:
+    """Two heaps around the middle.
+
+    Invariants after every add:
+      1. every value in low &lt;= every value in high   (order)
+      2. len(low) == len(high) or len(low) == len(high) + 1   (balance)
+    low is a max-heap (stored negated), high is a min-heap.
+    """
+
+    def __init__(self) -&gt; None:
+        self.low: list[int] = []     # negated values: -low[0] is the max of the lower half
+        self.high: list[int] = []
+
+    def add(self, x: int) -&gt; None:
+        # Route through low so the order invariant holds, then rebalance.
+        heapq.heappush(self.low, -x)
+        heapq.heappush(self.high, -heapq.heappop(self.low))
+        if len(self.high) &gt; len(self.low):
+            heapq.heappush(self.low, -heapq.heappop(self.high))
+
+    def median(self) -&gt; float:
+        if len(self.low) &gt; len(self.high):
+            return float(-self.low[0])
+        return (-self.low[0] + self.high[0]) / 2
+
+
+if __name__ == "__main__":
+    m = MedianFinder()
+    m.add(1); m.add(2)
+    assert m.median() == 1.5
+    m.add(3)
+    assert m.median() == 2.0
+    rng = random.Random(11)
+    for _ in range(300):
+        m, seen = MedianFinder(), []
+        for _ in range(rng.randint(1, 30)):
+            x = rng.randint(-10, 10)
+            m.add(x)
+            seen.append(x)
+            s, n = sorted(seen), len(seen)
+            want = s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+            assert m.median() == want
+            assert 0 &lt;= len(m.low) - len(m.high) &lt;= 1
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class RunningMedian {
+
+    // Invariants: max(low) &lt;= min(high); low.size() == high.size() or high.size() + 1.
+    static final class MedianFinder {
+        private final PriorityQueue&lt;Integer&gt; low = new PriorityQueue&lt;&gt;(Collections.reverseOrder());
+        private final PriorityQueue&lt;Integer&gt; high = new PriorityQueue&lt;&gt;();
+
+        void add(int x) {
+            low.offer(x);
+            high.offer(low.poll());          // largest of the lower half moves up
+            if (high.size() &gt; low.size()) low.offer(high.poll());
+        }
+
+        double median() {
+            if (low.size() &gt; high.size()) return low.peek();
+            return ((long) low.peek() + high.peek()) / 2.0;   // long: avoid int overflow
+        }
+
+        int imbalance() { return low.size() - high.size(); }
+    }
+
+    public static void main(String[] args) {
+        MedianFinder m = new MedianFinder();
+        m.add(1); m.add(2);
+        check(m.median() == 1.5);
+        m.add(3);
+        check(m.median() == 2.0);
+        Random rng = new Random(11);
+        for (int t = 0; t &lt; 300; t++) {
+            MedianFinder f = new MedianFinder();
+            List&lt;Integer&gt; seen = new ArrayList&lt;&gt;();
+            int len = 1 + rng.nextInt(30);
+            for (int i = 0; i &lt; len; i++) {
+                int x = rng.nextInt(21) - 10;
+                f.add(x);
+                seen.add(x);
+                List&lt;Integer&gt; s = new ArrayList&lt;&gt;(seen);
+                Collections.sort(s);
+                int n = s.size();
+                double want = n % 2 == 1 ? s.get(n / 2) : (s.get(n / 2 - 1) + s.get(n / 2)) / 2.0;
+                check(f.median() == want);
+                check(f.imbalance() == 0 || f.imbalance() == 1);
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The “route through low, then rebalance” version costs up to three heap operations per add, which is still O(log n), and it is easy to get right under pressure. The Java version casts to <code>long</code> before adding the two tops: <code>Integer.MAX_VALUE + Integer.MAX_VALUE</code> overflows an <code>int</code>. The randomised test checks both invariants, not just the answer, after every add; checking invariants directly finds bugs earlier than checking outputs.</p>
+
+<div class="misfit" id="ff-heap-window-median">
+  <p class="misfit-head"><span>Looks like it fits</span>The two-heap running median for a sliding-window median</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>LeetCode 480 (the median of every window of size k) reads like LeetCode 295 with a window, and the two heaps are already written.</dd>
+    <dt class="fail">Why it fails</dt><dd>Items must now <em>leave</em>, and a heap can only remove its top. The departing value is usually buried inside low or high, so the heaps keep counting values that are no longer in the window.</dd>
+    <dt>Breaking input</dt><dd><code>[1, 2, 3, 4]</code>, k = 3: after the first window, low holds {1, 2} with top 2, so the departing 1 is buried. Without deletions the second answer is the median of {1, 2, 3, 4}, 2.5; the window <code>[2, 3, 4]</code> has median 3.</dd>
+    <dt class="instead">Use instead</dt><dd>Lazy deletion (record departed values in a map, discard them when they surface at a top, and track the real sizes separately from the heap lengths), or an ordered multiset: Java <code>TreeMap</code> of counts; in Python, the third-party <code>sortedcontainers.SortedList</code>, which is not in the standard library.</dd>
+    <dt>Tell-tale sign</dt><dd>“Window”, “last k”, “remove”, “expire”: anything that deletes values other than a heap’s top.</dd>
+  </dl>
+</div>
+
+<h2 id="scheduling">Scheduling: the best available item, repeatedly</h2>
+
+<p>Many heap problems are the same loop in different clothes: <em>some items become available over time; repeatedly take the best available one</em>. The heap holds the available items. A second structure (a sorted list, a queue, a clock) decides when items become available. Spot the two structures and the code writes itself.</p>
+
+<h3 id="task-scheduler">Task scheduler: let the extreme decide</h3>
+
+<p><strong>Problem (LeetCode 621).</strong> CPU tasks are letters; identical tasks must be at least n time units apart; each unit runs one task or idles. Find the minimum total time. Example: tasks <code>AAABBB</code>, n = 2 gives 8: <code>A B _ A B _ A B</code>.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Output is a number of time units, not the schedule. The order of tasks is ours to choose.</li>
+  <li><span class="tag">L</span> Only As: <code>AAA</code>, n = 2 → <code>A _ _ A _ _ A</code> = 7. Nothing we do can beat that: the As alone force it. With <code>AAABBB</code>, the Bs fit into the gaps, and the last frame gets one extra slot: 8.</li>
+  <li class="aha"><span class="tag">O</span> <b>Extremes move:</b> the most frequent task decides the skeleton. With f = the highest count, there are f − 1 full frames of length n + 1, plus a final frame holding one copy of each task that has count f. If there are m such tasks: <code>(f − 1)(n + 1) + m</code>.</li>
+  <li class="wrong"><span class="tag">V</span> So the answer is <code>(f − 1)(n + 1) + m</code>.</li>
+  <li><span class="tag">E</span> Counterexample hunt: <code>AABBCCDD</code>, n = 1. Formula: (2 − 1)(1 + 1) + 4 = 6. But there are 8 tasks and each takes one unit, so the answer is at least 8. When the other tasks overflow the gaps, the frames stretch and there is no idling at all.</li>
+  <li><span class="tag">D</span> Answer: <code>max(len(tasks), (f − 1)(n + 1) + m)</code>. Linear in the number of tasks. Both terms are lower bounds (every task needs a slot; the most frequent task needs its frames), and the greedy schedule always achieves the larger one.</li>
+</ol>
+
+<p>A formula is fast but fragile; a simulation is slower but generalises (different durations, priorities, tasks arriving later). The simulation uses two structures: a max-heap of remaining counts for tasks that may run now, and a FIFO queue of tasks cooling down with the time they become available. Each tick, run the available task with the most copies left. Running the most-loaded task first is the greedy choice; the randomised test below checks both the formula and the simulation against an exhaustive search over schedules.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+from collections import Counter, deque
+
+
+def least_interval_formula(tasks: list[str], n: int) -&gt; int:
+    """Extremes move: the most frequent task decides the skeleton.
+
+    With f = highest frequency and m = number of tasks having it, the
+    frames "A _ _ A _ _ A" need (f - 1) * (n + 1) + m slots. If the other
+    tasks overflow the gaps, there is no idling at all and the answer is len(tasks).
+    """
+    counts = Counter(tasks)
+    f = max(counts.values())
+    m = sum(1 for c in counts.values() if c == f)
+    return max(len(tasks), (f - 1) * (n + 1) + m)
+
+
+def least_interval_sim(tasks: list[str], n: int) -&gt; int:
+    """Greedy simulation: always run the available task with the most copies left.
+
+    heap: max-heap (negated) of remaining counts for tasks that can run now.
+    cooling: FIFO of (remaining count, time it becomes available again).
+    """
+    heap = [-c for c in Counter(tasks).values()]
+    heapq.heapify(heap)
+    cooling: deque[tuple[int, int]] = deque()
+    time = 0
+    while heap or cooling:
+        time += 1
+        if heap:
+            left = -heapq.heappop(heap) - 1
+            if left:
+                cooling.append((left, time + n))
+        # else: nothing available, this tick is idle
+        if cooling and cooling[0][1] == time:
+            heapq.heappush(heap, -cooling.popleft()[0])
+    return time
+
+
+def least_interval_brute(tasks: list[str], n: int) -&gt; int:
+    """BFS over (remaining, cooldown) states, one tick per edge. Tiny inputs only."""
+    counts = sorted(Counter(tasks).values())
+    start = tuple((c, 0) for c in counts)
+    frontier, seen, t = [start], {start}, 0
+    while frontier:
+        nxt = []
+        for state in frontier:
+            if all(c == 0 for c, _ in state):
+                return t
+            tick = tuple((c, max(cd - 1, 0)) for c, cd in state)
+            moves = [tick]                                   # idle
+            for i, (c, cd) in enumerate(state):
+                if c &gt; 0 and cd == 0:
+                    s = list(tick)
+                    s[i] = (c - 1, n)
+                    moves.append(tuple(s))
+            for s in moves:
+                if s not in seen:
+                    seen.add(s)
+                    nxt.append(s)
+        frontier, t = nxt, t + 1
+    raise AssertionError("unreachable")
+
+
+if __name__ == "__main__":
+    assert least_interval_formula(list("AAABBB"), 2) == 8      # A B _ A B _ A B
+    assert least_interval_formula(list("ACABDB"), 1) == 6
+    assert least_interval_formula(list("AAABBB"), 3) == 10
+    assert least_interval_formula(list("AAABBB"), 0) == 6
+    rng = random.Random(2)
+    for _ in range(400):
+        tasks = [rng.choice("ABC") for _ in range(rng.randint(1, 7))]
+        n = rng.randint(0, 3)
+        want = least_interval_brute(tasks, n)
+        assert least_interval_formula(tasks, n) == want, (tasks, n)
+        assert least_interval_sim(tasks, n) == want, (tasks, n)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class TaskScheduler {
+
+    // Skeleton from the most frequent task: (f - 1) * (n + 1) + m, never less than the task count.
+    static int leastIntervalFormula(char[] tasks, int n) {
+        int[] cnt = new int[26];
+        for (char c : tasks) cnt[c - 'A']++;
+        int f = 0, m = 0;
+        for (int c : cnt) f = Math.max(f, c);
+        for (int c : cnt) if (c == f) m++;
+        return Math.max(tasks.length, (f - 1) * (n + 1) + m);
+    }
+
+    // Greedy simulation: run the available task with the most copies left.
+    static int leastIntervalSim(char[] tasks, int n) {
+        int[] cnt = new int[26];
+        for (char c : tasks) cnt[c - 'A']++;
+        PriorityQueue&lt;Integer&gt; heap = new PriorityQueue&lt;&gt;(Collections.reverseOrder());
+        for (int c : cnt) if (c &gt; 0) heap.offer(c);
+        ArrayDeque&lt;int[]&gt; cooling = new ArrayDeque&lt;&gt;();   // {remaining, availableAt}
+        int time = 0;
+        while (!heap.isEmpty() || !cooling.isEmpty()) {
+            time++;
+            if (!heap.isEmpty()) {
+                int left = heap.poll() - 1;
+                if (left &gt; 0) cooling.addLast(new int[]{left, time + n});
+            }
+            if (!cooling.isEmpty() &amp;&amp; cooling.peekFirst()[1] == time) heap.offer(cooling.pollFirst()[0]);
+        }
+        return time;
+    }
+
+    public static void main(String[] args) {
+        check(leastIntervalFormula("AAABBB".toCharArray(), 2) == 8);
+        check(leastIntervalSim("AAABBB".toCharArray(), 2) == 8);
+        check(leastIntervalFormula("ACABDB".toCharArray(), 1) == 6);
+        check(leastIntervalSim("AAABBB".toCharArray(), 0) == 6);
+        Random rng = new Random(2);
+        for (int t = 0; t &lt; 2000; t++) {        // the two methods must agree
+            char[] tasks = new char[1 + rng.nextInt(12)];
+            for (int i = 0; i &lt; tasks.length; i++) tasks[i] = (char) ('A' + rng.nextInt(4));
+            int n = rng.nextInt(4);
+            check(leastIntervalFormula(tasks, n) == leastIntervalSim(tasks, n));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The Python brute force is a breadth-first search over states (copies left and cooldown left for each task type), one tick per step, so the first time it reaches “nothing left” is the true minimum. It is exponential and only usable on tiny inputs, which is exactly what a test oracle should be. The cooling queue stays sorted by availability time for free, because tasks enter it in time order: a plain FIFO is enough, no second heap needed.</p>
+
+<details class="think">
+  <summary><span class="q">Why is a FIFO queue enough for the cooling tasks, when the general pattern often needs a second heap keyed by time?</span></summary>
+  <div class="a"><p>Every task that enters cooldown waits exactly n ticks, and tasks enter in increasing time order. So they leave in the same order they entered: a queue is already sorted by release time. If cooldowns differed per task (say, task-specific rate limits), the release times would interleave and you would need a min-heap keyed by release time. Noticing when a structure is sorted for free is a recurring way to drop a log factor.</p></div>
+</details>
+
+<div class="misfit" id="ff-heap-task-any">
+  <p class="misfit-head"><span>Looks like it fits</span>Run any task that is off cooldown (first in alphabetical or arrival order)</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The cooldown is the visible constraint, so a scheduler that respects it and never idles while something is ready looks optimal.</dd>
+    <dt class="fail">Why it fails</dt><dd>Which ready task you run matters. Spending slots on tasks with few copies leaves the most frequent task to bunch up at the end, where only idle slots can separate its copies.</dd>
+    <dt>Breaking input</dt><dd><code>ABB</code>, n = 1: alphabetical order runs <code>A B _ B</code> = 4; most-copies-first runs <code>B A B</code> = 3.</dd>
+    <dt class="instead">Use instead</dt><dd>A max-heap of remaining counts (run the ready task with the most copies left), or the formula.</dd>
+    <dt>Tell-tale sign</dt><dd>Uneven counts. The extreme, the most frequent task, controls the answer, so the choice rule must look at it.</dd>
+  </dl>
+</div>
+
+<h3 id="ipo">IPO: release by capital, pick by profit</h3>
+
+<p><strong>Problem (LeetCode 502).</strong> You start with capital w. Each project i needs <code>capital[i]</code> to start and adds <code>profits[i]</code> to your capital when done (you do not spend the capital). You may do at most k projects, one at a time. Maximise the final capital.</p>
+
+<ol class="trace">
+  <li class="wrong"><span class="tag">V</span> Take the project with the highest profit. But it may be unaffordable now, and doing smaller ones first might never reach it in k steps.</li>
+  <li class="wrong"><span class="tag">V</span> Take the cheapest project. Example: w = 0, projects (capital 0, profit 1) and (capital 0, profit 100), k = 1. Cheapest-first may pick the profit-1 project. Wrong.</li>
+  <li class="aha"><span class="tag">O</span> Among the projects you can afford <em>right now</em>, take the most profitable. Capital never decreases, so a project that is affordable stays affordable: the set of choices only grows. That monotonicity is the whole trick. Sort projects by capital and keep a pointer: everything left of the pointer is affordable and sits in a max-heap of profits.</li>
+  <li><span class="tag">E</span> <b>Exchange argument</b> (see <a href="dsa-greedy.html">Greedy &amp; the exchange argument</a>): suppose an optimal plan’s first pick is some affordable project B with less profit than the best affordable project A. If the plan uses A later, swap the two: doing A first gives at least as much capital at every step, so everything after stays affordable. If the plan never uses A, replace B with A: more capital at every later step. Either way, starting with A is no worse.</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+
+
+def max_capital(k: int, w: int, profits: list[int], capital: list[int]) -&gt; int:
+    """Two heaps in disguise: projects sorted by capital, and a max-heap of affordable profits.
+
+    Invariant: before each pick, `ready` holds the profit of every unpicked
+    project whose capital requirement is &lt;= w. Capital only grows, so a project
+    once affordable stays affordable and is pushed exactly once.
+    """
+    projects = sorted(zip(capital, profits))
+    ready: list[int] = []
+    i = 0
+    for _ in range(k):
+        while i &lt; len(projects) and projects[i][0] &lt;= w:
+            heapq.heappush(ready, -projects[i][1])
+            i += 1
+        if not ready:
+            break                       # nothing affordable, and capital cannot grow
+        w += -heapq.heappop(ready)
+    return w
+
+
+def brute(k: int, w: int, profits: list[int], capital: list[int]) -&gt; int:
+    best = w
+    def go(left: int, cur: int, used: frozenset) -&gt; None:
+        nonlocal best
+        best = max(best, cur)
+        if left == 0:
+            return
+        for j in range(len(profits)):
+            if j not in used and capital[j] &lt;= cur:
+                go(left - 1, cur + profits[j], used | {j})
+    go(k, w, frozenset())
+    return best
+
+
+if __name__ == "__main__":
+    assert max_capital(2, 0, [1, 2, 3], [0, 1, 1]) == 4
+    assert max_capital(3, 0, [1, 2, 3], [0, 1, 2]) == 6
+    assert max_capital(1, 0, [5], [1]) == 0
+    rng = random.Random(4)
+    for _ in range(500):
+        n = rng.randint(1, 6)
+        profits = [rng.randint(0, 5) for _ in range(n)]
+        capital = [rng.randint(0, 6) for _ in range(n)]
+        k, w = rng.randint(1, 4), rng.randint(0, 3)
+        assert max_capital(k, w, profits, capital) == brute(k, w, profits, capital)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.Collections;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class MaxCapital {
+
+    // Invariant: before each pick, ready holds every unpicked project with capital &lt;= w.
+    static int findMaximizedCapital(int k, int w, int[] profits, int[] capital) {
+        int n = profits.length;
+        Integer[] order = new Integer[n];
+        for (int i = 0; i &lt; n; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -&gt; Integer.compare(capital[a], capital[b]));
+        PriorityQueue&lt;Integer&gt; ready = new PriorityQueue&lt;&gt;(Collections.reverseOrder());
+        int i = 0;
+        for (int round = 0; round &lt; k; round++) {
+            while (i &lt; n &amp;&amp; capital[order[i]] &lt;= w) ready.offer(profits[order[i++]]);
+            if (ready.isEmpty()) break;
+            w += ready.poll();
+        }
+        return w;
+    }
+
+    static int brute(int left, int cur, int[] p, int[] c, boolean[] used) {
+        int best = cur;
+        if (left == 0) return best;
+        for (int j = 0; j &lt; p.length; j++) {
+            if (!used[j] &amp;&amp; c[j] &lt;= cur) {
+                used[j] = true;
+                best = Math.max(best, brute(left - 1, cur + p[j], p, c, used));
+                used[j] = false;
+            }
+        }
+        return best;
+    }
+
+    public static void main(String[] args) {
+        check(findMaximizedCapital(2, 0, new int[]{1, 2, 3}, new int[]{0, 1, 1}) == 4);
+        check(findMaximizedCapital(3, 0, new int[]{1, 2, 3}, new int[]{0, 1, 2}) == 6);
+        Random rng = new Random(4);
+        for (int t = 0; t &lt; 500; t++) {
+            int n = 1 + rng.nextInt(6);
+            int[] p = new int[n], c = new int[n];
+            for (int i = 0; i &lt; n; i++) { p[i] = rng.nextInt(6); c[i] = rng.nextInt(7); }
+            int k = 1 + rng.nextInt(4), w = rng.nextInt(4);
+            check(findMaximizedCapital(k, w, p, c) == brute(k, w, p, c, new boolean[n]));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">O(n log n) for the sort plus O(n log n) for the heap, since each project is pushed at most once. The early <code>break</code> matters: if nothing is affordable, capital cannot grow, so further rounds are pointless. The brute force tries every sequence of affordable projects, which is the definition of the problem with no cleverness.</p>
+
+<div class="misfit" id="ff-heap-ipo-topk">
+  <p class="misfit-head"><span>Looks like it fits</span>IPO as a top-k: the k most profitable projects you can afford</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Pick at most k projects to maximise profit” is the top-k cue, and filtering by capital first looks harmless.</dd>
+    <dt class="fail">Why it fails</dt><dd>Affordability is not fixed. Each finished project raises your capital and unlocks more projects, so the candidate set must be refreshed after every pick. A one-time filter freezes it at the start.</dd>
+    <dt>Breaking input</dt><dd>w = 0, k = 2, projects (capital 0, profit 1) and (capital 1, profit 5): the one-time filter sees only the first project and ends with 1. Doing it first unlocks the second: 6.</dd>
+    <dt class="instead">Use instead</dt><dd>The release-then-pick loop above: advance the capital pointer after every pick, then pop the best profit.</dd>
+    <dt>Tell-tale sign</dt><dd>Choosing an item changes which items are available. That is a scheduling loop, not a selection.</dd>
+  </dl>
+</div>
+
+<h3 id="rooms">Meeting rooms II: peak overlap, two ways</h3>
+
+<p><strong>Problem (LeetCode 253, premium; the free LeetCode 2406 is the same idea with closed intervals).</strong> Given meeting times <code>[start, end)</code>, find the minimum number of rooms so that no two meetings share a room at the same time.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Half-open intervals: a meeting ending at 10 and one starting at 10 can share a room. Output is a count.</li>
+  <li class="wrong"><span class="tag">V</span> Count the meetings that overlap with at least one other meeting, and that is how many need their own room.</li>
+  <li class="wrong"><span class="tag">L</span> <code>[1, 10), [2, 3), [4, 5)</code>. All three overlap something, so the idea says 3 rooms. But <code>[2, 3)</code> and <code>[4, 5)</code> can share one room while <code>[1, 10)</code> uses another: 2 rooms. Pairwise overlap is the wrong quantity.</li>
+  <li class="aha"><span class="tag">O</span> <b>Change the representation.</b> The right quantity is the largest number of meetings in progress <em>at the same instant</em>. Rooms needed = peak concurrency. You need at least that many (pigeonhole: k simultaneous meetings need k rooms), and that many always suffices (assign greedily in start order; when a meeting starts, fewer than peak rooms are busy).</li>
+  <li><span class="tag">V</span> Two ways to measure peak concurrency. <b>Heap:</b> process meetings by start time, keeping a min-heap of end times of rooms in use; if the earliest-ending room is free by the new start, reuse it. <b>Sweep line:</b> turn each meeting into two events, +1 at start and −1 at end, sort the events, and track the running sum.</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 430" role="img" aria-label="Five meetings drawn as bars on a time axis from 0 to 12, and below them a step chart of rooms in use. The count rises by one at each start and falls by one at each end. It peaks at 3, so 3 rooms are needed. At time 5, one meeting ends and another starts; processing the end first keeps the count at 2.">
+      <text x="16" y="30" class="t-title">Sweep line: +1 at each start, −1 at each end</text>
+      <text x="16" y="50" class="t-small t-muted">half-open meetings [start, end) · at equal times, process ends before starts</text>
+
+      <!-- meeting labels -->
+      <text x="20" y="95" class="t-small">A [1, 7)</text>
+      <text x="20" y="125" class="t-small">B [2, 5)</text>
+      <text x="20" y="155" class="t-small">C [5, 9)</text>
+      <text x="20" y="185" class="t-small">D [6, 10)</text>
+      <text x="20" y="215" class="t-small">E [8, 11)</text>
+
+      <!-- bars: x = 120 + 60 t -->
+      <rect x="180" y="80" width="360" height="20" rx="4" class="box-accent"/>
+      <rect x="240" y="110" width="180" height="20" rx="4" class="box-accent"/>
+      <rect x="420" y="140" width="240" height="20" rx="4" class="box-accent"/>
+      <rect x="480" y="170" width="240" height="20" rx="4" class="box-accent"/>
+      <rect x="600" y="200" width="180" height="20" rx="4" class="box-accent"/>
+
+      <!-- time axis -->
+      <line x1="120" y1="236" x2="840" y2="236" class="edge-strong"/>
+      <text x="120" y="254" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="180" y="254" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="240" y="254" text-anchor="middle" class="t-small t-muted">2</text>
+      <text x="300" y="254" text-anchor="middle" class="t-small t-muted">3</text>
+      <text x="360" y="254" text-anchor="middle" class="t-small t-muted">4</text>
+      <text x="420" y="254" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="480" y="254" text-anchor="middle" class="t-small t-muted">6</text>
+      <text x="540" y="254" text-anchor="middle" class="t-small t-muted">7</text>
+      <text x="600" y="254" text-anchor="middle" class="t-small t-muted">8</text>
+      <text x="660" y="254" text-anchor="middle" class="t-small t-muted">9</text>
+      <text x="720" y="254" text-anchor="middle" class="t-small t-muted">10</text>
+      <text x="780" y="254" text-anchor="middle" class="t-small t-muted">11</text>
+      <text x="840" y="254" text-anchor="middle" class="t-small t-muted">12</text>
+      <text x="866" y="240" class="t-small t-muted">t</text>
+
+      <!-- step chart: count c at y = 380 - 30c -->
+      <line x1="120" y1="290" x2="840" y2="290" class="grid-line"/>
+      <line x1="120" y1="320" x2="840" y2="320" class="grid-line"/>
+      <line x1="120" y1="350" x2="840" y2="350" class="grid-line"/>
+      <line x1="120" y1="380" x2="840" y2="380" class="grid-line"/>
+      <text x="104" y="294" text-anchor="end" class="t-small t-muted">3</text>
+      <text x="104" y="324" text-anchor="end" class="t-small t-muted">2</text>
+      <text x="104" y="354" text-anchor="end" class="t-small t-muted">1</text>
+      <text x="104" y="384" text-anchor="end" class="t-small t-muted">0</text>
+      <text x="20" y="338" class="t-small">rooms</text>
+      <text x="20" y="354" class="t-small">in use</text>
+      <path d="M120,380 H180 V350 H240 V320 H480 V290 H540 V320 H600 V290 H660 V320 H720 V350 H780 V380 H840" class="edge-drill"/>
+      <text x="570" y="280" text-anchor="middle" class="t-small t-drill">peak 3 = rooms needed</text>
+
+      <!-- t = 5 annotation -->
+      <line x1="420" y1="70" x2="420" y2="230" class="edge-accent dashed"/>
+      <line x1="420" y1="262" x2="420" y2="390" class="edge-accent dashed"/>
+      <text x="420" y="410" text-anchor="middle" class="t-small t-accent">t = 5: B’s −1 is processed before C’s +1, so the count stays at 2</text>
+    </svg>
+  </div>
+  <figcaption><b>Rooms needed is the height of the tallest step.</b> Each start lifts the count, each end lowers it, and the maximum is the answer. The tie rule at t = 5 encodes “half-open”: process −1 before +1 when times are equal. For closed intervals (where touching meetings clash), process +1 first instead.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import heapq
+import random
+
+
+def min_rooms_heap(meetings: list[tuple[int, int]]) -&gt; int:
+    """Half-open meetings [start, end). Heap holds end times of rooms in use.
+
+    Invariant: after processing meetings sorted by start, len(ends) is the
+    number of rooms opened so far, and ends[0] is the earliest a room frees up.
+    """
+    ends: list[int] = []
+    for start, end in sorted(meetings):
+        if ends and ends[0] &lt;= start:       # a room is free by now: reuse it
+            heapq.heapreplace(ends, end)
+        else:
+            heapq.heappush(ends, end)       # every room is busy: open one more
+    return len(ends)
+
+
+def min_rooms_sweep(meetings: list[tuple[int, int]]) -&gt; int:
+    """Sweep line: +1 at each start, -1 at each end; answer is the peak.
+
+    At equal times, -1 sorts before +1, so a meeting ending at 10 frees its
+    room for a meeting starting at 10 (half-open intervals).
+    """
+    events = [(s, +1) for s, _ in meetings] + [(e, -1) for _, e in meetings]
+    events.sort()
+    live = peak = 0
+    for _, delta in events:
+        live += delta
+        peak = max(peak, live)
+    return peak
+
+
+def min_rooms_brute(meetings: list[tuple[int, int]]) -&gt; int:
+    # The peak overlap always occurs at some meeting's start time.
+    return max((sum(1 for s, e in meetings if s &lt;= t &lt; e) for t, _ in meetings), default=0)
+
+
+if __name__ == "__main__":
+    assert min_rooms_heap([(0, 30), (5, 10), (15, 20)]) == 2
+    assert min_rooms_sweep([(0, 30), (5, 10), (15, 20)]) == 2
+    assert min_rooms_heap([(7, 10), (2, 4)]) == 1
+    assert min_rooms_sweep([(1, 5), (5, 9)]) == 1          # back to back: one room
+    assert min_rooms_heap([]) == 0 == min_rooms_sweep([])
+    rng = random.Random(9)
+    for _ in range(2000):
+        ms = []
+        for _ in range(rng.randint(0, 8)):
+            s = rng.randint(0, 10)
+            ms.append((s, s + rng.randint(1, 5)))
+        want = min_rooms_brute(ms)
+        assert min_rooms_heap(ms) == want == min_rooms_sweep(ms), ms
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.Random;
+
+public class MeetingRooms {
+
+    // Half-open meetings [start, end). Heap of end times of rooms in use.
+    static int minRoomsHeap(int[][] meetings) {
+        int[][] ms = meetings.clone();
+        Arrays.sort(ms, (a, b) -&gt; Integer.compare(a[0], b[0]));
+        PriorityQueue&lt;Integer&gt; ends = new PriorityQueue&lt;&gt;();
+        for (int[] m : ms) {
+            if (!ends.isEmpty() &amp;&amp; ends.peek() &lt;= m[0]) ends.poll();   // reuse the earliest-free room
+            ends.offer(m[1]);
+        }
+        return ends.size();
+    }
+
+    // Sweep line: sorted starts and sorted ends, two pointers.
+    // An end at time t is processed before a start at time t (half-open intervals).
+    static int minRoomsSweep(int[][] meetings) {
+        int n = meetings.length;
+        int[] starts = new int[n], ends = new int[n];
+        for (int i = 0; i &lt; n; i++) { starts[i] = meetings[i][0]; ends[i] = meetings[i][1]; }
+        Arrays.sort(starts);
+        Arrays.sort(ends);
+        int live = 0, peak = 0, j = 0;
+        for (int s : starts) {
+            while (ends[j] &lt;= s) { live--; j++; }    // j &lt; n is safe: some end is &gt; s
+            live++;
+            peak = Math.max(peak, live);
+        }
+        return peak;
+    }
+
+    static int brute(int[][] ms) {
+        int best = 0;
+        for (int[] m : ms) {
+            int t = m[0], c = 0;
+            for (int[] o : ms) if (o[0] &lt;= t &amp;&amp; t &lt; o[1]) c++;
+            best = Math.max(best, c);
+        }
+        return best;
+    }
+
+    public static void main(String[] args) {
+        int[][] ex = {{0, 30}, {5, 10}, {15, 20}};
+        check(minRoomsHeap(ex) == 2 &amp;&amp; minRoomsSweep(ex) == 2);
+        check(minRoomsSweep(new int[][]{{1, 5}, {5, 9}}) == 1);
+        check(minRoomsHeap(new int[0][]) == 0 &amp;&amp; minRoomsSweep(new int[0][]) == 0);
+        Random rng = new Random(9);
+        for (int t = 0; t &lt; 2000; t++) {
+            List&lt;int[]&gt; list = new ArrayList&lt;&gt;();
+            int n = rng.nextInt(9);
+            for (int i = 0; i &lt; n; i++) {
+                int s = rng.nextInt(11);
+                list.add(new int[]{s, s + 1 + rng.nextInt(5)});
+            }
+            int[][] ms = list.toArray(new int[0][]);
+            int want = brute(ms);
+            check(minRoomsHeap(ms) == want &amp;&amp; minRoomsSweep(ms) == want);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">Python’s tuple sort gives the tie rule for free: <code>(5, -1)</code> sorts before <code>(5, +1)</code>. The Java sweep uses the equivalent two-pointer form over separately sorted starts and ends; <code>ends[j] &lt;= s</code> releases rooms whose meeting ended at or before this start. Both are O(n log n) for the sort and O(n) after. The heap version has one advantage: it can tell you <em>which</em> room each meeting gets, if you store room ids alongside end times (LeetCode 2402, Meeting Rooms III, needs exactly that).</p>
+
+<div class="misfit" id="ff-heap-rooms-start">
+  <p class="misfit-head"><span>Looks like it fits</span>A heap of rooms keyed by their meeting’s start time</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Meetings are processed in start order, so keying the heap by start looks consistent, and “the room that started earliest frees up first” sounds plausible.</dd>
+    <dt class="fail">Why it fails</dt><dd>At each new meeting the question is “is any room free yet?”, and the room most likely to be free is the one that <em>ends</em> earliest. A long meeting that started first sits on top and hides a short one that has already finished.</dd>
+    <dt>Breaking input</dt><dd><code>[1, 10), [2, 3), [4, 5)</code>: at time 4 the top is the [1, 10) room, still busy, so a third room opens, although the [2, 3) room is free. The answer is 2.</dd>
+    <dt class="instead">Use instead</dt><dd>A min-heap of end times, or the +1/−1 sweep.</dd>
+    <dt>Tell-tale sign</dt><dd>The heap’s top must answer the question you ask at each step. Here the question is about ends.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-heap-rooms-ties">
+  <p class="misfit-head"><span>Looks like it fits</span>The meeting-rooms sweep, unchanged, on closed intervals</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>LeetCode 253 and 2406 tell the same story, and the 253 solution passes its own tests.</dd>
+    <dt class="fail">Why it fails</dt><dd>The tie rule encodes whether touching counts. LeetCode 253 uses half-open meetings, so <code>[1, 5)</code> and <code>[5, 9)</code> share a room: process −1 before +1. LeetCode 2406 uses closed intervals, and <code>[1, 5]</code> and <code>[5, 9]</code> overlap at 5.</dd>
+    <dt>Breaking input</dt><dd><code>[1, 5]</code> and <code>[5, 9]</code> as closed intervals: the half-open tie rule says 1 group; the answer is 2.</dd>
+    <dt class="instead">Use instead</dt><dd>The same algorithm with the opposite tie rule: process +1 before −1 at equal times for closed intervals.</dd>
+    <dt>Tell-tale sign</dt><dd>Ask in step S: “Does touching count as overlapping?” Calendar data is usually half-open, because a meeting ending at 10:00 and one starting at 10:00 do not clash.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the difference array</p>
+  <p>The sweep line has an array twin. If times are small integers (minutes in a day, seats on a train, days in a year), make an array <code>diff</code> of size T + 1, do <code>diff[start] += 1</code> and <code>diff[end] -= 1</code> for each interval, then take a running prefix sum. The prefix sum at t is the number of intervals covering t. That is O(n + T) with no sort at all. LeetCode 1094 (Car Pooling) and range-update problems (“add 5 to every element from index 3 to 9”, many times, then read the array once) are this trick. <b>Use it:</b> whenever many range updates come before one read, record only the endpoints. It is the prefix sum from <a href="dsa-arrays.html">Arrays &amp; two pointers</a> run in reverse.</p>
+</aside>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>Capacity questions are sweep lines in disguise. “How many Lambda concurrent executions do we need at peak?”, “How many DB connections are open at the worst moment?”, “Do we need more than 20 consumer slots?” The answer is never the total number of jobs; it is the peak of the +1/−1 curve. Say it that way: “The number we care about is peak concurrency, not daily volume. If we export start and end timestamps from the logs, a sort and a running sum gives the peak and the exact minute it happens.” This is Little’s Law territory too (average concurrency = arrival rate × average duration); see <a href="sys-napkin.html">Napkin math, queues &amp; latency</a>. The average tells you typical load; the sweep tells you the peak.</p>
+</aside>
+
+<h2 id="sorting">Sorting as a thinking tool</h2>
+
+<p>You will rarely implement a sort. You will constantly <em>decide to sort</em>, decide <em>by what</em>, and rely on properties of the sort you call. Those three decisions are where the skill is.</p>
+
+<h3 id="preprocess">Sort first, think second</h3>
+
+<p>Sorting costs O(n log n) and buys a lot of structure. After a sort:</p>
+<ul>
+  <li>Equal items are adjacent, so duplicates, groups and runs take one pass.</li>
+  <li>Two pointers work: pairs with a target sum, closest pair, 3Sum (see <a href="dsa-arrays.html">Arrays &amp; two pointers</a>).</li>
+  <li>Binary search works (see <a href="dsa-binary-search.html">Binary search on answers</a>).</li>
+  <li>Intervals sorted by start can only overlap their neighbours in the running merge, so overlap checks become local.</li>
+  <li>Greedy choices become “take the next one”: earliest deadline, earliest finish, smallest weight (see <a href="dsa-greedy.html">Greedy</a>).</li>
+  <li>A sorted copy of a string is a canonical key: “listen” and “silent” both sort to “eilnst”, which is how you group anagrams.</li>
+</ul>
+
+<p>So when an O(n<sup>2</sup>) brute force compares “every pair”, ask: <strong>if the input were sorted, would I only need to compare neighbours?</strong> If yes, sort and pay O(n log n). This is the Change the representation move from <a href="moves-search.html">discovery moves</a> in its cheapest form.</p>
+
+<h3 id="keys">Keys, comparators and the contract</h3>
+
+<p>Prefer a <strong>key</strong> (a function from item to something already comparable) over a <strong>comparator</strong> (a function of two items). Keys are harder to get wrong. Python’s <code>sorted(xs, key=...)</code> computes each key once; Java’s <code>Comparator.comparing(...)</code>, <code>thenComparing(...)</code> and <code>reversed()</code> build comparators out of keys without arithmetic.</p>
+
+<p>Sometimes no key is obvious and you must compare pairs. Then your comparator must behave like a real order: if a &lt; b and b &lt; c then a &lt; c (transitivity), and compare(a, b) must be the negation of compare(b, a). Break that and sorting algorithms produce garbage, or in Java’s case may throw <code>IllegalArgumentException: Comparison method violates its general contract!</code>, which TimSort raises when it happens to detect the inconsistency (not reliably on every input).</p>
+
+<div class="misfit" id="ff-heap-tolerance">
+  <p class="misfit-head"><span>Looks like it fits</span>A comparator that treats “close enough” as equal</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Timestamps from different hosts disagree by a few milliseconds, so “within 5 ms counts as simultaneous, then fall back to a sequence number” sounds like domain knowledge.</dd>
+    <dt class="fail">Why it fails</dt><dd>Equality inside a comparator must be transitive. 0 is within 5 ms of 4, and 4 is within 5 ms of 8, but 0 is not within 5 ms of 8. The sorted result now depends on the input order.</dd>
+    <dt>Breaking input</dt><dd>Times 0, 4 and 8 ms. Python’s sort with this comparator returns <code>[8, 4, 0]</code> unchanged when given <code>[8, 4, 0]</code>, because each neighbouring pair “ties”; other input orders give other outputs.</dd>
+    <dt class="instead">Use instead</dt><dd>Bucket first (<code>t // 5</code>), then compare buckets exactly. Fuzzy equality belongs in a separate grouping step, never inside a comparator.</dd>
+    <dt>Tell-tale sign</dt><dd>“Approximately”, “within”, “tolerance” anywhere near a comparator.</dd>
+  </dl>
+</div>
+
+<p><strong>Worked example (LeetCode 179, Largest Number).</strong> Arrange non-negative integers to form the largest possible number, returned as a string. <code>[3, 30, 34, 5, 9]</code> → <code>"9534330"</code>.</p>
+
+<ol class="trace">
+  <li class="wrong"><span class="tag">V</span> Sort the numbers as strings in descending lexicographic order. That gives 9, 5, 34, 30, 3 → “9534303”.</li>
+  <li class="wrong"><span class="tag">E</span> Compare the tail: “…303” versus “…330”. Putting 3 before 30 is better. Lexicographic order says “30” &gt; “3” because “3” is a prefix of “30”, but a prefix tells you nothing about which concatenation is larger.</li>
+  <li class="aha"><span class="tag">O</span> The question for any two adjacent pieces is direct: does <code>a + b</code> or <code>b + a</code> read larger? Put a first when <code>a + b &gt; b + a</code>. That is an exchange argument: in any arrangement where an adjacent pair is in the worse order, swapping them makes the number larger.</li>
+  <li><span class="tag">E</span> Is this comparator transitive? Without that, “sort with it” is meaningless. Write a + b as a number: a × 10<sup>|b|</sup> + b, where |b| is b’s digit count. Then a + b &gt; b + a rearranges to a / (10<sup>|a|</sup> − 1) &gt; b / (10<sup>|b|</sup> − 1). Each side depends on one number only, so this is a key in disguise, and a key always gives a transitive order. (The key has a lovely reading: 3 maps to 0.333…, 30 maps to 0.303030…, 34 to 0.3434…. You are comparing each number repeated forever.)</li>
+  <li><span class="tag">L</span> Edge case: <code>[0, 0]</code> produces “00”. Return “0”.</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import functools
+import itertools
+import random
+
+# 1. Multi-key sort with a key tuple: priority descending, then time ascending.
+tickets = [("t1", 2, 30), ("t2", 1, 10), ("t3", 2, 10), ("t4", 1, 20)]
+by_key = sorted(tickets, key=lambda t: (-t[1], t[2]))
+assert [t[0] for t in by_key] == ["t3", "t1", "t2", "t4"]
+
+# 2. Same result with two stable passes: sort by the LAST key first.
+# Stability guarantees the second pass keeps time order among equal priorities.
+two_pass = sorted(tickets, key=lambda t: t[2])
+two_pass = sorted(two_pass, key=lambda t: t[1], reverse=True)   # reverse=True is still stable
+assert two_pass == by_key
+
+
+# 3. A comparator that is not a key: LeetCode 179, Largest Number.
+def largest_number(nums: list[int]) -&gt; str:
+    """Put a before b when a+b &gt; b+a as strings. This order is transitive
+    (a standard exchange-argument proof), so sorting by it is valid."""
+    strs = [str(x) for x in nums]
+    def cmp(a: str, b: str) -&gt; int:
+        return -1 if a + b &gt; b + a else (1 if a + b &lt; b + a else 0)
+    strs.sort(key=functools.cmp_to_key(cmp))
+    out = "".join(strs)
+    return "0" if out[0] == "0" else out       # [0, 0] -&gt; "0", not "00"
+
+
+def largest_brute(nums: list[int]) -&gt; str:
+    best = max("".join(map(str, p)) for p in itertools.permutations(nums))
+    return str(int(best))
+
+
+# 4. Counting sort: O(n + k) when values live in a small range [0, k).
+def counting_sort(a: list[int], k: int) -&gt; list[int]:
+    count = [0] * k
+    for x in a:
+        count[x] += 1
+    return [v for v in range(k) for _ in range(count[v])]
+
+
+if __name__ == "__main__":
+    assert largest_number([10, 2]) == "210"
+    assert largest_number([3, 30, 34, 5, 9]) == "9534330"
+    assert largest_number([0, 0]) == "0"
+    rng = random.Random(8)
+    for _ in range(400):
+        nums = [rng.choice([0, 1, 3, 9, 10, 12, 30, 34, 121, 5]) for _ in range(rng.randint(1, 6))]
+        assert largest_number(nums) == largest_brute(nums), nums
+        a = [rng.randint(0, 9) for _ in range(rng.randint(0, 20))]
+        assert counting_sort(a, 10) == sorted(a)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Random;
+
+public class Sorting {
+
+    record Ticket(String id, int priority, int time) {}
+
+    // LeetCode 179: order a before b when a+b &gt; b+a.
+    static String largestNumber(int[] nums) {
+        String[] s = new String[nums.length];
+        for (int i = 0; i &lt; nums.length; i++) s[i] = String.valueOf(nums[i]);
+        Arrays.sort(s, (a, b) -&gt; (b + a).compareTo(a + b));
+        if (s[0].equals("0")) return "0";
+        return String.join("", s);
+    }
+
+    static String brute(int[] nums) {
+        List&lt;String&gt; all = new ArrayList&lt;&gt;();
+        permute(nums, 0, all);
+        String best = all.get(0);
+        for (String x : all) if (x.compareTo(best) &gt; 0) best = x;   // same length, so lexicographic = numeric
+        String trimmed = best.replaceFirst("^0+(?!$)", "");
+        return trimmed;
+    }
+
+    static void permute(int[] a, int i, List&lt;String&gt; out) {
+        if (i == a.length) {
+            StringBuilder sb = new StringBuilder();
+            for (int x : a) sb.append(x);
+            out.add(sb.toString());
+            return;
+        }
+        for (int j = i; j &lt; a.length; j++) {
+            int t = a[i]; a[i] = a[j]; a[j] = t;
+            permute(a, i + 1, out);
+            t = a[i]; a[i] = a[j]; a[j] = t;
+        }
+    }
+
+    public static void main(String[] args) {
+        // Multi-key sort with composed comparators (no subtraction anywhere).
+        List&lt;Ticket&gt; tickets = new ArrayList&lt;&gt;(List.of(
+            new Ticket("t1", 2, 30), new Ticket("t2", 1, 10),
+            new Ticket("t3", 2, 10), new Ticket("t4", 1, 20)));
+        tickets.sort(Comparator.comparingInt(Ticket::priority).reversed()
+                               .thenComparingInt(Ticket::time));
+        check(tickets.stream().map(Ticket::id).toList().equals(List.of("t3", "t1", "t2", "t4")));
+
+        // Two stable passes give the same answer: List.sort on objects is stable.
+        List&lt;Ticket&gt; twoPass = new ArrayList&lt;&gt;(tickets);
+        java.util.Collections.shuffle(twoPass, new Random(1));
+        twoPass.sort(Comparator.comparingInt(Ticket::time));
+        twoPass.sort(Comparator.comparingInt(Ticket::priority).reversed());
+        check(twoPass.equals(tickets));
+
+        check(largestNumber(new int[]{3, 30, 34, 5, 9}).equals("9534330"));
+        check(largestNumber(new int[]{0, 0}).equals("0"));
+        Random rng = new Random(8);
+        int[] pool = {0, 1, 3, 9, 10, 12, 30, 34, 121, 5};
+        for (int t = 0; t &lt; 300; t++) {
+            int[] nums = new int[1 + rng.nextInt(6)];
+            for (int i = 0; i &lt; nums.length; i++) nums[i] = pool[rng.nextInt(pool.length)];
+            check(largestNumber(nums).equals(brute(nums.clone())));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The brute force tries every permutation, so it only runs for up to six numbers; that is enough to catch an ordering mistake, because comparator bugs show up on two or three elements. <code>functools.cmp_to_key</code> is the bridge from a comparator to Python’s key-based sort. The two-pass ticket sort demonstrates stability, explained next.</p>
+
+<h3 id="stability">Stability, and why it matters at work</h3>
+
+<p>A sort is <strong>stable</strong> if items with equal keys keep their original relative order. Python’s <code>sorted</code> and <code>list.sort</code> are guaranteed stable (even with <code>reverse=True</code>). In Java, sorting objects (<code>Arrays.sort(Object[])</code>, <code>List.sort</code>, <code>Collections.sort</code>) is guaranteed stable; sorting primitive arrays uses a dual-pivot quicksort that is not stable, which does not matter because two equal <code>int</code>s are indistinguishable.</p>
+
+<p>Stability gives you multi-key sorting by passes. To sort tickets by priority, then by time within a priority, either sort once by the tuple key <code>(priority, time)</code>, or sort by time first and then by priority: the second, stable pass keeps the time order inside each priority. The rule is <strong>sort by the least important key first</strong>. Every spreadsheet and admin table that lets you click column headers to sort relies on this.</p>
+
+<p>Where it bites in practice: you merge events from two systems, sort by timestamp, and many events share a timestamp (second-resolution clocks make this common). A stable sort preserves each source’s arrival order among ties; an unstable one can reorder an “update” before the “create” it refers to. If order among ties matters, either rely on a documented stable sort or add an explicit tie-breaker (sequence number) to the key. The explicit tie-breaker is safer, because it survives someone later swapping in a different sort.</p>
+
+<h3 id="lower-bound">The n log n wall, and how to walk around it</h3>
+
+<p>Any sort that learns about the input only by comparing pairs needs about n log<sub>2</sub> n comparisons in the worst case. The reason is counting: there are n! possible orderings of n distinct items, each comparison has two outcomes, so you need at least log<sub>2</sub>(n!) comparisons to tell all orderings apart, and log<sub>2</sub>(n!) is roughly n log<sub>2</sub> n − 1.44n. That is the Bound &amp; estimate move giving a hard floor.</p>
+
+<p>The floor only applies to comparisons. If keys are small integers, you can index by them instead:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Sort</th><th>Time</th><th>Wins when</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td>Counting sort</td><td>O(n + k), k = key range</td><td>Keys are integers in a small range</td><td>Exam scores 0–100, ages, HTTP status classes</td></tr>
+    <tr><td>Radix sort (LSD)</td><td>O(d × (n + b)), d digits in base b</td><td>Fixed-width integers or strings, very large n</td><td>Sorting 10<sup>8</sup> 32-bit ids as 4 passes of 8 bits</td></tr>
+    <tr><td>Bucket sort</td><td>Expected O(n) for evenly spread input</td><td>Keys are roughly uniform over a known range</td><td>Random floats in [0, 1); LeetCode 164 (Maximum Gap)</td></tr>
+    <tr><td>Comparison sort (TimSort, quicksort, merge sort)</td><td>O(n log n)</td><td>Everything else, and whenever n is not huge</td><td>Your default</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Radix sort works only because each digit pass is a <em>stable</em> counting sort: the pass on the second digit must not undo the order the first pass established among equal second digits. That is stability again, as an engineering requirement rather than a nicety.</p>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">Note</p>
+  <p>Big-O is not the whole story in Python. <code>sorted()</code> runs in C; a counting sort written in a Python loop pays interpreter overhead per element. For a million small integers, measure before assuming the O(n) loop wins. The asymptotic argument is right; the constant factors belong to the language. In Java the gap is much smaller, and counting sort on a primitive array is usually as fast as it looks.</p>
+</aside>
+
+<div class="misfit" id="ff-heap-counting-range">
+  <p class="misfit-head"><span>Looks like it fits</span>Counting sort because the keys are integers</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>O(n + k) beats O(n log n), and “integers” is the cue people remember.</dd>
+    <dt class="fail">Why it fails</dt><dd>The k in O(n + k) is the <em>range</em> of the keys, not how many there are. The count array has one slot per possible value, used or not.</dd>
+    <dt>Breaking input</dt><dd><code>[0, 5, 1000000000]</code>: three numbers, and the count array needs 10<sup>9</sup> + 1 slots, about 4 GB as Java <code>int</code>s.</dd>
+    <dt class="instead">Use instead</dt><dd>A comparison sort for ordinary n; radix sort (a fixed number of passes over 8-bit digits) for very large n of wide integers.</dd>
+    <dt>Tell-tale sign</dt><dd>The value range in the constraints (up to 10<sup>9</sup>) dwarfs n. Counting sort wants ranges like 0–100 or lowercase letters.</dd>
+  </dl>
+</div>
+
+<h3 id="inversions">Counting inversions: a sort that measures disorder</h3>
+
+<p>An <strong>inversion</strong> is a pair of positions i &lt; j with a[i] &gt; a[j]: two items in the wrong order. A sorted array has 0; a reversed one has the maximum, n(n − 1)/2. Counting them all by checking every pair is O(n<sup>2</sup>). Merge sort can count them in O(n log n), because it already compares items across the two halves.</p>
+
+<p>The aha happens inside the merge. You are merging sorted halves L and R. When the next item to output comes from R, say R[j], it is smaller than the current L[i] and therefore smaller than every remaining item in L (they are sorted). Each of those is an inversion with R[j]. So add <code>len(L) − i</code> in one step, without visiting them. Inversions inside each half were counted by the recursive calls, and every inversion is either inside a half or across them, so nothing is missed or double counted.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def count_inversions(a: list[int]) -&gt; int:
+    """Pairs i &lt; j with a[i] &gt; a[j], in O(n log n) via merge sort.
+
+    When merging sorted halves L and R, if R[j] &lt; L[i], then R[j] is smaller
+    than L[i] and everything after it in L: that is len(L) - i inversions at once.
+    """
+    def sort(lo: int, hi: int) -&gt; int:          # sorts a[lo:hi] in place, returns inversions
+        if hi - lo &lt;= 1:
+            return 0
+        mid = (lo + hi) // 2
+        inv = sort(lo, mid) + sort(mid, hi)
+        left, right = a[lo:mid], a[mid:hi]
+        i = j = 0
+        k = lo
+        while i &lt; len(left) and j &lt; len(right):
+            if left[i] &lt;= right[j]:              # &lt;= keeps it stable and skips equal pairs
+                a[k] = left[i]; i += 1
+            else:
+                a[k] = right[j]; j += 1
+                inv += len(left) - i
+            k += 1
+        a[k:hi] = left[i:] + right[j:]
+        return inv
+
+    a = list(a)
+    return sort(0, len(a))
+
+
+def brute(a: list[int]) -&gt; int:
+    return sum(1 for i in range(len(a)) for j in range(i + 1, len(a)) if a[i] &gt; a[j])
+
+
+if __name__ == "__main__":
+    assert count_inversions([2, 4, 1, 3, 5]) == 3        # (2,1) (4,1) (4,3)
+    assert count_inversions([5, 4, 3, 2, 1]) == 10       # n(n-1)/2, the maximum
+    assert count_inversions([]) == 0
+    assert count_inversions([1, 1, 1]) == 0              # equal values are not inversions
+    rng = random.Random(6)
+    for _ in range(1000):
+        a = [rng.randint(0, 6) for _ in range(rng.randint(0, 20))]
+        assert count_inversions(a) == brute(a), a
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.Random;
+
+public class InversionCount {
+
+    // Pairs i &lt; j with a[i] &gt; a[j]. long: the count can reach n(n-1)/2, which overflows int once n &gt; 65,536.
+    static long countInversions(int[] input) {
+        int[] a = input.clone();
+        return sort(a, new int[a.length], 0, a.length);
+    }
+
+    static long sort(int[] a, int[] buf, int lo, int hi) {
+        if (hi - lo &lt;= 1) return 0;
+        int mid = (lo + hi) &gt;&gt;&gt; 1;
+        long inv = sort(a, buf, lo, mid) + sort(a, buf, mid, hi);
+        int i = lo, j = mid, k = lo;
+        while (i &lt; mid &amp;&amp; j &lt; hi) {
+            if (a[i] &lt;= a[j]) buf[k++] = a[i++];
+            else { buf[k++] = a[j++]; inv += mid - i; }   // a[j] beats every remaining left element
+        }
+        while (i &lt; mid) buf[k++] = a[i++];
+        while (j &lt; hi) buf[k++] = a[j++];
+        System.arraycopy(buf, lo, a, lo, hi - lo);
+        return inv;
+    }
+
+    static long brute(int[] a) {
+        long c = 0;
+        for (int i = 0; i &lt; a.length; i++)
+            for (int j = i + 1; j &lt; a.length; j++) if (a[i] &gt; a[j]) c++;
+        return c;
+    }
+
+    public static void main(String[] args) {
+        check(countInversions(new int[]{2, 4, 1, 3, 5}) == 3);
+        check(countInversions(new int[]{5, 4, 3, 2, 1}) == 10);
+        check(countInversions(new int[]{1, 1, 1}) == 0);
+        Random rng = new Random(6);
+        for (int t = 0; t &lt; 1000; t++) {
+            int[] a = new int[rng.nextInt(21)];
+            for (int i = 0; i &lt; a.length; i++) a[i] = rng.nextInt(7);
+            check(countInversions(a) == brute(a));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The comparison is <code>&lt;=</code>, not <code>&lt;</code>: on a tie, take from the left. That keeps the merge stable and ensures equal values are not counted as inversions. Change it to <code>&lt;</code> and the test with <code>[1, 1, 1]</code> fails, which is precisely why that case is there. The Java count is a <code>long</code>: n(n − 1)/2 exceeds the <code>int</code> range once n passes 65,536.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: inversions measure how much two rankings disagree</p>
+  <p>Take two rankings of the same items (yesterday’s and today’s search results, the old and new model’s top 100, two reviewers’ priority orders). Write items in the order of ranking A and replace each by its position in ranking B. The number of inversions is the <strong>Kendall tau distance</strong>: the number of pairs the two rankings order differently. It is the standard way to say “how much did the ranking change?” with one number, computed in O(n log n) by the code above. <b>Use it:</b> when someone asks whether a recommender or search change “reordered things a lot”, count discordant pairs instead of eyeballing two lists.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Insertion sort does exactly one swap per inversion. What does that tell you about when insertion sort is a good choice?</span></summary>
+  <div class="a"><p>Its running time is O(n + I), where I is the number of inversions. On nearly sorted data (few items out of place) I is small and insertion sort is close to linear. That is why practical sorts use it: TimSort (Python, and Java for objects) looks for already-sorted runs and uses insertion sort on short stretches, so nearly sorted input, which is common in real data such as logs appended roughly in time order, sorts much faster than n log n would suggest.</p></div>
+</details>
+
+<div class="misfit" id="ff-heap-min-swaps">
+  <p class="misfit-head"><span>Looks like it fits</span>Inversion count as “minimum swaps to sort”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Inversions measure disorder, and insertion sort does exactly one swap per inversion.</dd>
+    <dt class="fail">Why it fails</dt><dd>That holds for <em>adjacent</em> swaps only. When any two elements may be swapped, one swap can fix many inversions at once.</dd>
+    <dt>Breaking input</dt><dd><code>[3, 2, 1]</code> has 3 inversions, but one swap (3 with 1) sorts it.</dd>
+    <dt class="instead">Use instead</dt><dd>For swaps of any two distinct values, split the permutation into cycles: minimum swaps = n − (number of cycles). Keep inversions for adjacent swaps, bubble-sort counts and Kendall tau.</dd>
+    <dt>Tell-tale sign</dt><dd>Read the allowed move: “swap adjacent elements” means inversions; “swap any two” means cycles.</dd>
+  </dl>
+</div>
+
+<h2 id="intervals">Intervals: four templates</h2>
+
+<p>An interval problem gives you ranges, such as booking slots, maintenance windows, IP ranges or shard key ranges, and asks you to combine, compare or choose among them. Almost all of them reduce to one overlap test and four templates.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">The one overlap test</p>
+  <p>Closed intervals [a, b] and [c, d] overlap exactly when <code>max(a, c) ≤ min(b, d)</code>: the later start is no later than the earlier end. For half-open intervals [a, b) and [c, d), use strict &lt;. When they overlap, the overlap itself is <code>[max(a, c), min(b, d)]</code>. There are six ways two intervals can sit relative to each other (before, after, overlapping on the left, on the right, containing, contained). Do not write six cases. This one test covers all of them, and writing it the short way is how you avoid off-by-one bugs.</p>
+</aside>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Template</th><th>Sort by</th><th>Pass</th><th>Invariant</th><th>Problems</th></tr></thead>
+  <tbody>
+    <tr><td>Merge overlapping</td><td>Start</td><td>Extend the last merged interval or start a new one</td><td>Output is disjoint, sorted, covers everything seen; last one has the max end so far</td><td>56, 57, 759, 1288</td></tr>
+    <tr><td>Insert into sorted list</td><td>Already sorted</td><td>Copy before, absorb overlapping, copy after</td><td>Three phases, each a contiguous block</td><td>57</td></tr>
+    <tr><td>Keep the most non-overlapping</td><td>End</td><td>Take an interval if it starts after the last taken one ends</td><td>The taken set is optimal for the intervals ending so far</td><td>435, 452, 646</td></tr>
+    <tr><td>Intersect two lists</td><td>Both already sorted</td><td>Two pointers; advance whichever ends first</td><td>Everything before both pointers is fully processed</td><td>986</td></tr>
+    <tr><td>Peak overlap</td><td>Events by time</td><td>Running sum of +1/−1</td><td>Sum = intervals covering the current time</td><td>253, 1094, 2406</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="merge">Merge: the bug everyone writes once</h3>
+
+<ol class="trace">
+  <li><span class="tag">V</span> LeetCode 56. Sort by start. Walk through; if the current interval starts at or before the last merged interval’s end, they overlap, so set the last end to the current end.</li>
+  <li class="wrong"><span class="tag">L</span> <code>[[1, 10], [2, 3]]</code>. [2, 3] overlaps [1, 10], so the last end becomes 3. Output <code>[[1, 3]]</code>. We just shrank an interval: the part from 3 to 10 disappeared.</li>
+  <li class="aha"><span class="tag">E</span> The current interval can sit entirely inside the last one. The end must be <code>max(last_end, cur_end)</code>. The invariant that catches this: “the last merged interval has the largest end seen so far”. Assigning the current end does not preserve it; <code>max</code> does.</li>
+</ol>
+
+<p>Why sort by start for merging? Because then, when interval i arrives, every earlier interval starts no later than it, so the only one it can possibly touch is the most recent merged block (any earlier block ended before that block started). The invariant makes the check local.</p>
+
+<div class="misfit" id="ff-heap-merge-touching">
+  <p class="misfit-head"><span>Looks like it fits</span>A strict overlap test when merging closed intervals</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Half-open intervals (calendar meetings) use <code>start &lt; end</code>, and the habit carries over.</dd>
+    <dt class="fail">Why it fails</dt><dd>LeetCode 56 uses closed intervals: <code>[1, 2]</code> and <code>[2, 3]</code> share the point 2 and must merge. A strict test leaves them apart.</dd>
+    <dt>Breaking input</dt><dd><code>[[1, 2], [2, 3]]</code>: the strict test returns both intervals; the expected output is <code>[[1, 3]]</code>.</dd>
+    <dt class="instead">Use instead</dt><dd><code>start ≤ last_end</code> for closed intervals. For half-open ones, decide whether touching blocks should join; for a union of busy time they usually should.</dd>
+    <dt>Tell-tale sign</dt><dd>The examples include two intervals that share an endpoint. Check what the expected output does with them.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-heap-merge-by-end">
+  <p class="misfit-head"><span>Looks like it fits</span>Merging intervals sorted by end</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Sort by end” is the famous interval rule, from the selection problem.</dd>
+    <dt class="fail">Why it fails</dt><dd>The merge scan assumes nothing later starts earlier than the current block. Sorted by end, a later interval can start before blocks that are already closed, and the scan only ever looks at the last block.</dd>
+    <dt>Breaking input</dt><dd><code>[[2, 3], [1, 10]]</code> is already sorted by end; a scan that only extends ends outputs <code>[[2, 10]]</code>, losing [1, 2). Taking the minimum start does not rescue it: <code>[[1, 2], [3, 4], [0, 10]]</code> gives <code>[[1, 2], [0, 10]]</code>, although [0, 10] covers [1, 2].</dd>
+    <dt class="instead">Use instead</dt><dd>Sort by start for merging. Sort by end for selecting the most non-overlapping intervals.</dd>
+    <dt>Tell-tale sign</dt><dd>Ask what the invariant needs to be true of everything already processed. Merging needs “nothing later starts earlier”.</dd>
+  </dl>
+</div>
+
+<h3 id="choose">Choosing intervals: sort by end, and why</h3>
+
+<p>LeetCode 435 asks for the fewest removals so the rest do not overlap. Flip it: keep the <em>most</em> non-overlapping intervals; removals = n − kept. The greedy rule is to sort by end and keep each interval that starts after the last kept one ends. The proof is a classic exchange argument: the interval that ends earliest leaves the most room for everything after it, so any optimal solution can swap its first interval for this one without losing anything. Sorting by start or by length instead fails; the two false friends below give the smallest counterexamples. The full argument, and how to produce one in two minutes, is on <a href="dsa-greedy.html">Greedy &amp; the exchange argument</a>.</p>
+
+<p>LeetCode 452 (minimum arrows to burst balloons) is the same algorithm with closed intervals: balloons that touch can be burst by one arrow, so the “overlap” test is ≤ rather than &lt;. Same template, different S-step answer to “does touching count?”.</p>
+
+<div class="misfit" id="ff-heap-select-start">
+  <p class="misfit-head"><span>Looks like it fits</span>Selecting intervals by earliest start</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Merging sorts by start, and “take whatever begins first” feels like not wasting time.</dd>
+    <dt class="fail">Why it fails</dt><dd>An early start says nothing about how long the interval blocks you. The exchange argument works for the earliest <em>end</em>, because that choice leaves the most room for the rest.</dd>
+    <dt>Breaking input</dt><dd><code>[[1, 100], [2, 3], [4, 5]]</code>: earliest start keeps [1, 100] and nothing else (1); earliest end keeps [2, 3] and [4, 5] (2).</dd>
+    <dt class="instead">Use instead</dt><dd>Sort by end; keep each interval that starts at or after the last kept end.</dd>
+    <dt>Tell-tale sign</dt><dd>“Maximum number of non-overlapping”, “minimum removals”, “minimum arrows”.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-heap-select-shortest">
+  <p class="misfit-head"><span>Looks like it fits</span>Selecting the shortest intervals first</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Short intervals use less of the timeline, so packing them first sounds greedy in the right direction.</dd>
+    <dt class="fail">Why it fails</dt><dd>A short interval can sit across two longer ones that would both have fitted. Length ignores <em>where</em> the interval blocks.</dd>
+    <dt>Breaking input</dt><dd><code>[[1, 5], [4, 7], [6, 10]]</code>: shortest first takes [4, 7], which overlaps both others (1); earliest end takes [1, 5] and [6, 10] (2).</dd>
+    <dt class="instead">Use instead</dt><dd>Earliest end, with the exchange argument from <a href="dsa-greedy.html">Greedy</a>.</dd>
+    <dt>Tell-tale sign</dt><dd>Any greedy key other than the end (start, length, fewest conflicts) has counterexamples. Hunt for a small one before trusting it.</dd>
+  </dl>
+</div>
+
+<h3 id="intersect">Intersecting two schedules</h3>
+
+<p>LeetCode 986: two lists, each sorted and internally disjoint, such as the free slots of two people. Find all intersections. Two pointers, i and j. Compute the overlap of a[i] and b[j] with the one test. Then advance whichever interval <em>ends first</em>. It cannot overlap anything later in the other list: every later interval there starts after the other current interval ends, and that end is no earlier than this one’s. This is the same “discard what can no longer matter” logic as k-way merge.</p>
+
+<div class="misfit" id="ff-heap-intersect-start">
+  <p class="misfit-head"><span>Looks like it fits</span>Advancing the pointer whose interval starts first</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>In merge sort’s merge you advance the smaller head, and the start looks like an interval’s head.</dd>
+    <dt class="fail">Why it fails</dt><dd>The interval you discard must be unable to overlap anything later. An interval that starts first can end last, and still overlap the other list’s next intervals.</dd>
+    <dt>Breaking input</dt><dd>A = <code>[[0, 10]]</code>, B = <code>[[1, 2], [3, 4]]</code>: advancing by start drops [0, 10] after the first overlap and returns only [1, 2]; the answer is <code>[[1, 2], [3, 4]]</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Advance whichever interval ends first.</dd>
+    <dt>Tell-tale sign</dt><dd>One list has long intervals that each cover several intervals of the other.</dd>
+  </dl>
+</div>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from itertools import combinations
+
+
+def merge(intervals: list[list[int]]) -&gt; list[list[int]]:
+    """LeetCode 56 (closed intervals; touching ones merge).
+    Invariant: out holds disjoint merged intervals covering everything seen,
+    and out[-1] has the largest end so far."""
+    out: list[list[int]] = []
+    for s, e in sorted(intervals):
+        if out and s &lt;= out[-1][1]:          # overlaps or touches the last one
+            out[-1][1] = max(out[-1][1], e)  # max: the new one may sit inside
+        else:
+            out.append([s, e])
+    return out
+
+
+def insert(intervals: list[list[int]], new: list[int]) -&gt; list[list[int]]:
+    """LeetCode 57: intervals already sorted and disjoint. One pass, three phases."""
+    out, i, n = [], 0, len(intervals)
+    s, e = new
+    while i &lt; n and intervals[i][1] &lt; s:     # entirely before new
+        out.append(intervals[i]); i += 1
+    while i &lt; n and intervals[i][0] &lt;= e:    # overlaps new: absorb it
+        s, e = min(s, intervals[i][0]), max(e, intervals[i][1]); i += 1
+    out.append([s, e])
+    out.extend(intervals[i:])                # entirely after new
+    return out
+
+
+def erase_overlap(intervals: list[list[int]]) -&gt; int:
+    """LeetCode 435 (touching is allowed). Keep the max number of compatible
+    intervals by earliest end (greedy, exchange argument); remove the rest."""
+    kept, last_end = 0, float("-inf")
+    for s, e in sorted(intervals, key=lambda iv: iv[1]):
+        if s &gt;= last_end:
+            kept, last_end = kept + 1, e
+    return len(intervals) - kept
+
+
+def intersect(a: list[list[int]], b: list[list[int]]) -&gt; list[list[int]]:
+    """LeetCode 986: two sorted, internally disjoint lists of closed intervals."""
+    i = j = 0
+    out = []
+    while i &lt; len(a) and j &lt; len(b):
+        lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if lo &lt;= hi:
+            out.append([lo, hi])
+        if a[i][1] &lt; b[j][1]:                # the one that ends first cannot meet anything else
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+# ---- brute forces on doubled integer coordinates (x2 so touching shows up) ----
+def runs(points: set[int]) -&gt; list[list[int]]:
+    out: list[list[int]] = []
+    for p in sorted(points):
+        if out and p == out[-1][1] + 1:
+            out[-1][1] = p
+        else:
+            out.append([p, p])
+    return [[s // 2, e // 2] for s, e in out]
+
+
+def cover(ivs: list[list[int]]) -&gt; set[int]:
+    return {x for s, e in ivs for x in range(2 * s, 2 * e + 1)}
+
+
+def rand_disjoint(rng: random.Random) -&gt; list[list[int]]:
+    pts = sorted(rng.sample(range(0, 20), 2 * rng.randint(0, 4)))
+    return [[pts[i], pts[i + 1]] for i in range(0, len(pts), 2)]
+
+
+if __name__ == "__main__":
+    assert merge([[1, 3], [2, 6], [8, 10], [15, 18]]) == [[1, 6], [8, 10], [15, 18]]
+    assert merge([[1, 4], [4, 5]]) == [[1, 5]]
+    assert merge([[1, 10], [2, 3]]) == [[1, 10]]               # the max() matters
+    assert insert([[1, 3], [6, 9]], [2, 5]) == [[1, 5], [6, 9]]
+    assert erase_overlap([[1, 2], [2, 3], [3, 4], [1, 3]]) == 1
+    assert intersect([[0, 2], [5, 10]], [[1, 5]]) == [[1, 2], [5, 5]]
+    rng = random.Random(12)
+    for _ in range(1500):
+        ivs = [sorted(rng.sample(range(0, 12), 2)) for _ in range(rng.randint(0, 7))]
+        assert merge(ivs) == runs(cover(ivs)), ivs
+        base, new = rand_disjoint(rng), sorted(rng.sample(range(0, 20), 2))
+        assert insert(base, new) == runs(cover(base + [new]))
+        best = max((r for r in range(len(ivs) + 1) for c in combinations(ivs, r)
+                    if all(x[1] &lt;= y[0] or y[1] &lt;= x[0] for x, y in combinations(c, 2))),
+                   default=0)
+        assert erase_overlap(ivs) == len(ivs) - best, ivs
+        a, b = rand_disjoint(rng), rand_disjoint(rng)
+        assert intersect(a, b) == runs(cover(a) &amp; cover(b)), (a, b)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.TreeSet;
+
+public class Intervals {
+
+    static List&lt;int[]&gt; merge(int[][] intervals) {
+        int[][] iv = intervals.clone();
+        Arrays.sort(iv, (a, b) -&gt; Integer.compare(a[0], b[0]));
+        List&lt;int[]&gt; out = new ArrayList&lt;&gt;();
+        for (int[] cur : iv) {
+            if (!out.isEmpty() &amp;&amp; cur[0] &lt;= out.get(out.size() - 1)[1]) {
+                int[] last = out.get(out.size() - 1);
+                last[1] = Math.max(last[1], cur[1]);
+            } else {
+                out.add(new int[]{cur[0], cur[1]});
+            }
+        }
+        return out;
+    }
+
+    static int eraseOverlap(int[][] intervals) {
+        int[][] iv = intervals.clone();
+        Arrays.sort(iv, (a, b) -&gt; Integer.compare(a[1], b[1]));   // earliest end first
+        int kept = 0;
+        long lastEnd = Long.MIN_VALUE;
+        for (int[] cur : iv) if (cur[0] &gt;= lastEnd) { kept++; lastEnd = cur[1]; }
+        return iv.length - kept;
+    }
+
+    static List&lt;int[]&gt; intersect(int[][] a, int[][] b) {
+        List&lt;int[]&gt; out = new ArrayList&lt;&gt;();
+        int i = 0, j = 0;
+        while (i &lt; a.length &amp;&amp; j &lt; b.length) {
+            int lo = Math.max(a[i][0], b[j][0]), hi = Math.min(a[i][1], b[j][1]);
+            if (lo &lt;= hi) out.add(new int[]{lo, hi});
+            if (a[i][1] &lt; b[j][1]) i++; else j++;
+        }
+        return out;
+    }
+
+    // Brute force on doubled coordinates so that touching intervals are visible.
+    static TreeSet&lt;Integer&gt; cover(int[][] ivs) {
+        TreeSet&lt;Integer&gt; pts = new TreeSet&lt;&gt;();
+        for (int[] iv : ivs) for (int x = 2 * iv[0]; x &lt;= 2 * iv[1]; x++) pts.add(x);
+        return pts;
+    }
+
+    static List&lt;int[]&gt; runs(TreeSet&lt;Integer&gt; pts) {
+        List&lt;int[]&gt; out = new ArrayList&lt;&gt;();
+        for (int p : pts) {
+            if (!out.isEmpty() &amp;&amp; p == out.get(out.size() - 1)[1] + 1) out.get(out.size() - 1)[1] = p;
+            else out.add(new int[]{p, p});
+        }
+        for (int[] r : out) { r[0] /= 2; r[1] /= 2; }
+        return out;
+    }
+
+    static boolean same(List&lt;int[]&gt; x, List&lt;int[]&gt; y) {
+        if (x.size() != y.size()) return false;
+        for (int i = 0; i &lt; x.size(); i++) if (!Arrays.equals(x.get(i), y.get(i))) return false;
+        return true;
+    }
+
+    static int[][] randDisjoint(Random rng) {
+        int m = rng.nextInt(5);
+        TreeSet&lt;Integer&gt; pts = new TreeSet&lt;&gt;();
+        while (pts.size() &lt; 2 * m) pts.add(rng.nextInt(20));
+        Integer[] p = pts.toArray(new Integer[0]);
+        int[][] out = new int[m][];
+        for (int i = 0; i &lt; m; i++) out[i] = new int[]{p[2 * i], p[2 * i + 1]};
+        return out;
+    }
+
+    static int bestCompatible(int[][] iv) {
+        int n = iv.length, best = 0;
+        for (int mask = 0; mask &lt; (1 &lt;&lt; n); mask++) {
+            boolean ok = true;
+            for (int i = 0; i &lt; n &amp;&amp; ok; i++) for (int j = i + 1; j &lt; n &amp;&amp; ok; j++)
+                if ((mask &gt;&gt; i &amp; 1) == 1 &amp;&amp; (mask &gt;&gt; j &amp; 1) == 1
+                    &amp;&amp; !(iv[i][1] &lt;= iv[j][0] || iv[j][1] &lt;= iv[i][0])) ok = false;
+            if (ok) best = Math.max(best, Integer.bitCount(mask));
+        }
+        return best;
+    }
+
+    public static void main(String[] args) {
+        check(same(merge(new int[][]{{1, 3}, {2, 6}, {8, 10}, {15, 18}}),
+                   List.of(new int[]{1, 6}, new int[]{8, 10}, new int[]{15, 18})));
+        check(eraseOverlap(new int[][]{{1, 2}, {2, 3}, {3, 4}, {1, 3}}) == 1);
+        Random rng = new Random(12);
+        for (int t = 0; t &lt; 1500; t++) {
+            int n = rng.nextInt(8);
+            int[][] iv = new int[n][];
+            for (int i = 0; i &lt; n; i++) {
+                int x = rng.nextInt(12), y = rng.nextInt(12);
+                while (y == x) y = rng.nextInt(12);
+                iv[i] = new int[]{Math.min(x, y), Math.max(x, y)};
+            }
+            check(same(merge(iv), runs(cover(iv))));
+            check(eraseOverlap(iv) == n - bestCompatible(iv));
+            int[][] a = randDisjoint(rng), b = randDisjoint(rng);
+            TreeSet&lt;Integer&gt; both = cover(a);
+            both.retainAll(cover(b));
+            check(same(intersect(a, b), runs(both)));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) { if (!ok) throw new AssertionError("check failed"); }
+}
+</code></pre>
+</div>
+<p class="code-note">The brute force is worth stealing for your own tests. It doubles every coordinate and marks every covered integer point, so that [1, 2] and [3, 4] have a visible gap (at doubled coordinate 5) while [1, 2] and [2, 3] visibly touch. Then the union, intersection or merge is just “runs of covered points”. It is slow and obviously correct, which is what an oracle should be. The non-overlap oracle tries every subset.</p>
+
+
+<details class="think">
+  <summary><span class="q">You have the busy calendars of 6 people for a week, each a sorted list of intervals. How do you find every 30-minute slot when all six are free?</span></summary>
+  <div class="a"><p>Several workable plans. (1) Merge all busy intervals from everyone into one list (sort by start and run the merge template, or k-way merge the six sorted lists), then walk the gaps between merged busy blocks within working hours and keep gaps of at least 30 minutes. (2) Sweep line: +1 at each busy start, −1 at each busy end; free-for-everyone times are where the count is 0. (3) Convert each person to free intervals and intersect pairwise with the 986 template. Option 1 is the simplest to get right. This is the Reduce to a known problem move: “common free time” (LeetCode 759, premium) is just merge plus gaps.</p></div>
+</details>
+
+<h2 id="transfer">The same ideas in real systems</h2>
+
+<p>Everything above runs inside software you use daily. Recognising it lets you reason about that software’s behaviour (and its failure modes) from first principles.</p>
+
+<h3 id="timers">Schedulers and timers</h3>
+
+<p>Any system that says “run this later” needs the earliest pending deadline, fast, while new deadlines keep arriving. That is a min-heap keyed by time. Java’s <code>ScheduledThreadPoolExecutor</code> keeps its tasks in an internal heap-based delay queue; the worker thread waits until the head’s deadline, and wakes early if a new task with an earlier deadline arrives. Python’s <code>asyncio</code> event loop keeps <code>call_later</code> callbacks in a list managed with <code>heapq</code>. When you write a retry scheduler or a delayed-job runner yourself, the heap plus “sleep until the head is due, or until something earlier arrives” is the standard design.</p>
+
+<p>Heaps cost O(log n) per timer. That becomes a problem when you have millions of timers that are mostly cancelled before they fire, which is exactly the life of network timeouts: a request sets a timeout, the response arrives, the timeout is cancelled.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: timing wheels</p>
+  <p>George Varghese and Tony Lauck’s 1987 paper “Hashed and Hierarchical Timing Wheels” (SOSP ’87) showed how to start and stop timers in O(1). Picture a clock face with N slots and a hand that advances one slot per tick. To set a timer d ticks ahead, drop it in slot <code>(now + d) mod N</code> with a counter of how many full turns remain. Each tick, the hand visits one slot and fires the timers whose counter is zero. Cancelling is removing from a list. A <em>hierarchical</em> wheel stacks several wheels at coarser granularity (like seconds, minutes and hours hands), so long timeouts cascade into finer wheels as they get close. Netty’s <code>HashedWheelTimer</code>, Kafka’s handling of delayed requests (its “purgatory”) and the Linux kernel’s timer wheel are built on this idea. <b>Use it:</b> when someone proposes a heap or a database poll for millions of short timeouts, the trade-off to raise is precision for constant-time operations: a wheel fires timers to the nearest tick, not the nearest microsecond.</p>
+</aside>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 300" role="img" aria-label="A hashed timing wheel with 8 slots drawn as a row. The cursor is at slot 2. Timers are stored in the slot where they will fire with a count of remaining full rotations. A timer 3 ticks ahead and one 11 ticks ahead share slot 5, with rounds 0 and 1.">
+      <defs>
+        <marker id="dsa-heaps-f5-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="16" y="30" class="t-title">A hashed timing wheel (8 slots, unrolled)</text>
+      <text x="16" y="50" class="t-small t-muted">each tick the cursor moves one slot right (wrapping from 7 to 0) · r = full rotations still to wait</text>
+
+      <text x="306" y="74" text-anchor="middle" class="t-small t-accent">cursor: now</text>
+      <line x1="306" y1="80" x2="306" y2="98" class="edge-accent" marker-end="url(#dsa-heaps-f5-ah)"/>
+
+      <rect x="66" y="100" width="96" height="44" class="box"/><text x="114" y="127" text-anchor="middle">slot 0</text>
+      <rect x="162" y="100" width="96" height="44" class="box"/><text x="210" y="127" text-anchor="middle">slot 1</text>
+      <rect x="258" y="100" width="96" height="44" class="box-accent"/><text x="306" y="127" text-anchor="middle" class="t-accent">slot 2</text>
+      <rect x="354" y="100" width="96" height="44" class="box"/><text x="402" y="127" text-anchor="middle">slot 3</text>
+      <rect x="450" y="100" width="96" height="44" class="box"/><text x="498" y="127" text-anchor="middle">slot 4</text>
+      <rect x="546" y="100" width="96" height="44" class="box"/><text x="594" y="127" text-anchor="middle">slot 5</text>
+      <rect x="642" y="100" width="96" height="44" class="box"/><text x="690" y="127" text-anchor="middle">slot 6</text>
+      <rect x="738" y="100" width="96" height="44" class="box"/><text x="786" y="127" text-anchor="middle">slot 7</text>
+
+      <!-- timers: now = slot 2. +6 -> slot 0 r0; +3 -> slot 5 r0; +11 -> slot 5 r1; +0 fires now in slot 2 -->
+      <line x1="114" y1="144" x2="114" y2="166" class="edge"/>
+      <rect x="74" y="166" width="80" height="28" rx="5" class="box-2"/><text x="114" y="185" text-anchor="middle" class="t-small">+6 · r0</text>
+
+      <line x1="306" y1="144" x2="306" y2="166" class="edge-accent"/>
+      <rect x="266" y="166" width="80" height="28" rx="5" class="box-accent"/><text x="306" y="185" text-anchor="middle" class="t-small t-accent">fire now</text>
+
+      <line x1="594" y1="144" x2="594" y2="166" class="edge"/>
+      <rect x="554" y="166" width="80" height="28" rx="5" class="box-2"/><text x="594" y="185" text-anchor="middle" class="t-small">+3 · r0</text>
+      <line x1="594" y1="194" x2="594" y2="206" class="edge"/>
+      <rect x="554" y="206" width="80" height="28" rx="5" class="box-2"/><text x="594" y="225" text-anchor="middle" class="t-small">+11 · r1</text>
+
+      <text x="450" y="264" text-anchor="middle" class="t-small">insert a timer d ticks ahead: slot = (now + d) mod 8, r = d div 8 · O(1)</text>
+      <text x="450" y="282" text-anchor="middle" class="t-small t-muted">each tick: advance the cursor, fire entries with r = 0, decrement r on the rest · cancel = unlink, O(1)</text>
+    </svg>
+  </div>
+  <figcaption><b>A wheel trades precision for constant time.</b> The cursor is at slot 2. A timer 3 ticks ahead and one 11 ticks ahead both land in slot 5; the first fires on the next visit, the second one full rotation later. No timer is ever compared with another, so there is no log n. The cost is granularity: a timer can only fire on a tick.</figcaption>
+</figure>
+
+<h3 id="heavy-hitters">Heavy hitters: top-k when you cannot count everything</h3>
+
+<p>“Which 10 customer ids sent the most requests today?” If the number of distinct ids fits in memory, count them in a hash map and run a size-10 heap over the counts: that is the top-k section exactly. When the distinct keys do not fit (every IP address on the internet, every URL), you need a <strong>streaming</strong> summary.</p>
+
+<ul>
+  <li><strong>Misra–Gries</strong> (Misra and Gries, 1982) keeps k − 1 counters. A new item increments its counter if it has one, takes a free counter if there is one, and otherwise decrements every counter. Any item occurring more than n/k times is guaranteed to survive. Survivors are candidates, not answers: a second pass (or exact counting of just those keys) confirms them. With k = 2 it is the Boyer–Moore majority vote.</li>
+  <li><strong>Space-Saving</strong> (Metwally, Agrawal and El Abbadi, 2005) is a close relative used for approximate top-k: when full, the newcomer replaces the item with the smallest count, which is a min-heap (or a cleverer bucket structure) of counters.</li>
+  <li><strong>Count-Min sketch</strong> (Cormode and Muthukrishnan, 2005) estimates any item’s count from a small grid of hashed counters, never underestimating. Pair it with a size-k min-heap of the current best estimates and you have approximate top-k over an unbounded stream.</li>
+</ul>
+
+<p>Where this shows up for you: hot partition keys. A DynamoDB table or Kinesis stream throttles when one partition key takes a disproportionate share of traffic. Finding that key is a heavy-hitters question. AWS offers managed answers (CloudWatch Contributor Insights reports top contributors from logs, and has a DynamoDB integration for most-accessed keys), and the algorithmic shape behind such tools is the one above. More in <a href="sys-structures.html">Data structures inside real systems</a> and <a href="sys-aws.html">Your stack</a>.</p>
+
+<h3 id="lsm">K-way merge inside databases</h3>
+
+<p>Log-structured merge trees (LSM trees), used by RocksDB, LevelDB, Cassandra and many others, write data to memory, flush it to disk as immutable sorted files (SSTables), and periodically <strong>compact</strong> several sorted files into one. Compaction is a k-way merge: a heap over the heads of the input files, with one twist. When the same key appears in several files, the newest version wins and the older ones (and deletion markers past their lifetime) are dropped. Reads that must check several files are also merges. If you understood the k-way merge figure, you understand why compaction is sequential I/O, why it needs little memory, and why it competes with your workload for disk bandwidth. Martin Kleppmann’s <em>Designing Data-Intensive Applications</em>, chapter 3, is the best short treatment.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: “Can we just merge the shards in timestamp order?”</p>
+  <p>Someone wants one globally ordered feed from a Kinesis stream with many shards. Each shard is ordered by arrival (sequence number), not necessarily by the event’s own timestamp. A k-way merge across shards gives a global order only if (1) each shard is sorted by the timestamp you merge on, and (2) you know no earlier record is still on its way. Condition 2 is the catch: the heap cannot safely pop until <em>every</em> shard has a head, so one quiet or lagging shard stalls the whole merge. Streaming systems handle this with <strong>watermarks</strong>: a promise that no event older than T will arrive, after which you emit everything older than T. Say it as: “A heap merge gives us order, but it waits on the slowest shard. We need to decide how late an event can be and still count, then emit up to that watermark.” That turns a vague request into a latency-versus-completeness decision someone can own.</p>
+</aside>
+
+<h3 id="priority-inversion">When priorities go wrong: priority inversion</h3>
+
+<p>Priority queues assume the top item can actually run. In concurrent systems it sometimes cannot. A high-priority task waits for a lock held by a low-priority task, while a medium-priority task (which needs no lock) keeps preempting the low one. The high-priority task is effectively blocked by the medium one. This is <strong>priority inversion</strong>, and it famously caused repeated resets on NASA’s Mars Pathfinder lander in 1997; engineers fixed it by enabling priority inheritance on the mutex involved (the lock holder temporarily runs at the priority of the highest waiter) and uploading the change remotely. The general lesson for any priority scheme you design, including job queues and SQS-backed workers: priority ordering is only as good as the resources the top item depends on. The mechanics are on <a href="conc-foundations.html">Races, visibility &amp; deadlock</a>.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: explaining “why not just sort it?” to a non-engineer</p>
+  <p>“Sorting puts every item in exact order, which costs more the bigger the list gets. Most of the time we only need the next one, the most urgent ticket or the earliest deadline, so we use a structure that keeps the most urgent item on top and doesn’t bother ordering the rest. It’s like a triage nurse: she always knows who goes in next, and nobody spends time ranking patient 40 against patient 41.”</p>
+</aside>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+<p>Heap, sort and interval problems are full of rules that sound right: sort by start, take the shortest, negate for a max-heap. Each row below links to its full entry. Before trusting a greedy key or a library shortcut, find its row and run the breaking input in your head.</p>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-heap-negate-java">Negate for a max-heap in Java</a></td><td><code>-MIN_VALUE</code> overflows to itself</td><td>0 and <code>MIN_VALUE</code> → max reported as <code>MIN_VALUE</code></td><td><code>Comparator.reverseOrder()</code></td></tr>
+    <tr><td><a href="#ff-heap-array-sorted">Heap array read as sorted</a></td><td>Only the root has a known rank</td><td>push 1, 3, 2 → <code>h[1]</code> = 3</td><td>Pop, <code>nsmallest</code>, or a sorted structure</td></tr>
+    <tr><td><a href="#ff-heap-arbitrary-delete">Heap with cancellations by id</a></td><td>Finding a non-top item is a linear scan</td><td>10<sup>5</sup> cancels → ~2.5 × 10<sup>9</sup> comparisons</td><td>Lazy deletion, <code>TreeSet</code>, indexed heap</td></tr>
+    <tr><td><a href="#ff-heap-k-near-n">Size-k heap with k ≈ n</a></td><td>The heap holds nearly everything</td><td>k = 999,990 of 10<sup>6</sup></td><td>Flip to n − k + 1, or sort</td></tr>
+    <tr><td><a href="#ff-heap-quickselect-order">Quickselect for a ranked top k</a></td><td>It partitions, it does not order</td><td>top 3 of <code>[5, 1, 4, 2, 3]</code> → <code>[3, 5, 4]</code></td><td>Heap of size k, then sort k</td></tr>
+    <tr><td><a href="#ff-heap-kway-unsorted">K-way merge of roughly sorted inputs</a></td><td>Each head must be its list’s minimum</td><td><code>[1, 5, 3]</code>, <code>[2, 4]</code> → <code>[1, 2, 4, 5, 3]</code></td><td>Sort inputs, or watermark</td></tr>
+    <tr><td><a href="#ff-heap-window-median">Running-median heaps for a window</a></td><td>Heaps cannot delete buried values</td><td><code>[1, 2, 3, 4]</code>, k = 3 → 2.5, not 3</td><td>Lazy deletion or ordered multiset</td></tr>
+    <tr><td><a href="#ff-heap-task-any">Run any ready task</a></td><td>Ignores the most frequent task</td><td><code>ABB</code>, n = 1 → 4, not 3</td><td>Max-heap of remaining counts</td></tr>
+    <tr><td><a href="#ff-heap-ipo-topk">IPO as a top-k</a></td><td>Affordability changes after each pick</td><td>w = 0, (0, 1), (1, 5), k = 2 → 1, not 6</td><td>Release by capital, pick by profit</td></tr>
+    <tr><td><a href="#ff-heap-rooms-start">Rooms heap keyed by start</a></td><td>Free rooms are found by end time</td><td><code>[1, 10), [2, 3), [4, 5)</code> → 3, not 2</td><td>Heap of end times, or sweep</td></tr>
+    <tr><td><a href="#ff-heap-rooms-ties">Half-open tie rule on closed intervals</a></td><td>Touching endpoints overlap</td><td><code>[1, 5]</code>, <code>[5, 9]</code> → 1, not 2</td><td>+1 before −1 at equal times</td></tr>
+    <tr><td><a href="#ff-heap-tolerance">“Close enough” comparator</a></td><td>Equality is not transitive</td><td><code>[8, 4, 0]</code> stays <code>[8, 4, 0]</code></td><td>Bucket, then compare exactly</td></tr>
+    <tr><td><a href="#ff-heap-counting-range">Counting sort for any integers</a></td><td>Cost is the value range, not n</td><td><code>[0, 5, 10<sup>9</sup>]</code> → 10<sup>9</sup> + 1 slots</td><td>Comparison or radix sort</td></tr>
+    <tr><td><a href="#ff-heap-min-swaps">Inversions as minimum swaps</a></td><td>True for adjacent swaps only</td><td><code>[3, 2, 1]</code>: 3 inversions, 1 swap</td><td>n − number of cycles</td></tr>
+    <tr><td><a href="#ff-heap-merge-touching">Strict test merging closed intervals</a></td><td>Shared endpoints must merge</td><td><code>[[1, 2], [2, 3]]</code> stays split</td><td><code>start ≤ last_end</code></td></tr>
+    <tr><td><a href="#ff-heap-merge-by-end">Merging sorted by end</a></td><td>Later intervals can start earlier</td><td><code>[[2, 3], [1, 10]]</code> → <code>[[2, 10]]</code></td><td>Sort by start</td></tr>
+    <tr><td><a href="#ff-heap-select-start">Selecting by earliest start</a></td><td>Start says nothing about blocking</td><td><code>[[1, 100], [2, 3], [4, 5]]</code> → 1, not 2</td><td>Sort by end</td></tr>
+    <tr><td><a href="#ff-heap-select-shortest">Selecting shortest first</a></td><td>Length ignores position</td><td><code>[[1, 5], [4, 7], [6, 10]]</code> → 1, not 2</td><td>Sort by end</td></tr>
+    <tr><td><a href="#ff-heap-intersect-start">Intersect: advance by start</a></td><td>The discarded interval may still overlap</td><td><code>[[0, 10]]</code> vs <code>[[1, 2], [3, 4]]</code> loses [3, 4]</td><td>Advance whichever ends first</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: say the structure before you code</p>
+  <p>For each problem below, before writing anything, say one sentence aloud: “The heap holds ___, keyed by ___, and its top means ___.” Or, for intervals: “Sort by ___, and the invariant after each step is ___.” If you cannot fill the blanks, you are not ready to code; go back to O. Time yourself: aim for under two minutes per sentence by the end of the list.</p>
+</aside>
+
+<ul class="checklist" data-key="dsa-heaps-practice">
+  <li data-id="lc703"><a href="https://leetcode.com/problems/kth-largest-element-in-a-stream/">703. Kth Largest Element in a Stream</a> <span class="diff e">Easy</span> <span class="ci-meta">Min-heap of size k; the top is the answer after every add.</span></li>
+  <li data-id="lc1046"><a href="https://leetcode.com/problems/last-stone-weight/">1046. Last Stone Weight</a> <span class="diff e">Easy</span> <span class="ci-meta">Max-heap by negation. Warm-up for the library API.</span></li>
+  <li data-id="lc215"><a href="https://leetcode.com/problems/kth-largest-element-in-an-array/">215. Kth Largest Element in an Array</a> <span class="diff m">Medium</span> <span class="ci-meta">Write both the heap and the three-way quickselect.</span></li>
+  <li data-id="lc347"><a href="https://leetcode.com/problems/top-k-frequent-elements/">347. Top K Frequent Elements</a> <span class="diff m">Medium</span> <span class="ci-meta">Count, then heap of size k or buckets by count.</span></li>
+  <li data-id="lc973"><a href="https://leetcode.com/problems/k-closest-points-to-origin/">973. K Closest Points to Origin</a> <span class="diff m">Medium</span> <span class="ci-meta">“k smallest” means max-heap of size k. Compare squared distances, no sqrt.</span></li>
+  <li data-id="lc23"><a href="https://leetcode.com/problems/merge-k-sorted-lists/">23. Merge k Sorted Lists</a> <span class="diff h">Hard</span> <span class="ci-meta">Heap of heads with an index tie-breaker; nodes are not comparable.</span></li>
+  <li data-id="lc378"><a href="https://leetcode.com/problems/kth-smallest-element-in-a-sorted-matrix/">378. Kth Smallest Element in a Sorted Matrix</a> <span class="diff m">Medium</span> <span class="ci-meta">Rows are k sorted lists: merge and stop at k. Also solvable by binary search on the value.</span></li>
+  <li data-id="lc373"><a href="https://leetcode.com/problems/find-k-pairs-with-smallest-sums/">373. Find K Pairs with Smallest Sums</a> <span class="diff m">Medium</span> <span class="ci-meta">Implicit k-way merge: push a successor only when its predecessor pops.</span></li>
+  <li data-id="lc295"><a href="https://leetcode.com/problems/find-median-from-data-stream/">295. Find Median from Data Stream</a> <span class="diff h">Hard</span> <span class="ci-meta">Two heaps, two invariants, route through low then rebalance.</span></li>
+  <li data-id="lc621"><a href="https://leetcode.com/problems/task-scheduler/">621. Task Scheduler</a> <span class="diff m">Medium</span> <span class="ci-meta">Formula from the most frequent task, max with the task count.</span></li>
+  <li data-id="lc767"><a href="https://leetcode.com/problems/reorganize-string/">767. Reorganize String</a> <span class="diff m">Medium</span> <span class="ci-meta">Task scheduler with n = 1 that must output the schedule. Impossible when one letter fills more than half the string, rounded up.</span></li>
+  <li data-id="lc502"><a href="https://leetcode.com/problems/ipo/">502. IPO</a> <span class="diff h">Hard</span> <span class="ci-meta">Pointer over projects sorted by capital, plus a max-heap of affordable profits.</span></li>
+  <li data-id="lc1834"><a href="https://leetcode.com/problems/single-threaded-cpu/">1834. Single-Threaded CPU</a> <span class="diff m">Medium</span> <span class="ci-meta">Same shape as IPO, with time instead of capital. Jump the clock when idle.</span></li>
+  <li data-id="lc871"><a href="https://leetcode.com/problems/minimum-number-of-refueling-stops/">871. Minimum Number of Refueling Stops</a> <span class="diff h">Hard</span> <span class="ci-meta">Pass stations, remember their fuel in a max-heap, “refuel retroactively” only when stuck.</span></li>
+  <li data-id="lc632"><a href="https://leetcode.com/problems/smallest-range-covering-elements-from-k-lists/">632. Smallest Range Covering Elements from K Lists</a> <span class="diff h">Hard</span> <span class="ci-meta">K-way merge frontier plus a running max; the range is [heap top, max].</span></li>
+  <li data-id="lc480"><a href="https://leetcode.com/problems/sliding-window-median/">480. Sliding Window Median</a> <span class="diff h">Hard</span> <span class="ci-meta">Two heaps plus lazy deletion. Track sizes separately from heap lengths.</span></li>
+  <li data-id="lc179"><a href="https://leetcode.com/problems/largest-number/">179. Largest Number</a> <span class="diff m">Medium</span> <span class="ci-meta">Comparator a+b vs b+a. Remember the all-zeros case.</span></li>
+  <li data-id="lc75"><a href="https://leetcode.com/problems/sort-colors/">75. Sort Colors</a> <span class="diff m">Medium</span> <span class="ci-meta">Three-way partition, the inner loop of quickselect.</span></li>
+  <li data-id="lc49"><a href="https://leetcode.com/problems/group-anagrams/">49. Group Anagrams</a> <span class="diff m">Medium</span> <span class="ci-meta">Sorted string (or a 26-count tuple) as the canonical key.</span></li>
+  <li data-id="lc315"><a href="https://leetcode.com/problems/count-of-smaller-numbers-after-self/">315. Count of Smaller Numbers After Self</a> <span class="diff h">Hard</span> <span class="ci-meta">Inversion counting per element: merge sort on indices, or a Fenwick tree (see Trees).</span></li>
+  <li data-id="lc493"><a href="https://leetcode.com/problems/reverse-pairs/">493. Reverse Pairs</a> <span class="diff h">Hard</span> <span class="ci-meta">Count across halves with a separate two-pointer pass before merging.</span></li>
+  <li data-id="lc56"><a href="https://leetcode.com/problems/merge-intervals/">56. Merge Intervals</a> <span class="diff m">Medium</span> <span class="ci-meta">Sort by start; end = max(end, cur_end).</span></li>
+  <li data-id="lc57"><a href="https://leetcode.com/problems/insert-interval/">57. Insert Interval</a> <span class="diff m">Medium</span> <span class="ci-meta">Three phases: before, absorb, after. No sort needed.</span></li>
+  <li data-id="lc435"><a href="https://leetcode.com/problems/non-overlapping-intervals/">435. Non-overlapping Intervals</a> <span class="diff m">Medium</span> <span class="ci-meta">Sort by end, keep greedily, removals = n − kept.</span></li>
+  <li data-id="lc452"><a href="https://leetcode.com/problems/minimum-number-of-arrows-to-burst-balloons/">452. Minimum Number of Arrows to Burst Balloons</a> <span class="diff m">Medium</span> <span class="ci-meta">435 with closed intervals. Watch the tie rule and Java overflow in comparators.</span></li>
+  <li data-id="lc986"><a href="https://leetcode.com/problems/interval-list-intersections/">986. Interval List Intersections</a> <span class="diff m">Medium</span> <span class="ci-meta">Two pointers; advance whichever ends first.</span></li>
+  <li data-id="lc253"><a href="https://leetcode.com/problems/meeting-rooms-ii/">253. Meeting Rooms II</a> <span class="diff m">Medium</span> <span class="ci-meta">Premium. Heap of end times or a sweep; both in under 15 lines.</span></li>
+  <li data-id="lc2406"><a href="https://leetcode.com/problems/divide-intervals-into-minimum-number-of-groups/">2406. Divide Intervals Into Minimum Number of Groups</a> <span class="diff m">Medium</span> <span class="ci-meta">Free version of 253 with closed intervals: flip the tie rule.</span></li>
+  <li data-id="lc1094"><a href="https://leetcode.com/problems/car-pooling/">1094. Car Pooling</a> <span class="diff m">Medium</span> <span class="ci-meta">Difference array over stops; check the prefix sum against capacity.</span></li>
+  <li data-id="lc218"><a href="https://leetcode.com/problems/the-skyline-problem/">218. The Skyline Problem</a> <span class="diff h">Hard</span> <span class="ci-meta">Sweep line plus a max-heap of active heights with lazy deletion. The capstone of this page.</span></li>
+</ul>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: the comparator in 452</p>
+  <p>LeetCode 452’s coordinates span the full 32-bit range. A Java solution sorting with <code>(a, b) -&gt; a[1] - b[1]</code> overflows on inputs like <code>[[-2147483646, -2147483645], [2147483646, 2147483647]]</code> and sorts them in the wrong order. Use <code>Integer.compare(a[1], b[1])</code>. This is the comparator trap from earlier, appearing in the wild.</p>
+</aside>
+
+<h2 id="quiz">Check yourself</h2>
+
+<div class="quiz" data-title="Heaps, sorting &amp; intervals">
+  <div class="quiz-q">
+    <p class="quiz-prompt">You need the 100 largest values from a stream of 10<sup>9</sup> numbers, with little memory. Which structure?</p>
+    <ol class="quiz-options">
+      <li>A max-heap of size 100, popping when it grows past 100.</li>
+      <li data-correct>A min-heap of size 100: a newcomer replaces the top only if it is larger.</li>
+      <li>Sort the stream, then take the last 100.</li>
+      <li>Quickselect on the stream.</li>
+    </ol>
+    <p class="quiz-explain">To keep the largest, evict the smallest of the winners, so the smallest must be on top: min-heap. A max-heap of size 100 would evict the largest items and keep the 100 smallest. Sorting and quickselect both need the whole stream in memory. Cost: O(n log 100), memory for 100 numbers.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In Python, <code>heapq.heappush(h, (priority, job))</code> works in tests and crashes in production with a <code>TypeError</code>. The most likely cause?</p>
+    <ol class="quiz-options">
+      <li>The heap became too large.</li>
+      <li>Priorities were negative.</li>
+      <li data-correct>Two jobs had equal priority, so Python compared the job objects, which do not support <code>&lt;</code>.</li>
+      <li><code>heapq</code> is not thread safe.</li>
+    </ol>
+    <p class="quiz-explain">Tuples compare element by element; a tie on the first falls through to the second. Insert a strictly increasing counter as the middle element: <code>(priority, next(counter), job)</code>. That also gives FIFO order among equal priorities.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Java comparator <code>(a, b) -&gt; a.score - b.score</code> sorts correctly in every unit test. When can it be wrong?</p>
+    <ol class="quiz-options">
+      <li>When two scores are equal.</li>
+      <li data-correct>When the scores are far enough apart that the subtraction overflows <code>int</code>, for example 2,000,000,000 and −2,000,000,000.</li>
+      <li>When the list has more than 2<sup>31</sup> elements.</li>
+      <li>Never; subtraction is the standard idiom.</li>
+    </ol>
+    <p class="quiz-explain">Overflow flips the sign, and the comparator reports the wrong order without any error. Use <code>Integer.compare</code> or <code>Comparator.comparingInt</code>. Equal scores give 0, which is correct.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Quickselect is described as “expected O(n)”. What does that mean?</p>
+    <ol class="quiz-options">
+      <li>It is O(n) on random inputs and O(n<sup>2</sup>) on sorted inputs.</li>
+      <li data-correct>With random pivots, for every input, the running time averaged over the algorithm’s own random choices is O(n); an unlucky run can still take O(n<sup>2</sup>).</li>
+      <li>It is O(n) in the worst case.</li>
+      <li>It is O(n) once the input has been sorted.</li>
+    </ol>
+    <p class="quiz-explain">The randomness is in the algorithm, not the data, so no particular input is bad. Option 1 describes deterministic first-element pivots, which do degrade on sorted input. A guaranteed O(n) worst case exists (median of medians) but is rarely used alone.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the two-heap running median, you insert each new value into whichever heap is smaller. What goes wrong?</p>
+    <ol class="quiz-options">
+      <li>Nothing; balancing sizes is all that is required.</li>
+      <li>The heaps grow without bound.</li>
+      <li data-correct>The order invariant breaks: a large value can land in the low heap, so low’s top is no longer below high’s top.</li>
+      <li>The median becomes O(n) to read.</li>
+    </ol>
+    <p class="quiz-explain">Smallest counterexample: low = {1}, high = {5}, add 10 into low. Two invariants need two repairs: route through low and move its maximum to high (order), then move high’s minimum back if high is larger (balance).</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Meetings <code>[1, 5]</code> and <code>[5, 9]</code>. How many rooms?</p>
+    <ol class="quiz-options">
+      <li>1.</li>
+      <li>2.</li>
+      <li data-correct>It depends on whether touching counts as overlapping; ask, then set the sweep line’s tie rule to match.</li>
+      <li>0, since they do not overlap.</li>
+    </ol>
+    <p class="quiz-explain">Half-open [1, 5) and [5, 9) need 1 room; closed intervals that share the point 5 need 2. This is a step S question. In the sweep, process −1 before +1 at equal times for half-open, +1 first for closed.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">You want to sort log events by priority (high first), and by timestamp within each priority, using two calls to a stable sort. Which order of passes?</p>
+    <ol class="quiz-options">
+      <li>Priority first, then timestamp.</li>
+      <li data-correct>Timestamp first, then priority.</li>
+      <li>Either order gives the same result.</li>
+      <li>It cannot be done with two passes.</li>
+    </ol>
+    <p class="quiz-explain">Sort by the least important key first. The final pass decides the main order, and stability preserves the earlier pass’s order among ties. This is also why radix sort processes the least significant digit first.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A teammate proposes a min-heap to manage ten million connection timeouts, most of which are cancelled before firing. What is the strongest alternative to raise?</p>
+    <ol class="quiz-options">
+      <li>A sorted array with binary search.</li>
+      <li>Polling a database table every second.</li>
+      <li data-correct>A hashed or hierarchical timing wheel: O(1) start and cancel, with timers firing to the nearest tick.</li>
+      <li>A max-heap.</li>
+    </ol>
+    <p class="quiz-explain">The heap costs O(log n) per operation and makes cancellation awkward (lazy deletion keeps garbage around). Timing wheels (Varghese and Lauck, 1987) trade firing precision for constant-time operations, which is why network frameworks and Kafka use them for timeouts.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">To keep the most non-overlapping meetings, a colleague sorts by duration and greedily takes the shortest meeting that fits. Which input breaks it?</p>
+    <ol class="quiz-options">
+      <li><code>[[1, 2], [3, 4], [5, 6]]</code></li>
+      <li data-correct><code>[[1, 5], [4, 7], [6, 10]]</code></li>
+      <li><code>[[1, 10], [2, 3]]</code></li>
+      <li><code>[[1, 3], [3, 5]]</code></li>
+    </ol>
+    <p class="quiz-explain">Shortest first takes [4, 7] (length 3), which overlaps both [1, 5] and [6, 10], so it keeps 1 meeting. Sorting by end keeps [1, 5] and [6, 10]: 2. In the other inputs the shortest-first choice happens to be optimal. The exchange argument only works for the earliest end.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">You reuse the two-heap running median (LeetCode 295) for the median of every window of size k (LeetCode 480), changing nothing. Why does it fail?</p>
+    <ol class="quiz-options">
+      <li>The heaps get too large and slow down.</li>
+      <li>The balance invariant cannot be kept with an odd k.</li>
+      <li data-correct>Values leaving the window are usually buried inside a heap, and a heap can only remove its top, so old values keep affecting the median.</li>
+      <li>It does not fail; the running median is the window median.</li>
+    </ol>
+    <p class="quiz-explain">On <code>[1, 2, 3, 4]</code> with k = 3, the departing 1 sits under 2 in the low heap. Without deletions the second answer is 2.5 instead of 3. Use lazy deletion with separately tracked sizes, or an ordered multiset.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>A heap keeps one promise: the best item is on top. Use it when you need “the next one” repeatedly, not everything in order.</li>
+    <li>Keep the k largest with a min-heap of size k, the k smallest with a max-heap. The top is always the eviction candidate.</li>
+    <li>Python: tie-break tuples with a counter. Java: never compare with subtraction. Neither library iterates in sorted order.</li>
+    <li>K-way merge: the next output is the smallest of k heads. Memory O(k), one pass. It is how external sorts, LSM compactions and stream merges work.</li>
+    <li>Two heaps around the middle give a running median. Two invariants (order and balance) need two repairs.</li>
+    <li>Capacity questions are peak-concurrency questions: +1 at each start, −1 at each end, take the maximum. Decide the tie rule from whether touching overlaps.</li>
+    <li>Sort first when a brute force compares every pair; after sorting, neighbours may be enough. Prefer keys to comparators, and sort by the least important key first when using passes.</li>
+    <li>Intervals: one overlap test, <code>max(starts) ≤ min(ends)</code>. Merge sorts by start; selection sorts by end.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Cormen, Leiserson, Rivest and Stein, <em>Introduction to Algorithms</em>: chapter 6 (heapsort and priority queues, including the linear-time build) and chapter 9 (medians and order statistics, including randomised select and median of medians).</li>
+  <li>Sedgewick and Wayne, <em>Algorithms</em> (4th edition), section 2.4 on priority queues. The clearest code-first treatment, in Java.</li>
+  <li>The Python documentation for <code>heapq</code>, especially “Priority Queue Implementation Notes”, which covers the counter tie-break and lazy removal in a page.</li>
+  <li>George Varghese and Tony Lauck (1987), “Hashed and Hierarchical Timing Wheels: Data Structures for the Efficient Implementation of a Timer Facility”, SOSP ’87.</li>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em>, chapter 3, for SSTables, LSM trees and compaction as merging.</li>
+  <li>Next in this guide: <a href="dsa-trees.html">Trees, recursion &amp; tries</a>, where the heap’s tree shape gets company.</li>
+</ul>
+
+</article>
+</body>
+</html>

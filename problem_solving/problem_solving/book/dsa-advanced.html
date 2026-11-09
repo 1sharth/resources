@@ -1,0 +1,2294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Advanced strings &amp; graphs · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="dsa-advanced">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 2 · DSA through the method</p>
+  <h1>Advanced strings &amp; graphs</h1>
+  <p class="lede">The next level after the core string and graph pages: algorithms that appear in harder interview rounds and inside real systems that scan logs, order dependencies, survive link failures and assign work. You will learn to recognise each, explain it in two sentences, and write a tested version in Python or Java.</p>
+  <div class="ch-meta"><span><b>70 min</b> read</span><span><b>11</b> algorithms, each with a brute-force check</span><span>Prerequisites: <a href="dsa-strings.html">Strings</a> and <a href="dsa-graphs.html">Graphs</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">Security hands you 5,000 strings that must never appear in application logs: leaked token prefixes, internal hostnames, identifiers from a past incident. Your Lambda already runs on every Kinesis batch, so you loop over lines and check each string with <code>in</code>. It works in the demo. In production, duration grows with the list, and the list keeps growing.</p>
+  <p>Can you scan each line once, in time independent of the list size? And what if a forbidden string is split across two Kinesis records? Guess, then check <a href="#aho">Aho–Corasick</a>.</p>
+</div>
+
+<h2 id="map">Where this page sits</h2>
+
+<p>The core pages taught the workhorses: <a href="dsa-strings.html#kmp">the prefix function</a>, <a href="dsa-strings.html#rolling">rolling hashes</a> and <a href="dsa-strings.html#palindromes">expand-around-centre</a> for strings; <a href="dsa-graphs.html#bfs">BFS</a>, <a href="dsa-graphs.html#dfs">DFS</a>, <a href="dsa-graphs.html#dijkstra">Dijkstra</a>, <a href="dsa-graphs.html#dsu">union-find</a>, <a href="dsa-graphs.html#topo">topological sort</a> and <a href="dsa-graphs.html#mst">MSTs</a> for graphs. This page assumes them and does not repeat them. Everything here is one of those ideas pushed one step further: KMP generalised to many patterns, DFS timestamps used to find cycles and weak points, BFS used repeatedly to push flow.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>You see</th><th>Reach for</th><th>Section</th></tr></thead>
+  <tbody>
+    <tr><td>Shortest palindrome, repeated block, period</td><td>Prefix function on a glued string</td><td><a href="#borders">Borders as a tool</a></td></tr>
+    <tr><td>How far each suffix agrees with the start</td><td>Z-function</td><td><a href="#z">Z-function</a></td></tr>
+    <tr><td>All palindromic substrings, n up to 10<sup>5</sup> or more</td><td>Manacher</td><td><a href="#manacher">Manacher</a></td></tr>
+    <tr><td>Many patterns, one text (or a stream)</td><td>Aho–Corasick</td><td><a href="#aho">Aho–Corasick</a></td></tr>
+    <tr><td>Distinct or longest repeated substrings</td><td>Suffix array + LCP</td><td><a href="#suffix-array">Suffix arrays</a></td></tr>
+    <tr><td>Directed cycles to collapse, “mutually reachable”</td><td>Strongly connected components</td><td><a href="#scc">SCCs</a></td></tr>
+    <tr><td>Which single link or node failure disconnects it?</td><td>Bridges and articulation points</td><td><a href="#bridges">Bridges</a></td></tr>
+    <tr><td>Capacities, assignment with limits, cheapest separation</td><td>Max flow / min cut, bipartite matching</td><td><a href="#flow">Max flow</a></td></tr>
+    <tr><td>“Use every edge (ticket, domino, pair) exactly once”</td><td>Euler path, Hierholzer</td><td><a href="#euler">Euler paths</a></td></tr>
+    <tr><td>Many queries “k steps up” or “common ancestor” on a fixed tree</td><td>Binary lifting</td><td><a href="#lifting">Binary lifting</a></td></tr>
+    <tr><td>n ≤ 20 and “for every subset, aggregate over its subsets”</td><td>Submask enumeration, SOS DP</td><td><a href="#bitmask">Bitmask DP, deeper</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Every algorithm comes with a brute force and a random test that compares the two on thousands of small inputs: the <a href="moves-proof.html">counterexample hunt</a>, automated. And every one comes with its false friends, the near-miss technique that fails on a specific small input.</p>
+
+<h2 id="borders">Borders as a tool: four uses of the prefix function</h2>
+
+<p>A quick recap, then the part the core page only touched. A <b>border</b> of a string is a proper prefix that is also a suffix: <code>aba</code> is a border of <code>ababa</code>. The prefix function π[i] is the length of the longest border of the first i + 1 characters. The <a href="dsa-strings.html#kmp">strings page</a> builds it and uses it for KMP search; read that first if π is new.</p>
+
+<p>Many string questions become “what is the longest border of some cleverly glued string?”. The gluing is the <a href="moves-search.html">change the representation</a> move: you turn your question into a border question, then call a function you already trust.</p>
+
+<h3 id="period">Period: the smallest repeating unit</h3>
+
+<p>Take <code>abcabcab</code>. It looks like <code>abc</code> repeated, cut short. Formally, p is a <b>period</b> of s if s[i] = s[i + p] for every i where both exist. The smallest period of <code>abcabcab</code> is 3.</p>
+
+<p>Here is the link to borders. If s has a border of length b, then shifting s right by n − b lines the border up with itself, so n − b is a period. The reverse also holds. So the smallest period is n − π[n − 1]: the longest border gives the shortest shift. For <code>abcabcab</code>, π[7] = 5 (<code>abcab</code>), and 8 − 5 = 3.</p>
+
+<p>That answers <b>Repeated Substring Pattern</b> (LeetCode 459) immediately: s is a block repeated at least twice exactly when its smallest period p is less than n and divides n. The divisibility check matters: <code>abcabcab</code> has period 3, but 3 does not divide 8, so it is not a whole number of copies.</p>
+
+<h3 id="shortest-palindrome">Shortest palindrome: glue the string to its reverse</h3>
+
+<p><b>Shortest Palindrome</b> (LeetCode 214) asks for the shortest palindrome you can make by adding characters only in front of s. For <code>aacecaaa</code> the answer is <code>aaacecaaa</code>: you add one <code>a</code>.</p>
+
+<p>Work backwards: what you add must mirror the tail of s that is not part of the longest palindromic prefix. So find that prefix, reverse the rest, and put it in front.</p>
+
+<p>A prefix of s is a palindrome exactly when it equals the matching suffix of reverse(s). So the longest palindromic prefix is the longest border of <code>s + sep + reverse(s)</code>, with <code>sep</code> absent from s. One prefix-function call, O(n).</p>
+
+<details class="think">
+  <summary><span class="q">Why is the separator needed? Find a string where leaving it out gives a wrong answer.</span></summary>
+  <div class="a"><p>Without a separator, a border of <code>s + reverse(s)</code> may be longer than s, running across the join. Take s = <code>aa</code>: <code>aaaa</code> has longest border 3, which claims a palindromic prefix of length 3 in a 2-character string. With <code>aa#aa</code> the border is 2, which is right. The separator is a wall that no border can cross, the same reason the Z-function search below glues with one.</p></div>
+</details>
+
+<p><b>Counting occurrences</b> is one more glue: in <code>pattern + sep + text</code>, every text position where π reaches len(pattern) ends a match. This counts overlaps (<code>aa</code> occurs 3 times in <code>aaaa</code>); Python's <code>str.count</code> counts non-overlapping ones and returns 2.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def prefix_function(s: str) -&gt; list[int]:
+    """pi[i] = length of the longest proper prefix of s[:i+1] that is also its suffix."""
+    pi = [0] * len(s)
+    k = 0
+    for i in range(1, len(s)):
+        while k and s[i] != s[k]:
+            k = pi[k - 1]          # fall back to the next-longest border
+        if s[i] == s[k]:
+            k += 1
+        pi[i] = k
+    return pi
+
+
+def shortest_palindrome(s: str) -&gt; str:
+    """LC 214. The longest palindromic prefix of s is the longest border of
+    s + sep + reverse(s); the separator stops a border running past s."""
+    if not s:
+        return s
+    rev = s[::-1]
+    keep = prefix_function(s + "\0" + rev)[-1]
+    return rev[: len(s) - keep] + s
+
+
+def smallest_period(s: str) -&gt; int:
+    """Smallest p with s[i] == s[i + p] for all valid i (p may not divide len(s))."""
+    return len(s) - prefix_function(s)[-1] if s else 0
+
+
+def repeated_substring_pattern(s: str) -&gt; bool:
+    """LC 459: s is some block repeated at least twice."""
+    p = smallest_period(s)
+    return p &lt; len(s) and len(s) % p == 0
+
+
+def count_occurrences(text: str, pat: str) -&gt; int:
+    """Overlapping occurrences: positions where the border reaches len(pat)."""
+    m = len(pat)
+    return sum(1 for v in prefix_function(pat + "\0" + text)[m + 1:] if v == m)
+
+
+if __name__ == "__main__":
+    assert prefix_function("abacaba") == [0, 0, 1, 0, 1, 2, 3]
+    assert shortest_palindrome("aacecaaa") == "aaacecaaa"
+    assert shortest_palindrome("abcd") == "dcbabcd"
+    assert smallest_period("abcabcab") == 3 and not repeated_substring_pattern("abcabcab")
+    assert repeated_substring_pattern("abab") and not repeated_substring_pattern("a")
+    assert count_occurrences("aaaa", "aa") == 3
+    rng = random.Random(1)
+    for _ in range(2000):
+        s = "".join(rng.choice("ab") for _ in range(rng.randint(1, 12)))
+        p = "".join(rng.choice("ab") for _ in range(rng.randint(1, 3)))
+        # brute force: add the shortest prefix of reverse(s) that makes a palindrome
+        best = next(rev_k + s for k in range(len(s) + 1)
+                    if (rev_k := s[::-1][:k]) + s == (rev_k + s)[::-1])
+        assert shortest_palindrome(s) == best
+        per = next(q for q in range(1, len(s) + 1)
+                   if all(s[i] == s[i + q] for i in range(len(s) - q)))
+        assert smallest_period(s) == per
+        assert repeated_substring_pattern(s) == any(
+            len(s) % q == 0 and s[:q] * (len(s) // q) == s for q in range(1, len(s)))
+        assert count_occurrences(s, p) == sum(s.startswith(p, i) for i in range(len(s)))
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvPrefixApps {
+    static int[] prefixFunction(String s) {
+        int[] pi = new int[s.length()];
+        for (int i = 1, k = 0; i &lt; s.length(); i++) {
+            while (k &gt; 0 &amp;&amp; s.charAt(i) != s.charAt(k)) k = pi[k - 1];   // next-longest border
+            if (s.charAt(i) == s.charAt(k)) k++;
+            pi[i] = k;
+        }
+        return pi;
+    }
+
+    static String shortestPalindrome(String s) {          // LC 214
+        if (s.isEmpty()) return s;
+        String rev = new StringBuilder(s).reverse().toString();
+        int[] pi = prefixFunction(s + '\0' + rev);
+        return rev.substring(0, s.length() - pi[pi.length - 1]) + s;
+    }
+
+    static int smallestPeriod(String s) {
+        return s.isEmpty() ? 0 : s.length() - prefixFunction(s)[s.length() - 1];
+    }
+
+    static boolean repeatedSubstringPattern(String s) {    // LC 459
+        int p = smallestPeriod(s);
+        return p &lt; s.length() &amp;&amp; s.length() % p == 0;
+    }
+
+    static int countOccurrences(String text, String pat) {
+        int m = pat.length(), count = 0;
+        int[] pi = prefixFunction(pat + '\0' + text);
+        for (int i = m + 1; i &lt; pi.length; i++) if (pi[i] == m) count++;
+        return count;
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    static boolean isPal(String s) { return new StringBuilder(s).reverse().toString().equals(s); }
+
+    public static void main(String[] args) {
+        check(shortestPalindrome("aacecaaa").equals("aaacecaaa"), "lc214 a");
+        check(shortestPalindrome("abcd").equals("dcbabcd"), "lc214 b");
+        check(smallestPeriod("abcabcab") == 3 &amp;&amp; !repeatedSubstringPattern("abcabcab"), "period");
+        check(repeatedSubstringPattern("abab") &amp;&amp; !repeatedSubstringPattern("a"), "lc459");
+        check(countOccurrences("aaaa", "aa") == 3, "count");
+        Random rng = new Random(1);
+        for (int it = 0; it &lt; 2000; it++) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0, n = 1 + rng.nextInt(12); i &lt; n; i++) sb.append((char) ('a' + rng.nextInt(2)));
+            String s = sb.toString(), rev = sb.reverse().toString();
+            String p = s.substring(0, Math.min(s.length(), 1 + rng.nextInt(3)));
+            String best = null;
+            for (int k = 0; best == null; k++) if (isPal(rev.substring(0, k) + s)) best = rev.substring(0, k) + s;
+            check(shortestPalindrome(s).equals(best), "random lc214 " + s);
+            int per = 1;
+            while (!s.substring(per).equals(s.substring(0, s.length() - per))) per++;
+            check(smallestPeriod(s) == per, "random period " + s);
+            int occ = 0;
+            for (int i = 0; i &lt; s.length(); i++) if (s.startsWith(p, i)) occ++;
+            check(countOccurrences(s, p) == occ, "random count " + s);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">One prefix-function call plus arithmetic each: O(n). The test checks every function against its definition. <code>'\0'</code> is a safe separator here; in production pick a value outside the input alphabet.</p>
+
+<div class="misfit" id="ff-adv-period-divides">
+  <p class="misfit-head"><span>Looks like it fits</span>“Smallest period exists, so the string is a repeated block”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>n − π[n − 1] gives a period in one line, and LeetCode 459 is about periods.</dd>
+    <dt class="fail">Why it fails</dt><dd>Every string has a period (n itself). A period p only means “repeated block” when p &lt; n and p divides n.</dd>
+    <dt>Breaking input</dt><dd><code>abcabcab</code>: period 3, but 8 is not a multiple of 3, so the answer is false.</dd>
+    <dt class="instead">Use instead</dt><dd><code>p &lt; n and n % p == 0</code>.</dd>
+    <dt>Tell-tale sign</dt><dd>The statement says “constructed by taking a substring and appending multiple copies”: copies are whole.</dd>
+  </dl>
+</div>
+
+<h2 id="z">The Z-function</h2>
+
+<p>The Z-function answers a different question about the same string. For each position i, z[i] is the length of the longest stretch starting at i that matches the start of the string. For <code>aaabaab</code>: z[1] = 2 (<code>aa</code> then <code>b</code> ≠ <code>a</code>), z[4] = 2, z[3] = 0. By convention z[0] = 0.</p>
+
+<p>Where π looks backwards from each position (“how much of what ends here is also a prefix?”), Z looks forwards (“how much of what starts here is a prefix?”). They carry the same information and you can convert one into the other, but some problems read naturally in one form. <b>Sum of Scores of Built Strings</b> (LeetCode 2223) asks for the total, over every suffix, of its common prefix with the whole string. That is the sum of Z plus n. With π you would have to think hard; with Z it is one line.</p>
+
+<h3 id="z-linear">Why it is linear: the Z-box</h3>
+
+<p>The naive way compares from scratch at each i: O(n²) on <code>aaaa…a</code>. The fix keeps the rightmost segment <code>[l, r)</code> found so far that matches a prefix. Call it the Z-box. If i is inside the box, then s[i..r) is a copy of s[i − l..r − l), a region near the start whose z-value you already know. So you start z[i] at z[i − l], capped at r − i because beyond r you know nothing. Then you extend with real comparisons, and every successful comparison pushes r to the right. Since r only moves right and never passes n, the total extension work is O(n).</p>
+
+<p>That is the <a href="moves-proof.html">fuel gauge</a> argument: a quantity (r) that only moves one way and is bounded, paying for all the work. You will see the same box-and-mirror trick, with the same proof, in Manacher's algorithm next.</p>
+
+<p><b>Pattern search</b> is the same glue as before: compute Z of <code>pattern + sep + text</code> and report every text position where z reaches len(pattern). The <a href="dsa-strings.html#z">strings page</a> already shows this with a separator trap; the version below adds the LeetCode 2223 application.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def z_function(s: str) -&gt; list[int]:
+    """z[i] = length of the longest common prefix of s and s[i:]; z[0] = 0 by convention.
+    [l, r) is the rightmost segment known to equal a prefix of s."""
+    n = len(s)
+    z = [0] * n
+    l = r = 0
+    for i in range(1, n):
+        if i &lt; r:
+            z[i] = min(r - i, z[i - l])   # copy from the mirror inside the box
+        while i + z[i] &lt; n and s[z[i]] == s[i + z[i]]:
+            z[i] += 1                     # only ever extends past r: total O(n)
+        if i + z[i] &gt; r:
+            l, r = i, i + z[i]
+    return z
+
+
+def z_search(text: str, pat: str) -&gt; list[int]:
+    """Start of every occurrence of pat, via Z of pat + sep + text."""
+    m = len(pat)
+    z = z_function(pat + "\0" + text)
+    return [i - m - 1 for i in range(m + 1, len(z)) if z[i] == m]
+
+
+def sum_of_scores(s: str) -&gt; int:
+    """LC 2223: sum over every suffix of its common prefix with s."""
+    return sum(z_function(s)) + len(s)
+
+
+if __name__ == "__main__":
+    assert z_function("aaabaab") == [0, 2, 1, 0, 2, 1, 0]
+    assert z_search("abababa", "aba") == [0, 2, 4]
+    assert sum_of_scores("babab") == 9
+    rng = random.Random(2)
+    for _ in range(3000):
+        s = "".join(rng.choice("ab") for _ in range(rng.randint(1, 14)))
+        p = "".join(rng.choice("ab") for _ in range(rng.randint(1, 3)))
+        brute = [0] + [next((k for k in range(len(s) - i) if s[k] != s[i + k]), len(s) - i)
+                       for i in range(1, len(s))]
+        assert z_function(s) == brute
+        assert z_search(s, p) == [i for i in range(len(s)) if s.startswith(p, i)]
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvZFunction {
+    /** z[i] = longest common prefix of s and s.substring(i); [l, r) is the rightmost box. */
+    static int[] zFunction(String s) {
+        int n = s.length();
+        int[] z = new int[n];
+        for (int i = 1, l = 0, r = 0; i &lt; n; i++) {
+            if (i &lt; r) z[i] = Math.min(r - i, z[i - l]);     // copy from the mirror
+            while (i + z[i] &lt; n &amp;&amp; s.charAt(z[i]) == s.charAt(i + z[i])) z[i]++;
+            if (i + z[i] &gt; r) { l = i; r = i + z[i]; }
+        }
+        return z;
+    }
+
+    static List&lt;Integer&gt; zSearch(String text, String pat) {
+        int m = pat.length();
+        int[] z = zFunction(pat + '\0' + text);
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        for (int i = m + 1; i &lt; z.length; i++) if (z[i] == m) out.add(i - m - 1);
+        return out;
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        check(Arrays.equals(zFunction("aaabaab"), new int[]{0, 2, 1, 0, 2, 1, 0}), "z");
+        check(zSearch("abababa", "aba").equals(List.of(0, 2, 4)), "search");
+        Random rng = new Random(2);
+        for (int it = 0; it &lt; 3000; it++) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0, n = 1 + rng.nextInt(14); i &lt; n; i++) sb.append((char) ('a' + rng.nextInt(2)));
+            String s = sb.toString();
+            String p = s.substring(rng.nextInt(s.length()));
+            p = p.substring(0, Math.min(p.length(), 1 + rng.nextInt(3)));
+            int[] z = zFunction(s);
+            for (int i = 1; i &lt; s.length(); i++) {
+                int k = 0;
+                while (i + k &lt; s.length() &amp;&amp; s.charAt(k) == s.charAt(i + k)) k++;
+                check(z[i] == k, "z brute " + s);
+            }
+            List&lt;Integer&gt; want = new ArrayList&lt;&gt;();
+            for (int i = 0; i &lt; s.length(); i++) if (s.startsWith(p, i)) want.add(i);
+            check(zSearch(s, p).equals(want), "search brute " + s);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">O(n) time and space; the test computes every z[i] by direct comparison.</p>
+
+<div class="misfit" id="ff-adv-z-uncapped">
+  <p class="misfit-head"><span>Looks like it fits</span>Copy the mirror's value without the cap</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Inside the box, s[i..] is a copy of s[i − l..], so z[i] = z[i − l]” sounds complete.</dd>
+    <dt class="fail">Why it fails</dt><dd>The copy is only guaranteed up to r. If the mirror's match runs past where the box ends, the copied value claims characters nobody has checked.</dd>
+    <dt>Breaking input</dt><dd><code>aaab</code>: the uncapped version returns <code>[0, 2, 2, 2]</code>; the correct answer is <code>[0, 2, 1, 0]</code>.</dd>
+    <dt class="instead">Use instead</dt><dd><code>z[i] = min(r − i, z[i − l])</code>, then extend.</dd>
+    <dt>Tell-tale sign</dt><dd>Any mirror trick (Z, Manacher) copies known information. Ask where the knowledge ends.</dd>
+  </dl>
+</div>
+
+<h2 id="manacher">Manacher: every palindrome in linear time</h2>
+
+<p><a href="dsa-strings.html#palindromes">Expand-around-centre</a> is O(n²) in the worst case: on <code>aaaa…a</code> every centre expands nearly to the ends, redoing work its neighbours already did. Fine for LeetCode 5 (n ≤ 1000); not for a 10<sup>5</sup>-character input or a problem that needs the radius at every centre.</p>
+
+<p>Manacher (1975) removes the repetition with the same mirror trick as the Z-box. Keep the palindrome found so far that reaches furthest right: centre c, right edge r. A new centre i inside it has a mirror i′ = 2c − i on the other side of c. Inside the big palindrome everything is symmetric, so the palindrome around i′ appears again, reversed, around i. You start i's radius at the mirror's radius, capped at r − i, and only compare characters beyond r.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 320" role="img" aria-label="Manacher mirror: inside the rightmost palindrome, the radius at i starts from the radius at its mirror 2c minus i">
+      <defs>
+        <marker id="dsa-advanced-f4-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="dsa-advanced-f4-ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <text x="450" y="40" text-anchor="middle" class="t-body">rightmost palindrome so far: centre c, from l to r</text>
+      <path d="M164,72 L164,58 L736,58 L736,72" class="edge-strong" fill="none"/>
+      <rect x="164" y="80" width="44" height="44" class="box"/><text x="186" y="107" text-anchor="middle">x</text>
+      <rect x="208" y="80" width="44" height="44" class="box box-accent"/><text x="230" y="107" text-anchor="middle">c</text>
+      <rect x="252" y="80" width="44" height="44" class="box box-accent"/><text x="274" y="107" text-anchor="middle">a</text>
+      <rect x="296" y="80" width="44" height="44" class="box box-accent"/><text x="318" y="107" text-anchor="middle">b</text>
+      <rect x="340" y="80" width="44" height="44" class="box box-accent"/><text x="362" y="107" text-anchor="middle">a</text>
+      <rect x="384" y="80" width="44" height="44" class="box box-accent"/><text x="406" y="107" text-anchor="middle">c</text>
+      <rect x="428" y="80" width="44" height="44" class="box box-2"/><text x="450" y="107" text-anchor="middle">d</text>
+      <rect x="472" y="80" width="44" height="44" class="box box-drill"/><text x="494" y="107" text-anchor="middle">c</text>
+      <rect x="516" y="80" width="44" height="44" class="box box-drill"/><text x="538" y="107" text-anchor="middle">a</text>
+      <rect x="560" y="80" width="44" height="44" class="box box-drill"/><text x="582" y="107" text-anchor="middle">b</text>
+      <rect x="604" y="80" width="44" height="44" class="box box-drill"/><text x="626" y="107" text-anchor="middle">a</text>
+      <rect x="648" y="80" width="44" height="44" class="box box-drill"/><text x="670" y="107" text-anchor="middle">c</text>
+      <rect x="692" y="80" width="44" height="44" class="box"/><text x="714" y="107" text-anchor="middle">x</text>
+      <line x1="318" y1="160" x2="318" y2="130" class="edge" marker-end="url(#dsa-advanced-f4-ah)"/>
+      <text x="318" y="178" text-anchor="middle">i′ = 2c − i</text>
+      <line x1="450" y1="160" x2="450" y2="130" class="edge" marker-end="url(#dsa-advanced-f4-ah)"/>
+      <text x="450" y="178" text-anchor="middle">c</text>
+      <line x1="582" y1="160" x2="582" y2="130" class="edge" marker-end="url(#dsa-advanced-f4-ah)"/>
+      <text x="582" y="178" text-anchor="middle">i</text>
+      <text x="164" y="150" class="t-small t-muted">l</text>
+      <text x="728" y="150" class="t-small t-muted">r</text>
+      <path d="M208,196 L208,206 L428,206 L428,196" class="edge-accent" fill="none"/>
+      <text x="318" y="226" text-anchor="middle" class="t-small t-accent">radius 2 at i′ (known)</text>
+      <path d="M472,196 L472,206 L692,206 L692,196" class="edge-drill" fill="none"/>
+      <text x="582" y="226" text-anchor="middle" class="t-small t-drill">radius 2 at i (free)</text>
+      <path d="M318,240 Q450,300 578,242" class="edge-accent" fill="none" marker-end="url(#dsa-advanced-f4-ahc)"/>
+      <text x="450" y="300" text-anchor="middle" class="t-small">d[i] starts at min(d[i′], r − i), then expands past r only</text>
+    </svg>
+  </div>
+  <figcaption><b>Inside a known palindrome, the right half is the left half reversed, so i inherits its mirror's radius.</b> The whole string <code>xcabacdcabacx</code> is a palindrome centred on <code>d</code>. The palindrome <code>cabac</code> around i′ sits strictly inside it, so the same palindrome must exist around i, and no comparisons are needed. When the mirror's palindrome reaches the left edge l, the copy is only guaranteed up to r, and i expands from there.</figcaption>
+</figure>
+
+<h3 id="manacher-separators">The separator transform: odd and even in one pass</h3>
+
+<p>Odd palindromes centre on a letter, even ones between letters. Insert a separator everywhere: <code>abba</code> becomes <code>#a#b#b#a#</code>, and every palindrome becomes odd, centred on a letter or a <code>#</code>. The radius in the new string equals the length in the original: radius 4 at the middle <code>#</code>, and <code>abba</code> has length 4.</p>
+
+<p>The separator may even occur in the input: mirrored positions always share parity, so separators only meet separators. The test uses <code>#</code> in the input on purpose.</p>
+
+<p>Two answers fall out of the radius array d. The longest palindrome is at the largest d, starting at original index (i − d[i]) / 2. The number of palindromic substrings (LeetCode 647) is the sum over centres of ⌈d[i] / 2⌉: a centre with original length L contains palindromes of length L, L − 2, … down to 1 or 2.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def manacher(s: str) -&gt; list[int]:
+    """Run on t = '#' + '#'.join(s) + '#'. d[i] = radius of the longest palindrome
+    of t centred at i, which equals the length of the matching palindrome in s.
+    Mirror positions i - d - 1 and i + d + 1 have the same parity, so separators
+    only ever meet separators: '#' inside s is harmless."""
+    t = "#" + "#".join(s) + "#"
+    m = len(t)
+    d = [0] * m
+    c = r = 0                      # rightmost palindrome found so far: t[2c - r .. r]
+    for i in range(m):
+        if i &lt; r:
+            d[i] = min(r - i, d[2 * c - i])   # the mirror's radius, capped at the edge
+        while (i - d[i] - 1 &gt;= 0 and i + d[i] + 1 &lt; m
+               and t[i - d[i] - 1] == t[i + d[i] + 1]):
+            d[i] += 1                         # each success pushes r right: O(n) total
+        if i + d[i] &gt; r:
+            c, r = i, i + d[i]
+    return d
+
+
+def longest_palindrome(s: str) -&gt; str:
+    """LC 5."""
+    d = manacher(s)
+    i = max(range(len(d)), key=d.__getitem__)
+    start = (i - d[i]) // 2
+    return s[start:start + d[i]]
+
+
+def count_palindromes(s: str) -&gt; int:
+    """LC 647: a centre with s-length L contributes ceil(L / 2) palindromes."""
+    return sum((v + 1) // 2 for v in manacher(s))
+
+
+if __name__ == "__main__":
+    assert longest_palindrome("babad") in ("bab", "aba")
+    assert longest_palindrome("cbbd") == "bb"
+    assert count_palindromes("aaa") == 6 and count_palindromes("abc") == 3
+    assert longest_palindrome("a#b#a") == "a#b#a"
+    rng = random.Random(3)
+    for _ in range(2000):
+        s = "".join(rng.choice("ab#") for _ in range(rng.randint(1, 14)))
+        subs = [s[i:j] for i in range(len(s)) for j in range(i + 1, len(s) + 1)]
+        pals = [x for x in subs if x == x[::-1]]
+        assert count_palindromes(s) == len(pals)
+        got = longest_palindrome(s)
+        assert got == got[::-1] and got in s and len(got) == max(map(len, pals))
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvManacher {
+    /** Radii over t = #s0#s1#...#; d[i] equals the length of the palindrome in s. */
+    static int[] manacher(String s) {
+        int m = 2 * s.length() + 1;
+        char[] t = new char[m];
+        Arrays.fill(t, '#');                         // separators sit at even positions
+        for (int i = 0; i &lt; s.length(); i++) t[2 * i + 1] = s.charAt(i);
+        int[] d = new int[m];
+        for (int i = 0, c = 0, r = 0; i &lt; m; i++) {
+            if (i &lt; r) d[i] = Math.min(r - i, d[2 * c - i]);   // mirror, capped at the edge
+            while (i - d[i] - 1 &gt;= 0 &amp;&amp; i + d[i] + 1 &lt; m &amp;&amp; t[i - d[i] - 1] == t[i + d[i] + 1]) d[i]++;
+            if (i + d[i] &gt; r) { c = i; r = i + d[i]; }
+        }
+        return d;
+    }
+
+    static String longestPalindrome(String s) {   // LC 5
+        int[] d = manacher(s);
+        int best = 0;
+        for (int i = 1; i &lt; d.length; i++) if (d[i] &gt; d[best]) best = i;
+        int start = (best - d[best]) / 2;
+        return s.substring(start, start + d[best]);
+    }
+
+    static long countPalindromes(String s) {      // LC 647
+        long total = 0;
+        for (int v : manacher(s)) total += (v + 1) / 2;
+        return total;
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    static boolean isPal(String s) { return new StringBuilder(s).reverse().toString().equals(s); }
+
+    public static void main(String[] args) {
+        check(longestPalindrome("cbbd").equals("bb"), "cbbd");
+        check(countPalindromes("aaa") == 6 &amp;&amp; countPalindromes("abc") == 3, "count");
+        Random rng = new Random(3);
+        for (int it = 0; it &lt; 2000; it++) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0, n = 1 + rng.nextInt(14); i &lt; n; i++) sb.append("ab#".charAt(rng.nextInt(3)));
+            String s = sb.toString();
+            int count = 0, longest = 0;
+            for (int i = 0; i &lt; s.length(); i++)
+                for (int j = i + 1; j &lt;= s.length(); j++)
+                    if (isPal(s.substring(i, j))) { count++; longest = Math.max(longest, j - i); }
+            String got = longestPalindrome(s);
+            check(countPalindromes(s) == count, "count " + s);
+            check(isPal(got) &amp;&amp; s.contains(got) &amp;&amp; got.length() == longest, "longest " + s);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">O(n): each successful comparison moves r right, and r never exceeds 2n + 1. The test checks against every substring.</p>
+
+<div class="misfit" id="ff-adv-hash-not-manacher">
+  <p class="misfit-head"><span>Looks like it fits</span>Rolling hash plus binary search instead of Manacher</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Hash forwards and backwards with a <a href="dsa-strings.html#rolling">rolling hash</a>, binary-search each radius: nothing new to learn.</dd>
+    <dt class="fail">Why it fails</dt><dd>O(n log n) and probabilistic; the popular overflow-mod-2<sup>64</sup> hash can be broken on purpose.</dd>
+    <dt>Breaking input</dt><dd>Let T be the Thue–Morse string of length 1,024 over <code>{a, b}</code> and T′ its complement. X = T + T′ is not a palindrome, yet under the mod 2<sup>64</sup> polynomial hash, X and reverse(X) hashed equal for every one of 20 random odd bases we tried. The palindrome check says yes.</dd>
+    <dt class="instead">Use instead</dt><dd>Manacher: deterministic and O(n). If you must hash, use a large prime modulus with a random base, and verify candidate answers.</dd>
+    <dt>Tell-tale sign</dt><dd>Large n, or input you do not control.</dd>
+  </dl>
+</div>
+
+<h2 id="aho">Aho–Corasick: many patterns, one pass</h2>
+
+<p>Back to the hook. KMP finds one pattern in O(n + m); running it for k patterns costs O(k·n + L), where L is the total pattern length. With 5,000 patterns and a 1 MB batch that is about 5 × 10<sup>9</sup> steps. You want one pass reporting every match of every pattern in O(n + L + z), where z is the number of matches.</p>
+
+<p>Aho and Corasick (1975) built exactly that: KMP generalised from a string to a tree.</p>
+
+<ol>
+  <li><b>A <a href="dsa-trees.html#tries">trie</a> of all the patterns.</b> Follow it while the text keeps extending some pattern; a node marked as a pattern end is a match.</li>
+  <li><b>Failure links.</b> When the next character has no child, ask KMP's question: what is the longest suffix of what I have read that is still a trie path? The failure link points there. Follow links until the character fits or you reach the root. This is π with the whole trie as the pattern.</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 380" role="img" aria-label="Trie of he, she, his, hers with failure links: sh to h, she to he, his to s, hers to s">
+      <defs>
+        <marker id="dsa-advanced-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="dsa-advanced-f1-ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+      </defs>
+      <line x1="98" y1="180" x2="172" y2="100" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="98" y1="180" x2="172" y2="280" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="228" y1="100" x2="302" y2="50" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="228" y1="100" x2="302" y2="150" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="228" y1="280" x2="302" y2="280" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="358" y1="50" x2="432" y2="50" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="358" y1="150" x2="432" y2="150" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="358" y1="280" x2="432" y2="280" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="488" y1="50" x2="562" y2="50" class="edge-strong" marker-end="url(#dsa-advanced-f1-ah)"/>
+      <line x1="310" y1="265" x2="214" y2="117" class="edge-accent dashed" marker-end="url(#dsa-advanced-f1-ahc)"/>
+      <path d="M488,268 Q600,170 360,66" class="edge-accent dashed" fill="none" marker-end="url(#dsa-advanced-f1-ahc)"/>
+      <line x1="436" y1="166" x2="230" y2="270" class="edge-accent dashed" marker-end="url(#dsa-advanced-f1-ahc)"/>
+      <path d="M590,66 C720,340 300,400 207,298" class="edge-accent dashed" fill="none" marker-end="url(#dsa-advanced-f1-ahc)"/>
+      <rect x="42" y="165" width="56" height="30" rx="6" class="box"/><text x="70" y="185" text-anchor="middle">root</text>
+      <rect x="172" y="85" width="56" height="30" rx="6" class="box"/><text x="200" y="105" text-anchor="middle">h</text>
+      <rect x="172" y="265" width="56" height="30" rx="6" class="box"/><text x="200" y="285" text-anchor="middle">s</text>
+      <rect x="302" y="35" width="56" height="30" rx="6" class="box box-accent"/><text x="330" y="55" text-anchor="middle">he</text>
+      <rect x="302" y="135" width="56" height="30" rx="6" class="box"/><text x="330" y="155" text-anchor="middle">hi</text>
+      <rect x="302" y="265" width="56" height="30" rx="6" class="box"/><text x="330" y="285" text-anchor="middle">sh</text>
+      <rect x="432" y="35" width="56" height="30" rx="6" class="box"/><text x="460" y="55" text-anchor="middle">her</text>
+      <rect x="432" y="135" width="56" height="30" rx="6" class="box box-accent"/><text x="460" y="155" text-anchor="middle">his</text>
+      <rect x="432" y="265" width="56" height="30" rx="6" class="box box-accent"/><text x="460" y="285" text-anchor="middle">she</text>
+      <rect x="562" y="35" width="56" height="30" rx="6" class="box box-accent"/><text x="590" y="55" text-anchor="middle">hers</text>
+      <line x1="690" y1="116" x2="730" y2="116" class="edge-strong"/>
+      <text x="740" y="120" class="t-small">trie edge</text>
+      <line x1="690" y1="146" x2="730" y2="146" class="edge-accent dashed"/>
+      <text x="740" y="150" class="t-small">failure link</text>
+      <rect x="696" y="168" width="28" height="18" rx="4" class="box box-accent"/>
+      <text x="740" y="182" class="t-small">a pattern ends here</text>
+      <text x="690" y="214" class="t-small t-muted">other nodes fail to root</text>
+    </svg>
+  </div>
+  <figcaption><b>Failure links make the trie behave like KMP for every pattern at once.</b> Patterns: he, she, his, hers. Each node is labelled with the string that reaches it. Having read <code>sh</code>, the longest suffix still in the trie is <code>h</code>, so <code>sh</code> fails to <code>h</code>. Reaching <code>she</code> also means you have just read <code>he</code>: its failure link lands on a pattern end, which is why matches must be collected along the failure chain, not only at the current node.</figcaption>
+</figure>
+
+<h3 id="aho-build">Building the failure links</h3>
+
+<p>Failure links are computed in breadth-first order, shallow nodes first, because a node's link always points to a strictly shallower node. For a child v of u reached by character ch: start at u's failure link and keep following failure links until you find a node with a child for ch. That child is v's failure link (or the root if none). It is the same loop as computing π[i] from π[i − 1], run over the trie.</p>
+
+<p>One more link pays for itself. A node can be a match for several patterns: at <code>she</code> you have also matched <code>he</code>. Walking the whole failure chain at every step would cost O(depth) per character. Instead store an <b>output link</b> (also called a dictionary link): the nearest node down the failure chain that ends a pattern. Reporting then visits only nodes that produce matches, which is how the bound becomes O(n + L + z).</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from collections import deque
+
+
+class AhoCorasick:
+    """Trie of all patterns + failure links (KMP's fallback, generalised to a trie)."""
+
+    def __init__(self, patterns: list[str]):
+        self.pats = patterns
+        self.next: list[dict[str, int]] = [{}]
+        self.out: list[list[int]] = [[]]        # pattern ids ending exactly at this node
+        for pid, p in enumerate(patterns):
+            node = 0
+            for ch in p:
+                if ch not in self.next[node]:
+                    self.next[node][ch] = len(self.next)
+                    self.next.append({})
+                    self.out.append([])
+                node = self.next[node][ch]
+            self.out[node].append(pid)
+        n = len(self.next)
+        self.fail = [0] * n   # node for the longest proper suffix that is also in the trie
+        self.link = [0] * n   # nearest node down the fail chain that ends a pattern (0 = none)
+        queue = deque(self.next[0].values())     # depth-1 nodes fail to the root
+        while queue:                              # BFS: shallower fail targets are ready
+            u = queue.popleft()
+            for ch, v in self.next[u].items():
+                f = self.fail[u]
+                while f and ch not in self.next[f]:
+                    f = self.fail[f]
+                self.fail[v] = self.next[f].get(ch, 0)
+                w = self.fail[v]
+                self.link[v] = w if self.out[w] else self.link[w]
+                queue.append(v)
+
+    def search(self, text: str) -&gt; list[tuple[int, int]]:
+        """All (start, pattern_id) matches. O(len(text) + total pattern length + matches)."""
+        hits, node = [], 0
+        for i, ch in enumerate(text):
+            while node and ch not in self.next[node]:
+                node = self.fail[node]
+            node = self.next[node].get(ch, 0)
+            v = node
+            while v:                               # this node, then shorter suffixes
+                for pid in self.out[v]:
+                    hits.append((i - len(self.pats[pid]) + 1, pid))
+                v = self.link[v]
+        return hits
+
+
+if __name__ == "__main__":
+    ac = AhoCorasick(["he", "she", "his", "hers"])
+    assert sorted(ac.search("ushers")) == [(1, 1), (2, 0), (2, 3)]
+    rng = random.Random(4)
+    for _ in range(2000):
+        pats = ["".join(rng.choice("abc") for _ in range(rng.randint(1, 4)))
+                for _ in range(rng.randint(1, 6))]
+        text = "".join(rng.choice("abc") for _ in range(rng.randint(0, 30)))
+        brute = sorted((i, pid) for pid, p in enumerate(pats)
+                       for i in range(len(text)) if text.startswith(p, i))
+        assert sorted(AhoCorasick(pats).search(text)) == brute
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvAhoCorasick {
+    static final class Automaton {
+        final List&lt;Map&lt;Character, Integer&gt;&gt; next = new ArrayList&lt;&gt;();
+        final List&lt;List&lt;Integer&gt;&gt; out = new ArrayList&lt;&gt;();   // pattern ids ending exactly here
+        final String[] pats;
+        int[] fail, link;                                    // link: nearest pattern end on the fail chain
+
+        Automaton(String... patterns) {
+            pats = patterns;
+            newNode();
+            for (int pid = 0; pid &lt; patterns.length; pid++) {
+                int node = 0;
+                for (char ch : patterns[pid].toCharArray()) {
+                    Integer nxt = next.get(node).get(ch);
+                    if (nxt == null) { nxt = newNode(); next.get(node).put(ch, nxt); }
+                    node = nxt;
+                }
+                out.get(node).add(pid);
+            }
+            fail = new int[next.size()];
+            link = new int[next.size()];
+            ArrayDeque&lt;Integer&gt; queue = new ArrayDeque&lt;&gt;(next.get(0).values());
+            while (!queue.isEmpty()) {                       // BFS: shallower fail targets first
+                int u = queue.poll();
+                for (Map.Entry&lt;Character, Integer&gt; e : next.get(u).entrySet()) {
+                    char ch = e.getKey();
+                    int v = e.getValue(), f = fail[u];
+                    while (f != 0 &amp;&amp; !next.get(f).containsKey(ch)) f = fail[f];
+                    fail[v] = next.get(f).getOrDefault(ch, 0);
+                    int w = fail[v];
+                    link[v] = out.get(w).isEmpty() ? link[w] : w;
+                    queue.add(v);
+                }
+            }
+        }
+
+        private int newNode() { next.add(new HashMap&lt;&gt;()); out.add(new ArrayList&lt;&gt;()); return next.size() - 1; }
+
+        /** Matches as {start, patternId}, in order of end position. */
+        List&lt;int[]&gt; search(String text) {
+            List&lt;int[]&gt; hits = new ArrayList&lt;&gt;();
+            int node = 0;
+            for (int i = 0; i &lt; text.length(); i++) {
+                char ch = text.charAt(i);
+                while (node != 0 &amp;&amp; !next.get(node).containsKey(ch)) node = fail[node];
+                node = next.get(node).getOrDefault(ch, 0);
+                for (int v = node; v != 0; v = link[v])
+                    for (int pid : out.get(v)) hits.add(new int[]{i - pats[pid].length() + 1, pid});
+            }
+            return hits;
+        }
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    static Set&lt;List&lt;Integer&gt;&gt; asSet(List&lt;int[]&gt; hits) {
+        Set&lt;List&lt;Integer&gt;&gt; s = new HashSet&lt;&gt;();
+        for (int[] h : hits) s.add(List.of(h[0], h[1]));
+        return s;
+    }
+
+    public static void main(String[] args) {
+        Automaton ac = new Automaton("he", "she", "his", "hers");
+        check(asSet(ac.search("ushers")).equals(Set.of(List.of(1, 1), List.of(2, 0), List.of(2, 3))), "ushers");
+        Random rng = new Random(4);
+        for (int it = 0; it &lt; 2000; it++) {
+            String[] pats = new String[1 + rng.nextInt(6)];
+            for (int p = 0; p &lt; pats.length; p++) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0, n = 1 + rng.nextInt(4); i &lt; n; i++) sb.append((char) ('a' + rng.nextInt(3)));
+                pats[p] = sb.toString();
+            }
+            StringBuilder tb = new StringBuilder();
+            for (int i = 0, n = rng.nextInt(31); i &lt; n; i++) tb.append((char) ('a' + rng.nextInt(3)));
+            String text = tb.toString();
+            Set&lt;List&lt;Integer&gt;&gt; want = new HashSet&lt;&gt;();
+            for (int p = 0; p &lt; pats.length; p++)
+                for (int i = 0; i &lt; text.length(); i++) if (text.startsWith(pats[p], i)) want.add(List.of(i, p));
+            List&lt;int[]&gt; got = new Automaton(pats).search(text);
+            check(got.size() == want.size() &amp;&amp; asSet(got).equals(want), "random " + text);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Build O(L) plus the amortised failure-link loop; search O(n + z). Hash-map transitions keep memory proportional to the trie; production libraries often precompute a full transition table for one lookup per character. Tested against a brute-force scan with nested and duplicate patterns.</p>
+
+<h3 id="aho-stream">The automaton is a state machine over a stream</h3>
+
+<p>Now the second half of the hook. The search loop carries one integer between characters: the current node. If a forbidden string is split across two Kinesis records, store the node with your per-shard checkpoint and resume from it. No buffering, no overlap windows. <b>Stream of Characters</b> (LeetCode 1032) is exactly this.</p>
+
+<p>This is not only an interview trick: the original Unix <code>fgrep</code> used Aho–Corasick, and intrusion detection (Snort) and antivirus signature matching (ClamAV) use variants of it.</p>
+
+<div class="misfit" id="ff-adv-kmp-many">
+  <p class="misfit-head"><span>Looks like it fits</span>KMP (or <code>in</code>) once per pattern</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>KMP is linear, so k scans feel fine with ten patterns.</dd>
+    <dt class="fail">Why it fails</dt><dd>Linear per pattern is O(k·n) in total. The cost grows with the list, which is the one thing that keeps growing.</dd>
+    <dt>Breaking input</dt><dd>5,000 patterns over a 1 MB batch: about 5 × 10<sup>9</sup> character steps, against about 10<sup>6</sup> plus matches for one automaton pass.</dd>
+    <dt class="instead">Use instead</dt><dd>Aho–Corasick, built once, reused for every batch.</dd>
+    <dt>Tell-tale sign</dt><dd>“A list of words”, “dictionary”, “any of these”, especially when the list is configuration rather than code.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-adv-aho-outputs">
+  <p class="misfit-head"><span>Looks like it fits</span>Report only the pattern stored at the current node</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>In a plain trie lookup the current node is the whole story.</dd>
+    <dt class="fail">Why it fails</dt><dd>The current node represents the longest match in progress. Shorter patterns that end at the same text position live down the failure chain.</dd>
+    <dt>Breaking input</dt><dd>Patterns <code>she</code>, <code>he</code>, text <code>she</code>: the node-only version reports only <code>she</code> and misses <code>he</code> at index 1.</dd>
+    <dt class="instead">Use instead</dt><dd>Follow output links (nearest pattern-ending node on the failure chain) at every step.</dd>
+    <dt>Tell-tale sign</dt><dd>One pattern can be a suffix of another. In real keyword lists, it almost always is.</dd>
+  </dl>
+</div>
+
+<h2 id="suffix-array">Suffix arrays and LCP, briefly</h2>
+
+<p>Some questions are about all the substrings of one text at once. How many distinct substrings does it have? What is the longest substring that occurs twice? Brute force lists O(n²) substrings, each up to n long. A <b>suffix array</b> answers both in about O(n log n), and it is easier to build than it sounds.</p>
+
+<p>The suffix array of s is the list of starting positions of its suffixes, sorted alphabetically by the suffix. The <b>LCP array</b> stores, for each neighbouring pair in that order, the length of their longest common prefix. For <code>banana</code>:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th class="num">rank</th><th class="num">sa (start)</th><th>suffix</th><th class="num">lcp with previous</th></tr></thead>
+  <tbody>
+    <tr><td class="num">0</td><td class="num">5</td><td><code>a</code></td><td class="num">0</td></tr>
+    <tr><td class="num">1</td><td class="num">3</td><td><code>ana</code></td><td class="num">1</td></tr>
+    <tr><td class="num">2</td><td class="num">1</td><td><code>anana</code></td><td class="num">3</td></tr>
+    <tr><td class="num">3</td><td class="num">0</td><td><code>banana</code></td><td class="num">0</td></tr>
+    <tr><td class="num">4</td><td class="num">4</td><td><code>na</code></td><td class="num">0</td></tr>
+    <tr><td class="num">5</td><td class="num">2</td><td><code>nana</code></td><td class="num">2</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Every substring is a prefix of some suffix, and sorting puts suffixes with shared prefixes side by side:</p>
+<ul>
+  <li><b>Longest repeated substring</b> = the largest LCP value, read off at that position. Here 3, <code>ana</code>. This is LeetCode 1044 (Longest Duplicate Substring), usually taught with binary search plus rolling hash; the suffix array solves it deterministically.</li>
+  <li><b>Distinct substrings</b> = n(n + 1)/2 − sum of LCP. Each suffix contributes its length in prefixes, minus the ones it shares with its sorted neighbour. For <code>banana</code>: 21 − 6 = 15.</li>
+</ul>
+
+<h3 id="prefix-doubling">How to build it: prefix doubling, then Kasai</h3>
+
+<p>Direct sorting costs O(n² log n). <b>Prefix doubling</b> (Manber and Myers, around 1990) sorts by the first 1, 2, 4, … characters: once suffixes are ranked by k characters, the first 2k characters of suffix i are the pair (rank[i], rank[i + k]), and sorting integer pairs is cheap. After log₂ n rounds the ranks are distinct: O(n log² n) with a comparison sort, O(n log n) with radix sort.</p>
+
+<p><b>Kasai's algorithm</b> (2001) computes LCP in O(n). Visit suffixes in text order: if suffix i shares h characters with its sorted predecessor, suffix i + 1 shares at least h − 1 with its own. So h drops by at most 1 per step: a fuel gauge again.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def suffix_array(s: str) -&gt; list[int]:
+    """Prefix doubling: after the round for k, rank orders suffixes by their first
+    2k characters. Built-in sort makes it O(n log^2 n); radix sort gives O(n log n)."""
+    n = len(s)
+    sa = list(range(n))
+    rank = [ord(c) for c in s]
+    k = 1
+    while True:
+        key = lambda i: (rank[i], rank[i + k] if i + k &lt; n else -1)
+        sa.sort(key=key)
+        new = [0] * n
+        for j in range(1, n):
+            new[sa[j]] = new[sa[j - 1]] + (key(sa[j]) != key(sa[j - 1]))
+        rank = new
+        if n == 0 or rank[sa[-1]] == n - 1:    # all ranks distinct: fully sorted
+            return sa
+        k *= 2
+
+
+def lcp_array(s: str, sa: list[int]) -&gt; list[int]:
+    """Kasai: lcp[j] = common prefix of suffixes sa[j-1] and sa[j]. Walking suffixes
+    in text order, h drops by at most 1 per step, so total work is O(n)."""
+    n = len(s)
+    rank = [0] * n
+    for j, i in enumerate(sa):
+        rank[i] = j
+    lcp, h = [0] * n, 0
+    for i in range(n):
+        if rank[i] == 0:
+            h = 0
+            continue
+        j = sa[rank[i] - 1]
+        while i + h &lt; n and j + h &lt; n and s[i + h] == s[j + h]:
+            h += 1
+        lcp[rank[i]] = h
+        if h:
+            h -= 1
+    return lcp
+
+
+def distinct_substrings(s: str) -&gt; int:
+    n = len(s)
+    return n * (n + 1) // 2 - sum(lcp_array(s, suffix_array(s)))
+
+
+def longest_repeated(s: str) -&gt; str:
+    """LC 1044: the longest substring occurring at least twice (may overlap)."""
+    if not s:
+        return ""
+    sa = suffix_array(s)
+    lcp = lcp_array(s, sa)
+    j = max(range(len(s)), key=lcp.__getitem__)
+    return s[sa[j]:sa[j] + lcp[j]]
+
+
+if __name__ == "__main__":
+    assert suffix_array("banana") == [5, 3, 1, 0, 4, 2]
+    assert lcp_array("banana", [5, 3, 1, 0, 4, 2]) == [0, 1, 3, 0, 0, 2]
+    assert longest_repeated("banana") == "ana" and longest_repeated("abcd") == ""
+    rng = random.Random(5)
+    for _ in range(1500):
+        s = "".join(rng.choice("abc") for _ in range(rng.randint(1, 15)))
+        assert suffix_array(s) == sorted(range(len(s)), key=lambda i: s[i:])
+        subs = {s[i:j] for i in range(len(s)) for j in range(i + 1, len(s) + 1)}
+        assert distinct_substrings(s) == len(subs)
+        twice = [x for x in subs if any(s.startswith(x, i) for i in range(s.find(x) + 1, len(s)))]
+        assert len(longest_repeated(s)) == max(map(len, twice), default=0)
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvSuffixArray {
+    /** Prefix doubling with a comparison sort: O(n log^2 n). */
+    static int[] suffixArray(String s) {
+        int n = s.length();
+        Integer[] sa = new Integer[n];
+        int[] rank = new int[n], tmp = new int[n];
+        for (int i = 0; i &lt; n; i++) { sa[i] = i; rank[i] = s.charAt(i); }
+        for (int k = 1; ; k &lt;&lt;= 1) {
+            final int kk = k;
+            final int[] r = rank;
+            Comparator&lt;Integer&gt; cmp = Comparator.&lt;Integer&gt;comparingInt(i -&gt; r[i])
+                    .thenComparingInt(i -&gt; i + kk &lt; n ? r[i + kk] : -1);
+            Arrays.sort(sa, cmp);
+            if (n &gt; 0) tmp[sa[0]] = 0;
+            for (int j = 1; j &lt; n; j++) tmp[sa[j]] = tmp[sa[j - 1]] + (cmp.compare(sa[j - 1], sa[j]) &lt; 0 ? 1 : 0);
+            int[] swap = rank; rank = tmp; tmp = swap;
+            if (n == 0 || rank[sa[n - 1]] == n - 1) break;   // all ranks distinct
+        }
+        int[] out = new int[n];
+        for (int i = 0; i &lt; n; i++) out[i] = sa[i];
+        return out;
+    }
+
+    /** Kasai: h drops by at most one per step, so the total work is O(n). */
+    static int[] lcpArray(String s, int[] sa) {
+        int n = s.length();
+        int[] rank = new int[n], lcp = new int[n];
+        for (int j = 0; j &lt; n; j++) rank[sa[j]] = j;
+        for (int i = 0, h = 0; i &lt; n; i++) {
+            if (rank[i] == 0) { h = 0; continue; }
+            int j = sa[rank[i] - 1];
+            while (i + h &lt; n &amp;&amp; j + h &lt; n &amp;&amp; s.charAt(i + h) == s.charAt(j + h)) h++;
+            lcp[rank[i]] = h;
+            if (h &gt; 0) h--;
+        }
+        return lcp;
+    }
+
+    static long distinctSubstrings(String s) {
+        long n = s.length(), total = n * (n + 1) / 2;
+        for (int v : lcpArray(s, suffixArray(s))) total -= v;
+        return total;
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        check(Arrays.equals(suffixArray("banana"), new int[]{5, 3, 1, 0, 4, 2}), "sa");
+        check(Arrays.equals(lcpArray("banana", suffixArray("banana")), new int[]{0, 1, 3, 0, 0, 2}), "lcp");
+        Random rng = new Random(5);
+        for (int it = 0; it &lt; 1500; it++) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0, n = 1 + rng.nextInt(15); i &lt; n; i++) sb.append((char) ('a' + rng.nextInt(3)));
+            String s = sb.toString();
+            Integer[] want = new Integer[s.length()];
+            for (int i = 0; i &lt; want.length; i++) want[i] = i;
+            Arrays.sort(want, Comparator.comparing(s::substring));
+            int[] sa = suffixArray(s);
+            for (int i = 0; i &lt; want.length; i++) check(sa[i] == want[i], "sa " + s);
+            Set&lt;String&gt; subs = new HashSet&lt;&gt;();
+            for (int i = 0; i &lt; s.length(); i++) for (int j = i + 1; j &lt;= s.length(); j++) subs.add(s.substring(i, j));
+            check(distinctSubstrings(s) == subs.size(), "distinct " + s);
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Suffix array O(n log² n) with the built-in sort, LCP O(n). Tested against sorting slices and a set of all substrings.</p>
+
+<div class="misfit" id="ff-adv-lcp-overlap">
+  <p class="misfit-head"><span>Looks like it fits</span>Max LCP for “longest substring that appears twice without overlapping”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The largest LCP is the longest repeated substring, and the two problems sound the same.</dd>
+    <dt class="fail">Why it fails</dt><dd>Two suffixes that share h characters may start fewer than h apart, so the two copies overlap.</dd>
+    <dt>Breaking input</dt><dd><code>aaaa</code>: max LCP is 3 (<code>aaa</code> at 0 and 1, overlapping). The longest non-overlapping repeat is <code>aa</code>, length 2.</dd>
+    <dt class="instead">Use instead</dt><dd>Binary search on the length L and check whether some group of suffixes with LCP ≥ L has start positions at least L apart; or a DP on pairs for small n.</dd>
+    <dt>Tell-tale sign</dt><dd>The statement says “non-overlapping” or “disjoint”. LeetCode 1044 explicitly allows overlap.</dd>
+  </dl>
+</div>
+
+
+<h2 id="scc">Strongly connected components</h2>
+
+<p>A service dependency graph has cycles: orders calls inventory, inventory emits an event orders consumes. <a href="dsa-graphs.html#topo">Topological sort</a> just reports “cycle” and stops. You want to know which services are tangled together, and the order among the tangles.</p>
+
+<p>A <b>strongly connected component</b> (SCC) is a maximal set of vertices in a directed graph where every vertex can reach every other. Mutual reachability is an equivalence relation, so SCCs split the vertices cleanly into groups. Collapse each group into a single node and the result, the <b>condensation</b>, is always a DAG: if two components could reach each other, they would be one component. So SCCs turn “a graph with cycles” into “a DAG of cycle-blobs”, and every DAG technique (topological order, longest path, DP) works on the blobs.</p>
+
+<p>Recognition cues: “mutually reachable”, “groups where everyone can reach everyone”, “minimum number of edges to add so that every node reaches every other”, “collapse cycles”, and any time a DAG algorithm would be perfect if only the graph had no cycles.</p>
+
+<div class="misfit" id="ff-adv-dfs-tree-scc">
+  <p class="misfit-head"><span>Looks like it fits</span>“Each DFS from an unvisited vertex finds one SCC”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>That is exactly how you count connected components in an undirected graph, and the code is three lines.</dd>
+    <dt class="fail">Why it fails</dt><dd>In a directed graph, DFS from u visits everything reachable from u, including vertices that cannot reach back.</dd>
+    <dt>Breaking input</dt><dd>One edge 0 → 1. DFS from 0 visits {0, 1} as one group; the SCCs are {0} and {1}.</dd>
+    <dt class="instead">Use instead</dt><dd>Tarjan's or Kosaraju's algorithm (below), both O(V + E).</dd>
+    <dt>Tell-tale sign</dt><dd>The edges have a direction. “Connected” in a directed graph needs a qualifier: weakly or strongly.</dd>
+  </dl>
+</div>
+
+<h3 id="tarjan">Tarjan's algorithm: one DFS with low-links</h3>
+
+<p>Tarjan (1972) needs one DFS and two numbers per vertex. <b>disc[u]</b> is the time u was first discovered (0, 1, 2, …). <b>low[u]</b> is the smallest discovery time u's DFS subtree can reach using tree edges plus at most one extra edge back to a vertex that is still “open” (on the stack, meaning its component is not finished yet).</p>
+
+<p>The intuition: DFS enters each SCC through its first-discovered vertex, the root. The rest of the SCC is found below the root and can climb back to it; nothing below can climb above it, or the SCC would be bigger. So when DFS finishes u with low[u] == disc[u], u is a root: pop the stack down to u, and that is one SCC.</p>
+
+<p>The on-stack condition is the subtle part: an edge into an already finished SCC cannot lead back, so it must not lower low[u].</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import sys
+
+
+def tarjan_scc(n: int, adj: list[list[int]]) -&gt; list[list[int]]:
+    """SCCs in reverse topological order of the condensation (sinks first).
+    low[u] = smallest discovery time reachable from u's subtree using at most
+    one edge back to a vertex still on the stack. u is a root iff low[u] == disc[u]."""
+    sys.setrecursionlimit(max(1000, 2 * n + 100))
+    disc, low = [-1] * n, [0] * n
+    on_stack, stack, comps = [False] * n, [], []
+    timer = 0
+
+    def dfs(u: int) -&gt; None:
+        nonlocal timer
+        disc[u] = low[u] = timer
+        timer += 1
+        stack.append(u)
+        on_stack[u] = True
+        for v in adj[u]:
+            if disc[v] == -1:
+                dfs(v)
+                low[u] = min(low[u], low[v])
+            elif on_stack[v]:                  # v is in an SCC that is still open
+                low[u] = min(low[u], disc[v])
+        if low[u] == disc[u]:                  # nothing below escapes above u: pop its SCC
+            comp = []
+            while True:
+                v = stack.pop()
+                on_stack[v] = False
+                comp.append(v)
+                if v == u:
+                    break
+            comps.append(comp)
+
+    for u in range(n):
+        if disc[u] == -1:
+            dfs(u)
+    return comps
+
+
+def condensation(n: int, adj: list[list[int]]) -&gt; tuple[list[int], set[tuple[int, int]]]:
+    """comp_of[v] and the DAG edges between components."""
+    comp_of = [0] * n
+    for cid, comp in enumerate(tarjan_scc(n, adj)):
+        for v in comp:
+            comp_of[v] = cid
+    dag = {(comp_of[u], comp_of[v]) for u in range(n) for v in adj[u] if comp_of[u] != comp_of[v]}
+    return comp_of, dag
+
+
+if __name__ == "__main__":
+    adj = [[1], [2], [0, 3], [4], [5], [3]]       # cycle 0-1-2, then cycle 3-4-5
+    assert sorted(map(sorted, tarjan_scc(6, adj))) == [[0, 1, 2], [3, 4, 5]]
+    rng = random.Random(6)
+    for _ in range(1500):
+        n = rng.randint(1, 8)
+        adj = [[v for v in range(n) if rng.random() &lt; 0.25] for _ in range(n)]
+        reach = []
+        for s in range(n):                      # brute force: BFS from every vertex
+            seen, todo = {s}, [s]
+            while todo:
+                for v in adj[todo.pop()]:
+                    if v not in seen:
+                        seen.add(v)
+                        todo.append(v)
+            reach.append(seen)
+        comp_of, dag = condensation(n, adj)
+        for u in range(n):
+            for v in range(n):
+                same = v in reach[u] and u in reach[v]
+                assert (comp_of[u] == comp_of[v]) == same
+        assert all(a &gt; b for a, b in dag)       # sinks come out first
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvTarjanScc {
+    static final class Tarjan {
+        final List&lt;List&lt;Integer&gt;&gt; adj;
+        final int[] disc, low;
+        final boolean[] onStack;
+        final ArrayDeque&lt;Integer&gt; stack = new ArrayDeque&lt;&gt;();
+        final List&lt;List&lt;Integer&gt;&gt; comps = new ArrayList&lt;&gt;();   // sinks of the condensation first
+        int timer = 0;
+
+        Tarjan(List&lt;List&lt;Integer&gt;&gt; adj) {
+            this.adj = adj;
+            int n = adj.size();
+            disc = new int[n]; low = new int[n]; onStack = new boolean[n];
+            Arrays.fill(disc, -1);
+            for (int u = 0; u &lt; n; u++) if (disc[u] == -1) dfs(u);
+        }
+
+        void dfs(int u) {
+            disc[u] = low[u] = timer++;
+            stack.push(u);
+            onStack[u] = true;
+            for (int v : adj.get(u)) {
+                if (disc[v] == -1) { dfs(v); low[u] = Math.min(low[u], low[v]); }
+                else if (onStack[v]) low[u] = Math.min(low[u], disc[v]);   // only open SCCs count
+            }
+            if (low[u] == disc[u]) {                  // u is the root of an SCC: pop it
+                List&lt;Integer&gt; comp = new ArrayList&lt;&gt;();
+                int v;
+                do { v = stack.pop(); onStack[v] = false; comp.add(v); } while (v != u);
+                comps.add(comp);
+            }
+        }
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        Random rng = new Random(6);
+        for (int it = 0; it &lt; 1500; it++) {
+            int n = 1 + rng.nextInt(8);
+            List&lt;List&lt;Integer&gt;&gt; adj = new ArrayList&lt;&gt;();
+            for (int u = 0; u &lt; n; u++) {
+                List&lt;Integer&gt; row = new ArrayList&lt;&gt;();
+                for (int v = 0; v &lt; n; v++) if (rng.nextDouble() &lt; 0.25) row.add(v);
+                adj.add(row);
+            }
+            boolean[][] reach = new boolean[n][n];          // brute force: DFS from every vertex
+            for (int s = 0; s &lt; n; s++) {
+                ArrayDeque&lt;Integer&gt; todo = new ArrayDeque&lt;&gt;(List.of(s));
+                reach[s][s] = true;
+                while (!todo.isEmpty()) for (int v : adj.get(todo.pop())) if (!reach[s][v]) { reach[s][v] = true; todo.push(v); }
+            }
+            int[] compOf = new int[n];
+            List&lt;List&lt;Integer&gt;&gt; comps = new Tarjan(adj).comps;
+            for (int c = 0; c &lt; comps.size(); c++) for (int v : comps.get(c)) compOf[v] = c;
+            for (int u = 0; u &lt; n; u++)
+                for (int v = 0; v &lt; n; v++) {
+                    check((compOf[u] == compOf[v]) == (reach[u][v] &amp;&amp; reach[v][u]), "partition");
+                    if (adj.get(u).contains(v)) check(compOf[u] &gt;= compOf[v], "reverse topological order");
+                }
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">O(V + E). Tested against mutual reachability by brute force, plus a check that every edge points to an earlier-emitted component. Recursion depth can reach V: for large graphs use an explicit stack or a thread with a bigger stack.</p>
+
+<div class="misfit" id="ff-adv-tarjan-onstack">
+  <p class="misfit-head"><span>Looks like it fits</span>Lower low[u] through every already visited neighbour</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>That is the rule for bridges in an undirected graph (below), and it is one condition shorter.</dd>
+    <dt class="fail">Why it fails</dt><dd>In a directed graph, an edge into a finished SCC (a cross edge) cannot lead back. Counting it makes a root look like a non-root, so its component is never popped.</dd>
+    <dt>Breaking input</dt><dd>One edge 1 → 0, DFS starting at 0. Vertex 0 finishes as {0}. Then low[1] drops to disc[0] = 0 through the cross edge, so vertex 1 is never popped: the output is only [{0}].</dd>
+    <dt class="instead">Use instead</dt><dd><code>elif on_stack[v]: low[u] = min(low[u], disc[v])</code>.</dd>
+    <dt>Tell-tale sign</dt><dd>You are porting an undirected low-link routine to a directed graph.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">Tarjan's algorithm emits SCCs in reverse topological order of the condensation. Why must a component that is reachable from another be popped first?</span></summary>
+  <div class="a"><p>Say X has an edge into Y. If DFS enters Y first, it finishes Y without touching X (Y cannot reach X). If it enters X first, it reaches Y while X's root is open, and Y completes and pops before control returns. Either way Y comes out first: sinks first. Reverse the output for a topological order of the blobs, for free.</p></div>
+</details>
+
+<h3 id="kosaraju">Kosaraju's algorithm, in words</h3>
+
+<p>Kosaraju's algorithm (published by Sharir in 1981) uses two plain DFS passes: record vertices by finishing time, then DFS the reversed graph in decreasing finish order; each tree is one SCC. It is easier to recall under pressure but needs the reversed graph. This page implements Tarjan because its low-link idea also finds bridges: one idea, two sections.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: 2-SAT is an SCC problem</p>
+  <p>Many configuration puzzles are sets of “at least one of these two” rules: feature X on or feature Y off; service A in region 1 or service B in region 1; this shift or that shift. Each variable x gets two nodes, x and ¬x, and each clause (a ∨ b) becomes two implications, ¬a → b and ¬b → a. The rules are satisfiable exactly when no variable shares an SCC with its own negation, and a valid assignment can be read off the topological order of the components (Aspvall, Plass and Tarjan, 1979). That is linear time for a problem whose general version (3-SAT) is NP-complete. <b>Use it:</b> when constraints come in pairs, check whether every rule has at most two literals. If yes, you have a linear algorithm instead of a backtracking search.</p>
+</aside>
+
+<h2 id="bridges">Bridges and articulation points: single points of failure</h2>
+
+<p>Now take an undirected graph: data centres and the links between them, or services and the network paths that connect them. A <b>bridge</b> is an edge whose removal disconnects the graph. An <b>articulation point</b> (cut vertex) is a vertex whose removal does. These are your single points of failure: one cable cut, one switch reboot, one region outage, and part of the system cannot reach the rest.</p>
+
+<p>An edge is a bridge exactly when it lies on no cycle. Brute force: remove each edge and BFS, O(E·(V + E)). The low-link trick needs one DFS.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Critical Connections in a Network (LeetCode 1192): return every connection whose removal disconnects some servers. n up to 10<sup>5</sup>.</li>
+  <li class="wrong"><span class="tag">V</span> Remove each edge and BFS: correct, a fine test oracle, but 10<sup>5</sup> × 2 × 10<sup>5</sup> steps. <a href="moves-search.html">Constraints as hints</a> say one O(V + E) pass.</li>
+  <li class="aha"><span class="tag">O</span> In an undirected DFS every non-tree edge jumps from a vertex to an ancestor and closes a cycle. Tree edge u–v is protected if some jump from v's subtree lands at u or above. Let low[v] be the highest (smallest discovery time) such landing: the edge is a bridge exactly when low[v] &gt; disc[u].</li>
+  <li><span class="tag">D</span> One DFS, O(V + E). Debrief: “bridge = no back edge jumps over it.”</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 380" role="img" aria-label="DFS discovery and low values on two triangles joined by an edge, with a pendant vertex; bridges C to D and F to G; cut vertices C, D and F">
+      <defs>
+        <marker id="dsa-advanced-f2-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+      </defs>
+      <line x1="90" y1="122" x2="90" y2="238" class="edge-strong"/>
+      <line x1="109" y1="249" x2="211" y2="191" class="edge-strong"/>
+      <line x1="211" y1="169" x2="111" y2="112" class="edge dashed" marker-end="url(#dsa-advanced-f2-ah)"/>
+      <line x1="252" y1="180" x2="378" y2="180" class="edge-trap"/>
+      <line x1="419" y1="169" x2="521" y2="111" class="edge-strong"/>
+      <line x1="540" y1="122" x2="540" y2="238" class="edge-strong"/>
+      <line x1="521" y1="249" x2="421" y2="192" class="edge dashed" marker-end="url(#dsa-advanced-f2-ah)"/>
+      <line x1="562" y1="260" x2="678" y2="260" class="edge-trap"/>
+      <circle cx="90" cy="100" r="22" class="box"/><text x="90" y="105" text-anchor="middle">A</text>
+      <circle cx="90" cy="260" r="22" class="box"/><text x="90" y="265" text-anchor="middle">B</text>
+      <circle cx="230" cy="180" r="22" class="box box-trap"/><text x="230" y="185" text-anchor="middle">C</text>
+      <circle cx="400" cy="180" r="22" class="box box-trap"/><text x="400" y="185" text-anchor="middle">D</text>
+      <circle cx="540" cy="100" r="22" class="box"/><text x="540" y="105" text-anchor="middle">E</text>
+      <circle cx="540" cy="260" r="22" class="box box-trap"/><text x="540" y="265" text-anchor="middle">F</text>
+      <circle cx="700" cy="260" r="22" class="box"/><text x="700" y="265" text-anchor="middle">G</text>
+      <text x="90" y="64" text-anchor="middle" class="t-small">disc 0 · low 0</text>
+      <text x="90" y="304" text-anchor="middle" class="t-small">disc 1 · low 0</text>
+      <text x="230" y="138" text-anchor="middle" class="t-small">disc 2 · low 0</text>
+      <text x="400" y="138" text-anchor="middle" class="t-small">disc 3 · low 3</text>
+      <text x="540" y="64" text-anchor="middle" class="t-small">disc 4 · low 3</text>
+      <text x="540" y="304" text-anchor="middle" class="t-small">disc 5 · low 3</text>
+      <text x="700" y="304" text-anchor="middle" class="t-small">disc 6 · low 6</text>
+      <text x="315" y="170" text-anchor="middle" class="t-small t-trap">bridge</text>
+      <text x="620" y="250" text-anchor="middle" class="t-small t-trap">bridge</text>
+      <line x1="770" y1="56" x2="810" y2="56" class="edge-strong"/><text x="818" y="60" class="t-small">tree edge</text>
+      <line x1="770" y1="86" x2="810" y2="86" class="edge dashed"/><text x="818" y="90" class="t-small">back edge</text>
+      <line x1="770" y1="116" x2="810" y2="116" class="edge-trap"/><text x="818" y="120" class="t-small">bridge</text>
+      <circle cx="790" cy="146" r="10" class="box box-trap"/><text x="818" y="150" class="t-small">cut vertex</text>
+      <text x="450" y="348" text-anchor="middle" class="t-small">C–D: low[D] = 3 &gt; disc[C] = 2, so nothing below D climbs back over the edge: a bridge.</text>
+      <text x="450" y="370" text-anchor="middle" class="t-small">A–B–C: the back edge C→A sets low to 0 for the whole triangle: no bridge inside it.</text>
+    </svg>
+  </div>
+  <figcaption><b>low[v] is the highest point v's subtree can climb back to; an edge with nothing climbing over it is a bridge.</b> DFS starts at A and visits in alphabetical order. Each back edge (dashed) lowers low along the tree path it spans. Bridges are where low jumps above the parent's discovery time; cut vertices are where a child cannot climb above the parent.</figcaption>
+</figure>
+
+<h3 id="cut-vertices">Articulation points: the same numbers, one rule changed</h3>
+
+<p>For vertices the rule is low[v] ≥ disc[u] for some child v (≥, because climbing back to u does not help when u is removed). The root has no “above”: it is a cut vertex exactly when it has two or more DFS children.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import sys
+
+
+def bridges_and_cut_vertices(n: int, edges: list[tuple[int, int]]) -&gt; tuple[list[int], list[int]]:
+    """Undirected multigraph. Returns (bridge edge ids, articulation points).
+    low[v] = smallest discovery time reachable from v's subtree using one non-tree edge.
+    Skip the parent EDGE by id, not the parent vertex: a parallel edge is a real cycle."""
+    sys.setrecursionlimit(max(1000, 2 * n + 100))
+    adj: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+    for eid, (a, b) in enumerate(edges):
+        adj[a].append((b, eid))
+        adj[b].append((a, eid))
+    disc, low = [-1] * n, [0] * n
+    bridges, cut = [], set()
+    timer = 0
+
+    def dfs(u: int, parent_edge: int) -&gt; None:
+        nonlocal timer
+        disc[u] = low[u] = timer
+        timer += 1
+        children = 0
+        for v, eid in adj[u]:
+            if eid == parent_edge:
+                continue
+            if disc[v] == -1:
+                children += 1
+                dfs(v, eid)
+                low[u] = min(low[u], low[v])
+                if low[v] &gt; disc[u]:                       # v's subtree cannot climb to u
+                    bridges.append(eid)
+                if parent_edge != -1 and low[v] &gt;= disc[u]:  # ...cannot climb above u
+                    cut.add(u)
+            else:
+                low[u] = min(low[u], disc[v])
+        if parent_edge == -1 and children &gt;= 2:            # the root needs its own rule
+            cut.add(u)
+
+    for u in range(n):
+        if disc[u] == -1:
+            dfs(u, -1)
+    return sorted(bridges), sorted(cut)
+
+
+def components(n: int, edges, removed_vertex: int = -1) -&gt; int:
+    parent = list(range(n))
+
+    def find(x: int) -&gt; int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b in edges:
+        if removed_vertex not in (a, b):
+            parent[find(a)] = find(b)
+    return len({find(v) for v in range(n) if v != removed_vertex})
+
+
+if __name__ == "__main__":
+    # LC 1192 example: the edge 1-3 hangs off the triangle 0-1-2
+    assert bridges_and_cut_vertices(4, [(0, 1), (1, 2), (2, 0), (1, 3)]) == ([3], [1])
+    assert bridges_and_cut_vertices(2, [(0, 1), (0, 1)]) == ([], [])   # parallel edges
+    rng = random.Random(7)
+    for _ in range(2000):
+        n = rng.randint(1, 8)
+        edges = [(a, b) for _ in range(rng.randint(0, 10))
+                 if (a := rng.randrange(n)) != (b := rng.randrange(n))]
+        base = components(n, edges)
+        want_b = [e for e in range(len(edges))
+                  if components(n, edges[:e] + edges[e + 1:]) &gt; base]
+        isolated = [all(v not in e for e in edges) for v in range(n)]
+        want_c = [v for v in range(n) if components(n, edges, v) &gt; base - isolated[v]]
+        assert bridges_and_cut_vertices(n, edges) == (want_b, want_c)
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvBridges {
+    static final class LowLink {
+        final List&lt;List&lt;int[]&gt;&gt; adj = new ArrayList&lt;&gt;();      // {neighbour, edge id}
+        final int[] disc, low;
+        final List&lt;Integer&gt; bridges = new ArrayList&lt;&gt;();
+        final TreeSet&lt;Integer&gt; cut = new TreeSet&lt;&gt;();
+        int timer = 0;
+
+        LowLink(int n, int[][] edges) {
+            for (int i = 0; i &lt; n; i++) adj.add(new ArrayList&lt;&gt;());
+            for (int e = 0; e &lt; edges.length; e++) {
+                adj.get(edges[e][0]).add(new int[]{edges[e][1], e});
+                adj.get(edges[e][1]).add(new int[]{edges[e][0], e});
+            }
+            disc = new int[n]; low = new int[n];
+            Arrays.fill(disc, -1);
+            for (int u = 0; u &lt; n; u++) if (disc[u] == -1) dfs(u, -1);
+            Collections.sort(bridges);
+        }
+
+        void dfs(int u, int parentEdge) {
+            disc[u] = low[u] = timer++;
+            int children = 0;
+            for (int[] ve : adj.get(u)) {
+                int v = ve[0], eid = ve[1];
+                if (eid == parentEdge) continue;              // skip the edge, not the vertex
+                if (disc[v] == -1) {
+                    children++;
+                    dfs(v, eid);
+                    low[u] = Math.min(low[u], low[v]);
+                    if (low[v] &gt; disc[u]) bridges.add(eid);
+                    if (parentEdge != -1 &amp;&amp; low[v] &gt;= disc[u]) cut.add(u);
+                } else low[u] = Math.min(low[u], disc[v]);
+            }
+            if (parentEdge == -1 &amp;&amp; children &gt;= 2) cut.add(u);   // the root's own rule
+        }
+    }
+
+    static int components(int n, int[][] edges, int skipEdge, int skipVertex) {
+        int[] parent = new int[n];
+        for (int i = 0; i &lt; n; i++) parent[i] = i;
+        for (int e = 0; e &lt; edges.length; e++) {
+            int a = edges[e][0], b = edges[e][1];
+            if (e == skipEdge || a == skipVertex || b == skipVertex) continue;
+            parent[find(parent, a)] = find(parent, b);
+        }
+        Set&lt;Integer&gt; roots = new HashSet&lt;&gt;();
+        for (int v = 0; v &lt; n; v++) if (v != skipVertex) roots.add(find(parent, v));
+        return roots.size();
+    }
+
+    static int find(int[] p, int x) { while (p[x] != x) x = p[x] = p[p[x]]; return x; }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        check(new LowLink(2, new int[][]{{0, 1}, {0, 1}}).bridges.isEmpty(), "parallel edges");
+        Random rng = new Random(7);
+        for (int it = 0; it &lt; 2000; it++) {
+            int n = 1 + rng.nextInt(8);
+            List&lt;int[]&gt; list = new ArrayList&lt;&gt;();
+            for (int k = rng.nextInt(11); k &gt; 0; k--) {
+                int a = rng.nextInt(n), b = rng.nextInt(n);
+                if (a != b) list.add(new int[]{a, b});
+            }
+            int[][] edges = list.toArray(new int[0][]);
+            LowLink ll = new LowLink(n, edges);
+            int base = components(n, edges, -1, -1);
+            List&lt;Integer&gt; wantB = new ArrayList&lt;&gt;();
+            for (int e = 0; e &lt; edges.length; e++) if (components(n, edges, e, -1) &gt; base) wantB.add(e);
+            TreeSet&lt;Integer&gt; wantC = new TreeSet&lt;&gt;();
+            for (int v = 0; v &lt; n; v++) {
+                boolean isolated = true;
+                for (int[] e : edges) if (e[0] == v || e[1] == v) isolated = false;
+                if (components(n, edges, -1, v) &gt; base - (isolated ? 1 : 0)) wantC.add(v);
+            }
+            check(ll.bridges.equals(wantB) &amp;&amp; ll.cut.equals(wantC), "random graph");
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">O(V + E). Edges carry ids so parallel edges work. Tested on random multigraphs against deleting each edge or vertex and counting components.</p>
+
+<div class="misfit" id="ff-adv-bridge-parent-vertex">
+  <p class="misfit-head"><span>Looks like it fits</span>Skip the parent vertex instead of the parent edge</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Most tutorials write <code>if v == parent: continue</code>. On simple graphs it is correct.</dd>
+    <dt class="fail">Why it fails</dt><dd>With two parallel links between the same pair, the second link is a genuine backup, but skipping by vertex ignores it.</dd>
+    <dt>Breaking input</dt><dd>Two vertices joined by two edges: the vertex-skip version reports 0–1 as a bridge; there is none.</dd>
+    <dt class="instead">Use instead</dt><dd>Give every edge an id and skip only the id you arrived by.</dd>
+    <dt>Tell-tale sign</dt><dd>Real networks: redundant links between the same two switches, two VPN tunnels between the same sites. Production graphs are multigraphs.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-adv-ap-root">
+  <p class="misfit-head"><span>Looks like it fits</span>Apply the low[v] ≥ disc[u] rule to the root too</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>One rule for every vertex is neater.</dd>
+    <dt class="fail">Why it fails</dt><dd>disc[root] = 0 is the minimum, so low[v] ≥ disc[root] is always true and every root with a child is flagged.</dd>
+    <dt>Breaking input</dt><dd>A triangle 0–1–2, DFS from 0: vertex 0 is reported as a cut vertex. Removing it leaves 1–2 connected.</dd>
+    <dt class="instead">Use instead</dt><dd>The root is a cut vertex only if it has two or more DFS children.</dd>
+    <dt>Tell-tale sign</dt><dd>Any rule that compares with “something above u” needs a special case where nothing is above.</dd>
+  </dl>
+</div>
+
+
+<h2 id="flow">Max flow and min cut</h2>
+
+<p>An API gateway forwards up to 400 requests per second to each of two services, which reach the database through pools of 250 and 300. How much traffic can reach the database? That is the <b>maximum flow</b> from s to t: a flow on each edge within its capacity, with inflow = outflow at every other vertex.</p>
+
+<p>Cues: capacities, “how much can get through”, “maximum disjoint paths”, “assign each A to at most one B”, “cheapest way to separate s from t” (the min cut, the same problem in disguise).</p>
+
+<h3 id="residual">The residual graph: why greedy needs an undo button</h3>
+
+<p>The natural first idea: find any path from s to t with spare capacity, push as much as fits, repeat until no path is left. It fails, and the smallest failure is worth seeing. Take the diamond: s→a, s→b, a→b, a→t, b→t, every capacity 1. If the first path found is s→a→b→t, pushing 1 along it uses up s→a, a→b and b→t. Now no path has spare capacity, and you stop at 1. But the maximum is 2: s→a→t and s→b→t.</p>
+
+<p>The fix is to let later paths undo earlier choices. Whenever you push f units along u→v, add f units of capacity to a reverse edge v→u in a bookkeeping graph, the <b>residual graph</b>. A later path that uses v→u is cancelling flow on u→v, rerouting it. An <b>augmenting path</b> is any s-to-t path in the residual graph. Ford and Fulkerson (1956) showed that when no augmenting path remains, the flow is maximum.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 370" role="img" aria-label="Left: flow after path s-a-b-t is stuck at 1. Right: the residual graph has path s-b-a-t through the reverse edge b to a, giving flow 2">
+      <defs>
+        <marker id="dsa-advanced-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+        <marker id="dsa-advanced-f3-aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-accent"/></marker>
+        <marker id="dsa-advanced-f3-ahd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-drill"/></marker>
+      </defs>
+      <text x="220" y="34" text-anchor="middle" class="t-body">Flow after the first path s→a→b→t</text>
+      <line x1="88" y1="178" x2="202" y2="102" class="edge-accent" marker-end="url(#dsa-advanced-f3-aha)"/>
+      <line x1="88" y1="202" x2="202" y2="278" class="edge" marker-end="url(#dsa-advanced-f3-ah)"/>
+      <line x1="220" y1="112" x2="220" y2="268" class="edge-accent" marker-end="url(#dsa-advanced-f3-aha)"/>
+      <line x1="238" y1="102" x2="352" y2="178" class="edge" marker-end="url(#dsa-advanced-f3-ah)"/>
+      <line x1="238" y1="278" x2="352" y2="202" class="edge-accent" marker-end="url(#dsa-advanced-f3-aha)"/>
+      <text x="140" y="128" text-anchor="end" class="t-accent">1/1</text>
+      <text x="140" y="262" text-anchor="end">0/1</text>
+      <text x="230" y="195" class="t-accent">1/1</text>
+      <text x="302" y="128">0/1</text>
+      <text x="302" y="262" class="t-accent">1/1</text>
+      <circle cx="70" cy="190" r="22" class="box"/><text x="70" y="195" text-anchor="middle">s</text>
+      <circle cx="220" cy="90" r="22" class="box"/><text x="220" y="95" text-anchor="middle">a</text>
+      <circle cx="220" cy="290" r="22" class="box"/><text x="220" y="295" text-anchor="middle">b</text>
+      <circle cx="370" cy="190" r="22" class="box"/><text x="370" y="195" text-anchor="middle">t</text>
+      <text x="220" y="346" text-anchor="middle" class="t-small t-muted">no forward path has spare capacity: stuck at 1</text>
+      <line x1="450" y1="50" x2="450" y2="330" class="grid-line"/>
+      <text x="680" y="34" text-anchor="middle" class="t-body">Residual graph: path s→b→a→t</text>
+      <line x1="662" y1="102" x2="548" y2="178" class="edge dashed" marker-end="url(#dsa-advanced-f3-ah)"/>
+      <line x1="548" y1="202" x2="662" y2="278" class="edge-drill" marker-end="url(#dsa-advanced-f3-ahd)"/>
+      <line x1="680" y1="268" x2="680" y2="112" class="edge-drill" marker-end="url(#dsa-advanced-f3-ahd)"/>
+      <line x1="698" y1="102" x2="812" y2="178" class="edge-drill" marker-end="url(#dsa-advanced-f3-ahd)"/>
+      <line x1="812" y1="202" x2="698" y2="278" class="edge dashed" marker-end="url(#dsa-advanced-f3-ah)"/>
+      <text x="600" y="128" text-anchor="end" class="t-muted">1</text>
+      <text x="600" y="262" text-anchor="end" class="t-drill">1</text>
+      <text x="690" y="195" class="t-drill">1 · undo a→b</text>
+      <text x="762" y="128" class="t-drill">1</text>
+      <text x="762" y="262" class="t-muted">1</text>
+      <circle cx="530" cy="190" r="22" class="box"/><text x="530" y="195" text-anchor="middle">s</text>
+      <circle cx="680" cy="90" r="22" class="box"/><text x="680" y="95" text-anchor="middle">a</text>
+      <circle cx="680" cy="290" r="22" class="box"/><text x="680" y="295" text-anchor="middle">b</text>
+      <circle cx="830" cy="190" r="22" class="box"/><text x="830" y="195" text-anchor="middle">t</text>
+      <text x="680" y="346" text-anchor="middle" class="t-small t-muted">push 1: a→b is cancelled, total flow 2</text>
+    </svg>
+  </div>
+  <figcaption><b>Reverse edges let a later path reroute flow that an earlier path placed badly.</b> Left: labels are flow/capacity, and the first path (accent) blocks everything. Right: only edges with remaining capacity are drawn; dashed ones are reverse edges created by the first push. The augmenting path (green) uses b→a, which cancels the unit on a→b. The final flow is s→a→t plus s→b→t.</figcaption>
+</figure>
+
+<h3 id="edmonds-karp">Edmonds–Karp: choose the shortest augmenting path</h3>
+
+<p>Which augmenting path you pick matters. A careless DFS can need as many rounds as the flow value: four edges of capacity 10<sup>6</sup> around a middle edge of capacity 1 can take 2 × 10<sup>6</sup> augmentations. Edmonds and Karp (1972) proved that taking the shortest path, by <a href="dsa-graphs.html#bfs">BFS</a>, needs O(V·E) augmentations whatever the capacities: O(V·E²) in total. Dinic's algorithm (1970, O(V²·E)) is faster; Edmonds–Karp is the one you can write correctly in an interview.</p>
+
+<p>The code stores edges in flat arrays, with each edge's reverse at the index next to it (<code>k ^ 1</code> flips between 2j and 2j + 1). Pushing flow is then two array updates, and the residual graph is never built separately: it is just the edges whose remaining capacity is positive.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from collections import deque
+from itertools import combinations
+
+
+class MaxFlow:
+    """Edmonds-Karp: always augment along a shortest residual path (BFS).
+    Edge k and its reverse are stored at k and k ^ 1, so cap[k ^ 1] is the undo budget."""
+
+    def __init__(self, n: int):
+        self.n = n
+        self.adj: list[list[int]] = [[] for _ in range(n)]
+        self.to: list[int] = []
+        self.cap: list[int] = []
+
+    def add_edge(self, u: int, v: int, c: int) -&gt; None:
+        self.adj[u].append(len(self.to)); self.to.append(v); self.cap.append(c)
+        self.adj[v].append(len(self.to)); self.to.append(u); self.cap.append(0)
+
+    def max_flow(self, s: int, t: int) -&gt; int:
+        flow = 0
+        while True:
+            via = [-1] * self.n                 # edge used to reach each vertex
+            via[s] = -2
+            q = deque([s])
+            while q and via[t] == -1:
+                u = q.popleft()
+                for k in self.adj[u]:
+                    if self.cap[k] &gt; 0 and via[self.to[k]] == -1:
+                        via[self.to[k]] = k
+                        q.append(self.to[k])
+            if via[t] == -1:
+                return flow                     # no augmenting path: flow is maximum
+            push, v = float("inf"), t
+            while v != s:                       # bottleneck along the path
+                push = min(push, self.cap[via[v]])
+                v = self.to[via[v] ^ 1]
+            v = t
+            while v != s:
+                self.cap[via[v]] -= push
+                self.cap[via[v] ^ 1] += push    # allow a later path to undo this
+                v = self.to[via[v] ^ 1]
+            flow += push
+
+    def min_cut_side(self, s: int) -&gt; set[int]:
+        """After max_flow: vertices still reachable from s in the residual graph."""
+        seen, todo = {s}, [s]
+        while todo:
+            u = todo.pop()
+            for k in self.adj[u]:
+                if self.cap[k] &gt; 0 and self.to[k] not in seen:
+                    seen.add(self.to[k])
+                    todo.append(self.to[k])
+        return seen
+
+
+def max_matching(n_left: int, n_right: int, pairs: list[tuple[int, int]]) -&gt; int:
+    """Bipartite matching as flow: source -&gt; left -&gt; right -&gt; sink, all capacities 1."""
+    s, t = n_left + n_right, n_left + n_right + 1
+    g = MaxFlow(n_left + n_right + 2)
+    for a in range(n_left):
+        g.add_edge(s, a, 1)
+    for b in range(n_right):
+        g.add_edge(n_left + b, t, 1)
+    for a, b in pairs:
+        g.add_edge(a, n_left + b, 1)
+    return g.max_flow(s, t)
+
+
+if __name__ == "__main__":
+    g = MaxFlow(4)                       # the diamond: greedy without undo finds 1
+    for u, v in [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)]:
+        g.add_edge(u, v, 1)
+    assert g.max_flow(0, 3) == 2
+    assert max_matching(2, 2, [(0, 0), (0, 1), (1, 0)]) == 2
+    rng = random.Random(8)
+    for _ in range(800):
+        n = rng.randint(2, 6)
+        edges = [(u, v, rng.randint(1, 5)) for u in range(n) for v in range(n)
+                 if u != v and rng.random() &lt; 0.4]
+        g = MaxFlow(n)
+        for u, v, c in edges:
+            g.add_edge(u, v, c)
+        f = g.max_flow(0, n - 1)
+        side = g.min_cut_side(0)
+        assert n - 1 not in side
+        assert f == sum(c for u, v, c in edges if u in side and v not in side)
+        brute = min(sum(c for u, v, c in edges if u in S and v not in S)   # every s-t cut
+                    for r in range(n - 1) for rest in combinations(range(1, n - 1), r)
+                    for S in [{0, *rest}])
+        assert f == brute
+        nl, nr = rng.randint(1, 4), rng.randint(1, 4)
+        pairs = [(a, b) for a in range(nl) for b in range(nr) if rng.random() &lt; 0.4]
+        best = 0                                   # brute force over edge subsets
+        for mask in range(1 &lt;&lt; len(pairs)):
+            chosen = [pairs[i] for i in range(len(pairs)) if mask &gt;&gt; i &amp; 1]
+            if len({a for a, _ in chosen}) == len({b for _, b in chosen}) == len(chosen):
+                best = max(best, len(chosen))
+        assert max_matching(nl, nr, pairs) == best
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvEdmondsKarp {
+    static final class MaxFlow {
+        final int n;
+        final List&lt;List&lt;Integer&gt;&gt; adj = new ArrayList&lt;&gt;();
+        final List&lt;Integer&gt; to = new ArrayList&lt;&gt;();
+        final List&lt;Long&gt; cap = new ArrayList&lt;&gt;();          // edge k's reverse lives at k ^ 1
+
+        MaxFlow(int n) { this.n = n; for (int i = 0; i &lt; n; i++) adj.add(new ArrayList&lt;&gt;()); }
+
+        void addEdge(int u, int v, long c) {
+            adj.get(u).add(to.size()); to.add(v); cap.add(c);
+            adj.get(v).add(to.size()); to.add(u); cap.add(0L);
+        }
+
+        long maxFlow(int s, int t) {
+            long flow = 0;
+            while (true) {
+                int[] via = new int[n];                     // edge used to reach each vertex
+                Arrays.fill(via, -1);
+                via[s] = -2;
+                ArrayDeque&lt;Integer&gt; q = new ArrayDeque&lt;&gt;(List.of(s));
+                while (!q.isEmpty() &amp;&amp; via[t] == -1) {
+                    int u = q.poll();
+                    for (int k : adj.get(u))
+                        if (cap.get(k) &gt; 0 &amp;&amp; via[to.get(k)] == -1) { via[to.get(k)] = k; q.add(to.get(k)); }
+                }
+                if (via[t] == -1) return flow;              // no augmenting path left
+                long push = Long.MAX_VALUE;
+                for (int v = t; v != s; v = to.get(via[v] ^ 1)) push = Math.min(push, cap.get(via[v]));
+                for (int v = t; v != s; v = to.get(via[v] ^ 1)) {
+                    cap.set(via[v], cap.get(via[v]) - push);
+                    cap.set(via[v] ^ 1, cap.get(via[v] ^ 1) + push);   // the undo budget
+                }
+                flow += push;
+            }
+        }
+    }
+
+    static long maxMatching(int nl, int nr, List&lt;int[]&gt; pairs) {
+        int s = nl + nr, t = s + 1;
+        MaxFlow g = new MaxFlow(nl + nr + 2);
+        for (int a = 0; a &lt; nl; a++) g.addEdge(s, a, 1);
+        for (int b = 0; b &lt; nr; b++) g.addEdge(nl + b, t, 1);
+        for (int[] p : pairs) g.addEdge(p[0], nl + p[1], 1);
+        return g.maxFlow(s, t);
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        MaxFlow d = new MaxFlow(4);
+        for (int[] e : new int[][]{{0, 1}, {0, 2}, {1, 2}, {1, 3}, {2, 3}}) d.addEdge(e[0], e[1], 1);
+        check(d.maxFlow(0, 3) == 2, "diamond");
+        Random rng = new Random(8);
+        for (int it = 0; it &lt; 800; it++) {
+            int n = 2 + rng.nextInt(5);
+            List&lt;int[]&gt; edges = new ArrayList&lt;&gt;();
+            for (int u = 0; u &lt; n; u++)
+                for (int v = 0; v &lt; n; v++) if (u != v &amp;&amp; rng.nextDouble() &lt; 0.4) edges.add(new int[]{u, v, 1 + rng.nextInt(5)});
+            MaxFlow g = new MaxFlow(n);
+            for (int[] e : edges) g.addEdge(e[0], e[1], e[2]);
+            long best = Long.MAX_VALUE;                      // brute force: every s-t cut
+            for (int mask = 0; mask &lt; 1 &lt;&lt; n; mask++) {
+                if ((mask &amp; 1) == 0 || (mask &gt;&gt; (n - 1) &amp; 1) == 1) continue;
+                long cut = 0;
+                for (int[] e : edges) if ((mask &gt;&gt; e[0] &amp; 1) == 1 &amp;&amp; (mask &gt;&gt; e[1] &amp; 1) == 0) cut += e[2];
+                best = Math.min(best, cut);
+            }
+            check(g.maxFlow(0, n - 1) == best, "max flow = min cut");
+            int nl = 1 + rng.nextInt(4), nr = 1 + rng.nextInt(4);
+            List&lt;int[]&gt; pairs = new ArrayList&lt;&gt;();
+            for (int a = 0; a &lt; nl; a++) for (int b = 0; b &lt; nr; b++) if (rng.nextDouble() &lt; 0.4) pairs.add(new int[]{a, b});
+            int bestM = 0;                                   // brute force over edge subsets
+            for (int mask = 0; mask &lt; 1 &lt;&lt; pairs.size(); mask++) {
+                int usedL = 0, usedR = 0, size = 0;
+                boolean ok = true;
+                for (int i = 0; i &lt; pairs.size() &amp;&amp; ok; i++) {
+                    if ((mask &gt;&gt; i &amp; 1) == 0) continue;
+                    int a = pairs.get(i)[0], b = pairs.get(i)[1];
+                    if ((usedL &gt;&gt; a &amp; 1) == 1 || (usedR &gt;&gt; b &amp; 1) == 1) ok = false;
+                    usedL |= 1 &lt;&lt; a; usedR |= 1 &lt;&lt; b; size++;
+                }
+                if (ok) bestM = Math.max(bestM, size);
+            }
+            check(maxMatching(nl, nr, pairs) == bestM, "matching");
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">O(V·E²). The test checks flow = the smallest of all s–t cuts (the theorem itself), and matching = the best set of disjoint pairs, both by brute force. Java uses <code>long</code> capacities.</p>
+
+<h3 id="min-cut">Max-flow min-cut: the bottleneck theorem</h3>
+
+<p>A <b>cut</b> splits the vertices into a side S containing s and the rest; its capacity is the total capacity leaving S. Every unit of flow crosses it, so flow ≤ any cut. When BFS finds no augmenting path, let S be what it reached: every edge leaving S is full and every edge entering S is empty, so the flow equals that cut. Max flow = min cut.</p>
+
+<p><b>Here is how you use it.</b> The final BFS hands you the cut (<code>min_cut_side</code>). In capacity planning that answers “what do we upgrade?”: the cut edges are the bottleneck, and upgrading anything else cannot raise throughput.</p>
+
+<details class="think">
+  <summary><span class="q">Flow algorithms put capacities on edges. Your model has a limit on a vertex instead (a service that handles at most 300 requests per second, whatever the route). How do you encode it?</span></summary>
+  <div class="a"><p>Split it: v<sub>in</sub> takes all incoming edges, v<sub>out</sub> all outgoing ones, and one edge v<sub>in</sub> → v<sub>out</sub> carries capacity 300. With capacity 1 on every split, the same trick counts vertex-disjoint paths. That is <a href="moves-search.html">change the representation</a>: bend the model until your algorithm fits.</p></div>
+</details>
+
+<h3 id="matching">Bipartite matching is flow with capacities of 1</h3>
+
+<p>A <b>bipartite</b> graph has two sides (engineers and shifts, jobs and machines). A <b>matching</b> picks edges with no shared endpoint. Add a source with capacity-1 edges to the left side, capacity-1 edges from the right side to a sink, capacity 1 on every original edge: max flow = maximum matching.</p>
+
+<p>Edmonds–Karp is O(V·E) here because the flow is at most V. Hopcroft and Karp (1973) push many shortest paths per round for O(E·√V). If the pairs have costs, you want the Hungarian algorithm or min-cost flow.</p>
+
+<div class="misfit" id="ff-adv-greedy-matching">
+  <p class="misfit-head"><span>Looks like it fits</span>Greedy matching: give each person their first available option</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is how people assign shifts by hand, and it often looks optimal on small examples.</dd>
+    <dt class="fail">Why it fails</dt><dd>An early choice can take the only option a later person had. Greedy has no way to move someone over.</dd>
+    <dt>Breaking input</dt><dd>A can take slot 1 or 2, B can take only slot 1. Greedy in order gives A slot 1 and leaves B unmatched: 1 pair. The maximum is 2 (A–2, B–1).</dd>
+    <dt class="instead">Use instead</dt><dd>Augmenting paths (flow, or Kuhn's DFS augmentation, or Hopcroft–Karp). Moving A to slot 2 is exactly an augmenting path through a reverse edge.</dd>
+    <dt>Tell-tale sign</dt><dd>Options overlap and some people have fewer choices than others. Greedy is safe only with a proof, usually an <a href="dsa-greedy.html">exchange argument</a>, and here none exists.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: project selection is a min cut</p>
+  <p>Projects have profits; they need prerequisites that cost money. Source → project with capacity = profit, prerequisite → sink with capacity = cost, project → prerequisite with infinite capacity. Best net profit = (sum of profits) − (min cut), and the source side is the set to take (Picard, 1976, “maximum weight closure”). <b>Use it:</b> when planning circles around “if we do X we must also do Y”, it is a closure problem with an exact answer.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: König's theorem</p>
+  <p>In a bipartite graph, maximum matching = minimum vertex cover (König, 1931), so the largest conflict-free set has size V − (maximum matching). In <b>Maximum Students Taking Exam</b> (LeetCode 1349) every conflict joins adjacent columns, so the conflict graph is bipartite by column parity and the answer is (good seats) − (maximum matching). <b>Use it:</b> if conflicts only join two kinds of item, check bipartiteness before backtracking.</p>
+</aside>
+
+<h2 id="euler">Euler paths: use every edge once</h2>
+
+<p>In 1736 Euler showed you cannot cross Königsberg's seven bridges once each, by parity: passing through a vertex uses two edges, so only the start and end may have odd degree.</p>
+
+<ul>
+  <li><b>Undirected:</b> an Euler path exists if the edges are all in one connected component and the number of odd-degree vertices is 0 (then it is a circuit, ending where it started) or 2 (it runs from one odd vertex to the other).</li>
+  <li><b>Directed:</b> every vertex has out-degree = in-degree, except possibly one start vertex with one extra out-edge and one end vertex with one extra in-edge, and the edges are connected (ignoring direction, once the degree conditions hold).</li>
+</ul>
+
+<p>Cue: “use every ticket / domino / pair exactly once”. Do not confuse it with a Hamiltonian path (every <i>vertex</i> once), which is NP-hard in general and needs <a href="dsa-dp.html#fam-bitmask">bitmask DP</a> for small n.</p>
+
+<div class="misfit" id="ff-adv-euler-connected">
+  <p class="misfit-head"><span>Looks like it fits</span>“The graph is connected, so there is a route using every edge”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Connectivity is the usual precondition for “visit everything”, and checking it feels like due diligence.</dd>
+    <dt class="fail">Why it fails</dt><dd>Connectivity is necessary, not sufficient. Each pass through a vertex uses two edges, so odd degrees are only allowed at the ends.</dd>
+    <dt>Breaking input</dt><dd>A star: centre joined to three leaves. Connected, but all four vertices have odd degree, so no walk uses each edge once.</dd>
+    <dt class="instead">Use instead</dt><dd>Count odd vertices (undirected) or degree imbalances (directed), then check connectivity of the edges.</dd>
+    <dt>Tell-tale sign</dt><dd>Any “every edge once” question. Look at degrees before you look at paths.</dd>
+  </dl>
+</div>
+
+<h3 id="hierholzer">Hierholzer's algorithm: walk, get stuck, splice</h3>
+
+<p><b>Reconstruct Itinerary</b> (LeetCode 332) gives you airline tickets [from, to], says all of them form at least one valid itinerary starting at JFK, and asks for the itinerary that is smallest in lexical order when read as one list. The graph: airports are vertices, tickets are directed edges. You need a directed Euler path from JFK.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Use every ticket once, start at JFK, among valid itineraries return the lexically smallest.</li>
+  <li class="wrong"><span class="tag">V</span> Greedy, smallest destination first. On JFK→KUL, JFK→NRT, NRT→JFK it flies to KUL and is stuck with two tickets unused.</li>
+  <li><span class="tag">V</span> Backtracking in lexical order is correct but can thrash. Keep it as the test oracle.</li>
+  <li class="aha"><span class="tag">O</span> Hierholzer (1873): the first dead end must be the trip's <i>last</i> airport, since only the end vertex can trap you. So walk greedily; when stuck, emit the airport as the final stop and back up. Detours found later splice in before it automatically.</li>
+  <li><span class="tag">E</span> On the example: stack JFK, KUL; KUL is stuck, emit KUL. Back at JFK, fly to NRT, then NRT→JFK, JFK is stuck now, emit JFK, NRT, JFK. Emitted: KUL, JFK, NRT, JFK; reversed: JFK, NRT, JFK, KUL. Correct.</li>
+  <li><span class="tag">D</span> O(E log E) for sorting destinations, then O(E). Debrief line: “in an Euler walk, being stuck tells you where you end.”</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+from collections import defaultdict
+
+
+def euler_path(edges: list[tuple[str, str]], start: str | None = None) -&gt; list[str] | None:
+    """Directed Euler path (every edge exactly once) or None. Hierholzer: walk until stuck,
+    and emit a vertex only when it has no unused edges left; the reversed emission order
+    is the path, with every detour spliced in where it began."""
+    out = defaultdict(list)
+    bal = defaultdict(int)                      # out-degree minus in-degree
+    for u, v in edges:
+        out[u].append(v)
+        bal[u] += 1
+        bal[v] -= 1
+    starts = [v for v, b in bal.items() if b == 1]
+    if any(abs(b) &gt; 1 for b in bal.values()) or len(starts) &gt; 1:
+        return None
+    if start is None:
+        start = starts[0] if starts else (edges[0][0] if edges else None)
+    elif starts and starts != [start]:
+        return None
+    if start is None:
+        return []
+    for u in out:
+        out[u].sort(reverse=True)               # pop() then yields the smallest neighbour
+    stack, path = [start], []
+    while stack:
+        u = stack[-1]
+        if out[u]:
+            stack.append(out[u].pop())
+        else:
+            path.append(stack.pop())
+    path.reverse()
+    return path if len(path) == len(edges) + 1 else None   # else: not connected
+
+
+def find_itinerary(tickets: list[list[str]]) -&gt; list[str]:
+    """LC 332: lexicographically smallest itinerary from JFK using every ticket."""
+    return euler_path([(a, b) for a, b in tickets], "JFK")
+
+
+def brute_itinerary(tickets: list[list[str]]) -&gt; list[str] | None:
+    """Backtracking in lexical order: the first complete route found is the smallest."""
+    tickets = sorted(tickets, key=lambda t: t[1])
+    used = [False] * len(tickets)
+    route = ["JFK"]
+
+    def go() -&gt; bool:
+        if len(route) == len(tickets) + 1:
+            return True
+        for i, (a, b) in enumerate(tickets):
+            if not used[i] and a == route[-1]:
+                used[i] = True
+                route.append(b)
+                if go():
+                    return True
+                used[i] = False
+                route.pop()
+        return False
+    return route if go() else None
+
+
+if __name__ == "__main__":
+    assert find_itinerary([["JFK", "KUL"], ["JFK", "NRT"], ["NRT", "JFK"]]) == \
+        ["JFK", "NRT", "JFK", "KUL"]
+    assert euler_path([("a", "b"), ("c", "d")]) is None         # degrees fine, disconnected
+    assert euler_path([("a", "b"), ("a", "c")]) is None         # two starts
+    rng = random.Random(9)
+    names = ["JFK", "AAA", "BBB", "CCC", "DDD"]
+    for _ in range(1500):
+        walk = ["JFK"]                          # a random walk guarantees a valid itinerary
+        for _ in range(rng.randint(1, 8)):
+            walk.append(rng.choice(names))
+        tickets = [[a, b] for a, b in zip(walk, walk[1:])]
+        rng.shuffle(tickets)
+        assert find_itinerary(tickets) == brute_itinerary(tickets)
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvHierholzer {
+    /** LC 332: smallest itinerary from JFK using every ticket once (one is guaranteed). */
+    static List&lt;String&gt; findItinerary(List&lt;List&lt;String&gt;&gt; tickets) {
+        Map&lt;String, PriorityQueue&lt;String&gt;&gt; out = new HashMap&lt;&gt;();
+        for (List&lt;String&gt; t : tickets) out.computeIfAbsent(t.get(0), k -&gt; new PriorityQueue&lt;&gt;()).add(t.get(1));
+        ArrayDeque&lt;String&gt; stack = new ArrayDeque&lt;&gt;(List.of("JFK"));
+        LinkedList&lt;String&gt; path = new LinkedList&lt;&gt;();
+        while (!stack.isEmpty()) {
+            PriorityQueue&lt;String&gt; next = out.get(stack.peek());
+            if (next != null &amp;&amp; !next.isEmpty()) stack.push(next.poll());   // keep walking
+            else path.addFirst(stack.pop());           // stuck: this vertex is final here
+        }
+        return path;
+    }
+
+    static List&lt;String&gt; brute(List&lt;List&lt;String&gt;&gt; tickets) {
+        List&lt;List&lt;String&gt;&gt; sorted = new ArrayList&lt;&gt;(tickets);
+        sorted.sort(Comparator.comparing(t -&gt; t.get(1)));
+        List&lt;String&gt; route = new ArrayList&lt;&gt;(List.of("JFK"));
+        return go(sorted, new boolean[sorted.size()], route) ? route : null;
+    }
+
+    static boolean go(List&lt;List&lt;String&gt;&gt; t, boolean[] used, List&lt;String&gt; route) {
+        if (route.size() == t.size() + 1) return true;
+        for (int i = 0; i &lt; t.size(); i++) {
+            if (used[i] || !t.get(i).get(0).equals(route.get(route.size() - 1))) continue;
+            used[i] = true; route.add(t.get(i).get(1));
+            if (go(t, used, route)) return true;
+            used[i] = false; route.remove(route.size() - 1);
+        }
+        return false;
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        check(findItinerary(List.of(List.of("JFK", "KUL"), List.of("JFK", "NRT"), List.of("NRT", "JFK")))
+                .equals(List.of("JFK", "NRT", "JFK", "KUL")), "dead end first");
+        String[] names = {"JFK", "AAA", "BBB", "CCC", "DDD"};
+        Random rng = new Random(9);
+        for (int it = 0; it &lt; 1500; it++) {
+            List&lt;String&gt; walk = new ArrayList&lt;&gt;(List.of("JFK"));
+            for (int k = 1 + rng.nextInt(8); k &gt; 0; k--) walk.add(names[rng.nextInt(names.length)]);
+            List&lt;List&lt;String&gt;&gt; tickets = new ArrayList&lt;&gt;();
+            for (int i = 0; i + 1 &lt; walk.size(); i++) tickets.add(List.of(walk.get(i), walk.get(i + 1)));
+            Collections.shuffle(tickets, rng);
+            check(findItinerary(tickets).equals(brute(tickets)), "random itinerary");
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Python: a general directed Euler path with degree and connectivity checks. Java: LeetCode 332 with a priority queue per airport. Both are tested against the backtracking brute force.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: de Bruijn sequences</p>
+  <p>The shortest string containing every 3-digit PIN: make 2-digit strings vertices and each PIN an edge from its first two digits to its last two. Every vertex is balanced (10 in, 10 out), so an Euler circuit exists and spells a string of length 1,002 containing all 1,000 PINs. That is LeetCode 753; the same construction on DNA k-mers underlies de Bruijn graph genome assemblers. <b>Use it:</b> “shortest sequence covering all combinations” means combinations are edges.</p>
+</aside>
+
+<h2 id="lifting">Binary lifting: jump pointers on a tree</h2>
+
+<p>The <a href="dsa-trees.html#lca">trees page</a> finds an LCA in O(n) per query. With 10<sup>5</sup> queries on a deep org chart that is up to 10<sup>10</sup> steps. Preprocess once, answer in O(log n).</p>
+
+<p>To go up 13 levels, go up 8, 4, then 1. If every node stores its ancestors at distances 1, 2, 4, 8, …, any jump takes at most log₂ n hops, and the table builds itself: the 2<sup>j</sup>-th ancestor is the 2<sup>j−1</sup>-th ancestor of the 2<sup>j−1</sup>-th ancestor.</p>
+
+<ul>
+  <li><b>k-th ancestor</b> (LeetCode 1483): for every set bit j of k, jump <code>v = up[j][v]</code>. If k exceeds v's depth, there is no such ancestor.</li>
+  <li><b>LCA:</b> first lift the deeper node to the other's depth. If they meet, done. Otherwise, for j from large to small, jump both nodes up by 2<sup>j</sup> whenever that keeps them on different nodes. They end as two children of the LCA, so one more step up gives it. This is <a href="moves-search.html">Bisect</a> on the depth of the answer: each j decides one bit of how far up the LCA is.</li>
+</ul>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+class BinaryLifting:
+    """up[j][v] = the 2^j-th ancestor of v (the root points to itself).
+    Any jump of k levels is the sum of the powers of two in k's binary form."""
+
+    def __init__(self, parent: list[int]):
+        """parent[root] == -1; parent[v] &lt; v (so one forward pass sets depths)."""
+        n = len(parent)
+        self.depth = [0] * n
+        for v in range(n):
+            if parent[v] != -1:
+                self.depth[v] = self.depth[parent[v]] + 1
+        self.log = max(1, (n - 1).bit_length())
+        self.up = [[p if p != -1 else v for v, p in enumerate(parent)]]
+        for j in range(1, self.log):
+            prev = self.up[-1]
+            self.up.append([prev[prev[v]] for v in range(n)])   # 2^j = 2^(j-1) + 2^(j-1)
+
+    def kth_ancestor(self, v: int, k: int) -&gt; int:
+        """LC 1483. O(log n) per query."""
+        if k &gt; self.depth[v]:
+            return -1
+        j = 0
+        while k:
+            if k &amp; 1:
+                v = self.up[j][v]
+            k &gt;&gt;= 1
+            j += 1
+        return v
+
+    def lca(self, a: int, b: int) -&gt; int:
+        if self.depth[a] &lt; self.depth[b]:
+            a, b = b, a
+        a = self.kth_ancestor(a, self.depth[a] - self.depth[b])   # level the two
+        if a == b:
+            return a
+        for j in reversed(range(self.log)):      # largest jumps that keep them apart
+            if self.up[j][a] != self.up[j][b]:
+                a, b = self.up[j][a], self.up[j][b]
+        return self.up[0][a]
+
+
+if __name__ == "__main__":
+    t = BinaryLifting([-1, 0, 0, 1, 1, 2, 2])    # LC 1483's example tree
+    assert [t.kth_ancestor(3, 1), t.kth_ancestor(5, 2), t.kth_ancestor(6, 3)] == [1, 0, -1]
+    assert t.lca(3, 4) == 1 and t.lca(3, 6) == 0 and t.lca(5, 5) == 5
+    rng = random.Random(10)
+    for _ in range(300):
+        n = rng.randint(1, 60)
+        parent = [-1] + [rng.randrange(v) if rng.random() &lt; 0.7 else v - 1 for v in range(1, n)]
+        t = BinaryLifting(parent)
+
+        def chain(v: int) -&gt; list[int]:          # brute force: walk the parent pointers
+            out = [v]
+            while parent[out[-1]] != -1:
+                out.append(parent[out[-1]])
+            return out
+        for _ in range(30):
+            a, b, k = rng.randrange(n), rng.randrange(n), rng.randrange(n + 1)
+            ca = chain(a)
+            assert t.kth_ancestor(a, k) == (ca[k] if k &lt; len(ca) else -1)
+            assert t.lca(a, b) == next(v for v in ca if v in set(chain(b)))
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvBinaryLifting {
+    static final class Lifting {
+        final int[][] up;     // up[j][v] = 2^j-th ancestor of v; the root points to itself
+        final int[] depth;
+        final int log;
+
+        Lifting(int[] parent) {                      // parent[0] == -1, parent[v] &lt; v
+            int n = parent.length;
+            log = Math.max(1, 32 - Integer.numberOfLeadingZeros(n - 1));
+            up = new int[log][n];
+            depth = new int[n];
+            for (int v = 0; v &lt; n; v++) {
+                up[0][v] = parent[v] == -1 ? v : parent[v];
+                if (parent[v] != -1) depth[v] = depth[parent[v]] + 1;
+            }
+            for (int j = 1; j &lt; log; j++)
+                for (int v = 0; v &lt; n; v++) up[j][v] = up[j - 1][up[j - 1][v]];   // two half-jumps
+        }
+
+        int kthAncestor(int v, int k) {             // LC 1483
+            if (k &gt; depth[v]) return -1;
+            for (int j = 0; k &gt; 0; j++, k &gt;&gt;= 1) if ((k &amp; 1) == 1) v = up[j][v];
+            return v;
+        }
+
+        int lca(int a, int b) {
+            if (depth[a] &lt; depth[b]) { int t = a; a = b; b = t; }
+            a = kthAncestor(a, depth[a] - depth[b]);
+            if (a == b) return a;
+            for (int j = log - 1; j &gt;= 0; j--)
+                if (up[j][a] != up[j][b]) { a = up[j][a]; b = up[j][b]; }   // stay below the LCA
+            return up[0][a];
+        }
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        Lifting ex = new Lifting(new int[]{-1, 0, 0, 1, 1, 2, 2});
+        check(ex.kthAncestor(3, 1) == 1 &amp;&amp; ex.kthAncestor(5, 2) == 0 &amp;&amp; ex.kthAncestor(6, 3) == -1, "lc1483");
+        Random rng = new Random(10);
+        for (int it = 0; it &lt; 300; it++) {
+            int n = 1 + rng.nextInt(60);
+            int[] parent = new int[n];
+            parent[0] = -1;
+            for (int v = 1; v &lt; n; v++) parent[v] = rng.nextDouble() &lt; 0.7 ? rng.nextInt(v) : v - 1;
+            Lifting t = new Lifting(parent);
+            for (int q = 0; q &lt; 30; q++) {
+                int a = rng.nextInt(n), b = rng.nextInt(n), k = rng.nextInt(n + 1);
+                List&lt;Integer&gt; ca = new ArrayList&lt;&gt;();
+                for (int v = a; v != -1; v = parent[v]) ca.add(v);
+                check(t.kthAncestor(a, k) == (k &lt; ca.size() ? ca.get(k) : -1), "kth");
+                Set&lt;Integer&gt; cb = new HashSet&lt;&gt;();
+                for (int v = b; v != -1; v = parent[v]) cb.add(v);
+                int want = -1;
+                for (int v : ca) if (cb.contains(v)) { want = v; break; }
+                check(t.lca(a, b) == want, "lca");
+            }
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">Build O(n log n), query O(log n). Assumes parent[v] &lt; v so one forward pass fills depths; otherwise BFS from the root first. Tested against walking parent pointers.</p>
+
+<p>The part worth carrying: none of this needs a tree, only a <b>successor function</b> (every element has one next element). “Where am I after k steps?” for a permutation, a redirect table or a one-transition state machine is the same doubling table, O(log k) per query even for k = 10<sup>18</sup>.</p>
+
+<div class="misfit" id="ff-adv-walk-parents">
+  <p class="misfit-head"><span>Looks like it fits</span>Walk parent pointers for every query</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is correct, has no preprocessing, and on a balanced tree each walk is only O(log n).</dd>
+    <dt class="fail">Why it fails</dt><dd>The cost per query is the depth, and nothing promises a balanced tree. Org charts, comment threads and linked chains are deep.</dd>
+    <dt>Breaking input</dt><dd>A path of 10<sup>5</sup> nodes and 10<sup>5</sup> queries about the deepest node: about 10<sup>10</sup> steps.</dd>
+    <dt class="instead">Use instead</dt><dd>Binary lifting (O(log n) per query), or an Euler tour with a sparse table for O(1) LCA, see <a href="dsa-ranges.html">range queries</a>.</dd>
+    <dt>Tell-tale sign</dt><dd>Many queries on a fixed tree, and the depth is not bounded in the statement.</dd>
+  </dl>
+</div>
+
+<h2 id="bitmask">Bitmask DP, deeper</h2>
+
+<p>The <a href="dsa-dp.html#fam-bitmask">DP page</a> covers subset states with the travelling salesman problem (best[mask][last], O(2<sup>n</sup>·n²)); the <a href="dsa-backtracking.html#bits">bits section</a> covers <code>sub = (sub − 1) &amp; mask</code>. This section adds enumerating all submasks of all masks, and aggregating over subsets fast.</p>
+
+<p>Cue: n ≤ about 20 and choosing, covering or ordering a small set. <b>Find the Shortest Superstring</b> (LeetCode 943) is TSP over words; <b>Smallest Sufficient Team</b> (LeetCode 1125) is DP over skill masks.</p>
+
+<h3 id="submasks">Every submask of every mask: 3<sup>n</sup>, not 4<sup>n</sup></h3>
+
+<p>Some DPs combine a set with one of its subsets: “split this group of tasks into a first batch and the rest”, best[mask] = min over sub ⊆ mask of cost(sub) + best[mask \ sub]. Looping over all pairs of masks and filtering is 4<sup>n</sup>. Walking only the submasks of each mask is 3<sup>n</sup> in total, because each element independently ends up in one of three states: not in mask, in mask but not in sub, or in both. For n = 15 that is about 1.4 × 10<sup>7</sup> instead of 10<sup>9</sup>.</p>
+
+<h3 id="sos">Sum over subsets: n·2<sup>n</sup></h3>
+
+<p>Sometimes you need, for every mask, an aggregate over all its subsets: f[mask] = Σ a[sub] for sub ⊆ mask. Example: a[x] counts the words whose letter set is exactly x, and you want, for each mask of allowed letters, how many words can be written. Submask enumeration gives 3<sup>n</sup>. <b>Sum over subsets (SOS) DP</b> gives n·2<sup>n</sup>.</p>
+
+<p>The intuition: “sub ⊆ mask” means sub ≤ mask in every bit, so this is an n-dimensional prefix sum, done one dimension (bit) at a time, as a 2D prefix sum is rows then columns. Any associative, commutative aggregate works; flip the condition for supersets.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def sum_over_subsets(a: list[int], n: int) -&gt; list[int]:
+    """f[mask] = sum of a[sub] over every sub that is a subset of mask. O(n * 2^n).
+    After processing bit i, f[mask] covers subsets that may differ from mask
+    only in bits 0..i: one dimension of a prefix sum per bit."""
+    f = a[:]
+    for i in range(n):
+        for mask in range(1 &lt;&lt; n):
+            if mask &gt;&gt; i &amp; 1:
+                f[mask] += f[mask ^ (1 &lt;&lt; i)]
+    return f
+
+
+def sum_over_subsets_by_submasks(a: list[int], n: int) -&gt; tuple[list[int], int]:
+    """Same answer by enumerating submasks: O(3^n) in total. Returns (f, steps)."""
+    f, steps = [0] * (1 &lt;&lt; n), 0
+    for mask in range(1 &lt;&lt; n):
+        sub = mask
+        while True:                    # visits every submask of mask, in decreasing order
+            f[mask] += a[sub]
+            steps += 1
+            if sub == 0:
+                break
+            sub = (sub - 1) &amp; mask
+    return f, steps
+
+
+if __name__ == "__main__":
+    rng = random.Random(11)
+    for n in range(0, 9):
+        a = [rng.randint(-5, 9) for _ in range(1 &lt;&lt; n)]
+        brute = [sum(a[s] for s in range(1 &lt;&lt; n) if s &amp; m == s) for m in range(1 &lt;&lt; n)]
+        f2, steps = sum_over_subsets_by_submasks(a, n)
+        assert sum_over_subsets(a, n) == brute == f2
+        assert steps == 3 ** n         # each bit: out of mask, in mask only, in both
+    print("all checks passed")</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class AdvSosDp {
+    /** f[mask] = sum of a[sub] over all subsets sub of mask, in O(n * 2^n). */
+    static long[] sumOverSubsets(long[] a, int n) {
+        long[] f = a.clone();
+        for (int i = 0; i &lt; n; i++)
+            for (int mask = 0; mask &lt; 1 &lt;&lt; n; mask++)
+                if ((mask &gt;&gt; i &amp; 1) == 1) f[mask] += f[mask ^ (1 &lt;&lt; i)];
+        return f;
+    }
+
+    static void check(boolean ok, String msg) { if (!ok) throw new AssertionError(msg); }
+
+    public static void main(String[] args) {
+        Random rng = new Random(11);
+        for (int n = 0; n &lt;= 8; n++) {
+            long[] a = new long[1 &lt;&lt; n];
+            for (int i = 0; i &lt; a.length; i++) a[i] = rng.nextInt(15) - 5;
+            long[] f = sumOverSubsets(a, n);
+            long steps = 0;
+            for (int mask = 0; mask &lt; 1 &lt;&lt; n; mask++) {
+                long viaSubmasks = 0, brute = 0;
+                for (int sub = mask; ; sub = (sub - 1) &amp; mask) {   // every submask, O(3^n) overall
+                    viaSubmasks += a[sub];
+                    steps++;
+                    if (sub == 0) break;
+                }
+                for (int s = 0; s &lt; 1 &lt;&lt; n; s++) if ((s &amp; mask) == s) brute += a[s];
+                check(f[mask] == brute &amp;&amp; viaSubmasks == brute, "sos n=" + n);
+            }
+            check(steps == (long) Math.pow(3, n), "3^n submasks");
+        }
+        System.out.println("all checks passed");
+    }
+}</code></pre>
+</div>
+<p class="code-note">SOS: O(n·2<sup>n</sup>) in place. Submasks: exactly 3<sup>n</sup> steps, asserted. Both checked against the 4<sup>n</sup> definition.</p>
+
+<div class="misfit" id="ff-adv-submask-sos">
+  <p class="misfit-head"><span>Looks like it fits</span>Submask enumeration for a plain sum over subsets at n = 20</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>You know the 3<sup>n</sup> trick and it is a big improvement on 4<sup>n</sup>.</dd>
+    <dt class="fail">Why it fails</dt><dd>3<sup>20</sup> ≈ 3.5 × 10<sup>9</sup> steps is too slow; the aggregate does not need pairs at all.</dd>
+    <dt>Breaking input</dt><dd>n = 20: submasks take 3,486,784,401 steps; SOS takes 20 × 2<sup>20</sup> ≈ 2.1 × 10<sup>7</sup>.</dd>
+    <dt class="instead">Use instead</dt><dd>SOS DP when the combine step only adds up values of subsets. Keep 3<sup>n</sup> for DPs that genuinely combine sub with mask \ sub, and expect n ≤ 15 or so.</dd>
+    <dt>Tell-tale sign</dt><dd>The recurrence has no dependency on the complement mask \ sub: it is just an aggregate.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">Number of Valid Words for Each Puzzle (LeetCode 1178): each puzzle has 7 distinct letters, and a word is valid if it contains the puzzle's first letter and all its letters are in the puzzle. Up to 10<sup>5</sup> words and 10<sup>4</sup> puzzles. Which technique, and how much work per puzzle?</span></summary>
+  <div class="a"><p>Map each word to the bitmask of its letters and count words per mask in a hash map. A puzzle's valid words are those whose mask is a submask of the puzzle's 7-letter mask and includes the first letter. So enumerate the 2<sup>6</sup> = 64 submasks of the other six letters, add the first letter's bit, and look each up: 64 lookups per puzzle, about 6.4 × 10<sup>5</sup> in total. SOS over all 2<sup>26</sup> masks would work too, but 64 targeted submasks per puzzle is far less work. Pick the technique by counting, not by fashion.</p></div>
+</details>
+
+<h2 id="false-friends">Looks like it fits, but doesn't</h2>
+
+<p>Each row links to its full entry. Cover the right three columns and produce the breaking input yourself.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-adv-period-divides">A period means a repeated block</a></td><td>The period must divide n</td><td><code>abcabcab</code></td><td><code>p &lt; n and n % p == 0</code></td></tr>
+    <tr><td><a href="#ff-adv-z-uncapped">Z mirror copy without the cap</a></td><td>Claims characters past r</td><td><code>aaab</code> → [0, 2, 2, 2]</td><td><code>min(r − i, z[i − l])</code></td></tr>
+    <tr><td><a href="#ff-adv-hash-not-manacher">Rolling hash instead of Manacher</a></td><td>O(n log n), probabilistic, breakable mod 2<sup>64</sup></td><td>Thue–Morse T + complement</td><td>Manacher</td></tr>
+    <tr><td><a href="#ff-adv-kmp-many">KMP once per pattern</a></td><td>O(k·n) grows with the list</td><td>5,000 patterns × 1 MB</td><td>Aho–Corasick</td></tr>
+    <tr><td><a href="#ff-adv-aho-outputs">Report only the current node</a></td><td>Shorter patterns sit on the failure chain</td><td><code>she</code>, <code>he</code> in <code>she</code></td><td>Output links</td></tr>
+    <tr><td><a href="#ff-adv-lcp-overlap">Max LCP for non-overlapping repeats</a></td><td>Neighbouring suffixes can overlap</td><td><code>aaaa</code>: 3 vs 2</td><td>Binary search with a distance check</td></tr>
+    <tr><td><a href="#ff-adv-dfs-tree-scc">One DFS tree = one SCC</a></td><td>Reachable is not mutually reachable</td><td>0 → 1</td><td>Tarjan or Kosaraju</td></tr>
+    <tr><td><a href="#ff-adv-tarjan-onstack">Tarjan without the on-stack check</a></td><td>Cross edges lower low</td><td>1 → 0, DFS from 0</td><td>Only stacked vertices count</td></tr>
+    <tr><td><a href="#ff-adv-bridge-parent-vertex">Skip the parent vertex</a></td><td>Parallel edges are real backups</td><td>Two edges 0–1</td><td>Skip by edge id</td></tr>
+    <tr><td><a href="#ff-adv-ap-root">Same cut-vertex rule for the root</a></td><td>Root always passes ≥</td><td>Triangle, root flagged</td><td>Root needs ≥ 2 children</td></tr>
+    <tr><td><a href="#ff-adv-greedy-matching">Greedy matching</a></td><td>Early picks block later people</td><td>A: {1, 2}, B: {1}</td><td>Augmenting paths</td></tr>
+    <tr><td><a href="#ff-adv-euler-connected">Connected ⇒ Euler path</a></td><td>Odd degrees only at the ends</td><td>Star with 3 leaves</td><td>Degree check + connectivity</td></tr>
+    <tr><td><a href="#ff-adv-walk-parents">Walk parents per query</a></td><td>Cost is depth, trees can be deep</td><td>Path of 10<sup>5</sup>, 10<sup>5</sup> queries</td><td>Binary lifting</td></tr>
+    <tr><td><a href="#ff-adv-submask-sos">Submasks for a plain subset sum</a></td><td>3<sup>20</sup> ≈ 3.5 × 10<sup>9</sup></td><td>n = 20</td><td>SOS DP, n·2<sup>n</sup></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="transfer">The same ideas in real systems</h2>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Operational problem</th><th>Shape</th><th>What it gives you</th></tr></thead>
+  <tbody>
+    <tr><td>Secret detection, PII redaction, keyword alerts on Kinesis or CloudWatch logs</td><td>Aho–Corasick, node state checkpointed per shard</td><td>One pass per record whatever the list size; no misses across record boundaries</td></tr>
+    <tr><td>Deploy-order script fails with “cycle detected”</td><td>SCCs, then topological order of the condensation</td><td>The exact sets that must ship together, and their order</td></tr>
+    <tr><td>“Where are our single points of failure?”</td><td>Bridges and articulation points (model parallel links as parallel edges)</td><td>The links and nodes whose loss partitions the system</td></tr>
+    <tr><td>“How many link failures can we absorb between two sites?”</td><td>Max flow with unit capacities (Menger's theorem)</td><td>Number of edge-disjoint paths = smallest set of links whose loss separates the sites</td></tr>
+    <tr><td>On-call rotas, reviewers to PRs, jobs to machines with limits</td><td>Bipartite matching, or flow with per-person capacities</td><td>A feasible assignment, or the min cut naming the constraint to relax</td></tr>
+    <tr><td>Configuration rules of the form “X on or Y off”</td><td>2-SAT via SCCs</td><td>Linear-time satisfiability instead of a search</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>You will rarely implement max flow at work, but you will hear allocation questions argued by intuition. Offer the model: “This is matching: people on one side, shifts on the other. Flow finds a full assignment if one exists; if not, the min cut names the constraint to relax.”</p>
+</aside>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: write the three load-bearing templates cold</p>
+  <p>Once a week for three weeks, on a blank file, write Manacher (or the Z-function), Tarjan's low-link for bridges, and Edmonds–Karp with the <code>k ^ 1</code> reverse-edge layout. Then paste in the randomised tests from this page and run them. Target: under fifteen minutes for all three with no failing test. The others you can rebuild from their intuition when needed.</p>
+</aside>
+
+<p>LeetCode has few pure flow problems. For max flow and matching, the CSES Problem Set (graph algorithms section) has good ones: “Download Speed”, “Police Chase”, “School Dance” and “Distinct Routes”.</p>
+
+<ul class="checklist" data-key="dsa-advanced-practice">
+  <li data-id="lc459"><a href="https://leetcode.com/problems/repeated-substring-pattern/">459. Repeated Substring Pattern</a> <span class="diff e">Easy</span> <span class="ci-meta">Smallest period from π; check divisibility.</span></li>
+  <li data-id="lc5"><a href="https://leetcode.com/problems/longest-palindromic-substring/">5. Longest Palindromic Substring</a> <span class="diff m">Medium</span> <span class="ci-meta">Solve with Manacher, then compare with expand-around-centre.</span></li>
+  <li data-id="lc647"><a href="https://leetcode.com/problems/palindromic-substrings/">647. Palindromic Substrings</a> <span class="diff m">Medium</span> <span class="ci-meta">Sum of ⌈d[i] / 2⌉ over the transformed string.</span></li>
+  <li data-id="lc214"><a href="https://leetcode.com/problems/shortest-palindrome/">214. Shortest Palindrome</a> <span class="diff h">Hard</span> <span class="ci-meta">π of s + sep + reverse(s). Then do it with Manacher (longest palindromic prefix).</span></li>
+  <li data-id="lc2223"><a href="https://leetcode.com/problems/sum-of-scores-of-built-strings/">2223. Sum of Scores of Built Strings</a> <span class="diff h">Hard</span> <span class="ci-meta">Sum of Z plus n.</span></li>
+  <li data-id="lc1032"><a href="https://leetcode.com/problems/stream-of-characters/">1032. Stream of Characters</a> <span class="diff h">Hard</span> <span class="ci-meta">Aho–Corasick with persistent state; also try the reversed-trie solution and compare.</span></li>
+  <li data-id="lc1044"><a href="https://leetcode.com/problems/longest-duplicate-substring/">1044. Longest Duplicate Substring</a> <span class="diff h">Hard</span> <span class="ci-meta">Suffix array + Kasai; compare with binary search + rolling hash.</span></li>
+  <li data-id="lc1192"><a href="https://leetcode.com/problems/critical-connections-in-a-network/">1192. Critical Connections in a Network</a> <span class="diff h">Hard</span> <span class="ci-meta">Bridges. Write it iteratively if Python recursion bites.</span></li>
+  <li data-id="lc1568"><a href="https://leetcode.com/problems/minimum-number-of-days-to-disconnect-island/">1568. Minimum Number of Days to Disconnect Island</a> <span class="diff h">Hard</span> <span class="ci-meta">The answer is 0, 1 or 2; it is 1 when the land graph has a cut vertex (watch tiny islands).</span></li>
+  <li data-id="lc332"><a href="https://leetcode.com/problems/reconstruct-itinerary/">332. Reconstruct Itinerary</a> <span class="diff h">Hard</span> <span class="ci-meta">Hierholzer: emit on stuck, reverse.</span></li>
+  <li data-id="lc753"><a href="https://leetcode.com/problems/cracking-the-safe/">753. Cracking the Safe</a> <span class="diff h">Hard</span> <span class="ci-meta">De Bruijn sequence: (n − 1)-digit vertices, n-digit edges.</span></li>
+  <li data-id="lc1483"><a href="https://leetcode.com/problems/kth-ancestor-of-a-tree-node/">1483. Kth Ancestor of a Tree Node</a> <span class="diff h">Hard</span> <span class="ci-meta">Binary lifting; one bit of k per jump.</span></li>
+  <li data-id="lc1349"><a href="https://leetcode.com/problems/maximum-students-taking-exam/">1349. Maximum Students Taking Exam</a> <span class="diff h">Hard</span> <span class="ci-meta">Row-mask DP, then the matching solution via König's theorem.</span></li>
+  <li data-id="lc943"><a href="https://leetcode.com/problems/find-the-shortest-superstring/">943. Find the Shortest Superstring</a> <span class="diff h">Hard</span> <span class="ci-meta">TSP over words; overlaps from π or brute force.</span></li>
+  <li data-id="lc1125"><a href="https://leetcode.com/problems/smallest-sufficient-team/">1125. Smallest Sufficient Team</a> <span class="diff h">Hard</span> <span class="ci-meta">DP over skill masks; store the team to reconstruct.</span></li>
+  <li data-id="lc1178"><a href="https://leetcode.com/problems/number-of-valid-words-for-each-puzzle/">1178. Number of Valid Words for Each Puzzle</a> <span class="diff h">Hard</span> <span class="ci-meta">Submask enumeration of the puzzle mask, 64 per puzzle.</span></li>
+</ul>
+
+<h2 id="quiz">Check yourself</h2>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">You must flag any of 20,000 banned phrases in a chat stream, messages arriving one at a time, and a phrase can be split across two messages. What is the best fit?</p>
+    <ol class="quiz-options">
+      <li>KMP for each phrase on each message</li>
+      <li>One regex alternation in Java's <code>java.util.regex</code></li>
+      <li data-correct>An Aho–Corasick automaton, keeping the current node between messages</li>
+      <li>A suffix array of each message</li>
+    </ol>
+    <p class="quiz-explain">The automaton's memory of the past is one node, so carrying it across messages catches split phrases. KMP per phrase means 20,000 scans per message; a backtracking regex engine tries alternatives one by one; a suffix array indexes a fixed text, the opposite shape.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In Manacher's algorithm on <code>#a#b#b#a#</code>, the radius at the middle <code>#</code> is 4. What does that mean in the original string <code>abba</code>?</p>
+    <ol class="quiz-options">
+      <li>There are 4 palindromes centred there</li>
+      <li data-correct>The longest palindrome centred between the two <code>b</code>s has length 4</li>
+      <li>The palindrome has length 2 × 4 + 1 = 9</li>
+      <li>Nothing: separator centres are discarded</li>
+    </ol>
+    <p class="quiz-explain">Radius in the transformed string equals length in the original. Separator centres are how even palindromes are found. That centre holds ⌈4 / 2⌉ = 2 palindromes (<code>bb</code>, <code>abba</code>).</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the low-link DFS of an undirected graph, tree edge u–v (v the child) is a bridge exactly when:</p>
+    <ol class="quiz-options">
+      <li>low[v] ≥ disc[u]</li>
+      <li data-correct>low[v] &gt; disc[u]</li>
+      <li>low[u] &gt; disc[v]</li>
+      <li>v has degree 1</li>
+    </ol>
+    <p class="quiz-explain">The edge survives if v's subtree can climb to u or above, so it is a bridge when the best climb stays strictly below u. ≥ is the cut-vertex rule. Degree 1 only finds bridges to leaves; C–D in the figure joins two degree-3 vertices.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Edmonds–Karp has just finished. How do you find the edges of a minimum cut?</p>
+    <ol class="quiz-options">
+      <li>Take the edges with the smallest capacities</li>
+      <li>Take every edge carrying flow equal to its capacity</li>
+      <li data-correct>Find the vertices reachable from s in the residual graph; the cut is the original edges leaving that set</li>
+      <li>Run Dijkstra from t</li>
+    </ol>
+    <p class="quiz-explain">The set the final BFS reached is the source side of a minimum cut; every edge leaving it is saturated. Not every saturated edge is in the cut: one deep inside the source side is not.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">An undirected connected graph has degrees 1, 3, 2, 2. Is there a walk that uses every edge exactly once?</p>
+    <ol class="quiz-options">
+      <li>No: a vertex has degree 1, so the walk gets stuck there</li>
+      <li>No: some degree is odd, so no Euler path exists</li>
+      <li data-correct>Yes: exactly two vertices have odd degree, so an Euler path runs from one to the other</li>
+      <li>Only if the graph is bipartite</li>
+    </ol>
+    <p class="quiz-explain">Connected with exactly 0 or 2 odd vertices is the condition. With 2, the walk runs between them, so the degree-1 vertex is just an endpoint. The star has 4 odd vertices, so it fails.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">n = 20 items. For every mask you need the sum of a[sub] over all subsets of the mask. Which approach fits in a second or two?</p>
+    <ol class="quiz-options">
+      <li>Double loop over all pairs of masks, 4<sup>20</sup></li>
+      <li>Submask enumeration, 3<sup>20</sup></li>
+      <li data-correct>SOS DP, 20 × 2<sup>20</sup></li>
+      <li>Backtracking over subsets with pruning</li>
+    </ol>
+    <p class="quiz-explain">SOS is about 2.1 × 10<sup>7</sup> additions; submasks about 3.5 × 10<sup>9</sup> (right only when combining sub with its complement, n ≤ 15 or so); 4<sup>20</sup> ≈ 10<sup>12</sup>.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Glue strings and call π: <code>s + sep + reverse(s)</code> for palindromic prefixes; n − π[n − 1] is the period (it must divide n).</li>
+    <li>Z and Manacher: keep the rightmost known region, copy the mirror's answer capped at the edge, extend past it. Linear because the edge only moves right.</li>
+    <li>Many patterns, one text: Aho–Corasick. KMP over a trie, output links for nested patterns, one node of state, so it streams.</li>
+    <li>All substrings of one fixed text: suffix array + LCP. Max LCP is the longest repeat; n(n + 1)/2 − ΣLCP counts distinct substrings.</li>
+    <li>Cycles in a directed graph: SCCs, then work on the condensation DAG. Only vertices still on the stack may lower low.</li>
+    <li>Single points of failure: low-link. Bridge if low[v] &gt; disc[u]; cut vertex if low[v] ≥ disc[u] (root: two or more children). Skip the parent edge by id.</li>
+    <li>Capacities and assignments: max flow. Reverse edges undo; BFS paths make it polynomial; the final reachable set is the min cut.</li>
+    <li>Every edge once: check degrees, then Hierholzer, emitting a vertex when stuck and reversing at the end.</li>
+    <li>Many “k steps” queries on any successor function: binary lifting, one jump per set bit.</li>
+    <li>Subsets with n ≤ 20: 3<sup>n</sup> when combining a subset with its complement, n·2<sup>n</sup> SOS when only aggregating over subsets.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li><a href="https://cp-algorithms.com/">cp-algorithms.com</a>: the best free reference for everything here, with proofs and tested implementations.</li>
+  <li>Jon Kleinberg and Éva Tardos, <em>Algorithm Design</em> (2005), chapter 7: network flow through its applications (matching, disjoint paths, project selection, image segmentation).</li>
+  <li>Antti Laaksonen, <em>Competitive Programmer's Handbook</em> (free PDF) and the CSES Problem Set that accompanies it. Short chapters on SCCs, Euler paths, flows, tree queries and DP over subsets, with practice problems for each.</li>
+  <li>Next in this guide: <a href="dsa-ladder.html">The problem ladder</a>, to fit these into a sequenced practice plan.</li>
+</ul>
+
+</article>
+</body>
+</html>

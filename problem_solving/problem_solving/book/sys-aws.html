@@ -1,0 +1,1600 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Your stack: Kinesis, Lambda, DynamoDB, SQS · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="sys-aws">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 4 · Algorithms inside systems</p>
+  <h1>Your stack: Kinesis, Lambda, DynamoDB, SQS</h1>
+  <p class="lede">Each service you run, seen as a short list of invariants, hard limits and failure modes, then six real-shaped incidents worked through with the SOLVED loop. After this page you should be able to look at one CloudWatch graph and say which of four or five mechanisms is at work, and which one test tells them apart.</p>
+  <div class="ch-meta"><span><b>55 min</b> read</span><span><b>6</b> worked incidents</span><span>Prerequisite: <a href="method.html">SOLVED</a>, <a href="sys-napkin.html">Napkin math</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">02:10. An alarm fires: <code>IteratorAge</code> on the scores stream consumer has gone from 200 ms to 40 minutes. You open the graph. The line climbs at almost exactly one minute per minute, a perfect diagonal. Someone on the bridge says, “Raise the Lambda concurrency, it can’t keep up.”</p>
+  <p>Before anyone touches a setting: what does a slope of exactly 1 tell you, and why is “add concurrency” probably useless? Write one sentence. The answer is in <a href="#inc-c">incident (c)</a>, and the reasoning that gets you there takes about ten seconds once you have the model on this page.</p>
+</div>
+
+<h2 id="lens">The lens: invariants, limits, failure modes</h2>
+
+<p>Most AWS learning material is a service tour: what Kinesis is, what Lambda does, how to click through the console. That knowledge is necessary and nearly useless at 02:10, because an incident never asks “what is Kinesis?”. It asks “which of the five things that can make this line go up is happening right now?”.</p>
+
+<p>So this page describes each service the way <a href="method.html#o">step O of SOLVED</a> wants you to model any system: as a small set of <strong>invariants</strong> (things the service guarantees and things your code must keep true), <strong>limits</strong> (the numbers that turn into throttles), and <strong>failure modes</strong> (the specific ways it goes wrong, each with a signature in the metrics). An invariant, as in <a href="moves-proof.html">certainty moves</a>, is a statement that stays true at every step. In a pipeline it reads like “every record is either applied exactly once in effect, or sits in a dead-letter queue with enough information to replay it”.</p>
+
+<p>Here is the payoff. If you know that a Kinesis shard is processed by at most <code>ParallelizationFactor</code> concurrent batches, you know without looking that raising the account’s Lambda concurrency cannot speed up one stuck shard. If you know a single DynamoDB item lives in one partition, you know that switching the table to on-demand cannot fix a hot item. Limits are not trivia. They are <a href="moves-search.html">constraints as hints</a>: each one rules out a family of fixes before you waste twenty minutes on them.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>SOLVED step</th><th>What it means for a pipeline</th><th>The question to ask</th></tr></thead>
+  <tbody>
+    <tr><td><b>S</b></td><td>State the symptom as a measurable fact with a start time and scope.</td><td>“Which metric, which resource, since when, all shards or one?”</td></tr>
+    <tr><td><b>O</b></td><td>Draw the path: producer → stream → poller → function → table, with the limit at each hop.</td><td>“Where can records wait, where can they be dropped, where can they be duplicated?”</td></tr>
+    <tr><td><b>L</b></td><td>Extreme cases: one record, one hot key, zero throughput, a retry storm, a deploy.</td><td>“What would this graph look like if processing stopped completely?”</td></tr>
+    <tr><td><b>V</b></td><td>Two or three hypotheses, each a named mechanism.</td><td>“Slow function, stuck shard, or throttled downstream?”</td></tr>
+    <tr><td><b>E</b></td><td>The cheapest metric or log query that separates them.</td><td>“Duration p99 vs Errors vs Throttles over the same window.”</td></tr>
+    <tr><td><b>D</b></td><td>Mitigation, then root cause, then the invariant you add so it cannot recur silently.</td><td>“Stop the bleeding, explain, add the alarm or the guard.”</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">About the numbers on this page</p>
+  <p>AWS limits change. Several on this page have changed in the last two years (the Kinesis maximum record size, for example, went from 1 MiB to 10 MiB). Every number here was checked against AWS documentation when this page was written, and where a figure is volatile the page says so. Before you design around a limit, open the service’s “Quotas” page and the Service Quotas console for your account and Region. Your account may have different, already-raised values.</p>
+</aside>
+
+<h2 id="map">The path, and where failures enter</h2>
+
+<p>Every incident on this page lives somewhere on one path. Learn the picture once and you can place any symptom on it.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 680" role="img" aria-label="Producers write to a Kinesis stream made of shards. An event source mapping polls each shard, batches records, applies filters, retries and bisects failures, then invokes a Lambda alias. The function writes to a DynamoDB table split into partitions. Failed batches leave as metadata to an on-failure destination. CloudWatch observes every hop. Eight numbered markers show where each failure mode enters.">
+      <defs>
+        <marker id="aws-f1-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+        <marker id="aws-f1-ah-trap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-trap"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Kinesis → Lambda → DynamoDB, with failure entry points</text>
+      <text x="16" y="48" class="t-small t-muted">numbered markers = where each failure mode enters · legend below</text>
+
+      <!-- markers row y=86 -->
+      <circle cx="292" cy="84" r="11" class="box-trap"/><text x="292" y="88" text-anchor="middle" class="t-small t-trap">1</text>
+      <circle cx="316" cy="84" r="11" class="box-trap"/><text x="316" y="88" text-anchor="middle" class="t-small t-trap">2</text>
+      <circle cx="502" cy="84" r="11" class="box-trap"/><text x="502" y="88" text-anchor="middle" class="t-small t-trap">3</text>
+      <circle cx="526" cy="84" r="11" class="box-trap"/><text x="526" y="88" text-anchor="middle" class="t-small t-trap">4</text>
+      <circle cx="672" cy="84" r="11" class="box-trap"/><text x="672" y="88" text-anchor="middle" class="t-small t-trap">5</text>
+      <circle cx="696" cy="84" r="11" class="box-trap"/><text x="696" y="88" text-anchor="middle" class="t-small t-trap">6</text>
+      <circle cx="872" cy="84" r="11" class="box-trap"/><text x="872" y="88" text-anchor="middle" class="t-small t-trap">7</text>
+
+      <!-- producers -->
+      <rect x="16" y="100" width="100" height="230" rx="10" class="box"/>
+      <text x="66" y="126" text-anchor="middle" class="t-body">Producers</text>
+      <text x="66" y="160" text-anchor="middle" class="t-small t-muted">PutRecords</text>
+      <text x="66" y="180" text-anchor="middle" class="t-small t-muted">partition</text>
+      <text x="66" y="196" text-anchor="middle" class="t-small t-muted">key per</text>
+      <text x="66" y="212" text-anchor="middle" class="t-small t-muted">record</text>
+
+      <!-- kinesis -->
+      <rect x="166" y="100" width="160" height="230" rx="10" class="box-accent"/>
+      <text x="246" y="126" text-anchor="middle" class="t-body t-accent">Kinesis stream</text>
+      <rect x="178" y="140" width="136" height="36" rx="6" class="box-2"/>
+      <text x="190" y="163" class="t-small">shard 1</text>
+      <rect x="178" y="184" width="136" height="36" rx="6" class="box-trap"/>
+      <text x="190" y="207" class="t-small t-trap">shard 2 (hot)</text>
+      <rect x="178" y="228" width="136" height="36" rx="6" class="box-2"/>
+      <text x="190" y="251" class="t-small">shard 3</text>
+      <rect x="178" y="272" width="136" height="36" rx="6" class="box-2"/>
+      <text x="190" y="295" class="t-small">shard 4</text>
+
+      <!-- ESM -->
+      <rect x="386" y="100" width="150" height="230" rx="10" class="box"/>
+      <text x="461" y="126" text-anchor="middle" class="t-body">Event source</text>
+      <text x="461" y="144" text-anchor="middle" class="t-body">mapping</text>
+      <text x="461" y="170" text-anchor="middle" class="t-small t-muted">(a poller you</text>
+      <text x="461" y="186" text-anchor="middle" class="t-small t-muted">never see)</text>
+      <text x="461" y="214" text-anchor="middle" class="t-small">batch + window</text>
+      <text x="461" y="236" text-anchor="middle" class="t-small">filter</text>
+      <text x="461" y="258" text-anchor="middle" class="t-small">retry · bisect</text>
+      <text x="461" y="280" text-anchor="middle" class="t-small">checkpoint</text>
+      <text x="461" y="302" text-anchor="middle" class="t-small t-muted">per shard</text>
+
+      <!-- Lambda -->
+      <rect x="586" y="100" width="120" height="230" rx="10" class="box"/>
+      <text x="646" y="126" text-anchor="middle" class="t-body">Lambda</text>
+      <text x="646" y="150" text-anchor="middle" class="t-small t-muted">prod alias</text>
+      <text x="646" y="190" text-anchor="middle" class="t-small">handler</text>
+      <text x="646" y="206" text-anchor="middle" class="t-small">(batch)</text>
+      <text x="646" y="246" text-anchor="middle" class="t-small">N ≤ shards×PF</text>
+      <text x="646" y="278" text-anchor="middle" class="t-small t-muted">partial batch</text>
+      <text x="646" y="294" text-anchor="middle" class="t-small t-muted">response</text>
+
+      <!-- DynamoDB -->
+      <rect x="756" y="100" width="128" height="230" rx="10" class="box"/>
+      <text x="820" y="126" text-anchor="middle" class="t-body">DynamoDB</text>
+      <rect x="770" y="144" width="100" height="40" rx="6" class="box-2"/>
+      <text x="820" y="169" text-anchor="middle" class="t-small">partition A</text>
+      <rect x="770" y="194" width="100" height="40" rx="6" class="box-trap"/>
+      <text x="820" y="219" text-anchor="middle" class="t-small t-trap">partition B</text>
+      <rect x="770" y="244" width="100" height="40" rx="6" class="box-2"/>
+      <text x="820" y="269" text-anchor="middle" class="t-small">partition C</text>
+      <text x="820" y="310" text-anchor="middle" class="t-small t-muted">GSIs · Streams</text>
+
+      <!-- forward arrows y=215 -->
+      <line x1="116" y1="230" x2="164" y2="230" class="edge-strong" marker-end="url(#aws-f1-ah)"/>
+      <text x="141" y="220" text-anchor="middle" class="t-small">writes</text>
+      <line x1="326" y1="230" x2="384" y2="230" class="edge-strong" marker-end="url(#aws-f1-ah)"/>
+      <text x="356" y="220" text-anchor="middle" class="t-small">polls</text>
+      <line x1="536" y1="230" x2="584" y2="230" class="edge-strong" marker-end="url(#aws-f1-ah)"/>
+      <text x="561" y="220" text-anchor="middle" class="t-small">batch</text>
+      <line x1="706" y1="230" x2="754" y2="230" class="edge-strong" marker-end="url(#aws-f1-ah)"/>
+      <text x="731" y="220" text-anchor="middle" class="t-small">writes</text>
+
+      <!-- failure path to destination -->
+      <path d="M 461 330 L 461 396 L 584 396" class="edge-trap dashed" fill="none" marker-end="url(#aws-f1-ah-trap)"/>
+      <text x="523" y="388" text-anchor="middle" class="t-small t-trap">failure info</text>
+      <rect x="586" y="364" width="200" height="64" rx="10" class="box-trap"/>
+      <text x="686" y="390" text-anchor="middle" class="t-body t-trap">On-failure destination</text>
+      <text x="686" y="412" text-anchor="middle" class="t-small t-muted">SQS queue / SNS topic</text>
+      <circle cx="808" cy="396" r="11" class="box-trap"/><text x="808" y="400" text-anchor="middle" class="t-small t-trap">8</text>
+
+      <!-- cloudwatch -->
+      <rect x="16" y="456" width="868" height="54" rx="10" class="box-2"/>
+      <text x="30" y="480" class="t-body">CloudWatch</text>
+      <text x="30" y="499" class="t-small t-muted">IteratorAge · Duration p99 · Errors · Throttles · ConcurrentExecutions · consumed WCU · DLQ depth</text>
+
+      <!-- legend -->
+      <circle cx="30" cy="546" r="9" class="box-trap"/><text x="30" y="550" text-anchor="middle" class="t-small t-trap">1</text>
+      <text x="48" y="550" class="t-small">hot partition key exceeds one shard’s write limit</text>
+      <circle cx="30" cy="574" r="9" class="box-trap"/><text x="30" y="578" text-anchor="middle" class="t-small t-trap">2</text>
+      <text x="48" y="578" class="t-small">extra consumers share 2 MB/s and 5 reads/s per shard</text>
+      <circle cx="30" cy="602" r="9" class="box-trap"/><text x="30" y="606" text-anchor="middle" class="t-small t-trap">3</text>
+      <text x="48" y="606" class="t-small">filter criteria drop records with no trace</text>
+      <circle cx="30" cy="630" r="9" class="box-trap"/><text x="30" y="634" text-anchor="middle" class="t-small t-trap">4</text>
+      <text x="48" y="634" class="t-small">poison record retried forever, shard blocked</text>
+      <circle cx="470" cy="546" r="9" class="box-trap"/><text x="470" y="550" text-anchor="middle" class="t-small t-trap">5</text>
+      <text x="488" y="550" class="t-small">batch retry replays good records: duplicates</text>
+      <circle cx="470" cy="574" r="9" class="box-trap"/><text x="470" y="578" text-anchor="middle" class="t-small t-trap">6</text>
+      <text x="488" y="578" class="t-small">slow code or throttles: IteratorAge climbs</text>
+      <circle cx="470" cy="602" r="9" class="box-trap"/><text x="470" y="606" text-anchor="middle" class="t-small t-trap">7</text>
+      <text x="488" y="606" class="t-small">hot item exceeds one partition’s capacity</text>
+      <circle cx="470" cy="630" r="9" class="box-trap"/><text x="470" y="634" text-anchor="middle" class="t-small t-trap">8</text>
+      <text x="488" y="634" class="t-small">destination holds pointers, not the records</text>
+    </svg>
+  </div>
+  <figcaption><b>Every incident on this page enters at one of eight points.</b> Read left to right for data flow. The event source mapping in the middle is the component most engineers forget exists: it owns batching, filtering, retries and checkpoints, so four of the eight failure modes live there or depend on its settings.</figcaption>
+</figure>
+
+<p>Two things about this picture surprise people. First, there is a component in the middle that you did not write and never see in your code: the <strong>event source mapping</strong> (ESM), a poller that Lambda runs on your behalf. It reads the shards, builds batches, decides what to retry and where to resume. Second, waiting happens in exactly one place: the stream. Records do not queue up inside Lambda. When anything downstream slows, the consumer’s position in the stream falls behind, and that distance is what <code>IteratorAge</code> measures.</p>
+
+<h2 id="kinesis">Kinesis Data Streams</h2>
+
+<h3 id="kds-model">The model: shards, hash ranges, positions</h3>
+
+<p>A Kinesis data stream is a set of <strong>shards</strong>. A shard is an append-only, ordered log with its own throughput limits. Each record a producer writes carries a <strong>partition key</strong>, a string you choose, such as a device ID or a match ID. Kinesis hashes that key with MD5 into a 128-bit integer, and each shard owns a contiguous range of those integers. So the key decides the shard, deterministically, and every record with the same key lands in the same shard, in the order Kinesis accepted them.</p>
+
+<p>Each record in a shard gets a <strong>sequence number</strong>, increasing within the shard. A consumer’s progress is a position in each shard: “I have processed shard 3 up to sequence number X”. For a Lambda consumer, the ESM stores that position (the checkpoint) for you.</p>
+
+<p>That gives the first three invariants of your pipeline:</p>
+<ol>
+  <li><strong>Ordering is per shard, and therefore per partition key.</strong> There is no ordering across shards. Two records with different keys can be processed in either order.</li>
+  <li><strong>A key cannot be split.</strong> All of one key’s traffic goes through one shard, so one key can never exceed one shard’s limits, no matter how many shards the stream has.</li>
+  <li><strong>The stream is the buffer.</strong> Records stay in the shard until retention expires, whether or not anyone has read them. Reading does not delete.</li>
+</ol>
+
+<h3 id="kds-limits">The limits that turn into incidents</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Limit</th><th>Value (provisioned mode)</th><th>What it means in practice</th></tr></thead>
+  <tbody>
+    <tr><td>Write per shard</td><td class="num">1 MB/s or 1,000 records/s</td><td>Whichever you hit first. Exceed it and producers get <code>ProvisionedThroughputExceededException</code> for that shard; the stream-level metric is <code>WriteProvisionedThroughputExceeded</code>.</td></tr>
+    <tr><td>Read per shard (shared)</td><td class="num">2 MB/s, 5 GetRecords calls/s</td><td>Shared by <em>every</em> standard consumer of the stream. Add a second Lambda function reading the same stream and they split this budget.</td></tr>
+    <tr><td>GetRecords call size</td><td class="num">up to 10 MB or 10,000 records</td><td>A call that returns 10 MB uses up the shard’s read budget for the next few seconds.</td></tr>
+    <tr><td>Enhanced fan-out</td><td class="num">2 MB/s per consumer per shard</td><td>Each registered consumer gets its own pipe, pushed over HTTP/2 (<code>SubscribeToShard</code>). Up to 20 registered consumers per stream (50 in on-demand Advantage mode). Costs extra.</td></tr>
+    <tr><td>Retention</td><td class="num">24 h default, up to 8,760 h (365 days)</td><td>Retention beyond the default is billed. When a record ages out, it is gone, read or not.</td></tr>
+    <tr><td>Record payload</td><td class="num">up to 10 MiB</td><td>Raised from 1 MiB recently. Large records burn the 1 MB/s write budget fast; keep events small.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>On-demand capacity mode manages the shard count for you, and that is a real convenience. It does not change invariant 2: AWS still maps each partition key to one shard, so a single hot key is still capped at one shard’s write rate. On-demand solves “total traffic grew”. It does not solve “one key is hot”.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: producer retries reorder and duplicate</p>
+  <p><code>PutRecords</code> (the batch write) can partially fail: the response has a <code>FailedRecordCount</code> and per-record error codes, and the call itself still succeeds. A producer that ignores this silently loses records. A producer that retries the failed ones writes them <em>after</em> records that were sent later, so per-key order breaks, and if the original write actually succeeded but the response was lost, the retry writes a duplicate with a new sequence number. <b>Use it:</b> treat the stream as at-least-once and possibly out of order across retries. Put a producer-generated event ID (and, if order matters, a per-key version or timestamp) inside the payload. Your consumer will need both.</p>
+</aside>
+
+<h3 id="kds-hot">Hot shards: the arithmetic of skew</h3>
+
+<p>Suppose a stream carries ball-by-ball events for 200 live matches, 6,000 records per second in total, on 8 shards. The average is 750 records per second per shard, comfortably under 1,000. Then a final starts and one match produces 30% of all traffic. If the partition key is the match ID, that one key sends 1,800 records per second to one shard. That shard throttles while the other seven idle, and the average still looks fine on the dashboard.</p>
+
+<p>The fix is never “add shards”: the hot key still maps to one shard. It is to choose a key with enough distinct values to spread load, while keeping together only what truly needs ordering. If you need order per match, you are stuck with the match’s write limit, unless you split the match into sub-streams that do not need ordering between them (for example, key by <code>matchId#inningsId</code>, or by <code>matchId#eventType</code>). If you need order per device, key by device. The question to ask in step S is: <em>what is the smallest unit whose events must stay in order?</em> Key by exactly that.</p>
+
+<p>The code below reproduces the mapping. It uses MD5 to place keys on a 128-bit ring split into equal ranges, as Kinesis does for evenly split shards, and shows that the hot key overloads one shard whether you have 8 shards or 16.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import hashlib
+import random
+from bisect import bisect_left
+from collections import Counter
+
+HASH_SPACE = 2 ** 128
+SHARD_WRITE_LIMIT = 1_000          # records per second per shard
+
+
+def hash_key(partition_key: str) -&gt; int:
+    """Kinesis maps a partition key to a 128-bit integer using MD5."""
+    return int.from_bytes(hashlib.md5(partition_key.encode("utf-8")).digest(), "big")
+
+
+def shard_upper_bounds(n_shards: int) -&gt; list[int]:
+    """Inclusive upper bound of each shard's hash range (evenly split stream)."""
+    step = HASH_SPACE // n_shards
+    return [HASH_SPACE - 1 if i == n_shards - 1 else (i + 1) * step - 1 for i in range(n_shards)]
+
+
+def shard_for(partition_key: str, bounds: list[int]) -&gt; int:
+    # Invariant: ranges are contiguous and sorted, so the first bound &gt;= h owns h.
+    return bisect_left(bounds, hash_key(partition_key))
+
+
+def per_shard_load(keys: list[str], n_shards: int) -&gt; Counter:
+    bounds = shard_upper_bounds(n_shards)
+    return Counter(shard_for(k, bounds) for k in keys)
+
+
+def one_second_of_traffic(total: int, hot_share: float, rng: random.Random) -&gt; list[str]:
+    hot = int(total * hot_share)
+    cold = [f"match-{rng.randrange(1, 200)}#{rng.randrange(10_000)}" for _ in range(total - hot)]
+    return ["match-final"] * hot + cold
+
+
+if __name__ == "__main__":
+    rng = random.Random(42)
+    bounds = shard_upper_bounds(8)
+    # Same key, same shard, every time: the root of per-key ordering.
+    assert len({shard_for("match-final", bounds) for _ in range(100)}) == 1
+
+    spread = per_shard_load(one_second_of_traffic(6_000, 0.0, rng), 8)
+    assert max(spread.values()) &lt; SHARD_WRITE_LIMIT, spread      # ~750 each
+
+    skewed = per_shard_load(one_second_of_traffic(6_000, 0.30, rng), 8)
+    assert max(skewed.values()) &gt;= 1_800 &gt; SHARD_WRITE_LIMIT     # one shard throttles
+
+    doubled = per_shard_load(one_second_of_traffic(6_000, 0.30, rng), 16)
+    assert max(doubled.values()) &gt;= 1_800                         # more shards: no help
+    print("hottest shard, 8 shards:", max(skewed.values()), "records/s")
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+public class KinesisShardSkew {
+    static final BigInteger HASH_SPACE = BigInteger.ONE.shiftLeft(128);
+    static final int SHARD_WRITE_LIMIT = 1_000;
+
+    static BigInteger hashKey(String partitionKey) {
+        try {
+            byte[] d = MessageDigest.getInstance("MD5").digest(partitionKey.getBytes(StandardCharsets.UTF_8));
+            return new BigInteger(1, d);   // unsigned 128-bit value
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static List&lt;BigInteger&gt; upperBounds(int nShards) {
+        BigInteger step = HASH_SPACE.divide(BigInteger.valueOf(nShards));
+        List&lt;BigInteger&gt; b = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; nShards; i++) {
+            b.add(i == nShards - 1 ? HASH_SPACE.subtract(BigInteger.ONE)
+                                   : step.multiply(BigInteger.valueOf(i + 1)).subtract(BigInteger.ONE));
+        }
+        return b;
+    }
+
+    // Invariant: ranges are contiguous and sorted, so the first bound &gt;= h owns h.
+    static int shardFor(String key, List&lt;BigInteger&gt; bounds) {
+        int i = Collections.binarySearch(bounds, hashKey(key));
+        return i &gt;= 0 ? i : -i - 1;
+    }
+
+    static int hottest(List&lt;String&gt; keys, int nShards) {
+        List&lt;BigInteger&gt; bounds = upperBounds(nShards);
+        Map&lt;Integer, Integer&gt; load = new HashMap&lt;&gt;();
+        for (String k : keys) load.merge(shardFor(k, bounds), 1, Integer::sum);
+        return Collections.max(load.values());
+    }
+
+    static List&lt;String&gt; traffic(int total, double hotShare, Random rng) {
+        List&lt;String&gt; keys = new ArrayList&lt;&gt;();
+        int hot = (int) (total * hotShare);
+        for (int i = 0; i &lt; hot; i++) keys.add("match-final");
+        for (int i = hot; i &lt; total; i++) keys.add("match-" + (1 + rng.nextInt(199)) + "#" + rng.nextInt(10_000));
+        return keys;
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(42);
+        List&lt;BigInteger&gt; bounds = upperBounds(8);
+        int first = shardFor("match-final", bounds);
+        for (int i = 0; i &lt; 100; i++) check(shardFor("match-final", bounds) == first);
+
+        check(hottest(traffic(6_000, 0.0, rng), 8) &lt; SHARD_WRITE_LIMIT);
+        int hot8 = hottest(traffic(6_000, 0.30, rng), 8);
+        check(hot8 &gt;= 1_800 &amp;&amp; hot8 &gt; SHARD_WRITE_LIMIT);
+        check(hottest(traffic(6_000, 0.30, rng), 16) &gt;= 1_800);   // more shards: no help
+        System.out.println("hottest shard, 8 shards: " + hot8 + " records/s");
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Both versions model an evenly split stream; after manual splits and merges the ranges can be uneven, which is one more way a shard gets hot. Java needs <code>new BigInteger(1, digest)</code> to read the MD5 bytes as unsigned; Python’s <code>int.from_bytes(..., "big")</code> is unsigned by default. If you find a hot shard in production, CloudWatch shard-level metrics (enhanced monitoring, billed per shard) show which shard, and the partition key in your logs shows which key.</p>
+
+<details class="think">
+  <summary><span class="q">Your producer uses a random UUID as the partition key for every record. Load is perfectly even. What did you lose, and when does it matter?</span></summary>
+  <div class="a">
+    <p>You lost all ordering guarantees between related records: two updates to the same order can land on different shards and be processed in either order, even concurrently. It matters whenever the consumer does anything order-sensitive: last-write-wins updates, state machines (created → paid → shipped), or counters with a “set” rather than “add”. It does not matter for independent events such as page views that you only count. Random keys are a fine choice exactly when you have proven, in step S, that no two records need relative order. If they do, key by the entity and make the consumer tolerate out-of-order arrival anyway (version checks), because producer retries can reorder even within a key.</p>
+  </div>
+</details>
+
+<h3 id="kds-iterator">IteratorAge, read with Little’s Law</h3>
+
+<p><code>IteratorAge</code> is the single most informative metric in a streaming pipeline. For a Lambda consumer, Lambda publishes it per function: the age of the last record in the batch when the batch was handed to the function, that is, how far behind “now” the consumer is. Kinesis publishes a stream-level cousin, <code>GetRecords.IteratorAgeMilliseconds</code>, covering all standard consumers. Watch the <strong>Maximum</strong> statistic: the average across shards hides one stuck shard, and one stuck shard is the incident.</p>
+
+<p>Now the useful part. Little’s Law (from <a href="sys-napkin.html">napkin math</a>) says the number of items waiting equals arrival rate times waiting time: L = λ × W. In a stream, the backlog B (records written but not yet processed) and the age A of the oldest unprocessed record are linked the same way: at a steady arrival rate λ, a backlog of B records took B/λ seconds to write, so A ≈ B / λ.</p>
+
+<p>If records arrive at rate λ and your consumer completes them at rate μ, the backlog grows at λ − μ per second. Divide by λ and you get the slope of the age line:</p>
+
+<p style="text-align:center"><span class="math">dA/dt ≈ 1 − μ/λ</span></p>
+
+<p>That one line turns a graph into a diagnosis:</p>
+<ul>
+  <li><strong>Slope ≈ 1:</strong> μ ≈ 0. The consumer is not progressing at all on at least one shard. This is a stuck shard (a poison record retried forever, a function that times out every time, a permissions error on every call). More concurrency will not help, because nothing is completing.</li>
+  <li><strong>Slope between 0 and 1:</strong> the consumer works, but slower than arrivals. A slope of 0.3 means μ ≈ 0.7λ: you are processing at 70% of the arrival rate. More throughput (parallelization, faster code) helps.</li>
+  <li><strong>Slope negative:</strong> catching up. If μ = 1.5λ, the slope is −0.5: the age falls half a minute per minute. Time to drain a backlog of age A is about A × λ / (μ − λ). With A = 40 minutes and μ = 1.5λ, that is 80 minutes.</li>
+  <li><strong>Saw-tooth up to a fixed value and back:</strong> often batching windows or retries with a fixed backoff; read the period.</li>
+</ul>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="Three IteratorAge lines over sixty minutes. A slope of 1 means the consumer has stopped. A slope of 0.3 means it processes 70 percent of arrivals. A negative slope means it is catching up.">
+      <text x="16" y="28" class="t-title">Read the slope, not the level</text>
+      <text x="16" y="48" class="t-small t-muted">IteratorAge (minutes) against wall-clock time (minutes) · steady arrival rate λ</text>
+      <!-- axes: plot x 80..600, y 70..270 ; t 0..60 -> 8.667 px/min ; age 0..60 -> 3.333 px/min -->
+      <line x1="80" y1="270" x2="600" y2="270" class="edge"/>
+      <line x1="80" y1="70" x2="80" y2="270" class="edge"/>
+      <line x1="80" y1="203" x2="600" y2="203" class="grid-line"/>
+      <line x1="80" y1="137" x2="600" y2="137" class="grid-line"/>
+      <line x1="80" y1="70" x2="600" y2="70" class="grid-line"/>
+      <text x="70" y="274" text-anchor="end" class="t-small t-muted">0</text>
+      <text x="70" y="207" text-anchor="end" class="t-small t-muted">20</text>
+      <text x="70" y="141" text-anchor="end" class="t-small t-muted">40</text>
+      <text x="70" y="74" text-anchor="end" class="t-small t-muted">60</text>
+      <text x="80" y="292" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="340" y="292" text-anchor="middle" class="t-small t-muted">30</text>
+      <text x="600" y="292" text-anchor="middle" class="t-small t-muted">60 min</text>
+      <!-- stuck: (0,0)->(60,60) -->
+      <line x1="80" y1="270" x2="600" y2="70" class="edge-trap"/>
+      <!-- falling behind slope 0.3: (0,0)->(60,18) -->
+      <line x1="80" y1="270" x2="600" y2="210" class="edge-accent"/>
+      <!-- catching up: (0,35)->(60,5) -->
+      <line x1="80" y1="153" x2="600" y2="253" class="edge-drill"/>
+      <!-- labels -->
+      <text x="614" y="74" class="t-small t-trap">slope 1: stuck, μ ≈ 0</text>
+      <text x="614" y="92" class="t-small t-muted">concurrency will not help</text>
+      <text x="614" y="208" class="t-small t-accent">slope 0.3: μ ≈ 0.7λ</text>
+      <text x="614" y="226" class="t-small t-muted">add throughput</text>
+      <text x="614" y="258" class="t-small t-drill">slope −0.5: μ ≈ 1.5λ</text>
+      <text x="614" y="276" class="t-small t-muted">draining; ETA = A·λ/(μ−λ)</text>
+    </svg>
+  </div>
+  <figcaption><b>The slope of IteratorAge is 1 − μ/λ.</b> The level tells you how bad it is; the slope tells you what is happening. A line at exactly 45 degrees (one minute of age per minute of time) means zero progress, which points at a stuck shard rather than a slow consumer.</figcaption>
+</figure>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: reading IteratorAge as latency of your code</p>
+  <p>IteratorAge measures where the consumer is in the stream, not how long your function takes. A function that takes 50 ms can show an IteratorAge of hours (stuck shard), and a function that takes 5 seconds can show near-zero IteratorAge (light traffic, plenty of parallelism). Smallest counterexample: one shard, one poison record, retries unlimited. Duration stays tiny (it fails fast), IteratorAge climbs at slope 1.</p>
+</aside>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Retention is your deadline</p>
+  <p>Combine the slope with retention and you get a hard deadline. With 24-hour retention and an age climbing at slope 1 from zero, the first records start expiring unread in 24 hours. With slope 0.3, in 80 hours. Say this on the call: “At the current rate we start losing data in N hours.” It turns a vague worry into a number people can plan around, and it tells you whether to extend retention now as insurance (you can raise it on a live stream; it costs money, not downtime).</p>
+</aside>
+
+<h2 id="esm">The event source mapping: the component you did not write</h2>
+
+<p>When you “add a Kinesis trigger” to a function, you create an event source mapping. It is a separate resource with its own UUID, its own state (<code>Enabled</code>, <code>Disabled</code>, <code>Creating</code>…), and its own settings. It reads each shard, assembles batches, optionally filters them, invokes your function synchronously, waits for the result, and only then advances its checkpoint. If you remember one sentence from this section, make it this one: <strong>the ESM does not move past a batch until the function reports success for it, or until a configured limit says to give up.</strong></p>
+
+<p>That is the source of both the pipeline’s best property (no record skipped by accident) and its worst failure (one bad record halts a shard).</p>
+
+<h3 id="esm-params">The settings, as levers on throughput and failure</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Setting</th><th>Range / default</th><th>What it controls</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td><code>BatchSize</code></td><td class="num">1–10,000 · default 100</td><td>Max records per invocation (also capped by the 6 MB invocation payload).</td><td>Per-invocation overhead dominates (connection setup, a fixed external call). Bigger batches mean bigger replays on failure.</td></tr>
+    <tr><td><code>MaximumBatchingWindowInSeconds</code></td><td class="num">0–300 s · default 0</td><td>How long to wait to fill a batch.</td><td>Low traffic and you want fewer, fuller invocations. Adds latency up to the window.</td></tr>
+    <tr><td><code>ParallelizationFactor</code></td><td class="num">1–10 · default 1</td><td>Concurrent batches per shard. Records with the same partition key still go in order.</td><td>The function is slower than one shard’s arrival rate. Cheapest throughput lever; no resharding.</td></tr>
+    <tr><td><code>StartingPosition</code></td><td><code>TRIM_HORIZON</code> / <code>LATEST</code> / <code>AT_TIMESTAMP</code></td><td>Where a <em>new</em> mapping starts reading.</td><td>Only at creation. <code>LATEST</code> on a re-created mapping silently skips the backlog.</td></tr>
+    <tr><td><code>BisectBatchOnFunctionError</code></td><td>true / false · default false</td><td>On a function error, split the batch in two and retry each half.</td><td>Almost always on for streams. It isolates poison records.</td></tr>
+    <tr><td><code>MaximumRetryAttempts</code></td><td class="num">−1 (infinite) or 0–10,000 · default −1</td><td>Retries of a failed batch before giving up.</td><td>Always set a finite number. The default retries until the record expires.</td></tr>
+    <tr><td><code>MaximumRecordAgeInSeconds</code></td><td class="num">−1 (infinite) or 60–604,800 · default −1</td><td>Records older than this are skipped instead of processed.</td><td>Stale data is worthless (live scores, telemetry). Set it below retention.</td></tr>
+    <tr><td><code>DestinationConfig.OnFailure</code></td><td>SQS queue, SNS topic or S3 bucket (Kafka for Kafka sources)</td><td>Where to send details of a batch the ESM gave up on.</td><td>Always, whenever retries are finite. Otherwise give-ups vanish.</td></tr>
+    <tr><td><code>FunctionResponseTypes</code></td><td><code>ReportBatchItemFailures</code></td><td>Lets the function say “records from sequence number X onward failed”.</td><td>Batch size above 1 and any record can fail independently.</td></tr>
+    <tr><td><code>FilterCriteria</code></td><td>up to 5 filter patterns by default</td><td>Records that match none of the patterns are not delivered.</td><td>The function ignores most of the stream. Read the semantics below first.</td></tr>
+    <tr><td><code>TumblingWindowInSeconds</code></td><td class="num">0–900 s</td><td>Passes state between invocations within a window per shard.</td><td>Small streaming aggregations without an external store.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3 id="esm-concurrency">How many functions run at once</h3>
+
+<p>For a stream, Lambda’s concurrency is not driven by request rate. It is driven by the shape of the stream: at most one batch per shard per unit of parallelization factor is in flight at a time.</p>
+
+<p style="text-align:center"><span class="math">max concurrent invocations = number of shards × ParallelizationFactor</span></p>
+
+<p>A 10-shard stream with the default factor of 1 runs at most 10 copies of your function, however far behind it is. The same stream with a factor of 10 can run 100. This is why the throughput of one shard is bounded by <span class="math">PF × records per batch ÷ batch duration</span>. Work an example: batches of 100 records that take 400 ms give 250 records/s per concurrent batch. One shard can receive up to 1,000 records/s, so at full ingest you need PF ≥ 4 to keep up. Little’s Law in action, and it tells you which knob to turn before you turn any.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: parallelization keeps per-key order, not per-shard order</p>
+  <p>With <code>ParallelizationFactor</code> above 1, Lambda processes several batches from one shard at once, but it routes all records with the same partition key to the same in-flight lane, so each key is still processed in order. Records with different keys in the same shard can now finish in a different order than they were written. If your code assumed shard order (for example, “the last record in the batch is the newest across the shard”), parallelization breaks it quietly. <b>Use it:</b> before raising PF, check that every ordering assumption in the consumer is per key.</p>
+</aside>
+
+<h3 id="esm-failure">What happens when the function fails</h3>
+
+<p>Take the default mapping: no bisect, retries −1, record age −1. The function throws on one record in a batch of 100. The ESM treats the <em>whole batch</em> as failed and invokes again with the same batch. And again. Nothing after that batch on that shard is processed until the batch succeeds or its oldest record expires from the stream (24 hours by default). Every other shard is fine. That is a <strong>poison pill</strong>: a record that can never succeed, holding its shard hostage.</p>
+
+<p>Each retry also re-runs the records before the bad one, which may already have written to DynamoDB. That is where duplicates come from (incident b). Retries in streaming are not a rare edge case; they are the normal path for any error.</p>
+
+<p>The fix uses three settings together, and each is a named thinking move:</p>
+<ul>
+  <li><strong>Bisect</strong> (<code>BisectBatchOnFunctionError</code>): halve the batch and retry each half separately, recursively. The poison ends up alone in a batch of one, and the good records around it succeed. This is exactly the <a href="moves-search.html">Bisect move</a> applied by AWS on your behalf: about log₂ n splits to isolate one bad record in a batch of n. The Lambda docs state that splitting a batch does not consume the retry quota, which is what the simulator below models.</li>
+  <li><strong>Fuel gauge</strong> (<code>MaximumRetryAttempts</code> and <code>MaximumRecordAgeInSeconds</code>): a quantity that strictly shrinks with each attempt and guarantees the loop terminates. Without it, retrying is an infinite loop with a 24-hour timeout. This is the <a href="moves-proof.html">Fuel gauge</a> move: no retry loop without one.</li>
+  <li><strong>A place for give-ups</strong> (on-failure destination): when the gauge runs out, the ESM sends a record describing the failed batch (shard ID, start and end sequence numbers, timestamps, the error condition) to SQS, SNS or S3. For SQS and SNS it sends only pointers, not the record data, so you have until retention expires to go back and read those records from the stream. An S3 destination also receives the full invocation record, which makes it the safer choice when retention is short.</li>
+</ul>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 470" role="img" aria-label="A batch of eight records with record 6 poisoned. The whole batch fails. Bisect splits it into records 1 to 4, which succeed, and 5 to 8, which fail. 5 to 8 splits into 5 and 6, which fail, and 7 and 8, which succeed. 5 and 6 split into 5, which succeeds, and 6, which fails until retries run out and goes to the on-failure destination. Record 5 ran four times, records 1 to 4 twice.">
+      <defs>
+        <marker id="aws-f3-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-strong"/></marker>
+      </defs>
+      <text x="16" y="28" class="t-title">Bisect on function error: isolating one poison record</text>
+      <text x="16" y="48" class="t-small t-muted">handler processes records in order and throws at the first bad one · record 6 is poison</text>
+
+      <!-- row 0: y=76 cells 1..8 at x=274+44i -->
+      <text x="16" y="97" class="t-small t-muted">attempt 1</text>
+      <rect x="274" y="76" width="40" height="32" rx="5" class="box-2"/><text x="294" y="97" text-anchor="middle">1</text>
+      <rect x="318" y="76" width="40" height="32" rx="5" class="box-2"/><text x="338" y="97" text-anchor="middle">2</text>
+      <rect x="362" y="76" width="40" height="32" rx="5" class="box-2"/><text x="382" y="97" text-anchor="middle">3</text>
+      <rect x="406" y="76" width="40" height="32" rx="5" class="box-2"/><text x="426" y="97" text-anchor="middle">4</text>
+      <rect x="450" y="76" width="40" height="32" rx="5" class="box-2"/><text x="470" y="97" text-anchor="middle">5</text>
+      <rect x="494" y="76" width="40" height="32" rx="5" class="box-trap"/><text x="514" y="97" text-anchor="middle" class="t-trap">6</text>
+      <rect x="538" y="76" width="40" height="32" rx="5" class="box-2"/><text x="558" y="97" text-anchor="middle">7</text>
+      <rect x="582" y="76" width="40" height="32" rx="5" class="box-2"/><text x="602" y="97" text-anchor="middle">8</text>
+      <text x="636" y="97" class="t-small t-trap">✗ whole batch fails</text>
+
+      <!-- edges row0 -> row1 -->
+      <line x1="448" y1="110" x2="210" y2="164" class="edge" marker-end="url(#aws-f3-ah)"/>
+      <line x1="448" y1="110" x2="604" y2="164" class="edge" marker-end="url(#aws-f3-ah)"/>
+      <text x="262" y="128" class="t-small t-muted">split</text>
+      <text x="560" y="132" class="t-small t-muted">split</text>
+
+      <!-- row 1: y=168 left [1-4] x=120.. ; right [5-8] x=520.. -->
+      <text x="16" y="189" class="t-small t-muted">split 1</text>
+      <rect x="120" y="168" width="40" height="32" rx="5" class="box-2"/><text x="140" y="189" text-anchor="middle">1</text>
+      <rect x="164" y="168" width="40" height="32" rx="5" class="box-2"/><text x="184" y="189" text-anchor="middle">2</text>
+      <rect x="208" y="168" width="40" height="32" rx="5" class="box-2"/><text x="228" y="189" text-anchor="middle">3</text>
+      <rect x="252" y="168" width="40" height="32" rx="5" class="box-2"/><text x="272" y="189" text-anchor="middle">4</text>
+      <text x="304" y="189" class="t-small t-drill">✓ succeeds</text>
+      <rect x="520" y="168" width="40" height="32" rx="5" class="box-2"/><text x="540" y="189" text-anchor="middle">5</text>
+      <rect x="564" y="168" width="40" height="32" rx="5" class="box-trap"/><text x="584" y="189" text-anchor="middle" class="t-trap">6</text>
+      <rect x="608" y="168" width="40" height="32" rx="5" class="box-2"/><text x="628" y="189" text-anchor="middle">7</text>
+      <rect x="652" y="168" width="40" height="32" rx="5" class="box-2"/><text x="672" y="189" text-anchor="middle">8</text>
+      <text x="704" y="189" class="t-small t-trap">✗ fails</text>
+
+      <!-- edges row1 right -> row2 -->
+      <line x1="606" y1="202" x2="484" y2="256" class="edge" marker-end="url(#aws-f3-ah)"/>
+      <line x1="606" y1="202" x2="682" y2="256" class="edge" marker-end="url(#aws-f3-ah)"/>
+
+      <!-- row 2: y=260 [5,6] x=440.. ; [7,8] x=640.. -->
+      <text x="16" y="281" class="t-small t-muted">split 2</text>
+      <rect x="440" y="260" width="40" height="32" rx="5" class="box-2"/><text x="460" y="281" text-anchor="middle">5</text>
+      <rect x="484" y="260" width="40" height="32" rx="5" class="box-trap"/><text x="504" y="281" text-anchor="middle" class="t-trap">6</text>
+      <text x="532" y="281" class="t-small t-trap">✗ fails</text>
+      <rect x="640" y="260" width="40" height="32" rx="5" class="box-2"/><text x="660" y="281" text-anchor="middle">7</text>
+      <rect x="684" y="260" width="40" height="32" rx="5" class="box-2"/><text x="704" y="281" text-anchor="middle">8</text>
+      <text x="736" y="281" class="t-small t-drill">✓ succeeds</text>
+
+      <!-- edges row2 left -> row3 -->
+      <line x1="482" y1="294" x2="424" y2="348" class="edge" marker-end="url(#aws-f3-ah)"/>
+      <line x1="482" y1="294" x2="536" y2="348" class="edge" marker-end="url(#aws-f3-ah)"/>
+
+      <!-- row 3: y=352 [5] x=400 ; [6] x=520 -->
+      <text x="16" y="373" class="t-small t-muted">split 3</text>
+      <rect x="400" y="352" width="40" height="32" rx="5" class="box-2"/><text x="420" y="373" text-anchor="middle">5</text>
+      <text x="448" y="373" class="t-small t-drill">✓</text>
+      <rect x="520" y="352" width="40" height="32" rx="5" class="box-trap"/><text x="540" y="373" text-anchor="middle" class="t-trap">6</text>
+      <text x="568" y="366" class="t-small t-trap">✗ retried until the fuel gauge</text>
+      <text x="568" y="382" class="t-small t-trap">runs out → on-failure destination</text>
+
+      <!-- tally -->
+      <rect x="16" y="408" width="868" height="48" rx="8" class="box-unknown"/>
+      <text x="30" y="430" class="t-small t-unknown">times each good record ran: 1–4 twice · 5 four times · 7–8 once</text>
+      <text x="30" y="447" class="t-small t-muted">every write in the handler must be idempotent, or bisect turns one poison record into duplicates</text>
+    </svg>
+  </div>
+  <figcaption><b>Bisect isolates the poison in about log₂ n splits, and replays good records on the way.</b> Read top to bottom. The good records around record 6 all succeed eventually, so the shard moves on. The price is at the bottom: record 5 ran four times, because it sits just before the poison in every failing half.</figcaption>
+</figure>
+
+<p>The simulator below implements this model exactly: the handler applies records in order and fails at the first poison; bisect splits failing batches; a batch of one is retried until the retry budget runs out and then goes to the destination. It also shows what happens <em>without</em> bisect: the whole batch, good records included, goes to the destination once retries are exhausted.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">from collections import Counter
+import random
+
+
+def consume(batch: list[int], poison: set[int], max_retries: int, bisect: bool):
+    """Model one shard's batch under the ESM failure settings.
+
+    Returns (invocations, times each record was applied, records sent to destination).
+    Fuel gauge: every path either succeeds, splits into strictly smaller batches,
+    or spends one unit of a finite retry budget, so the recursion terminates.
+    """
+    applied: Counter = Counter()
+    destination: list[int] = []
+    invocations = 0
+
+    def invoke(b: list[int]) -&gt; bool:
+        nonlocal invocations
+        invocations += 1
+        for r in b:                 # handler applies records in order...
+            if r in poison:
+                return False        # ...and throws at the first bad one
+            applied[r] += 1
+        return True
+
+    def process(b: list[int]) -&gt; None:
+        if invoke(b):
+            return
+        if bisect and len(b) &gt; 1:   # model: splits do not spend retry budget
+            mid = len(b) // 2
+            process(b[:mid])        # left half first: per-shard order is kept
+            process(b[mid:])
+            return
+        for _ in range(max_retries):
+            if invoke(b):
+                return
+        destination.extend(b)       # gave up: only pointers go to SQS/SNS
+
+    process(batch)
+    return invocations, applied, destination
+
+
+if __name__ == "__main__":
+    batch = list(range(1, 9))
+
+    inv, applied, dest = consume(batch, {6}, max_retries=2, bisect=True)
+    assert dest == [6]
+    assert [applied[r] for r in batch] == [2, 2, 2, 2, 4, 0, 1, 1]
+    assert inv == 9
+
+    inv, applied, dest = consume(batch, {6}, max_retries=2, bisect=False)
+    assert dest == batch                  # good records are thrown away too
+    assert applied[7] == 0 and applied[1] == 3 and inv == 3
+
+    rng = random.Random(1)
+    for _ in range(300):                  # with bisect, exactly the poison is given up
+        b = list(range(rng.randint(1, 64)))
+        poison = {r for r in b if rng.random() &lt; 0.1}
+        _, applied, dest = consume(b, poison, max_retries=1, bisect=True)
+        assert sorted(dest) == sorted(poison)
+        assert all(applied[r] &gt;= 1 for r in b if r not in poison)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+
+public class BisectSimulator {
+    final Set&lt;Integer&gt; poison;
+    final int maxRetries;
+    final boolean bisect;
+    final Map&lt;Integer, Integer&gt; applied = new HashMap&lt;&gt;();
+    final List&lt;Integer&gt; destination = new ArrayList&lt;&gt;();
+    int invocations = 0;
+
+    BisectSimulator(Set&lt;Integer&gt; poison, int maxRetries, boolean bisect) {
+        this.poison = poison;
+        this.maxRetries = maxRetries;
+        this.bisect = bisect;
+    }
+
+    boolean invoke(List&lt;Integer&gt; b) {
+        invocations++;
+        for (int r : b) {                       // apply in order, throw at first poison
+            if (poison.contains(r)) return false;
+            applied.merge(r, 1, Integer::sum);
+        }
+        return true;
+    }
+
+    // Fuel gauge: each path succeeds, splits into smaller batches, or spends retry budget.
+    void process(List&lt;Integer&gt; b) {
+        if (invoke(b)) return;
+        if (bisect &amp;&amp; b.size() &gt; 1) {
+            int mid = b.size() / 2;
+            process(b.subList(0, mid));          // left half first keeps shard order
+            process(b.subList(mid, b.size()));
+            return;
+        }
+        for (int i = 0; i &lt; maxRetries; i++) if (invoke(b)) return;
+        destination.addAll(b);
+    }
+
+    int times(int r) { return applied.getOrDefault(r, 0); }
+
+    static List&lt;Integer&gt; range(int lo, int hiExclusive) {
+        List&lt;Integer&gt; l = new ArrayList&lt;&gt;();
+        for (int i = lo; i &lt; hiExclusive; i++) l.add(i);
+        return l;
+    }
+
+    public static void main(String[] args) {
+        List&lt;Integer&gt; batch = range(1, 9);
+        BisectSimulator s = new BisectSimulator(Set.of(6), 2, true);
+        s.process(batch);
+        check(s.destination.equals(List.of(6)));
+        int[] expected = {2, 2, 2, 2, 4, 0, 1, 1};
+        for (int r = 1; r &lt;= 8; r++) check(s.times(r) == expected[r - 1]);
+        check(s.invocations == 9);
+
+        BisectSimulator noBisect = new BisectSimulator(Set.of(6), 2, false);
+        noBisect.process(batch);
+        check(noBisect.destination.equals(batch));
+        check(noBisect.times(7) == 0 &amp;&amp; noBisect.times(1) == 3 &amp;&amp; noBisect.invocations == 3);
+
+        Random rng = new Random(1);
+        for (int t = 0; t &lt; 300; t++) {
+            List&lt;Integer&gt; b = range(0, 1 + rng.nextInt(64));
+            Set&lt;Integer&gt; p = new HashSet&lt;&gt;();
+            for (int r : b) if (rng.nextDouble() &lt; 0.1) p.add(r);
+            BisectSimulator x = new BisectSimulator(p, 1, true);
+            x.process(b);
+            check(new HashSet&lt;&gt;(x.destination).equals(p) &amp;&amp; x.destination.size() == p.size());
+            for (int r : b) if (!p.contains(r)) check(x.times(r) &gt;= 1);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">This is a model, not AWS’s implementation: the real ESM’s exact retry accounting during bisection, and its interaction with partial batch responses, are described in the Lambda documentation and can change. The model is faithful in the two properties that matter for design: bisect isolates poison records in O(log n) splits, and every split replays the records before the poison.</p>
+
+<details class="think">
+  <summary><span class="q">With bisect on, a batch of 1,000 records contains one poison record. Roughly how many invocations does it take to isolate it, and what does that tell you about BatchSize?</span></summary>
+  <div class="a">
+    <p>Each failing level costs one invocation for the failing half and one for its sibling, so about 2 × log₂ 1,000 ≈ 20 invocations to reach a batch of one, plus the retries on that last batch. If each invocation takes a second, the shard is held up for about 20 seconds plus retries, and records near the poison are replayed up to about 10 times. With BatchSize 100 the same isolation takes about 14 invocations on smaller batches. Bigger batches amortise overhead in the happy path but make the failure path longer and noisier. Choose BatchSize with the failure path in mind, not only throughput.</p>
+  </div>
+</details>
+
+<h3 id="esm-partial">Partial batch responses: tell the ESM exactly where it failed</h3>
+
+<p>Bisect is a blind search. If your function already knows which record failed, it can say so. Turn on <code>ReportBatchItemFailures</code> and return a response like this:</p>
+
+<pre data-norun><code class="language-json">{ "batchItemFailures": [ { "itemIdentifier": "49590338271490256608559692538361571095921575989136588898" } ] }</code></pre>
+
+<p>For Kinesis and DynamoDB streams, <code>itemIdentifier</code> is the record’s sequence number. The ESM checkpoints up to the record before the <em>lowest</em> sequence number you report and retries from there; an empty list means the whole batch succeeded. Two subtleties matter:</p>
+<ul>
+  <li><strong>Throwing an exception still fails the whole batch.</strong> Partial responses only work if the handler catches per-record errors and returns normally. A handler that crashes halfway reports nothing.</li>
+  <li><strong>A malformed response counts as total failure.</strong> If the identifier is null, empty or not in the batch, Lambda treats the entire batch as failed. Test the failure path, not just the happy path.</li>
+</ul>
+
+<p>Because the ESM resumes from the lowest failed record, everything after it in the batch will be delivered again. The cleanest handler for a stream therefore processes records in order and <strong>stops at the first failure</strong>, reporting that record. Records it never touched will come back on the retry, and records it did touch are behind the checkpoint and will not. Combine this with idempotent writes and a stream consumer becomes boring, which is the goal.</p>
+
+<p>A second category of failure deserves different treatment: <strong>permanent errors</strong>. A record that is malformed today will be malformed on every retry. Retrying it wastes the retry budget and blocks the shard. The handler should recognise permanent errors (bad JSON, schema violation, a reference to an entity that will never exist) and park the record itself, for example in an application-level SQS dead-letter queue with the full payload, then report success for it. Only transient errors (throttling, timeouts, a downstream 5xx) should be reported as failures.</p>
+
+<p>The handler below does all of this with no AWS libraries, so you can run it: it decodes a Kinesis-shaped event, writes each record with an “insert only if absent” condition keyed by the producer’s event ID, parks permanent failures with their payload, and stops at the first transient failure.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import base64
+import json
+
+
+class ConditionalCheckFailed(Exception):
+    pass
+
+
+class TransientError(Exception):
+    pass
+
+
+class FakeTable:
+    """Models DynamoDB PutItem with ConditionExpression attribute_not_exists(pk)."""
+
+    def __init__(self, fail_once_for: set[str] | None = None):
+        self.items: dict[str, dict] = {}
+        self.fail_once_for = set(fail_once_for or ())
+
+    def put_if_absent(self, pk: str, item: dict) -&gt; None:
+        if pk in self.fail_once_for:           # simulate one throttle on this key
+            self.fail_once_for.discard(pk)
+            raise TransientError("ProvisionedThroughputExceeded")
+        if pk in self.items:
+            raise ConditionalCheckFailed(pk)
+        self.items[pk] = item
+
+
+def handler(event: dict, table: FakeTable, parked: list[dict]) -&gt; dict:
+    """Kinesis consumer with partial batch response.
+
+    Invariant: every record before the reported sequence number has been applied
+    (or parked) exactly once in effect; nothing after it has been touched.
+    """
+    for rec in event["Records"]:
+        seq = rec["kinesis"]["sequenceNumber"]
+        raw = base64.b64decode(rec["kinesis"]["data"])
+        try:
+            body = json.loads(raw)
+            event_id = body["eventId"]          # producer-generated, stable across retries
+        except (ValueError, KeyError):
+            parked.append({"sequenceNumber": seq, "payload": raw.decode("utf-8", "replace")})
+            continue                            # permanent error: park it, do not block the shard
+        try:
+            table.put_if_absent(f"EVENT#{event_id}", body)
+        except ConditionalCheckFailed:
+            continue                            # already applied: a replay, not an error
+        except TransientError:
+            return {"batchItemFailures": [{"itemIdentifier": seq}]}
+    return {"batchItemFailures": []}
+
+
+def kinesis_event(payloads: list[str], first_seq: int = 100) -&gt; dict:
+    return {"Records": [{
+        "eventID": f"shardId-000000000000:{first_seq + i}",
+        "kinesis": {"sequenceNumber": str(first_seq + i), "partitionKey": "m1",
+                    "data": base64.b64encode(p.encode()).decode()}}
+        for i, p in enumerate(payloads)]}
+
+
+def redeliver_from(event: dict, seq: str) -&gt; dict:
+    recs = event["Records"]
+    start = next(i for i, r in enumerate(recs) if r["kinesis"]["sequenceNumber"] == seq)
+    return {"Records": recs[start:]}
+
+
+if __name__ == "__main__":
+    payloads = [json.dumps({"eventId": f"e{i}", "runs": i}) for i in range(1, 6)]
+    payloads.insert(2, "{not json")             # a permanent error in position 3
+    payloads.append(json.dumps({"eventId": "e2", "runs": 2}))  # producer-side duplicate
+    event = kinesis_event(payloads)
+
+    table, parked = FakeTable(fail_once_for={"EVENT#e4"}), []
+    resp = handler(event, table, parked)
+    failed_seq = resp["batchItemFailures"][0]["itemIdentifier"]
+    assert failed_seq == "104" and set(table.items) == {"EVENT#e1", "EVENT#e2", "EVENT#e3"}
+
+    resp = handler(redeliver_from(event, failed_seq), table, parked)   # the ESM retry
+    assert resp == {"batchItemFailures": []}
+    assert set(table.items) == {f"EVENT#e{i}" for i in range(1, 6)}
+    assert len(parked) == 1 and parked[0]["sequenceNumber"] == "102"
+
+    before = dict(table.items)
+    handler(event, table, [])                    # a full replay changes nothing
+    assert table.items == before
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class KinesisPartialBatch {
+    record KinesisRecord(String sequenceNumber, String partitionKey, String base64Data) {}
+    record Parked(String sequenceNumber, String payload) {}
+
+    static class ConditionalCheckFailed extends RuntimeException {}
+    static class TransientError extends RuntimeException {}
+
+    /** Models PutItem with attribute_not_exists(pk). */
+    static class FakeTable {
+        final Map&lt;String, String&gt; items = new HashMap&lt;&gt;();
+        final Set&lt;String&gt; failOnce;
+        FakeTable(Set&lt;String&gt; failOnce) { this.failOnce = new HashSet&lt;&gt;(failOnce); }
+
+        void putIfAbsent(String pk, String item) {
+            if (failOnce.remove(pk)) throw new TransientError();
+            if (items.containsKey(pk)) throw new ConditionalCheckFailed();
+            items.put(pk, item);
+        }
+    }
+
+    static final Pattern EVENT_ID = Pattern.compile("^\\{.*\"eventId\"\\s*:\\s*\"([^\"]+)\".*\\}$");
+
+    // Stand-in for a JSON parser: empty means "malformed", a permanent error.
+    static Optional&lt;String&gt; eventId(String json) {
+        Matcher m = EVENT_ID.matcher(json);
+        return m.matches() ? Optional.of(m.group(1)) : Optional.empty();
+    }
+
+    /** Returns the sequence number to retry from, or empty when the batch succeeded. */
+    static Optional&lt;String&gt; handle(List&lt;KinesisRecord&gt; batch, FakeTable table, List&lt;Parked&gt; parked) {
+        for (KinesisRecord r : batch) {
+            String raw = new String(Base64.getDecoder().decode(r.base64Data()), StandardCharsets.UTF_8);
+            Optional&lt;String&gt; id = eventId(raw);
+            if (id.isEmpty()) {                       // permanent: park with payload, keep going
+                parked.add(new Parked(r.sequenceNumber(), raw));
+                continue;
+            }
+            try {
+                table.putIfAbsent("EVENT#" + id.get(), raw);
+            } catch (ConditionalCheckFailed dup) {
+                // already applied: a replay, not an error
+            } catch (TransientError t) {
+                return Optional.of(r.sequenceNumber()); // stop: ESM resumes from here
+            }
+        }
+        return Optional.empty();
+    }
+
+    static List&lt;KinesisRecord&gt; batch(List&lt;String&gt; payloads, int firstSeq) {
+        List&lt;KinesisRecord&gt; out = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; payloads.size(); i++) {
+            String b64 = Base64.getEncoder().encodeToString(payloads.get(i).getBytes(StandardCharsets.UTF_8));
+            out.add(new KinesisRecord(String.valueOf(firstSeq + i), "m1", b64));
+        }
+        return out;
+    }
+
+    static List&lt;KinesisRecord&gt; from(List&lt;KinesisRecord&gt; b, String seq) {
+        for (int i = 0; i &lt; b.size(); i++) if (b.get(i).sequenceNumber().equals(seq)) return b.subList(i, b.size());
+        throw new IllegalArgumentException(seq);
+    }
+
+    public static void main(String[] args) {
+        List&lt;String&gt; payloads = new ArrayList&lt;&gt;();
+        for (int i = 1; i &lt;= 5; i++) payloads.add("{\"eventId\": \"e" + i + "\", \"runs\": " + i + "}");
+        payloads.add(2, "{not json");
+        payloads.add("{\"eventId\": \"e2\", \"runs\": 2}");
+        List&lt;KinesisRecord&gt; ev = batch(payloads, 100);
+
+        FakeTable table = new FakeTable(Set.of("EVENT#e4"));
+        List&lt;Parked&gt; parked = new ArrayList&lt;&gt;();
+        Optional&lt;String&gt; failed = handle(ev, table, parked);
+        check(failed.equals(Optional.of("104")));
+        check(table.items.keySet().equals(Set.of("EVENT#e1", "EVENT#e2", "EVENT#e3")));
+
+        check(handle(from(ev, failed.get()), table, parked).isEmpty());
+        check(table.items.size() == 5);
+        check(parked.size() == 1 &amp;&amp; parked.get(0).sequenceNumber().equals("102"));
+
+        Map&lt;String, String&gt; before = new HashMap&lt;&gt;(table.items);
+        handle(ev, table, new ArrayList&lt;&gt;());              // full replay changes nothing
+        check(table.items.equals(before));
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">In a real function the response is the <code>{"batchItemFailures": [...]}</code> map (Python) or a <code>StreamsEventResponse</code> from <code>aws-lambda-java-events</code> (Java). The idempotency key is the producer’s <code>eventId</code>, not the Kinesis sequence number: a producer retry writes the same event again with a <em>new</em> sequence number, so sequence numbers cannot detect that duplicate. The Java version uses a regex as a stand-in for a JSON library to stay dependency-free; use Jackson in real code.</p>
+
+<h3 id="esm-filter">Filter criteria: records you never see</h3>
+
+<p>Filter criteria let the ESM discard records before invoking your function. You give up to five JSON patterns (more by quota request); a record is delivered if it matches any of them. Patterns can match record metadata (such as <code>partitionKey</code>) and, if the record payload is valid JSON, fields inside <code>data</code>. For example, to deliver only wicket and boundary events:</p>
+
+<pre data-norun><code class="language-json">{ "Filters": [ { "Pattern": "{ \"data\": { \"type\": [ \"WICKET\", \"BOUNDARY\" ] } }" } ] }</code></pre>
+
+<p>The semantics are the part to memorise. For Kinesis and DynamoDB streams, a record that matches no filter is <strong>dropped and treated as processed</strong>: the checkpoint moves past it, it is not retried, it does not go to the on-failure destination, and your function never sees it. If a pattern references fields in <code>data</code> and the payload is not valid JSON, the record cannot match those fields and is dropped the same way. Filtering is applied per record before batching, so it also saves invocations and money.</p>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: a filter typo is silent data loss</p>
+  <p>A producer renames <code>type</code> to <code>eventType</code>. Your filter still says <code>"type"</code>. From that deploy on, every record is filtered out. No errors, no throttles, no DLQ messages, IteratorAge near zero (the consumer is perfectly caught up, with nothing). The only signal is that invocations drop to zero while <code>IncomingRecords</code> on the stream does not. <b>Guard:</b> alarm on “invocations per minute” falling far below its usual ratio to incoming records, and treat filter changes as code changes with a test. Lambda can also publish opt-in event source mapping metrics, including a count of filtered-out events; if your Region and setup support them, turn them on.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">You have two consumers of the same stream: a prod function and a debug function with a broad filter. Neither throws errors, but the prod consumer’s IteratorAge has crept up since the debug one was added. Why?</span></summary>
+  <div class="a">
+    <p>Filtering saves invocations, not reads. Both ESMs still call GetRecords on every shard, and standard consumers share 5 calls per second and 2 MB/s per shard. The debug mapping halves the read budget available to prod (and causes <code>ReadProvisionedThroughputExceeded</code> on busy shards). The fix is to remove the extra consumer, or move one of them to enhanced fan-out, which gives each registered consumer its own 2 MB/s per shard. This is failure marker 2 on the diagram, and it is how incident (e) is first noticed.</p>
+  </div>
+</details>
+
+<h3 id="esm-defaults">A sensible starting configuration</h3>
+
+<p>For a typical “apply events to DynamoDB” consumer where stale data still has value for a few hours, start here and adjust with measurements:</p>
+
+<pre data-norun><code class="language-yaml"># AWS SAM fragment (illustrative)
+Events:
+  Scores:
+    Type: Kinesis
+    Properties:
+      Stream: !GetAtt ScoresStream.Arn
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 100
+      MaximumBatchingWindowInSeconds: 1
+      ParallelizationFactor: 2            # raise when Duration × arrival rate says so
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 5             # a fuel gauge, not -1
+      MaximumRecordAgeInSeconds: 21600    # 6 h, comfortably below 24 h retention
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt ScoresFailuresQueue.Arn</code></pre>
+
+<p>Each line answers a failure mode from the diagram: bisect and finite retries for the poison pill (4), record age and the destination so give-ups are bounded and visible (8), partial batch responses to shrink replays (5), a modest parallelization factor for headroom (6). None of them answers the hot key (1) or the hot item (7); those are data-model problems, solved in the producer and table design.</p>
+
+<h2 id="lambda">Lambda</h2>
+
+<h3 id="lambda-concurrency">Concurrency is Little’s Law with a quota</h3>
+
+<p><strong>Concurrency</strong> is the number of invocations in flight at one instant. AWS’s own sizing rule is Little’s Law: concurrency ≈ requests per second × average duration in seconds. An API receiving 500 requests per second with a 200 ms function needs about 100 concurrent executions. If a dependency slows down and duration rises to 2 seconds, the same traffic needs about 1,000. Nothing about the traffic changed. This is the most common way an account hits its concurrency limit: <em>latency</em> goes up, not load.</p>
+
+<p>The limits that bound this:</p>
+<ul>
+  <li><strong>Account concurrency quota:</strong> 1,000 concurrent executions per Region by default, shared by every function in the account and Region, and adjustable through Service Quotas. AWS notes that new accounts can start with a lower value. Check yours; do not assume.</li>
+  <li><strong>Scaling rate:</strong> each function can add up to 1,000 execution environments every 10 seconds (until it reaches the account limit). A spike from zero to 5,000 concurrent therefore takes tens of seconds to absorb even with enough quota, and requests in between are throttled.</li>
+  <li><strong>Reserved concurrency</strong> on a function both guarantees it that many executions and caps it there. AWS keeps at least 100 unreserved for all other functions, so you cannot reserve the entire quota.</li>
+  <li><strong>Provisioned concurrency</strong> keeps a number of execution environments initialised and warm on a version or alias, so they have no cold start. It costs money whether or not it is used, and it is not a cap.</li>
+</ul>
+
+<p>For stream consumers, concurrency is bounded by shards × parallelization factor, as above, so a Kinesis consumer rarely causes an account-wide problem on its own. SQS and API-driven functions can. The danger is sharing: a runaway function in the same account and Region can consume the pool and throttle your stream consumer, whose records then wait (IteratorAge rises) even though nothing is wrong with it. That is incident (f).</p>
+
+<h3 id="lambda-throttle">What a throttle means depends on who called</h3>
+
+<p>A throttle is Lambda refusing to start an invocation because there is no concurrency available. The consequences differ completely by invocation type, and confusing them is a classic wrong turn:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Caller</th><th>What happens on throttle</th><th>Data at risk?</th></tr></thead>
+  <tbody>
+    <tr><td>Kinesis / DynamoDB Streams ESM</td><td>The ESM backs off and retries the batch. Records wait in the stream.</td><td>Only if they wait past retention or <code>MaximumRecordAgeInSeconds</code>.</td></tr>
+    <tr><td>SQS ESM</td><td>Messages stay in the queue; when the visibility timeout expires they become visible again and their receive count goes up.</td><td>Yes: a message can reach <code>maxReceiveCount</code> and go to the DLQ without your code ever running. See the 6× rule below.</td></tr>
+    <tr><td>Asynchronous (S3, SNS, EventBridge, <code>Event</code> invoke)</td><td>Lambda queues the event internally and retries throttles for up to the maximum event age (6 hours by default).</td><td>After the max event age, the event goes to the on-failure destination or DLQ if configured, otherwise it is dropped.</td></tr>
+    <tr><td>Synchronous (API Gateway, SDK <code>RequestResponse</code>)</td><td>The caller gets a 429 <code>TooManyRequestsException</code> immediately.</td><td>Depends on the caller retrying.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<aside class="callout note">
+  <p class="callout-title" data-icon="·">Throttles do not appear in your logs</p>
+  <p>A throttled invocation never starts, so it writes no log line. If you search CloudWatch Logs for the cause of a throttle you will find nothing and may conclude there was no problem. Throttles live only in the <code>Throttles</code> metric. Errors live in both metrics and logs. Missing evidence in logs is evidence of a throttle, not of health.</p>
+</aside>
+
+<h3 id="lambda-async">Asynchronous invocation: two retries you may not know about</h3>
+
+<p>When something invokes your function asynchronously (S3 notifications, SNS, EventBridge, or code calling <code>Invoke</code> with <code>InvocationType=Event</code>), Lambda puts the event on an internal queue and returns immediately. If your function then returns an error, Lambda retries it <strong>twice by default</strong> (you can set 0–2), with delays between attempts. Events can also be retried on throttles until a maximum event age (default and maximum 6 hours, configurable down to 60 seconds). After that, the event goes to an on-failure destination or a dead-letter queue if you configured one.</p>
+
+<p>Two implications. First, an async function that is not idempotent will apply some events up to three times on errors. Second, Lambda’s internal queue is invisible to you except through the <code>AsyncEventAge</code> and related metrics; if the function is throttled, events can wait there for hours without any queue depth metric you would normally watch. Prefer an explicit SQS queue in front of important asynchronous work: you get a visible backlog, a DLQ, and control over retries.</p>
+
+<h3 id="lambda-cold">Cold starts, Java and SnapStart</h3>
+
+<p>A <strong>cold start</strong> happens when Lambda has to create a new execution environment: download your code, start the runtime, and run your initialisation code (static initialisers in Java, module-level code in Python) before the handler runs. Java functions with frameworks (Quarkus, Spring) feel this most because class loading and dependency injection run at start-up. In the <code>REPORT</code> log line, the <code>Init Duration</code> field appears only on cold starts, which makes them easy to count (query below).</p>
+
+<p>Options, in rough order of cost and effort:</p>
+<ol>
+  <li><strong>Do less at start-up.</strong> Lazy-load what is rarely used, avoid reflection-heavy scanning, keep the deployment package small. For Quarkus, build-time initialisation already moves much of this work out of start-up; a native image (GraalVM) moves more, at the cost of a different build.</li>
+  <li><strong>SnapStart.</strong> Lambda runs your initialisation once when you publish a version, snapshots the memory and disk state of the initialised environment, and restores new environments from that snapshot. It is available for Java 11 and later managed runtimes, and AWS has since extended it to newer Python and .NET runtimes. It works only on published versions (and aliases pointing to them), not <code>$LATEST</code>, and it cannot be combined with provisioned concurrency. Check the docs for the current list of incompatible features.</li>
+  <li><strong>Provisioned concurrency.</strong> Pre-initialised environments for predictable latency, billed continuously.</li>
+</ol>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: SnapStart clones your “unique” values</p>
+  <p>With SnapStart, everything computed during initialisation is frozen into the snapshot and restored into every environment created from it. If your init code generates a random seed, a UUID used as an instance ID, a cached timestamp, or opens a network connection, every restored environment starts with the <em>same</em> value or a stale connection. AWS documents this as the uniqueness problem and provides runtime hooks (the CRaC <code>beforeCheckpoint</code> and <code>afterRestore</code> hooks in Java) to regenerate such state after restore. <b>Use it:</b> before turning on SnapStart, grep your init code for <code>UUID</code>, <code>Random</code>, <code>SecureRandom</code>, <code>Instant.now()</code> and connection pools.</p>
+</aside>
+
+<h3 id="lambda-reuse">Execution environment reuse: a feature and a trap</h3>
+
+<p>After an invocation finishes, Lambda usually keeps the execution environment for a while and reuses it for later invocations of the same function version. Anything in static fields (Java) or module-level variables (Python) survives between those invocations. So does <code>/tmp</code>.</p>
+
+<p>The feature: create SDK clients, database connections and parsed configuration once, outside the handler, and every warm invocation reuses them. Creating a DynamoDB client inside the handler on every invocation is one of the most common causes of slow Java functions.</p>
+
+<p>The trap: state you meant to be per invocation leaks into the next one.</p>
+
+<pre data-norun><code class="language-python"># BUG: module-level list survives across warm invocations
+processed_ids = []
+
+def handler(event, context):
+    for rec in event["Records"]:
+        processed_ids.append(rec["kinesis"]["sequenceNumber"])
+    write_summary(len(processed_ids))     # grows forever on a warm environment</code></pre>
+
+<p>On a laptop test this works, because each run is a fresh process. In Lambda the count grows with every warm invocation, memory creeps up until the environment is recycled, and the summary is wrong in a way that depends on which environment served the request. Other versions of the same bug: a static <code>Map</code> cache with no eviction or TTL (stale config for hours after a change), a “current tenant” static field set in one invocation and read in the next, a <code>/tmp</code> file assumed to be absent at start.</p>
+
+<p>The invariant to hold: <strong>static state may cache things that are identical for every invocation (clients, immutable config) and nothing else.</strong> Anything that depends on the event lives inside the handler call.</p>
+
+<details class="think">
+  <summary><span class="q">A Java Lambda caches a feature flag in a static field, read from Parameter Store at start-up. Someone flips the flag. Two hours later, some invocations still use the old value and some the new. Explain the pattern.</span></summary>
+  <div class="a">
+    <p>Each execution environment read the flag once, at its own cold start. Environments created before the flip still hold the old value and keep serving warm invocations; environments created after hold the new one. Which value an invocation sees depends on which environment Lambda routes it to, so the behaviour looks random. The fix is a cache with a short time to live (re-read every N seconds), or reading per invocation if the cost is acceptable. Powertools for AWS Lambda has a parameters utility with caching and a configurable maximum age for exactly this reason.</p>
+  </div>
+</details>
+
+<h3 id="lambda-versions">Versions, aliases and where environments leak into each other</h3>
+
+<p>A <strong>version</strong> is an immutable snapshot of your function code and configuration, numbered 1, 2, 3…; <code>$LATEST</code> is the mutable working copy. Environment variables are part of that configuration and are locked into a version when you publish it. An <strong>alias</strong> is a named pointer to a version (<code>prod → 41</code>, <code>staging → 43</code>), optionally splitting traffic between two versions.</p>
+
+<p>Many teams run staging and prod as two aliases of one function in one account. It is cheap and it works, provided you hold one invariant: <strong>every trigger, permission and configuration value is attached to a specific alias, and each alias only ever touches resources of its own environment.</strong> The places this breaks:</p>
+<ul>
+  <li><strong>Event source mappings are per qualifier.</strong> An ESM targets a function name or a specific version or alias ARN. An ESM on the unqualified function invokes <code>$LATEST</code>. An ESM created on the <code>staging</code> alias with the prod stream ARN (a copy-pasted template, a parameter default) makes staging code consume prod data.</li>
+  <li><strong>Configuration is per version, code is shared.</strong> If the stream or table name comes from an environment variable, a version published with the wrong value carries it to whichever alias points there next.</li>
+  <li><strong>IAM is usually per function, not per alias.</strong> One execution role covers all aliases, so the staging alias has permission to write the prod table unless you split roles or functions.</li>
+</ul>
+<p>Incident (e) works through what this looks like at 11 in the morning.</p>
+
+<h3 id="lambda-idempotency">Idempotency, the utility</h3>
+
+<p>An operation is <strong>idempotent</strong> if doing it twice has the same effect as doing it once. In a pipeline with at-least-once delivery at every hop (producer retries, ESM retries, async retries, SQS redelivery), idempotency is what turns “at least once” into “exactly once in effect”. The <a href="sys-distributed.html">distributed invariants</a> page covers the theory; here is the AWS practice.</p>
+
+<p>Powertools for AWS Lambda ships an idempotency utility for both Python and Java. You mark a handler or a function as idempotent and choose which part of the payload forms the key; the utility stores a record per key in a DynamoDB table (status <code>INPROGRESS</code>, then <code>COMPLETED</code> with the saved response), returns the saved response for repeats, and expires records after a configurable time (one hour by default). It handles the awkward case of a concurrent duplicate arriving while the first is still running.</p>
+
+<pre data-norun><code class="language-python"># Powertools for AWS Lambda (Python): per-record idempotency inside a stream batch
+from aws_lambda_powertools.utilities.idempotency import (
+    DynamoDBPersistenceLayer, IdempotencyConfig, idempotent_function)
+
+persistence = DynamoDBPersistenceLayer(table_name="IdempotencyTable")
+config = IdempotencyConfig(event_key_jmespath="eventId", expires_after_seconds=3600)
+
+@idempotent_function(data_keyword_argument="event", persistence_store=persistence, config=config)
+def apply_event(event: dict) -&gt; dict:
+    ...  # side effects here run at most once per eventId within the expiry window</code></pre>
+
+<p>The utility is a good default. Know its edges: the key expires (a duplicate arriving after expiry is applied again), and it adds a DynamoDB read and write per record. For simple “insert this event” writes, a conditional put on the target table itself, as in the handler above, is cheaper and never expires.</p>
+
+<h2 id="sqs">SQS</h2>
+
+<p>An SQS queue holds messages until a consumer deletes them. Receiving a message does not remove it; it hides it for the <strong>visibility timeout</strong>. If the consumer deletes it within that time, it is gone. If not, it reappears for someone else. Every receive increments the message’s receive count.</p>
+
+<h3 id="sqs-types">Standard and FIFO</h3>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>Standard</th><th>FIFO</th></tr></thead>
+  <tbody>
+    <tr><td>Delivery</td><td>At least once: occasional duplicates.</td><td>Exactly-once processing within the deduplication window: a message with a deduplication ID already seen in the last 5 minutes is accepted but not delivered again.</td></tr>
+    <tr><td>Ordering</td><td>Best effort: messages can arrive out of order.</td><td>Strict order within a <strong>message group ID</strong>; groups are independent.</td></tr>
+    <tr><td>Throughput</td><td>Very high, effectively unlimited for most uses.</td><td>Per-queue limits (300 messages/s per API action without batching, higher with batching, much higher with high-throughput mode). Check the quotas page.</td></tr>
+    <tr><td>Lambda parallelism</td><td>Scales with backlog.</td><td>At most one in-flight batch per message group: parallelism ≤ number of active groups.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>FIFO’s “exactly-once” is narrower than it sounds. It deduplicates <em>sends</em> within 5 minutes. It does not stop your consumer from processing a message, crashing before deleting it, and processing it again after the visibility timeout. Your consumer still needs idempotency. The message group ID plays the role of the Kinesis partition key: pick the smallest unit that needs ordering, and you will have one hot group if one entity dominates.</p>
+
+<h3 id="sqs-visibility">The visibility timeout and the 6× rule</h3>
+
+<p>When Lambda polls SQS for you, the visibility timeout must be longer than the time it takes to process a batch, or messages reappear while the first copy is still running and get processed twice. AWS’s guidance for Lambda is more specific: set the queue’s visibility timeout to <strong>at least six times the function’s timeout</strong>. The extra margin is there because Lambda may hold a batch while retrying through throttles. With a 30-second function timeout, use at least 180 seconds.</p>
+
+<h3 id="sqs-dlq">Dead-letter queues and maxReceiveCount</h3>
+
+<p>A <strong>dead-letter queue</strong> (DLQ) is a second queue that receives messages that failed too many times. The source queue’s redrive policy names the DLQ and sets <code>maxReceiveCount</code>: after that many receives without deletion, SQS moves the message to the DLQ. That count is the fuel gauge of an SQS consumer. AWS recommends at least 5 for Lambda consumers, because throttles and partial failures increment the count too, and a value of 1 or 2 sends perfectly good messages to the DLQ during a brief spike.</p>
+
+<p>Two DLQ rules that prevent most SQS incidents:</p>
+<ul>
+  <li><strong>Alarm on DLQ depth above zero.</strong> A DLQ nobody watches is a slow-motion data loss. SQS DLQ redrive can move messages back to the source queue once the cause is fixed.</li>
+  <li><strong>The DLQ’s retention must be longer than the source’s.</strong> A message’s age is counted from its original enqueue time for standard queues, so a DLQ with the same retention as the source can expire messages soon after they arrive.</li>
+</ul>
+
+<h3 id="sqs-lambda">Lambda and SQS batches</h3>
+
+<p>The SQS event source mapping polls the queue, invokes your function with up to <code>BatchSize</code> messages (up to 10,000 for standard queues with a batching window, 10 for FIFO), and deletes the batch when the function succeeds. If the function throws, none of the batch is deleted, and all of it reappears after the visibility timeout. With <code>ReportBatchItemFailures</code> you return the failed <code>messageId</code>s; Lambda deletes the rest. The response shape is the same <code>batchItemFailures</code> list, with message IDs instead of sequence numbers. There is no ordering to preserve in a standard queue, so report every failed message rather than stopping at the first.</p>
+
+<p>Lambda scales SQS consumers up as the backlog grows, gradually rather than all at once. To cap how much of your account’s concurrency one queue can take, use the ESM’s <strong>maximum concurrency</strong> setting (minimum 2), not reserved concurrency on the function. With reserved concurrency set lower than what the pollers want, the ESM keeps receiving messages it cannot invoke, those invocations are throttled, and messages burn through receive counts towards the DLQ. Maximum concurrency stops the pollers from receiving more than the function can run.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Lambda can stop your infinite loop for you</p>
+  <p>A function that consumes from a queue and, on some path, sends a message back to the same queue (directly or through SNS) can loop forever and run up a bill. Lambda has recursive loop detection for some of these service combinations, including SQS and SNS: when it sees the same event chain go around about 16 times, it stops invoking and drops the event (or sends it to the DLQ or on-failure destination if configured), and notifies you. It is on by default. <b>Use it:</b> do not rely on it as a design, but know that “events disappearing after many hops” can be this feature at work, and check the account’s recursion notifications before assuming data loss elsewhere.</p>
+</aside>
+
+<h2 id="dynamodb">DynamoDB</h2>
+
+<h3 id="ddb-model">The model: partitions are the unit of everything</h3>
+
+<p>A DynamoDB table is split into <strong>partitions</strong> by the hash of the partition key. Each item lives in exactly one partition (all items with the same partition key live together). Throughput is measured in capacity units: one <strong>WCU</strong> is one write per second of an item up to 1 KB; one <strong>RCU</strong> is one strongly consistent read per second of up to 4 KB, or two eventually consistent ones. The limit that shapes designs:</p>
+
+<p style="text-align:center"><b>Each partition supports at most 3,000 RCU and 1,000 WCU.</b></p>
+
+<p>So a single item, or a single partition key value, can never take more than about 1,000 one-kilobyte writes per second, whatever the table’s total capacity and whichever capacity mode you choose. A table with 40,000 WCU provisioned can still throttle at 1,001 writes per second to one key. Items are limited to 400 KB each, so a 10 KB item costs 10 WCU per write and the per-key ceiling drops to about 100 writes per second.</p>
+
+<h3 id="ddb-capacity">On-demand, provisioned, burst and adaptive capacity</h3>
+<ul>
+  <li><strong>Provisioned mode</strong>: you set RCU and WCU (optionally with auto scaling). Cheaper for steady, predictable load. Auto scaling reacts in minutes, not seconds.</li>
+  <li><strong>On-demand mode</strong>: you pay per request and DynamoDB scales for you. It adapts quickly to traffic up to about double your previous peak; a sudden jump far beyond that can still throttle while it scales out (AWS documents the details and a “warm throughput” option to pre-warm a table before a known event).</li>
+  <li><strong>Burst capacity</strong>: DynamoDB keeps some unused capacity (up to about five minutes’ worth) and spends it on short spikes. Helpful, not a plan.</li>
+  <li><strong>Adaptive capacity</strong>: DynamoDB shifts capacity towards partitions that receive more traffic, and can split a busy partition so that hot items end up on separate partitions. It cannot split a single item, and it cannot lift one partition above the per-partition limits.</li>
+</ul>
+
+<aside class="callout trap">
+  <p class="callout-title" data-icon="!">The trap: switching to on-demand to fix a hot key</p>
+  <p>On-demand removes the table-level ceiling, not the partition-level one. If the throttling is concentrated on one key, on-demand changes your bill and nothing else. Smallest counterexample: a single counter item incremented 2,000 times per second. Any mode, any capacity: throttled. Find the key first (CloudWatch Contributor Insights for DynamoDB lists the most-accessed and most-throttled keys), then fix the data model.</p>
+</aside>
+
+<h3 id="ddb-conditional">Conditional writes: idempotency and optimistic locking in one primitive</h3>
+
+<p>Every write can carry a <code>ConditionExpression</code>. DynamoDB evaluates it atomically against the current item and rejects the write with <code>ConditionalCheckFailedException</code> if it is false. Two patterns cover most needs.</p>
+
+<p><strong>Insert once (idempotent create).</strong> <code>PutItem</code> with <code>attribute_not_exists(pk)</code>. The first write wins; every replay fails the condition, which your code treats as “already done”. This is what the handler above models.</p>
+
+<p><strong>Optimistic locking (version check).</strong> Store a <code>version</code> number on the item. To update, read the item, compute the change, and write with <code>version = :expected</code> while setting <code>version = :expected + 1</code>. If anyone else updated in between, the condition fails and you re-read and retry. No locks are held, and the invariant “every successful write was based on the latest state” holds. The Java SDK v2 enhanced client supports this with a version attribute annotation; in Python you write the condition yourself.</p>
+
+<pre data-norun><code class="language-python"># boto3: apply a score update only if nobody else changed the item since we read it
+table.update_item(
+    Key={"pk": "MATCH#42", "sk": "SCORE"},
+    UpdateExpression="SET runs = :runs, version = :next",
+    ConditionExpression="version = :expected",
+    ExpressionAttributeValues={":runs": 187, ":expected": 12, ":next": 13},
+)</code></pre>
+
+<p>Two facts that matter at scale. A write that fails its condition <strong>still consumes write capacity</strong>, so a retry storm of duplicates costs as much as real writes. And you can ask for the current item on failure (<code>ReturnValuesOnConditionCheckFailure</code>), which saves a read when you need to decide what to do next.</p>
+
+<p>For “all or nothing” across items (debit one, credit another, write an audit row), <code>TransactWriteItems</code> groups up to 100 actions atomically, each with its own condition. Transactions consume twice the capacity of the equivalent plain writes, and a <code>ClientRequestToken</code> makes the whole transaction idempotent for 10 minutes.</p>
+
+<h3 id="ddb-gsi">GSIs and Streams</h3>
+
+<p>A <strong>global secondary index</strong> (GSI) is a second copy of selected attributes, keyed differently, maintained asynchronously by DynamoDB. Two consequences. GSI reads are eventually consistent only: a query on the GSI immediately after a write may not see it. And a GSI with insufficient write capacity throttles writes to the base table, so a badly keyed GSI (for example, keyed on <code>status</code> with three values) can create a hot partition that blocks writes you thought were well spread.</p>
+
+<p><strong>DynamoDB Streams</strong> records item-level changes for 24 hours. Each change appears once, in order per item. A Lambda consumer of a DynamoDB stream uses the same ESM machinery as Kinesis (batching, bisect, retries, filters, the poison pill), so everything in the ESM section applies.</p>
+
+<details class="think">
+  <summary><span class="q">Your table keys live match state by matchId. During a final, one match item is updated on every ball by three different consumer functions, and you see ConditionalCheckFailedException rates of 40% on that item with retries. What is happening, and what are two better designs?</span></summary>
+  <div class="a">
+    <p>Three writers are contending on one item with optimistic locking: each reads version 12, two of them lose the race and must re-read and retry, and retries add load to the very item that is contended. Conditional failures consume capacity, so the hot item gets hotter. Better designs: (1) give each writer its own item (<code>MATCH#42 / SCORE</code>, <code>MATCH#42 / STATS</code>, <code>MATCH#42 / COMMENTARY</code>) so they never contend, and assemble on read; (2) route all writes for the match through one ordered path, for example one Kinesis partition key per match and one consumer, so updates are serialised by design and need no version race. The general move is to remove the contention rather than to retry harder.</p>
+  </div>
+</details>
+
+<h2 id="cloudwatch">CloudWatch: measuring without fooling yourself</h2>
+
+<h3 id="cw-stats">Statistics: averages hide the incident</h3>
+
+<p>Every CloudWatch metric is a stream of data points that you summarise with a <strong>statistic</strong> over a period: Average, Sum, Minimum, Maximum, SampleCount, or a percentile such as p99 (the value below which 99% of data points fall). The choice of statistic decides what you can see.</p>
+<ul>
+  <li><strong>Duration:</strong> watch p50 and p99 together. The average mixes cold starts, retries and normal calls into one number that describes none of them. A p99 four times the p50 means a tail worth investigating (cold starts, a slow dependency on some calls, large batches).</li>
+  <li><strong>IteratorAge:</strong> Maximum. One stuck shard is the incident, and an average over ten shards dilutes it by ten.</li>
+  <li><strong>Errors, Throttles, Invocations:</strong> Sum per minute. A rate, not an average.</li>
+  <li><strong>ConcurrentExecutions:</strong> Maximum. You care about the peak against the quota.</li>
+</ul>
+
+<p><strong>Metric math</strong> lets you combine metrics into the number you actually reason about. Three worth building once and reusing:</p>
+<ul>
+  <li>Error rate: <code>100 * errors / invocations</code> (Sum of each). An error count of 50 means nothing without the denominator.</li>
+  <li>Little’s Law check: <code>invocations_per_second * duration_seconds</code> compared with <code>ConcurrentExecutions</code>. If they diverge, you misunderstand the workload.</li>
+  <li>Delivery ratio for a filtered consumer: Lambda invocations (or records processed, from your own metric) against Kinesis <code>IncomingRecords</code>. A sudden drop with no errors is a filter or routing problem.</li>
+</ul>
+
+<h3 id="cw-insights">Logs Insights queries worth saving</h3>
+
+<p>CloudWatch Logs Insights queries log groups with a pipe-based language (<code>fields</code>, <code>filter</code>, <code>stats</code>, <code>sort</code>, <code>limit</code>, <code>parse</code>). Lambda writes a <code>REPORT</code> line at the end of every invocation, and Logs Insights exposes its parts as fields: <code>@duration</code>, <code>@billedDuration</code>, <code>@initDuration</code> (cold starts only), <code>@maxMemoryUsed</code>, <code>@memorySize</code>. Save these four queries in your account; you will run them in most incidents.</p>
+
+<p><b>1. Latency, cold starts and memory per 5 minutes.</b></p>
+<pre data-norun><code class="language-sql">filter @type = "REPORT"
+| stats count(*) as invocations,
+        count(@initDuration) as coldStarts,
+        pct(@duration, 50) as p50ms,
+        pct(@duration, 99) as p99ms,
+        max(@maxMemoryUsed / 1000 / 1000) as maxMemMB
+  by bin(5m)</code></pre>
+
+<p><b>2. Timeouts over time.</b> A timeout is not an exception in your code, so it does not show up in your own error logs. Lambda logs it as a line containing “Task timed out”.</p>
+<pre data-norun><code class="language-sql">filter @message like /Task timed out/
+| stats count(*) as timeouts by bin(1m)</code></pre>
+
+<p><b>3. The same record failing again and again (poison pill finder).</b> This assumes your function logs JSON with <code>level</code>, <code>shardId</code> and <code>sequenceNumber</code> fields, which Logs Insights discovers automatically. If one sequence number has dozens of attempts, you have found the record that is blocking its shard.</p>
+<pre data-norun><code class="language-sql">filter level = "ERROR"
+| stats count(*) as attempts, earliest(@timestamp) as firstSeen, latest(@timestamp) as lastSeen
+  by shardId, sequenceNumber
+| sort attempts desc
+| limit 10</code></pre>
+
+<p><b>4. Which errors, how many, since when.</b></p>
+<pre data-norun><code class="language-sql">fields @timestamp, @message
+| filter level = "ERROR"
+| parse @message /"errorType":\s*"(?&lt;errorType&gt;[^"]+)"/
+| stats count(*) as n, earliest(@timestamp) as since by errorType
+| sort n desc</code></pre>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Log what you will need at 02:10</p>
+  <p>Queries 3 and 4 only work if the function logs structured JSON with the identifiers of the record it was processing: shard ID, sequence number, partition key, your event ID, and the alias or version. Powertools’ logger does this with a few lines of setup in Python and Java. Decide what you would need to identify a poison record <em>before</em> you have one.</p>
+</aside>
+
+<h3 id="cw-truth">Metrics that tell the truth</h3>
+
+<p>Each row is a question you will be asked during an incident, the metric that answers it honestly, and the metric that people reach for that misleads.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Question</th><th>Metric that tells the truth</th><th>Statistic</th><th>Misleading alternative</th></tr></thead>
+  <tbody>
+    <tr><td>Is the stream consumer keeping up?</td><td>Lambda <code>IteratorAge</code> (or Kinesis <code>GetRecords.IteratorAgeMilliseconds</code>)</td><td>Maximum, and its slope</td><td><code>Invocations</code>: high during a retry loop too</td></tr>
+    <tr><td>Are producers being throttled?</td><td>Kinesis <code>WriteProvisionedThroughputExceeded</code>; producer-side failed record counts</td><td>Sum</td><td><code>IncomingRecords</code>: counts only successes</td></tr>
+    <tr><td>Are consumers fighting over reads?</td><td>Kinesis <code>ReadProvisionedThroughputExceeded</code></td><td>Sum</td><td>Lambda <code>Errors</code>: read throttles are not function errors</td></tr>
+    <tr><td>Is the function slow, or is it failing?</td><td><code>Duration</code> p50/p99 next to <code>Errors</code></td><td>Percentiles / Sum</td><td>Average Duration</td></tr>
+    <tr><td>Is it being refused capacity?</td><td>Lambda <code>Throttles</code>, <code>ConcurrentExecutions</code> against the quota</td><td>Sum / Maximum</td><td>Logs: throttled calls write none</td></tr>
+    <tr><td>Is the table refusing writes?</td><td>DynamoDB <code>WriteThrottleEvents</code>, <code>ThrottledRequests</code>; Contributor Insights for the key</td><td>Sum</td><td>Table-level consumed vs provisioned: a hot partition throttles well below the table total</td></tr>
+    <tr><td>Is an SQS consumer keeping up?</td><td><code>ApproximateAgeOfOldestMessage</code></td><td>Maximum</td><td><code>ApproximateNumberOfMessagesVisible</code> alone: a big but fresh queue can be healthy</td></tr>
+    <tr><td>Is anything being given up on?</td><td>DLQ <code>ApproximateNumberOfMessagesVisible</code>; on-failure destination depth; async dropped-event metrics</td><td>Maximum, alarm at &gt; 0</td><td>Error rate: give-ups happen after errors stop</td></tr>
+    <tr><td>Are records being silently skipped?</td><td>Invocations or processed-record count against <code>IncomingRecords</code>; opt-in ESM filtered/dropped counts</td><td>Sum, as a ratio</td><td>Error metrics: filtering and record-age skips raise no errors</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="incidents">Six incidents, worked through</h2>
+
+<p>Each incident below follows the same shape: the symptom as it reaches you, the SOLVED trace with the wrong turn most people take, what to say on the call, the fix (mitigation first, then root cause), and the invariant to add so the failure cannot return silently. The point is not to memorise six answers. It is to see the same five questions do the work every time.</p>
+
+<h3 id="inc-a">(a) IteratorAge climbing steadily after a deploy</h3>
+
+<p><strong>Symptom.</strong> Twenty minutes after a routine deploy of the scores consumer, IteratorAge (Maximum) starts rising from near zero. After an hour it is at 18 minutes. No errors, no throttles. The deploy “only added an idempotency check”.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Consumer lag growing on the scores stream since the 14:05 deploy. Slope: 18 minutes of age over 60 minutes of time, so about 0.3. All shards or one? Check per-shard: all shards rising together.</li>
+  <li><span class="tag">O</span> Slope 0.3 means μ ≈ 0.7λ: the consumer still progresses, at about 70% of the arrival rate. Per-shard throughput is PF × batch ÷ duration. Arrivals did not change (IncomingRecords flat). So either duration went up, or effective batch size went down, or concurrency went down.</li>
+  <li><span class="tag">L</span> Extreme case check: if the function were failing, slope would be near 1 on the affected shards and Errors would be non-zero. Neither. This is slow, not stuck.</li>
+  <li class="wrong"><span class="tag">V</span> “Raise BatchSize to 500 so each invocation does more.” Tempting, because it is one setting.</li>
+  <li class="wrong"><span class="tag">E</span> That only helps if per-invocation overhead dominates. Check Duration: p50 went from 350 ms to 1.2 s, and it scales with the number of records in the batch. Per-record cost dominates, so a 5× batch takes about 5× longer and throughput is unchanged. Wrong lever.</li>
+  <li class="aha"><span class="tag">O</span> Read the diff with the cost model in mind. The new idempotency check does a <code>GetItem</code> before each <code>PutItem</code>, sequentially, per record: two round trips of a few milliseconds each, times 100 records, added to every batch. The old code used one <code>BatchWriteItem</code> call per 25 items.</li>
+  <li><span class="tag">V</span> Mitigate now: raise ParallelizationFactor from 1 to 4 (takes effect without a deploy, preserves per-key order), which roughly quadruples per-shard throughput and turns the slope negative. Fix properly: replace read-then-write with a single conditional <code>PutItem</code> (<code>attribute_not_exists</code>), which is both faster and race-free, and parallelise writes for different keys within the batch.</li>
+  <li><span class="tag">E</span> Little check: after PF=4, μ ≈ 4 × 0.7λ = 2.8λ, slope ≈ 1 − 2.8 = −1.8, so an 18-minute backlog drains in about 18 × 1/1.8 ≈ 10 minutes. Concurrency rises from shards × 1 to shards × 4; check that fits in the account quota with headroom.</li>
+  <li><span class="tag">D</span> Say it, apply PF, watch the slope turn, then ship the conditional-write fix and lower PF.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“Looks like Lambda is slow after the deploy. Should we roll back? Or maybe increase memory? I’ll look into the code.”</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>“Consumer lag is growing but the consumer is not stuck: we are processing about 70% of incoming records, since the 14:05 deploy. Duration tripled, so it’s the new per-record idempotency lookup. Mitigation: I’m raising parallelization from 1 to 4 now, which should drain the backlog in about ten minutes. No data is at risk; retention is 24 hours. Proper fix is a conditional write instead of read-then-write; PR this afternoon.”</p></div>
+</div>
+
+<p><strong>Invariant to add.</strong> A deploy check that compares Duration p50 per record before and after, and an alarm on IteratorAge <em>slope</em> (for example, a metric math expression on the rate of change, or a plain threshold such as IteratorAge above a few minutes for 15 minutes). Write down the pipeline’s capacity budget: “at peak λ per shard, batch duration must stay under PF × batch ÷ λ”. Any change that raises duration past that is a capacity change, reviewed as one.</p>
+
+<h3 id="inc-b">(b) Duplicate items in DynamoDB after Lambda retries</h3>
+
+<p><strong>Symptom.</strong> Finance reports that some match events appear twice in the events table. It happens a few times a day, more on busy days.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Some events are stored twice. Exactly twice, or sometimes more? Same content, different item keys? Pull five examples: all have the same payload and different <code>pk</code> values, which are UUIDs generated in the Lambda.</li>
+  <li><span class="tag">O</span> Duplicates enter at every at-least-once hop: producer retries (same event, new sequence number), ESM retries (same records, same sequence numbers), bisect (replays records before the failure). A write that is not idempotent turns each replay into a new item. A <code>PutItem</code> with a deterministic key would have overwritten itself harmlessly. The UUID key is what makes replays visible.</li>
+  <li><span class="tag">L</span> Extreme case: one batch of 100, record 57 throws a throttling error. Without partial batch responses, the retry re-runs records 1–56, each creating a second item with a fresh UUID. That predicts duplicates clustered in runs of consecutive events and correlated with throttling or error spikes. Check: yes, the duplicates cluster around times with DynamoDB throttles.</li>
+  <li class="wrong"><span class="tag">V</span> “Kinesis delivered duplicates. Let’s switch to a FIFO queue for exactly-once.”</li>
+  <li class="wrong"><span class="tag">E</span> FIFO deduplicates sends within 5 minutes; it does not stop a consumer from re-processing after a failure. And the duplicates here are created by our own retries, not by the transport. Changing the transport moves the problem.</li>
+  <li class="aha"><span class="tag">V</span> Make the write idempotent: derive the key from the event (the producer’s <code>eventId</code>), and insert with <code>attribute_not_exists(pk)</code>. Replays then fail the condition and are skipped. Turn on <code>ReportBatchItemFailures</code> so a failure at record 57 replays from 57, not from 1.</li>
+  <li><span class="tag">E</span> Does the producer send a stable event ID? If not, a producer retry still creates a duplicate with a new ID. Fix the producer too (generate the ID once, before the first attempt). Backfill: deduplicate existing items by payload hash, keeping the earliest.</li>
+  <li><span class="tag">D</span> Explain the mechanism, fix the key, clean the data.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“Kinesis can deliver duplicates, it’s at-least-once. We could add a dedup job.”</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>“The duplicates come from our own retries: when one record in a batch fails, the batch is replayed, and because we generate a random ID per write, each replay creates a new row. The fix is to key each row by the event’s own ID and write only if it doesn’t exist, so replays become no-ops. Two days of work including a cleanup of existing duplicates. Until then, the report can deduplicate by event ID.”</p></div>
+</div>
+
+<p><strong>Invariant to add.</strong> “Applying any record twice leaves the table as applying it once.” Test it directly: a unit test that runs the handler on a batch, then on the same batch again, and asserts the table is unchanged (as in the handler code above). Make it part of the definition of done for every consumer.</p>
+
+<h3 id="inc-c">(c) One shard stuck while the others are fine</h3>
+
+<p>This is the hook. <strong>Symptom.</strong> IteratorAge (Maximum) climbs at one minute per minute. The bridge wants to raise concurrency.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> The consumer’s maximum age grows with slope 1 since 01:30. Ask immediately: is the <em>average</em> age also rising? It is barely moving. So it is one shard (or a few), not the whole consumer.</li>
+  <li><span class="tag">O</span> Slope 1 means μ ≈ 0 on that shard: nothing completes. The ESM does not move past a batch until it succeeds or a limit is hit. Default limits are infinite. So: a batch on that shard fails every time.</li>
+  <li><span class="tag">L</span> If the cause were capacity (throttles, slowness), all shards would suffer and the slope would be below 1. One shard at slope 1 is the signature of one bad batch.</li>
+  <li class="wrong"><span class="tag">V</span> “Raise reserved concurrency / ParallelizationFactor.”</li>
+  <li class="wrong"><span class="tag">E</span> With PF above 1, other keys on that shard may get through, but the stuck key’s lane still retries the same failing record forever, and the checkpoint cannot advance past it. Concurrency does not fix a record that can never succeed. Errors metric: a steady, low, non-zero error rate, one invocation every few seconds. Consistent with a poison pill.</li>
+  <li class="aha"><span class="tag">E</span> Run the poison pill query (Logs Insights query 3): one sequence number, 900 attempts, same error, <code>JSONDecodeError</code>. A producer wrote a truncated payload at 01:29.</li>
+  <li><span class="tag">V</span> Mitigate in minutes, without code: update the ESM to <code>MaximumRetryAttempts = 3</code>, <code>BisectBatchOnFunctionError = true</code>, with an on-failure destination. The ESM gives up on the poison batch (bisect isolates it), records its sequence numbers in the destination, and the shard resumes. Then ship the code fix: catch decode errors, park the payload in a DLQ, return success.</li>
+  <li><span class="tag">E</span> What not to do: delete and re-create the mapping with <code>LATEST</code>. It skips the backlog on <em>every</em> shard, losing data that was perfectly fine. And capture the poison record from the stream (using the sequence number from the destination message) before retention expires, so the producer team can fix their bug.</li>
+  <li><span class="tag">D</span> Lead with “one record is blocking one shard”.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“Lambda can’t keep up, let’s bump concurrency and see if it helps.”</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>“This isn’t a capacity problem. The lag is growing at exactly one minute per minute on one shard, which means that shard has made no progress since 01:30. The logs show one malformed record being retried about 900 times. I’m setting a retry limit with bisect on the mapping so it skips that record into the failure queue and the shard resumes, about five minutes. We lose nothing: the record’s position goes to the failure queue and we can replay it once the producer fix is in.”</p></div>
+</div>
+
+<p><strong>Invariant to add.</strong> A fuel gauge on every retry loop: no event source mapping with infinite retries or infinite record age. Enforce it in infrastructure code review or a policy check. Pair it with an alarm on the on-failure destination’s depth above zero. Back to the hook: the slope of 1 told you μ = 0, and “no progress” is never fixed by more parallelism, because parallelism multiplies progress and zero times anything is zero.</p>
+
+<h3 id="inc-d">(d) ProvisionedThroughputExceededException on a hot key</h3>
+
+<p><strong>Symptom.</strong> During the evening’s biggest match, the consumer logs DynamoDB throttling exceptions, retries pile up, and IteratorAge rises on two shards. The table shows 30% of provisioned WCU consumed.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Writes throttled by DynamoDB while the table as a whole is mostly idle. Started with the big match.</li>
+  <li><span class="tag">O</span> Table-level headroom and throttling at the same time means the limit is not the table, it is a partition: 1,000 WCU per partition, and a single item cannot be split.</li>
+  <li><span class="tag">L</span> Extreme case: if every event of every match updates one “live summary” item per match, then the biggest match’s item receives one write per event, per consumer. At 1,500 events per second for that match, the item needs 1,500 WCU (more if the item is over 1 KB). Impossible on one partition.</li>
+  <li class="wrong"><span class="tag">V</span> “Switch the table to on-demand” or “double provisioned WCU”.</li>
+  <li class="wrong"><span class="tag">E</span> Neither changes the per-partition ceiling. The item will still throttle at the same rate. Contributor Insights confirms it: one key, <code>MATCH#final#SUMMARY</code>, accounts for nearly all throttled requests.</li>
+  <li class="aha"><span class="tag">V</span> Reduce writes to the hot item instead of adding capacity. In the consumer, aggregate within the batch: a batch of 100 events for the same match becomes one update with the final state, not 100 updates. That alone cuts writes to the item by up to the batch size. If many writers need to add to one counter, shard the counter (<code>SUMMARY#0</code> … <code>SUMMARY#9</code>, pick by hash of event ID) and sum on read.</li>
+  <li><span class="tag">E</span> Batch aggregation is safe only if order within the batch is respected and the write is idempotent (a version or last-sequence-number condition, so a replayed batch does not double-apply). Sharded counters make reads cost N items. Check the item size too: trimming a 6 KB item to 1 KB cuts WCU per write by six.</li>
+  <li><span class="tag">D</span> Recommend batch coalescing now, item split as follow-up.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“DynamoDB is throttling, we need more capacity. Can we switch to on-demand?”</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>“The table has plenty of capacity; one item is getting about 1,500 writes per second and a single item tops out around 1,000. More capacity won’t help. The fix is to write that item once per batch instead of once per event, which cuts its writes by roughly 50 times. That’s a small code change; I can have it in staging in an hour. For tonight, the summary will lag by a few seconds, but no data is lost.”</p></div>
+</div>
+
+<p><strong>Invariant to add.</strong> For every item, a known maximum write rate, written next to the key design: “this key receives at most X writes/s at peak”. Any key whose X can approach 1,000 WCU (in 1 KB units) needs a coalescing or sharding plan before launch. Alarm on <code>WriteThrottleEvents</code> above zero, and enable Contributor Insights on tables with skew-prone keys.</p>
+
+<h3 id="inc-e">(e) A staging alias reading from a prod stream</h3>
+
+<p><strong>Symptom.</strong> A tester notices real match data in the staging dashboard. Separately, prod’s IteratorAge has been a little higher since Tuesday, with some <code>ReadProvisionedThroughputExceeded</code> on the prod stream.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Staging is showing prod data. Is staging <em>reading</em> prod (a trigger), <em>writing</em> to prod (config), or both? And since when: Tuesday, which matches a staging release.</li>
+  <li><span class="tag">O</span> The pieces: one function, two aliases (<code>prod</code>, <code>staging</code>), event source mappings attached to qualifiers, environment variables locked per version, one IAM role for the function. Leakage needs one wrong edge in that graph.</li>
+  <li><span class="tag">L</span> The extremes of the blast radius: (1) staging reads prod and writes staging: confidentiality issue and doubled read load on prod; (2) staging reads prod and writes prod: staging code is modifying prod data. Find out which, now.</li>
+  <li class="wrong"><span class="tag">V</span> “Someone must have pointed the staging dashboard at the prod table. Check the dashboard config.”</li>
+  <li class="wrong"><span class="tag">E</span> It does not explain prod’s read throttling. One hypothesis must explain both symptoms, and only an extra consumer on the prod stream does.</li>
+  <li class="aha"><span class="tag">E</span> List the mappings and their sources: the <code>staging</code> alias has an ESM whose source is the prod stream ARN, created on Tuesday by the template with a parameter that defaulted to prod. The <code>staging</code> version’s environment variables point at the staging table, so writes stayed in staging (case 1, not case 2).</li>
+  <li><span class="tag">V</span> Mitigate: disable that mapping (<code>update-event-source-mapping --no-enabled</code>), which stops it immediately and keeps it for investigation. Then delete it and fix the template: no default for the stream parameter, so a missing value fails the deploy.</li>
+  <li><span class="tag">E</span> Prevent at the layer that cannot be bypassed: an IAM policy on the staging execution role (or a separate role per alias via separate functions) that denies <code>kinesis:GetRecords</code> on prod streams; naming convention checked in CI (<code>*_staging</code> streams for staging aliases). Data question for the security owner: prod data now sits in a staging table; delete it and record it.</li>
+  <li><span class="tag">D</span> Report the edge, the blast radius, the fix, the guard.</li>
+</ol>
+
+<pre data-norun><code class="language-bash"># Which function qualifier reads which stream? Look for staging aliases on prod ARNs.
+aws lambda list-event-source-mappings \
+  --query "EventSourceMappings[].{function:FunctionArn, source:EventSourceArn, state:State}" \
+  --output table</code></pre>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“Not sure how staging got prod data, maybe someone ran something manually. I’ll check.”</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>“Found it: since Tuesday’s staging release, the staging alias has had a trigger on the prod stream, because the template defaulted to the prod stream name. It read prod data and wrote it to the staging table only; nothing in prod was modified. It also shared prod’s read capacity, which explains the higher prod lag. I’ve disabled the trigger. Next: remove the default from the template, add an IAM deny so staging can’t read prod streams, and clear the copied data from staging with the security team’s sign-off.”</p></div>
+</div>
+
+<p><strong>Invariant to add.</strong> “Every event source mapping’s source environment equals its target alias’s environment”, checked by a script before every release and enforced by IAM so that a mistake fails closed. The release check is a small graph traversal: for each mapping, compare the environment tag of the stream with the alias name.</p>
+
+<h3 id="inc-f">(f) Lambda throttles during a traffic spike</h3>
+
+<p><strong>Symptom.</strong> At 19:58 a push notification goes out to all users. Within a minute, an API-facing function starts returning 429s, the scores stream consumer’s IteratorAge rises on every shard, and an SQS-fed notifications function sends messages to its DLQ.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Three functions misbehaving at once, starting together, with throttles on all of them. When unrelated functions fail together, look for what they share.</li>
+  <li><span class="tag">O</span> They share the account’s Regional concurrency pool. Little: the API function normally runs 300 requests/s × 0.4 s = 120 concurrent. After the push, 2,500 requests/s, and a cache miss storm raises duration to 0.6 s: 2,500 × 0.6 = 1,500 concurrent wanted, against a 1,000 quota shared by everything.</li>
+  <li><span class="tag">L</span> Extreme case for each caller: the stream consumer is throttled but loses nothing (records wait). The SQS function is throttled, its messages return after the visibility timeout with higher receive counts, and with <code>maxReceiveCount = 2</code> some of them reach the DLQ without ever running. The API returns 429s to users.</li>
+  <li class="wrong"><span class="tag">V</span> “Put reserved concurrency of 50 on the SQS function to protect it.”</li>
+  <li class="wrong"><span class="tag">E</span> Reserved concurrency guarantees capacity but also caps it, and with an SQS trigger a cap below what the pollers want causes throttles inside the mapping, burning receive counts. For the SQS function the right control is the mapping’s maximum concurrency, plus a sane <code>maxReceiveCount</code> (at least 5) and a visibility timeout of at least 6× the function timeout.</li>
+  <li class="aha"><span class="tag">V</span> Protect by isolation: reserved concurrency for the stream consumer (it must never starve: shards × PF), a cap on the API function so it cannot take everything (reserved concurrency doubles as a ceiling), maximum concurrency on the SQS mapping. Request a quota increase sized from the Little calculation at the real peak, with headroom. Fix the cache stampede that raised duration.</li>
+  <li><span class="tag">E</span> Sum of reservations plus the 100 that must stay unreserved must fit in the quota. Replay the DLQ’d messages once fixed (DLQ redrive).</li>
+  <li><span class="tag">D</span> Say what was shared, what was lost (nothing from the stream; some notifications delayed in the DLQ), what is fixed now.</li>
+</ol>
+
+<div class="script">
+  <div class="line before"><div class="who">What most people say</div><p>“We hit the Lambda limit. We should raise a ticket with AWS to increase it.”</p></div>
+  <div class="line after"><div class="who">The loop, out loud</div><p>“The push notification drove the API function to want about 1,500 concurrent executions, above our 1,000 account limit, and it starved every other function in the Region. Stream data is safe and catching up. About 3,000 notification messages went to the DLQ without running; we’ll redrive them once settled. Tonight: cap the API function and reserve capacity for the stream consumer so one function can’t starve the rest. This week: quota increase sized to the real peak, and a fix for the cache stampede that made each request slower.”</p></div>
+</div>
+
+<p><strong>Invariant to add.</strong> A concurrency budget per account and Region: for every function, peak requests/s × p99 duration, summed, must stay under the quota with margin, and critical consumers have reservations. Alarm on <code>ConcurrentExecutions</code> at 80% of the quota, and on <code>Throttles</code> above zero for any function with reserved concurrency.</p>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call: the four sentences</p>
+  <p>Every “loop, out loud” above has the same shape: <b>what is happening</b> (one mechanism, in plain words), <b>what is at risk</b> (data, users, money, and by when), <b>what I am doing now</b> (a mitigation with a time), <b>what happens next</b> (root cause fix and the guard). Senior listeners need those four, in that order. They rarely need the trace itself; the trace is how you earn the right to say the first sentence with confidence.</p>
+</aside>
+
+<h2 id="pattern">The pattern behind all six</h2>
+
+<p>Line the incidents up and the same few moves did the work each time:</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Incident</th><th>Decisive observation</th><th>Move</th><th>Limit or invariant that ruled out the wrong turn</th></tr></thead>
+  <tbody>
+    <tr><td>(a) slow after deploy</td><td>Slope 0.3, Duration scales with batch</td><td>Bound &amp; estimate (Little)</td><td>Per-shard throughput = PF × batch ÷ duration</td></tr>
+    <tr><td>(b) duplicates</td><td>Duplicates cluster around throttles</td><td>Small cases (one batch, one failure)</td><td>Retries replay the batch; random keys make replays visible</td></tr>
+    <tr><td>(c) stuck shard</td><td>Max rises at slope 1, average flat</td><td>Extremes (μ = 0), Bisect, Fuel gauge</td><td>The ESM never passes a failing batch with infinite retries</td></tr>
+    <tr><td>(d) hot key</td><td>Throttled at 30% of table capacity</td><td>Constraints as hints</td><td>1,000 WCU per partition; an item cannot be split</td></tr>
+    <tr><td>(e) cross-env leak</td><td>One hypothesis must explain both symptoms</td><td>Counterexample hunt</td><td>Each ESM is a separate reader sharing per-shard read limits</td></tr>
+    <tr><td>(f) throttles</td><td>Unrelated functions fail together</td><td>Decompose (what is shared?)</td><td>One concurrency pool per account and Region</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>None of the wrong turns was stupid. Each was the first fix that matched the surface of the symptom (“slow → bigger batch”, “throttle → more capacity”, “lag → more concurrency”). Each was caught by the same habit: before acting, ask which limit or invariant the fix relies on, and whether the evidence says that limit is the one being hit. That habit is step E of SOLVED, applied to configuration instead of code.</p>
+
+<aside class="callout insight">
+  <p class="callout-title" data-icon="i">Transfer: the same five questions anywhere</p>
+  <p>Replace Kinesis with Kafka, Lambda with a Quarkus service on ECS, DynamoDB with Postgres, and the questions survive unchanged. Where can work wait? Where can it be dropped? Where can it be duplicated? What is the unit of ordering? What single resource does everything share? A Kafka consumer group has partitions instead of shards and a committed offset instead of a checkpoint; a poison message blocks a partition the same way; a hot row in Postgres throttles through lock contention instead of WCU. The <a href="sys-distributed.html">distributed invariants</a> page gives the general forms; this page is the dialect you speak at work.</p>
+</aside>
+
+<h2 id="preflight">Pre-flight checklist for a pipeline change</h2>
+
+<p>Run this before any change to a producer, a consumer, a mapping or a table. Most items take seconds. The progress is saved in your browser, so you can reuse the list as a template: uncheck and run again for the next change.</p>
+
+<ul class="checklist" data-key="sys-aws-preflight">
+  <li data-id="pf-key">Partition key unchanged, or the new key is the smallest unit that needs ordering and has enough distinct values at peak. <span class="ci-meta">Kinesis</span></li>
+  <li data-id="pf-peak">Peak write rate per key estimated and below 1,000 records/s and 1 MB/s per shard. <span class="ci-meta">Kinesis</span></li>
+  <li data-id="pf-consumers">Number of standard consumers on the stream unchanged, or read budget (2 MB/s, 5 reads/s per shard) still sufficient; enhanced fan-out considered. <span class="ci-meta">Kinesis</span></li>
+  <li data-id="pf-retention">Retention long enough to survive a weekend outage plus replay. <span class="ci-meta">Kinesis</span></li>
+  <li data-id="pf-fuel">Mapping has finite <code>MaximumRetryAttempts</code>, a <code>MaximumRecordAgeInSeconds</code> below retention, bisect on, and an on-failure destination with an alarm. <span class="ci-meta">ESM</span></li>
+  <li data-id="pf-partial">Partial batch responses on; handler catches per-record errors and never throws for a single bad record. <span class="ci-meta">ESM</span></li>
+  <li data-id="pf-filter">Filter patterns tested against real sample payloads (including the new schema) and an invocations-to-incoming ratio alarm exists. <span class="ci-meta">ESM</span></li>
+  <li data-id="pf-source">Every mapping’s source stream belongs to the same environment as its target alias; template parameters have no cross-environment defaults. <span class="ci-meta">ESM</span></li>
+  <li data-id="pf-little">New Duration × peak rate fits: per shard (PF × batch ÷ duration ≥ arrival rate) and per account (sum of concurrency under quota). <span class="ci-meta">Lambda</span></li>
+  <li data-id="pf-static">No per-invocation state in static fields or module globals; caches have TTLs; SnapStart uniqueness checked if used. <span class="ci-meta">Lambda</span></li>
+  <li data-id="pf-idem">Replaying any batch twice leaves the table unchanged (test exists). Keys derive from producer event IDs, not UUIDs or sequence numbers. <span class="ci-meta">Idempotency</span></li>
+  <li data-id="pf-sqs">For SQS: visibility timeout ≥ 6× function timeout, <code>maxReceiveCount</code> ≥ 5, DLQ retention longer than source, maximum concurrency instead of reserved concurrency. <span class="ci-meta">SQS</span></li>
+  <li data-id="pf-hotitem">No item receives more than a few hundred writes per second at peak, or it has a coalescing or sharding plan. Item sizes checked. <span class="ci-meta">DynamoDB</span></li>
+  <li data-id="pf-gsi">New GSIs have well-distributed keys and enough capacity; code does not read its own writes from a GSI. <span class="ci-meta">DynamoDB</span></li>
+  <li data-id="pf-logs">Logs include shard ID, sequence number, partition key, event ID and alias; the four saved queries still work. <span class="ci-meta">CloudWatch</span></li>
+  <li data-id="pf-rollback">Rollback path written down: which alias to repoint, which mapping to disable, and whether the change altered any data format consumers depend on. <span class="ci-meta">Delivery</span></li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">Which single item on this checklist would have prevented the most incidents on this page, and why?</span></summary>
+  <div class="a">
+    <p>A strong case for the idempotency test (“replaying any batch twice leaves the table unchanged”). Retries are the normal path in every hop of this stack, so non-idempotent writes turn every other failure (throttles, timeouts, poison pills with bisect, SQS redelivery) into a data-quality incident as well. With idempotent writes, the other failures cost only latency. A close second is the fuel gauge on mappings, because it is the difference between a five-minute blip and a 24-hour outage of one shard. Your answer may differ; the useful exercise is ranking by “how many other failures does this one amplify?”.</p>
+  </div>
+</details>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: read the slope (5 minutes, weekly)</p>
+  <p>Open the IteratorAge graph of one real consumer for the past week, Maximum statistic. Find any rise. Compute its slope, translate it to μ/λ, and say in one sentence what mechanism could produce that slope. Then check Errors, Throttles and Duration for the same window and see if you were right. After a month you will read these graphs the way you read a stack trace.</p>
+</aside>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: break it in staging on purpose</p>
+  <p>In a staging stream, write one malformed record with a known partition key. Watch what your consumer does with today’s settings: does the shard stall, does bisect isolate it, does the destination receive a message, does an alarm fire? Then write the same event twice with the same event ID and check the table. Thirty minutes of deliberate failure teaches more than a week of reading, and it tells you whether your settings match what you believe they are.</p>
+</aside>
+
+<ul class="checklist" data-key="sys-aws-practice">
+  <li data-id="audit-esm">List every event source mapping in your staging and prod accounts with retries, record age, bisect, destination and source ARN. Flag every −1 and every cross-environment source. <span class="ci-meta">Audit</span></li>
+  <li data-id="little-budget">Write the concurrency budget for your busiest Region: per function, peak rate × p99 duration. Compare the sum with the quota. <span class="ci-meta">Napkin math</span></li>
+  <li data-id="save-queries">Save the four Logs Insights queries for your main consumer’s log group. <span class="ci-meta">CloudWatch</span></li>
+  <li data-id="replay-test">Add a “replay the batch twice” unit test to one consumer. <span class="ci-meta">Idempotency</span></li>
+  <li data-id="poison-drill">Run the poison-record drill in staging and write down what happened versus what you expected. <span class="ci-meta">Drill</span></li>
+  <li data-id="hot-keys">For each DynamoDB table you own, write the peak writes/s for its hottest key. Turn on Contributor Insights for one table. <span class="ci-meta">DynamoDB</span></li>
+  <li data-id="hook-again">Re-read the hook and answer it in one sentence without looking. <span class="ci-meta">Self-check</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">IteratorAge (Maximum) rises at 0.5 minutes per minute on all shards; arrivals are steady. Roughly what fraction of the arrival rate is the consumer processing?</p>
+    <ol class="quiz-options">
+      <li>None: it is stuck.</li>
+      <li data-correct>About half: slope = 1 − μ/λ, so μ/λ ≈ 0.5.</li>
+      <li>About twice the arrival rate.</li>
+      <li>You cannot tell without the Duration metric.</li>
+    </ol>
+    <p class="quiz-explain">The age slope is 1 − μ/λ. Slope 1 means stuck, slope 0 means exactly keeping up, negative means catching up. A slope of 0.5 means the consumer completes about half of what arrives. Duration helps explain <em>why</em>, but the slope alone gives the ratio.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Kinesis stream has 12 shards and the mapping has ParallelizationFactor 3. What is the most concurrent invocations this consumer can have?</p>
+    <ol class="quiz-options">
+      <li>12</li>
+      <li data-correct>36</li>
+      <li>1,000 (the account default)</li>
+      <li>Unlimited, it scales with backlog</li>
+    </ol>
+    <p class="quiz-explain">Shards × PF = 36. Stream consumers do not scale with backlog the way SQS consumers do; their parallelism is fixed by the stream’s shape. That is why raising PF (or adding shards) is the throughput lever, and why a stream consumer rarely exhausts the account quota by itself.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">With default mapping settings, one record in a shard causes the function to throw every time. What happens?</p>
+    <ol class="quiz-options">
+      <li>Lambda retries twice, then discards the batch.</li>
+      <li>The record goes to the function’s dead-letter queue.</li>
+      <li data-correct>The batch is retried until the record expires from the stream; that shard makes no progress meanwhile.</li>
+      <li>The ESM skips the bad record and continues with the next.</li>
+    </ol>
+    <p class="quiz-explain">Defaults are infinite retries and infinite record age. “Retries twice” is the asynchronous invocation behaviour, a different path. The ESM has no way to know which record is bad unless you enable bisect or report partial batch failures.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A filter pattern references <code>data.type</code>, and a producer starts sending non-JSON payloads. What does the consumer see?</p>
+    <ol class="quiz-options">
+      <li>A deserialisation error in the function.</li>
+      <li>The records go to the on-failure destination.</li>
+      <li data-correct>Nothing: the records do not match, are dropped, and the checkpoint moves past them.</li>
+      <li>The mapping is disabled automatically.</li>
+    </ol>
+    <p class="quiz-explain">For streams, records that do not match any filter are treated as processed. No error, no retry, no destination message. That is why filter changes need tests and why a ratio alarm (invocations against incoming records) is the only safety net.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A DynamoDB table in on-demand mode throttles writes to one item at about 1,000 small writes per second. What helps?</p>
+    <ol class="quiz-options">
+      <li>Switching to provisioned mode with 10,000 WCU.</li>
+      <li>Adding a GSI on the item’s key.</li>
+      <li data-correct>Coalescing updates (one write per batch) or splitting the item across several keys.</li>
+      <li>Enabling DynamoDB Streams.</li>
+    </ol>
+    <p class="quiz-explain">One item lives in one partition, and a partition supports at most 1,000 WCU. No capacity mode lifts that. Only reducing writes per key (coalescing) or spreading them over keys (write sharding) works. A GSI adds writes; it does not remove them.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why does AWS recommend an SQS visibility timeout of at least six times the Lambda function timeout?</p>
+    <ol class="quiz-options">
+      <li>Because SQS bills by visibility time.</li>
+      <li data-correct>So that a batch held while Lambda retries through throttling does not become visible again and get processed twice.</li>
+      <li>Because Lambda functions retry six times.</li>
+      <li>To keep FIFO ordering.</li>
+    </ol>
+    <p class="quiz-explain">If the timeout is too short, messages reappear while still being worked on (or waiting for a throttled invocation), get received again, raise their receive counts, and may land in the DLQ or be processed twice. The 6× margin covers the retry time, not a retry count.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Your consumer writes items keyed by the Kinesis sequence number to make them idempotent. Which duplicates does that fail to catch?</p>
+    <ol class="quiz-options">
+      <li>Duplicates from ESM retries of the same batch.</li>
+      <li>Duplicates from bisect replays.</li>
+      <li data-correct>Duplicates from producer retries, which write the same event again with a new sequence number.</li>
+      <li>It catches all of them.</li>
+    </ol>
+    <p class="quiz-explain">Sequence numbers identify a position in the stream, not an event. A producer that retries after a lost response writes a second copy at a new position. Only an ID generated by the producer, once, before the first attempt, identifies the event across all hops.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Three unrelated Lambda functions start throttling at the same minute. What is the first thing to check?</p>
+    <ol class="quiz-options">
+      <li>Each function’s recent deploys.</li>
+      <li data-correct>Account-level ConcurrentExecutions against the Regional quota, and which function’s concurrency jumped.</li>
+      <li>DynamoDB throttles.</li>
+      <li>The functions’ memory settings.</li>
+    </ol>
+    <p class="quiz-explain">When unrelated things fail together, look for what they share. Functions in one account and Region share one concurrency pool. One function’s spike (often caused by higher duration, not higher traffic) can starve the rest.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Model each service as invariants, limits and failure modes. Limits rule out fixes before you try them.</li>
+    <li>Ordering is per partition key; a key can never exceed one shard (1,000 records/s, 1 MB/s) or one DynamoDB partition (1,000 WCU).</li>
+    <li>IteratorAge slope = 1 − μ/λ. Slope 1 means stuck: find the poison record, do not add concurrency.</li>
+    <li>Stream concurrency = shards × ParallelizationFactor. Per-shard throughput = PF × batch ÷ duration.</li>
+    <li>Every retry loop needs a fuel gauge and a place for give-ups: finite retries, max record age, bisect, an on-failure destination with an alarm.</li>
+    <li>Retries are the normal path. Key writes by the producer’s event ID and write conditionally, so replays are no-ops.</li>
+    <li>Filtered-out and aged-out records vanish without errors. Watch ratios, not just error counts.</li>
+    <li>Static state survives warm invocations: cache only what is identical for every call.</li>
+    <li>Every trigger’s source environment must match its alias’s environment, enforced by IAM, not by care.</li>
+    <li>On a call: what is happening, what is at risk, what I am doing now, what happens next.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>AWS Lambda Developer Guide: the pages on using Lambda with Kinesis (including “partial batch responses” and “error handling”), event filtering, and Lambda scaling and concurrency. Read the error-handling page once end to end; it is short and it is where most surprises live.</li>
+  <li>Amazon Kinesis Data Streams Developer Guide, “Quotas and limits”, and Amazon DynamoDB Developer Guide, “Best practices for designing and using partition keys effectively”.</li>
+  <li>Powertools for AWS Lambda (Python and Java) documentation: the idempotency, batch processing and logger utilities.</li>
+  <li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (2017), chapters 5, 9 and 11, for the general theory of logs, ordering and exactly-once.</li>
+  <li>Next in this guide: <a href="sys-design-method.html">Approaching any system design</a>, and for the mindset during the incident itself, <a href="incidents.html">Thinking during incidents</a>.</li>
+</ul>
+
+</article>
+</body>
+</html>

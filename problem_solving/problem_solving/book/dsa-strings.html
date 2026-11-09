@@ -1,0 +1,2175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Strings · Deductive Problem Solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&family=Geist+Mono:wght@400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..700&display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/manifest.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</head>
+<body data-page="dsa-strings">
+<article class="chapter">
+
+<header class="ch-hero">
+  <p class="eyebrow">Part 2 · DSA through the method</p>
+  <h1>Strings</h1>
+  <p class="lede">Strings are arrays with three extra traps: they are expensive to copy, a “character” is not what you think it is, and the obvious matching code can be quadratic or worse. After this page you will recognise the handful of string patterns that cover most problems (count windows, centres, borders, rolling hashes, recursive descent), write each from memory, and know which production failures to look for in validators, parsers and log pipelines.</p>
+  <div class="ch-meta"><span><b>45 min</b> read</span><span><b>9</b> worked problems</span><span>Prerequisite: <a href="dsa-arrays.html">Arrays, hashing &amp; two pointers</a></span></div>
+</header>
+
+<div class="hook">
+  <div class="hook-label">Before you read</div>
+  <p class="hook-q">A teammate adds one line to a Lambda that validates a request header: a regular expression. It passes every unit test. A week later, one customer’s requests start timing out, and the function’s CPU sits at 100% for the full timeout on each of them. Nothing was deployed. The offending header value is a few dozen characters long.</p>
+  <p>How can a few dozen characters keep a CPU busy for seconds? Which regular expressions are dangerous, and how would you spot one in code review? Write down a guess. The answer is in <a href="#regex">the regex section</a>, and it took down a large part of the web for about half an hour in 2019.</p>
+</div>
+
+<h2 id="recognise">Recognising string problems</h2>
+
+<p>Most string problems are array problems wearing a costume. The costume matters because it hints at which array technique applies. Read the problem, find the cue, and you usually know the tool within a minute.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>You see</th><th>Reach for</th><th>On this page</th></tr></thead>
+  <tbody>
+    <tr><td>“Anagram”, “permutation of”, “same letters” inside a longer string</td><td>Fixed-size sliding window with a count array</td><td><a href="#anagrams">Anagram windows</a></td></tr>
+    <tr><td>“Smallest substring containing all of …”, “longest substring without …”</td><td>Variable sliding window (two pointers)</td><td><a href="dsa-arrays.html">Arrays page</a></td></tr>
+    <tr><td>“Palindrome”, “reads the same backwards”</td><td>Expand around 2n − 1 centres; DP for subsequences</td><td><a href="#palindromes">Palindromes</a></td></tr>
+    <tr><td>“Find pattern in text”, “first occurrence”, “repeated block”, “period”</td><td>KMP prefix function or Z-function</td><td><a href="#kmp">KMP</a>, <a href="#z">Z</a></td></tr>
+    <tr><td>“Longest repeated substring”, “duplicate substrings”, many comparisons of substrings</td><td>Rolling hash (often with binary search on length)</td><td><a href="#rolling">Rabin–Karp</a></td></tr>
+    <tr><td>Many patterns at once, prefixes, autocomplete</td><td>Trie (or Aho–Corasick)</td><td><a href="dsa-trees.html">Trees &amp; tries</a></td></tr>
+    <tr><td>Two strings, “minimum edits”, “longest common”, “interleaving”, wildcard matching</td><td>2D dynamic programming</td><td><a href="#string-dp">String DP</a></td></tr>
+    <tr><td>An expression, a formula, a nested structure like <code>3[a2[c]]</code></td><td>Tokeniser plus recursive descent or a stack</td><td><a href="#parsing">Parsing</a></td></tr>
+    <tr><td>Length limits, user names, emoji, “characters”</td><td>Decide: bytes, code units, code points or graphemes?</td><td><a href="#unicode">Unicode</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Two questions to ask in step S of <a href="method.html">SOLVED</a> on every string problem, because they change the solution: <strong>what is the alphabet?</strong> (lowercase English letters allow a 26-slot array; arbitrary Unicode needs a map) and <strong>what does “character” mean here?</strong> (LeetCode means a byte-sized letter; your product manager means what the user sees on screen).</p>
+
+<h2 id="cost">What strings cost</h2>
+
+<h3 id="immutability">Immutability and the quadratic loop</h3>
+
+<p>In both Python and Java, strings are <strong>immutable</strong>: once created, a string never changes. Every “modification” builds a new string and copies the characters. Usually that is a feature (strings are safe to share between threads and to use as map keys). Inside a loop it becomes a cost.</p>
+
+<pre data-norun><code class="language-java">// Quadratic: each += copies everything built so far.
+String out = "";
+for (String line : lines) out += line + "\n";      // copies 1, 2, 3, ... n lines' worth
+
+// Linear: StringBuilder appends into a growable buffer (amortised O(1) per char).
+StringBuilder sb = new StringBuilder();
+for (String line : lines) sb.append(line).append('\n');
+String result = sb.toString();</code></pre>
+
+<pre data-norun><code class="language-python"># Python: build a list, join once. Linear and idiomatic.
+result = "".join(f"{line}\n" for line in lines)</code></pre>
+
+<p>Building a string of total length L by repeated <code>+=</code> copies about L²/2 characters in the worst case. For 10,000 log lines of 100 characters that is around 5 × 10<sup>11</sup> character copies in the worst case, against 10<sup>6</sup> with a builder. Java compiles <code>+=</code> in a loop into a fresh concatenation on every iteration, so the quadratic cost is real.</p>
+
+<p>Python has a twist that misleads people when they measure. CPython can sometimes resize a string in place during <code>s += t</code> when nothing else refers to <code>s</code>, which makes many such loops run in linear time in practice. It is an implementation detail: it does not apply in other Python implementations, and it disappears as soon as another reference to the string exists. PEP 8 explicitly says not to rely on it. Use <code>"".join(...)</code>.</p>
+
+<div class="misfit" id="ff-str-concat-alias">
+  <p class="misfit-head"><span>Looks like it fits</span>“<code>s += t</code> in Python is fine, I measured it”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>CPython often grows the string in place, so a quick benchmark of a <code>+=</code> loop looks linear.</dd>
+    <dt class="fail">Why it fails</dt><dd>The in-place trick needs the string to have no other reference. One alias (a debug variable, a list of partial results, a closure) and every <code>+=</code> copies the whole string again.</dd>
+    <dt>Breaking input</dt><dd>Appending 100 characters 40,000 times: 1.5 ms with no alias, 2.9 s with <code>t = s</code> before each append (Python 3.14, one laptop run). Doubling the count multiplied the aliased time by about 6.</dd>
+    <dt class="instead">Use instead</dt><dd><code>"".join(parts)</code> in Python, <code>StringBuilder</code> in Java.</dd>
+    <dt>Tell-tale sign</dt><dd>A large string built in a loop, in any language.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-scan-in-loop">
+  <p class="misfit-head"><span>Looks like it fits</span>Calling <code>s.count(c)</code>, <code>in</code> or <code>indexOf</code> inside a loop over the same string</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“First unique character” reads as “the first c with <code>s.count(c) == 1</code>”: one line, obviously correct.</dd>
+    <dt class="fail">Why it fails</dt><dd>Each call scans the whole string, so the loop is O(n²). The quadratic part hides inside a built-in, where code review does not look.</dd>
+    <dt>Breaking input</dt><dd><code>"ab" * (n // 2) + "c"</code>: 0.095 s at n = 20,000 and 0.39 s at 40,000. Doubling n quadruples the time.</dd>
+    <dt class="instead">Use instead</dt><dd>One pass to count (<code>Counter</code> or <code>int[26]</code>), a second pass to look up.</dd>
+    <dt>Tell-tale sign</dt><dd>A scanning built-in (<code>count</code>, <code>in</code>, <code>index</code>, <code>find</code>, <code>replace</code>) inside a loop over the same data.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Java’s substring changed cost in 2012</p>
+  <p>Before Java 7 update 6, <code>substring</code> was O(1): it shared the parent string’s character array and stored an offset. That made it cheap, and also leaked memory (keeping a 10-character substring of a 10 MB string kept all 10 MB alive). From 7u6, <code>substring</code> copies, so it is O(k) for a substring of length k, and the leak is gone. Python slicing has always copied. <b>Use it:</b> in a hot loop, pass indices (<code>start</code>, <code>end</code>) instead of building substrings, and compare in place with <code>regionMatches</code> or <code>startsWith(prefix, offset)</code> in Java, or <code>s.startswith(p, i)</code> in Python.</p>
+</aside>
+
+<h3 id="counting">Counting characters: arrays versus maps</h3>
+
+<p>Counting is the most common string operation in interview problems. Three choices:</p>
+<ul>
+  <li><strong>A 26-slot array</strong> indexed by <code>c - 'a'</code> (Java) or <code>ord(c) - ord("a")</code> (Python): fastest, constant memory, and comparison of two count arrays is a fixed 26 steps. Valid only when the alphabet really is lowercase ASCII letters. Use 128 or 256 slots for ASCII or bytes.</li>
+  <li><strong>A hash map</strong> (<code>HashMap&lt;Character, Integer&gt;</code>, <code>collections.Counter</code>): works for any alphabet. In Java it boxes every character and count, which is several times slower than an array. Fine unless the loop is hot.</li>
+  <li><strong>Sorting</strong> the string: O(m log m), handy for grouping anagrams (sorted letters as the group key), wasteful for a sliding window.</li>
+</ul>
+
+<div class="misfit" id="ff-str-26-slots">
+  <p class="misfit-head"><span>Looks like it fits</span>A 26-slot count array indexed by <code>c - 'a'</code> on input that is not guaranteed lowercase</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is the fastest counter, and LeetCode constraints usually allow it.</dd>
+    <dt class="fail">Why it fails</dt><dd>The index silently assumes the alphabet. An uppercase letter gives a negative index (<code>'A' - 'a'</code> is −32). Java throws <code>ArrayIndexOutOfBoundsException</code>, which at least is loud. Python is worse: negative indices count from the end of the list, so <code>'A'</code> to <code>'F'</code> raise <code>IndexError</code>, but <code>'G'</code> to <code>'Z'</code> land silently in the <em>wrong slot</em>.</dd>
+    <dt>Breaking input</dt><dd>The one-letter string <code>"Z"</code>: Python counts it as <code>'t'</code> (index −7 is slot 19).</dd>
+    <dt class="instead">Use instead</dt><dd>A map (<code>Counter</code>, <code>HashMap</code>), or validate the alphabet first; 128 or 256 slots for ASCII or bytes.</dd>
+    <dt>Tell-tale sign</dt><dd>Constraints say “English letters” (both cases), “printable ASCII”, or nothing at all. Check them in step S.</dd>
+  </dl>
+</div>
+
+<h2 id="anagrams">Anagram windows</h2>
+
+<p><strong>Find All Anagrams in a String</strong> (LeetCode 438): given <code>s</code> and <code>p</code>, return every start index where a substring of <code>s</code> is a rearrangement of <code>p</code>. Lowercase letters, lengths up to 3 × 10<sup>4</sup>.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Output is a list of start indices. A window qualifies when its letter counts equal <code>p</code>’s counts. Every candidate window has length exactly m = len(p).</li>
+  <li><span class="tag">O</span> Fixed-size window sliding one step at a time. Each step, one letter enters on the right and one leaves on the left.</li>
+  <li><span class="tag">L</span> <code>s = "abab"</code>, <code>p = "ab"</code>: windows <code>ab</code>, <code>ba</code>, <code>ab</code>, all anagrams → [0, 1, 2]. Overlapping answers are allowed.</li>
+  <li class="wrong"><span class="tag">V</span> Keep a dictionary of the window’s counts and compare it to <code>p</code>’s dictionary each step. When a letter leaves, decrement its count.</li>
+  <li class="wrong"><span class="tag">E</span> Trace <code>s = "cba"</code>… fine. Now <code>s = "cbab"</code>, <code>p = "ab"</code>. After the window moves from <code>cb</code> to <code>ba</code>, the dictionary is <code>{"c": 0, "b": 1, "a": 1}</code>, and <code>{"c": 0, …} != {"a": 1, "b": 1}</code> for plain dicts. The match at index 2 is missed. <b>Counterexample.</b> Zero-count keys break equality. (Python’s <code>Counter</code> has treated missing and zero counts as equal since 3.10, which hides the bug in one place and not another.)</li>
+  <li class="aha"><span class="tag">O</span> Change the representation: track the <em>difference</em> between window counts and pattern counts, and keep one integer, <code>off</code>, the number of letters whose difference is non-zero. The window is an anagram exactly when <code>off == 0</code>. Each step changes two letters, and each change updates <code>off</code> in O(1).</li>
+  <li><span class="tag">E</span> Invariant: <code>off</code> equals the count of non-zero entries in <code>diff</code>. Each <code>bump</code> preserves it (check before and after the change). O(n) time, O(1) space (26 slots). Edge cases: m &gt; n returns nothing; m = n is one window.</li>
+  <li><span class="tag">D</span> “Fixed window with a difference array and a counter of unbalanced letters. O(n + m).”</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 330" role="img" aria-label="Sliding a window of length 3 over cbaebabacd looking for anagrams of abc. At right equals 2 the window cba is balanced, off is 0, match at 0. At right equals 3 the window bae has e extra and c missing, off is 2. At right equals 8 the window bac is balanced again, match at 6.">
+      <text x="16" y="30" class="t-title">Anagram window: one letter in, one letter out, one counter</text>
+      <text x="16" y="50" class="t-small t-muted">s = cbaebabacd, p = abc · off = number of letters whose window count differs from p’s count</text>
+      <!-- index labels: cell x = 150 + 50i, width 44 -->
+      <text x="172" y="80" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="222" y="80" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="272" y="80" text-anchor="middle" class="t-small t-muted">2</text>
+      <text x="322" y="80" text-anchor="middle" class="t-small t-muted">3</text>
+      <text x="372" y="80" text-anchor="middle" class="t-small t-muted">4</text>
+      <text x="422" y="80" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="472" y="80" text-anchor="middle" class="t-small t-muted">6</text>
+      <text x="522" y="80" text-anchor="middle" class="t-small t-muted">7</text>
+      <text x="572" y="80" text-anchor="middle" class="t-small t-muted">8</text>
+      <text x="622" y="80" text-anchor="middle" class="t-small t-muted">9</text>
+
+      <!-- state 1: right = 2, window [0,3) -->
+      <text x="16" y="117" class="t-small">right = 2</text>
+      <rect x="150" y="92" width="44" height="40" rx="5" class="box-accent"/><text x="172" y="117" text-anchor="middle">c</text>
+      <rect x="200" y="92" width="44" height="40" rx="5" class="box-accent"/><text x="222" y="117" text-anchor="middle">b</text>
+      <rect x="250" y="92" width="44" height="40" rx="5" class="box-accent"/><text x="272" y="117" text-anchor="middle">a</text>
+      <rect x="300" y="92" width="44" height="40" rx="5" class="box"/><text x="322" y="117" text-anchor="middle">e</text>
+      <rect x="350" y="92" width="44" height="40" rx="5" class="box"/><text x="372" y="117" text-anchor="middle">b</text>
+      <rect x="400" y="92" width="44" height="40" rx="5" class="box"/><text x="422" y="117" text-anchor="middle">a</text>
+      <rect x="450" y="92" width="44" height="40" rx="5" class="box"/><text x="472" y="117" text-anchor="middle">b</text>
+      <rect x="500" y="92" width="44" height="40" rx="5" class="box"/><text x="522" y="117" text-anchor="middle">a</text>
+      <rect x="550" y="92" width="44" height="40" rx="5" class="box"/><text x="572" y="117" text-anchor="middle">c</text>
+      <rect x="600" y="92" width="44" height="40" rx="5" class="box"/><text x="622" y="117" text-anchor="middle">d</text>
+      <text x="670" y="108" class="t-small t-accent">all balanced → off = 0</text>
+      <text x="670" y="124" class="t-small t-accent">match at 0</text>
+
+      <!-- state 2: right = 3, window [1,4) -->
+      <text x="16" y="197" class="t-small">right = 3</text>
+      <rect x="150" y="172" width="44" height="40" rx="5" class="box-2"/><text x="172" y="197" text-anchor="middle" class="t-muted">c</text>
+      <rect x="200" y="172" width="44" height="40" rx="5" class="box-trap"/><text x="222" y="197" text-anchor="middle">b</text>
+      <rect x="250" y="172" width="44" height="40" rx="5" class="box-trap"/><text x="272" y="197" text-anchor="middle">a</text>
+      <rect x="300" y="172" width="44" height="40" rx="5" class="box-trap"/><text x="322" y="197" text-anchor="middle">e</text>
+      <rect x="350" y="172" width="44" height="40" rx="5" class="box"/><text x="372" y="197" text-anchor="middle">b</text>
+      <rect x="400" y="172" width="44" height="40" rx="5" class="box"/><text x="422" y="197" text-anchor="middle">a</text>
+      <rect x="450" y="172" width="44" height="40" rx="5" class="box"/><text x="472" y="197" text-anchor="middle">b</text>
+      <rect x="500" y="172" width="44" height="40" rx="5" class="box"/><text x="522" y="197" text-anchor="middle">a</text>
+      <rect x="550" y="172" width="44" height="40" rx="5" class="box"/><text x="572" y="197" text-anchor="middle">c</text>
+      <rect x="600" y="172" width="44" height="40" rx="5" class="box"/><text x="622" y="197" text-anchor="middle">d</text>
+      <text x="670" y="188" class="t-small t-trap">in: e (+1), out: c (−1)</text>
+      <text x="670" y="204" class="t-small t-trap">off = 2, no match</text>
+
+      <!-- state 3: right = 8, window [6,9) -->
+      <text x="16" y="277" class="t-small">right = 8</text>
+      <rect x="150" y="252" width="44" height="40" rx="5" class="box-2"/><text x="172" y="277" text-anchor="middle" class="t-muted">c</text>
+      <rect x="200" y="252" width="44" height="40" rx="5" class="box-2"/><text x="222" y="277" text-anchor="middle" class="t-muted">b</text>
+      <rect x="250" y="252" width="44" height="40" rx="5" class="box-2"/><text x="272" y="277" text-anchor="middle" class="t-muted">a</text>
+      <rect x="300" y="252" width="44" height="40" rx="5" class="box-2"/><text x="322" y="277" text-anchor="middle" class="t-muted">e</text>
+      <rect x="350" y="252" width="44" height="40" rx="5" class="box-2"/><text x="372" y="277" text-anchor="middle" class="t-muted">b</text>
+      <rect x="400" y="252" width="44" height="40" rx="5" class="box-2"/><text x="422" y="277" text-anchor="middle" class="t-muted">a</text>
+      <rect x="450" y="252" width="44" height="40" rx="5" class="box-accent"/><text x="472" y="277" text-anchor="middle">b</text>
+      <rect x="500" y="252" width="44" height="40" rx="5" class="box-accent"/><text x="522" y="277" text-anchor="middle">a</text>
+      <rect x="550" y="252" width="44" height="40" rx="5" class="box-accent"/><text x="572" y="277" text-anchor="middle">c</text>
+      <rect x="600" y="252" width="44" height="40" rx="5" class="box"/><text x="622" y="277" text-anchor="middle">d</text>
+      <text x="670" y="268" class="t-small t-accent">in: c, out: a → off = 0</text>
+      <text x="670" y="284" class="t-small t-accent">match at 6</text>
+      <text x="16" y="318" class="t-small t-muted">greyed cells have left the window · each step costs O(1) regardless of the alphabet size</text>
+    </svg>
+  </div>
+  <figcaption><b>The window never recounts.</b> Each step touches two letters (the one entering, the one leaving) and adjusts one integer, <code>off</code>. Comparing two full count tables every step would also be linear for a 26-letter alphabet, but the counter version stays O(1) per step for any alphabet if you swap the array for a map.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def find_anagrams(s: str, p: str) -&gt; list[int]:
+    """LeetCode 438: start indices of windows of s that are anagrams of p.
+
+    diff[c] = (count of c in window) - (count of c in p).
+    Invariant: `off` is the number of letters whose diff is non-zero,
+    so the window is an anagram exactly when off == 0.
+    """
+    m = len(p)
+    if m == 0 or m &gt; len(s):
+        return []
+    diff = [0] * 26
+
+    def bump(ch: str, delta: int) -&gt; None:
+        nonlocal off
+        i = ord(ch) - ord("a")
+        if diff[i] == 0:
+            off += 1                  # was balanced, now it is not
+        diff[i] += delta
+        if diff[i] == 0:
+            off -= 1                  # just became balanced
+
+    off = 0
+    for ch in p:
+        bump(ch, -1)
+    out = []
+    for right, ch in enumerate(s):
+        bump(ch, +1)                  # letter enters the window
+        if right &gt;= m:
+            bump(s[right - m], -1)    # letter leaves the window
+        if right &gt;= m - 1 and off == 0:
+            out.append(right - m + 1)
+    return out
+
+
+def brute(s: str, p: str) -&gt; list[int]:
+    target = sorted(p)
+    return [i for i in range(len(s) - len(p) + 1) if p and sorted(s[i:i + len(p)]) == target]
+
+
+if __name__ == "__main__":
+    assert find_anagrams("cbaebabacd", "abc") == [0, 6]
+    assert find_anagrams("abab", "ab") == [0, 1, 2]
+    assert find_anagrams("a", "ab") == []
+    rng = random.Random(1)
+    for _ in range(3000):
+        s = "".join(rng.choice("abc") for _ in range(rng.randint(0, 12)))
+        p = "".join(rng.choice("abc") for _ in range(rng.randint(1, 4)))
+        assert find_anagrams(s, p) == brute(s, p), (s, p)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class StrAnagrams {
+
+    // LeetCode 438. diff[c] = (count of c in window) - (count of c in p).
+    // Invariant: off = number of letters whose diff is non-zero; anagram iff off == 0.
+    static int off;
+    static int[] diff;
+
+    static void bump(char ch, int delta) {
+        int i = ch - 'a';
+        if (diff[i] == 0) off++;          // was balanced, now it is not
+        diff[i] += delta;
+        if (diff[i] == 0) off--;          // just became balanced
+    }
+
+    static List&lt;Integer&gt; findAnagrams(String s, String p) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        int m = p.length();
+        if (m == 0 || m &gt; s.length()) return out;
+        diff = new int[26];
+        off = 0;
+        for (char ch : p.toCharArray()) bump(ch, -1);
+        for (int right = 0; right &lt; s.length(); right++) {
+            bump(s.charAt(right), +1);                     // letter enters
+            if (right &gt;= m) bump(s.charAt(right - m), -1); // letter leaves
+            if (right &gt;= m - 1 &amp;&amp; off == 0) out.add(right - m + 1);
+        }
+        return out;
+    }
+
+    static List&lt;Integer&gt; brute(String s, String p) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        char[] target = p.toCharArray();
+        Arrays.sort(target);
+        for (int i = 0; i + p.length() &lt;= s.length(); i++) {
+            char[] w = s.substring(i, i + p.length()).toCharArray();
+            Arrays.sort(w);
+            if (Arrays.equals(w, target)) out.add(i);
+        }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check(findAnagrams("cbaebabacd", "abc").equals(List.of(0, 6)));
+        check(findAnagrams("abab", "ab").equals(List.of(0, 1, 2)));
+        check(findAnagrams("a", "ab").isEmpty());
+        Random rng = new Random(1);
+        for (int t = 0; t &lt; 3000; t++) {
+            StringBuilder s = new StringBuilder(), p = new StringBuilder();
+            int n = rng.nextInt(13), m = 1 + rng.nextInt(4);
+            for (int i = 0; i &lt; n; i++) s.append((char) ('a' + rng.nextInt(3)));
+            for (int i = 0; i &lt; m; i++) p.append((char) ('a' + rng.nextInt(3)));
+            check(findAnagrams(s.toString(), p.toString()).equals(brute(s.toString(), p.toString())));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The brute force sorts every window and compares: O(n · m log m), obviously correct, and a good referee. The same template solves <a href="https://leetcode.com/problems/permutation-in-string/">Permutation in String</a> (LeetCode 567: return true at the first match). For the variable-size cousin, “minimum window containing all of t” (LeetCode 76), the window grows and shrinks; see <a href="dsa-arrays.html">Arrays, hashing &amp; two pointers</a>.</p>
+
+<details class="think">
+  <summary><span class="q">Group Anagrams (LeetCode 49) groups a list of words by anagram class. What should the dictionary key be, and what is the cost of each choice?</span></summary>
+  <div class="a">
+    <p>Two good keys. The sorted word (<code>"".join(sorted(w))</code>, or <code>new String(sortedChars)</code>) costs O(k log k) per word of length k. A count signature (the 26 counts as a tuple in Python, or a string like <code>"1#0#2#…"</code> in Java) costs O(k + 26) per word. For short words the sorted key is simpler and just as fast in practice. The underlying move is <a href="moves-search.html">Change the representation</a>: find a canonical form such that two inputs are equivalent exactly when their canonical forms are equal, then let a hash map do the grouping. That one idea also deduplicates JSON documents (canonical key order), file paths (normalised), and email addresses (lower-cased domain).</p>
+  </div>
+</details>
+
+<div class="misfit" id="ff-str-cheap-signature">
+  <p class="misfit-head"><span>Looks like it fits</span>A sum, XOR or set of characters as the anagram signature</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Anagrams have the same letters in any order, so any order-independent summary seems enough, and a sum updates in O(1) as the window slides.</dd>
+    <dt class="fail">Why it fails</dt><dd>Order-independent is necessary, not sufficient. A canonical form must be equal <em>exactly</em> when the inputs are equivalent. A sum or XOR maps different letter counts to the same number, and a set forgets counts.</dd>
+    <dt>Breaking input</dt><dd>Sum: <code>"ad"</code> and <code>"bc"</code> (97 + 100 = 98 + 99). XOR: <code>"aa"</code> and <code>"bb"</code> both give 0. Set: <code>"aab"</code> and <code>"abb"</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Full counts: the difference array with the <code>off</code> counter, or the 26 counts as a key.</dd>
+    <dt>Tell-tale sign</dt><dd>A signature much smaller than what it summarises (one number standing in for 26 counts).</dd>
+  </dl>
+</div>
+
+<h2 id="palindromes">Palindromes: expand around the centre</h2>
+
+<p>A palindrome reads the same in both directions: <code>racecar</code>, <code>abba</code>. The key structural fact is that a palindrome is <em>symmetric about its centre</em>, so if you know the centre you can grow it outwards one character on each side until the ends differ. That is the <a href="moves-search.html">Symmetry</a> move turned into an algorithm.</p>
+
+<p>The only subtlety is that there are two kinds of centre. An odd-length palindrome is centred on a character (<code>racecar</code> on <code>e</code>); an even-length one is centred <em>between</em> two characters (<code>abba</code> between the two <code>b</code>s). A string of length n has n letter centres and n − 1 gap centres: 2n − 1 in all.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 350" role="img" aria-label="Expanding around a centre. For racecar, centred on e, the palindrome grows e, cec, aceca, racecar. For cabbad, centred between the two b's, it grows bb, abba, then stops because c and d differ.">
+      <text x="16" y="30" class="t-title">Two kinds of centre, one expansion loop</text>
+      <text x="16" y="50" class="t-small t-muted">grow one step on each side while the two ends match · each step that succeeds is one more palindrome</text>
+      <!-- odd row: cells x = 220 + 52i, w 46 -->
+      <text x="16" y="108" class="t-small">odd: centre on a letter</text>
+      <rect x="220" y="80" width="46" height="44" rx="5" class="box"/><text x="243" y="107" text-anchor="middle">r</text>
+      <rect x="272" y="80" width="46" height="44" rx="5" class="box"/><text x="295" y="107" text-anchor="middle">a</text>
+      <rect x="324" y="80" width="46" height="44" rx="5" class="box"/><text x="347" y="107" text-anchor="middle">c</text>
+      <rect x="376" y="80" width="46" height="44" rx="5" class="box-accent"/><text x="399" y="107" text-anchor="middle" class="t-accent">e</text>
+      <rect x="428" y="80" width="46" height="44" rx="5" class="box"/><text x="451" y="107" text-anchor="middle">c</text>
+      <rect x="480" y="80" width="46" height="44" rx="5" class="box"/><text x="503" y="107" text-anchor="middle">a</text>
+      <rect x="532" y="80" width="46" height="44" rx="5" class="box"/><text x="555" y="107" text-anchor="middle">r</text>
+      <path d="M 378 136 L 378 142 L 420 142 L 420 136" class="edge-accent"/>
+      <path d="M 326 150 L 326 158 L 472 158 L 472 150" class="edge-accent"/>
+      <path d="M 274 166 L 274 174 L 524 174 L 524 166" class="edge-accent"/>
+      <path d="M 222 182 L 222 190 L 576 190 L 576 182" class="edge-accent"/>
+      <text x="610" y="146" class="t-small">e</text>
+      <text x="610" y="162" class="t-small">cec</text>
+      <text x="610" y="178" class="t-small">aceca</text>
+      <text x="610" y="194" class="t-small">racecar (hit the ends)</text>
+      <!-- even row -->
+      <text x="16" y="258" class="t-small">even: centre between letters</text>
+      <rect x="220" y="230" width="46" height="44" rx="5" class="box"/><text x="243" y="257" text-anchor="middle">c</text>
+      <rect x="272" y="230" width="46" height="44" rx="5" class="box"/><text x="295" y="257" text-anchor="middle">a</text>
+      <rect x="324" y="230" width="46" height="44" rx="5" class="box"/><text x="347" y="257" text-anchor="middle">b</text>
+      <rect x="376" y="230" width="46" height="44" rx="5" class="box"/><text x="399" y="257" text-anchor="middle">b</text>
+      <rect x="428" y="230" width="46" height="44" rx="5" class="box"/><text x="451" y="257" text-anchor="middle">a</text>
+      <rect x="480" y="230" width="46" height="44" rx="5" class="box"/><text x="503" y="257" text-anchor="middle">d</text>
+      <line x1="373" y1="222" x2="373" y2="282" class="edge-accent dashed"/>
+      <path d="M 326 288 L 326 294 L 420 294 L 420 288" class="edge-accent"/>
+      <path d="M 274 302 L 274 310 L 472 310 L 472 302" class="edge-accent"/>
+      <path d="M 222 318 L 222 326 L 524 326 L 524 318" class="edge-trap dashed"/>
+      <text x="610" y="298" class="t-small">bb</text>
+      <text x="610" y="314" class="t-small">abba</text>
+      <text x="610" y="330" class="t-small t-trap">c ≠ d: stop</text>
+    </svg>
+  </div>
+  <figcaption><b>Every palindrome has a centre, so trying every centre finds every palindrome.</b> Each expansion costs at most n/2 steps, so the whole scan is O(n²) time with O(1) extra space. It beats the O(n²)-space DP table for the same problem and is easier to get right.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def expand(s: str, lo: int, hi: int) -&gt; tuple[int, int]:
+    """Grow outwards while the ends match. Returns the half-open [lo, hi) palindrome."""
+    while lo &gt;= 0 and hi &lt; len(s) and s[lo] == s[hi]:
+        lo -= 1
+        hi += 1
+    return lo + 1, hi
+
+
+def longest_palindrome(s: str) -&gt; str:
+    """LeetCode 5. 2n - 1 centres: on each character (odd length) and between
+    each pair (even length). O(n^2) time, O(1) extra space."""
+    best = (0, 0)
+    for c in range(len(s)):
+        for lo, hi in (expand(s, c, c), expand(s, c, c + 1)):
+            if hi - lo &gt; best[1] - best[0]:
+                best = (lo, hi)
+    return s[best[0]:best[1]]
+
+
+def count_palindromes(s: str) -&gt; int:
+    """LeetCode 647. Each step of an expansion is one more palindrome."""
+    total = 0
+    for c in range(len(s)):
+        for lo, hi in ((c, c), (c, c + 1)):
+            while lo &gt;= 0 and hi &lt; len(s) and s[lo] == s[hi]:
+                total += 1
+                lo -= 1
+                hi += 1
+    return total
+
+
+def is_pal(t: str) -&gt; bool:
+    return t == t[::-1]
+
+
+if __name__ == "__main__":
+    assert longest_palindrome("babad") in ("bab", "aba")
+    assert longest_palindrome("cbbd") == "bb"
+    assert longest_palindrome("") == "" and longest_palindrome("x") == "x"
+    assert count_palindromes("aaa") == 6
+    rng = random.Random(2)
+    for _ in range(2000):
+        s = "".join(rng.choice("ab") for _ in range(rng.randint(0, 12)))
+        subs = [s[i:j] for i in range(len(s)) for j in range(i + 1, len(s) + 1)]
+        pals = [t for t in subs if is_pal(t)]
+        got = longest_palindrome(s)
+        assert is_pal(got) and got in s and len(got) == max(map(len, pals), default=0), s
+        assert count_palindromes(s) == len(pals), s
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class StrPalindromes {
+
+    // Grow outwards while the ends match; returns the half-open [lo, hi) palindrome.
+    static int[] expand(String s, int lo, int hi) {
+        while (lo &gt;= 0 &amp;&amp; hi &lt; s.length() &amp;&amp; s.charAt(lo) == s.charAt(hi)) { lo--; hi++; }
+        return new int[]{lo + 1, hi};
+    }
+
+    // LeetCode 5. 2n - 1 centres: on each char (odd) and between each pair (even).
+    static String longestPalindrome(String s) {
+        int bestLo = 0, bestHi = 0;
+        for (int c = 0; c &lt; s.length(); c++) {
+            for (int[] r : new int[][]{expand(s, c, c), expand(s, c, c + 1)}) {
+                if (r[1] - r[0] &gt; bestHi - bestLo) { bestLo = r[0]; bestHi = r[1]; }
+            }
+        }
+        return s.substring(bestLo, bestHi);
+    }
+
+    // LeetCode 647. Each successful expansion step is one more palindrome.
+    static int countPalindromes(String s) {
+        int total = 0;
+        for (int c = 0; c &lt; s.length(); c++) {
+            for (int[] start : new int[][]{{c, c}, {c, c + 1}}) {
+                int lo = start[0], hi = start[1];
+                while (lo &gt;= 0 &amp;&amp; hi &lt; s.length() &amp;&amp; s.charAt(lo) == s.charAt(hi)) { total++; lo--; hi++; }
+            }
+        }
+        return total;
+    }
+
+    static boolean isPal(String t) {
+        return new StringBuilder(t).reverse().toString().equals(t);
+    }
+
+    public static void main(String[] args) {
+        String b = longestPalindrome("babad");
+        check(b.equals("bab") || b.equals("aba"));
+        check(longestPalindrome("cbbd").equals("bb"));
+        check(longestPalindrome("").isEmpty() &amp;&amp; longestPalindrome("x").equals("x"));
+        check(countPalindromes("aaa") == 6);
+        Random rng = new Random(2);
+        for (int t = 0; t &lt; 2000; t++) {
+            StringBuilder sb = new StringBuilder();
+            int n = rng.nextInt(13);
+            for (int i = 0; i &lt; n; i++) sb.append(rng.nextBoolean() ? 'a' : 'b');
+            String s = sb.toString();
+            int longest = 0, count = 0;
+            for (int i = 0; i &lt; n; i++)
+                for (int j = i + 1; j &lt;= n; j++)
+                    if (isPal(s.substring(i, j))) { count++; longest = Math.max(longest, j - i); }
+            String got = longestPalindrome(s);
+            check(isPal(got) &amp;&amp; s.contains(got) &amp;&amp; got.length() == longest);
+            check(countPalindromes(s) == count);
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">One helper serves both problems. <strong>Longest Palindromic Substring</strong> (LeetCode 5) keeps the widest expansion; <strong>Palindromic Substrings</strong> (LeetCode 647) counts expansion steps. The brute force lists every substring and checks it, O(n³), which is fine for n ≤ 12 and is the referee that catches off-by-one errors in the half-open bounds.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: Manacher’s algorithm finds all palindromes in O(n)</p>
+  <p>Expand-around-centre repeats work: inside a long palindrome, the right half mirrors the left half, so the palindromes centred on the right are (mostly) mirror images of ones you already measured on the left. Manacher’s algorithm (1975) keeps the rightmost palindrome found so far and starts each new centre from its mirror’s radius, the same trick the Z-function uses below. It is rarely needed in interviews (O(n²) passes for n ≤ 1,000) but worth recognising. <b>Use it:</b> when a brute force recomputes something inside a region you already understand, ask whether symmetry or a previously measured window lets you start from a known value instead of zero.</p>
+</aside>
+
+<p>Two relatives worth knowing. <strong>Valid Palindrome II</strong> (LeetCode 680: may you delete at most one character?) is two pointers from both ends; at the first mismatch, try skipping either side once, which is a tiny <a href="dsa-backtracking.html">backtracking</a> branch of width two. <strong>Longest Palindromic Subsequence</strong> (LeetCode 516: characters need not be adjacent) is a different problem and needs interval DP; see <a href="dsa-dp.html">Dynamic programming</a>.</p>
+
+<div class="misfit" id="ff-str-odd-centres">
+  <p class="misfit-head"><span>Looks like it fits</span>Expanding around characters only</p>
+  <dl>
+    <dt>Why it tempts</dt><dd><code>racecar</code>, <code>madam</code> and most textbook examples have odd length, so a centre always looks like a character.</dd>
+    <dt class="fail">Why it fails</dt><dd>An even-length palindrome is centred between two characters. Growing one character at a time on each side of a single character only ever measures odd lengths, so even palindromes are never seen.</dd>
+    <dt>Breaking input</dt><dd><code>"abba"</code> → 1, not 4. Even <code>"aa"</code> → 1.</dd>
+    <dt class="instead">Use instead</dt><dd>All 2n − 1 centres: <code>expand(i, i)</code> and <code>expand(i, i + 1)</code>.</dd>
+    <dt>Tell-tale sign</dt><dd>Every palindrome in your tests has odd length.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-lcs-reverse">
+  <p class="misfit-head"><span>Looks like it fits</span>Longest palindromic substring = longest common substring of s and reverse(s)</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>A palindrome reads the same reversed, so it must appear in both s and reverse(s). It reduces a new problem to a known one.</dd>
+    <dt class="fail">Why it fails</dt><dd>The reduction only works in one direction. A substring can appear in reverse(s) because its mirror image occurs somewhere <em>else</em> in s, without being a palindrome itself.</dd>
+    <dt>Breaking input</dt><dd><code>"abcdba"</code>: <code>"ab"</code> is common to s and <code>"abdcba"</code>, but the longest palindrome has length 1. <code>"abacdfgdcaba"</code> gives <code>"abacd"</code> instead of <code>"aba"</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Expand around centres. (The reduction can be repaired by also checking that the two occurrences mirror each other’s indices, but by then centres are simpler.)</dd>
+    <dt>Tell-tale sign</dt><dd>A <a href="moves-search.html">reduction</a> you have only checked in one direction: every palindrome is a common substring, but not every common substring is a palindrome.</dd>
+  </dl>
+</div>
+
+<h2 id="kmp">Pattern search: the KMP prefix function</h2>
+
+<p>Find every occurrence of a pattern <code>p</code> (length m) in a text <code>t</code> (length n). The naive way tries every alignment and compares character by character: O(n·m) in the worst case, for example searching for <code>aaaab</code> in a long run of <code>a</code>s. Each failed alignment throws away everything it learned and restarts one position to the right.</p>
+
+<p>Knuth, Morris and Pratt (published together in 1977) asked what a failed comparison has taught you. If you matched the first five characters of the pattern before failing, you now <em>know</em> the last five characters of the text: they are the pattern’s first five. So you can work out, from the pattern alone and in advance, where the next possible match could start, and you never need to look at those text characters again.</p>
+
+<p>The tool for that is the <strong>prefix function</strong>. A <em>border</em> of a string is a proper prefix that is also a suffix: <code>aba</code> is a border of <code>ababa</code>. Define <code>π[i]</code> as the length of the longest border of <code>p[0..i]</code>. When you have matched k characters and the next one fails, the longest shift that cannot skip a match is to keep the longest border of what you matched, <code>π[k − 1]</code> characters, and continue comparing from there.</p>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 410" role="img" aria-label="The prefix function of ababaca is 0 0 1 2 3 0 1. Searching abababaca, the first alignment matches ababa then fails on c versus b; KMP keeps the border aba, realigns the pattern at 2, and continues from the same text position without re-reading text.">
+      <text x="16" y="30" class="t-title">KMP: on a mismatch, keep the longest border</text>
+      <text x="16" y="50" class="t-small t-muted">π[i] = length of the longest proper prefix of p[0..i] that is also a suffix of it</text>
+      <!-- index row: x = 200 + 48i, w 44 -->
+      <text x="222" y="76" text-anchor="middle" class="t-small t-muted">0</text>
+      <text x="270" y="76" text-anchor="middle" class="t-small t-muted">1</text>
+      <text x="318" y="76" text-anchor="middle" class="t-small t-muted">2</text>
+      <text x="366" y="76" text-anchor="middle" class="t-small t-muted">3</text>
+      <text x="414" y="76" text-anchor="middle" class="t-small t-muted">4</text>
+      <text x="462" y="76" text-anchor="middle" class="t-small t-muted">5</text>
+      <text x="510" y="76" text-anchor="middle" class="t-small t-muted">6</text>
+      <text x="16" y="109" class="t-small">pattern p</text>
+      <rect x="200" y="84" width="44" height="40" rx="5" class="box"/><text x="222" y="109" text-anchor="middle">a</text>
+      <rect x="248" y="84" width="44" height="40" rx="5" class="box"/><text x="270" y="109" text-anchor="middle">b</text>
+      <rect x="296" y="84" width="44" height="40" rx="5" class="box"/><text x="318" y="109" text-anchor="middle">a</text>
+      <rect x="344" y="84" width="44" height="40" rx="5" class="box"/><text x="366" y="109" text-anchor="middle">b</text>
+      <rect x="392" y="84" width="44" height="40" rx="5" class="box"/><text x="414" y="109" text-anchor="middle">a</text>
+      <rect x="440" y="84" width="44" height="40" rx="5" class="box"/><text x="462" y="109" text-anchor="middle">c</text>
+      <rect x="488" y="84" width="44" height="40" rx="5" class="box"/><text x="510" y="109" text-anchor="middle">a</text>
+      <text x="16" y="155" class="t-small">π[i]</text>
+      <rect x="200" y="130" width="44" height="40" rx="5" class="box-2"/><text x="222" y="155" text-anchor="middle">0</text>
+      <rect x="248" y="130" width="44" height="40" rx="5" class="box-2"/><text x="270" y="155" text-anchor="middle">0</text>
+      <rect x="296" y="130" width="44" height="40" rx="5" class="box-2"/><text x="318" y="155" text-anchor="middle">1</text>
+      <rect x="344" y="130" width="44" height="40" rx="5" class="box-2"/><text x="366" y="155" text-anchor="middle">2</text>
+      <rect x="392" y="130" width="44" height="40" rx="5" class="box-accent"/><text x="414" y="155" text-anchor="middle" class="t-accent">3</text>
+      <rect x="440" y="130" width="44" height="40" rx="5" class="box-2"/><text x="462" y="155" text-anchor="middle">0</text>
+      <rect x="488" y="130" width="44" height="40" rx="5" class="box-2"/><text x="510" y="155" text-anchor="middle">1</text>
+      <text x="560" y="140" class="t-small t-accent">π[4] = 3: “aba” is both a prefix</text>
+      <text x="560" y="156" class="t-small t-accent">and a suffix of “ababa”</text>
+
+      <text x="16" y="200" class="t-small t-muted">searching text = abababaca</text>
+      <text x="16" y="235" class="t-small">text</text>
+      <rect x="200" y="212" width="44" height="36" rx="5" class="box"/><text x="222" y="235" text-anchor="middle">a</text>
+      <rect x="248" y="212" width="44" height="36" rx="5" class="box"/><text x="270" y="235" text-anchor="middle">b</text>
+      <rect x="296" y="212" width="44" height="36" rx="5" class="box"/><text x="318" y="235" text-anchor="middle">a</text>
+      <rect x="344" y="212" width="44" height="36" rx="5" class="box"/><text x="366" y="235" text-anchor="middle">b</text>
+      <rect x="392" y="212" width="44" height="36" rx="5" class="box"/><text x="414" y="235" text-anchor="middle">a</text>
+      <rect x="440" y="212" width="44" height="36" rx="5" class="box"/><text x="462" y="235" text-anchor="middle">b</text>
+      <rect x="488" y="212" width="44" height="36" rx="5" class="box"/><text x="510" y="235" text-anchor="middle">a</text>
+      <rect x="536" y="212" width="44" height="36" rx="5" class="box"/><text x="558" y="235" text-anchor="middle">c</text>
+      <rect x="584" y="212" width="44" height="36" rx="5" class="box"/><text x="606" y="235" text-anchor="middle">a</text>
+
+      <text x="16" y="291" class="t-small">align at 0</text>
+      <rect x="200" y="268" width="44" height="36" rx="5" class="box-accent"/><text x="222" y="291" text-anchor="middle">a</text>
+      <rect x="248" y="268" width="44" height="36" rx="5" class="box-accent"/><text x="270" y="291" text-anchor="middle">b</text>
+      <rect x="296" y="268" width="44" height="36" rx="5" class="box-accent"/><text x="318" y="291" text-anchor="middle">a</text>
+      <rect x="344" y="268" width="44" height="36" rx="5" class="box-accent"/><text x="366" y="291" text-anchor="middle">b</text>
+      <rect x="392" y="268" width="44" height="36" rx="5" class="box-accent"/><text x="414" y="291" text-anchor="middle">a</text>
+      <rect x="440" y="268" width="44" height="36" rx="5" class="box-trap"/><text x="462" y="291" text-anchor="middle" class="t-trap">c</text>
+      <rect x="488" y="268" width="44" height="36" rx="5" class="box-2"/><text x="510" y="291" text-anchor="middle" class="t-muted">a</text>
+      <text x="650" y="284" class="t-small t-trap">5 matched, then p[5] = c ≠ b</text>
+      <text x="650" y="300" class="t-small t-trap">naive search would restart at 1</text>
+
+      <text x="16" y="347" class="t-small">align at 2</text>
+      <rect x="296" y="324" width="44" height="36" rx="5" class="box-drill"/><text x="318" y="347" text-anchor="middle">a</text>
+      <rect x="344" y="324" width="44" height="36" rx="5" class="box-drill"/><text x="366" y="347" text-anchor="middle">b</text>
+      <rect x="392" y="324" width="44" height="36" rx="5" class="box-drill"/><text x="414" y="347" text-anchor="middle">a</text>
+      <rect x="440" y="324" width="44" height="36" rx="5" class="box-accent"/><text x="462" y="347" text-anchor="middle">b</text>
+      <rect x="488" y="324" width="44" height="36" rx="5" class="box-accent"/><text x="510" y="347" text-anchor="middle">a</text>
+      <rect x="536" y="324" width="44" height="36" rx="5" class="box-accent"/><text x="558" y="347" text-anchor="middle">c</text>
+      <rect x="584" y="324" width="44" height="36" rx="5" class="box-accent"/><text x="606" y="347" text-anchor="middle">a</text>
+      <text x="650" y="340" class="t-small t-drill">keep “aba” (π[4] = 3), not re-read</text>
+      <text x="650" y="356" class="t-small t-accent">compare p[3] with text[5]: match</text>
+      <text x="16" y="394" class="t-small t-muted">the text pointer only moves forward: every text character is examined a bounded number of times in total</text>
+    </svg>
+  </div>
+  <figcaption><b>A mismatch is information.</b> Having matched <code>ababa</code>, KMP knows the text ends in <code>ababa</code>, so the next alignment worth trying is the one that lines up the pattern’s longest border <code>aba</code> with the text’s last three characters. The green cells are trusted without being compared again, and comparison resumes at the same text position.</figcaption>
+</figure>
+
+<p>Computing π is KMP applied to the pattern against itself: the same loop, with the pattern playing both roles. Read the code once with that in mind and it stops looking magical.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def prefix_function(p: str) -&gt; list[int]:
+    """pi[i] = length of the longest proper prefix of p[:i+1] that is also its suffix.
+
+    Invariant at the top of each iteration: k = pi[i-1], the longest border so far.
+    On a mismatch we fall back to the next-longest border, pi[k-1], never re-reading text.
+    """
+    pi = [0] * len(p)
+    k = 0
+    for i in range(1, len(p)):
+        while k &gt; 0 and p[i] != p[k]:
+            k = pi[k - 1]             # try the next shorter border
+        if p[i] == p[k]:
+            k += 1
+        pi[i] = k
+    return pi
+
+
+def kmp_search(text: str, pat: str) -&gt; list[int]:
+    """All start indices of pat in text, O(len(text) + len(pat))."""
+    if not pat:
+        return list(range(len(text) + 1))
+    pi = prefix_function(pat)
+    out, k = [], 0                    # k = how much of pat currently matches
+    for i, ch in enumerate(text):
+        while k &gt; 0 and ch != pat[k]:
+            k = pi[k - 1]
+        if ch == pat[k]:
+            k += 1
+        if k == len(pat):
+            out.append(i - k + 1)
+            k = pi[k - 1]             # allow overlapping matches
+    return out
+
+
+def smallest_period(s: str) -&gt; int:
+    """Smallest p such that s[i] == s[i + p] for all valid i."""
+    return len(s) - prefix_function(s)[-1] if s else 0
+
+
+def repeated_substring_pattern(s: str) -&gt; bool:
+    """LeetCode 459: is s some block repeated at least twice?"""
+    p = smallest_period(s)
+    return 0 &lt; p &lt; len(s) and len(s) % p == 0
+
+
+if __name__ == "__main__":
+    assert prefix_function("ababaca") == [0, 0, 1, 2, 3, 0, 1]
+    assert kmp_search("abababa", "aba") == [0, 2, 4]
+    assert repeated_substring_pattern("abcabcabc") and not repeated_substring_pattern("abcab")
+    rng = random.Random(3)
+    for _ in range(3000):
+        t = "".join(rng.choice("ab") for _ in range(rng.randint(0, 14)))
+        p = "".join(rng.choice("ab") for _ in range(rng.randint(1, 4)))
+        assert kmp_search(t, p) == [i for i in range(len(t) - len(p) + 1) if t[i:i + len(p)] == p]
+        if t:
+            border = max(b for b in range(len(t)) if t[:b] == t[len(t) - b:])
+            assert prefix_function(t)[-1] == border
+            assert repeated_substring_pattern(t) == any(
+                len(t) % b == 0 and t[:b] * (len(t) // b) == t for b in range(1, len(t)))
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class StrKmp {
+
+    // pi[i] = length of the longest proper prefix of p[0..i] that is also its suffix.
+    // On a mismatch, fall back to the next-shorter border pi[k-1]; the text is never re-read.
+    static int[] prefixFunction(String p) {
+        int[] pi = new int[p.length()];
+        int k = 0;
+        for (int i = 1; i &lt; p.length(); i++) {
+            while (k &gt; 0 &amp;&amp; p.charAt(i) != p.charAt(k)) k = pi[k - 1];
+            if (p.charAt(i) == p.charAt(k)) k++;
+            pi[i] = k;
+        }
+        return pi;
+    }
+
+    // All start indices of pat in text, O(n + m).
+    static List&lt;Integer&gt; search(String text, String pat) {
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        if (pat.isEmpty()) {
+            for (int i = 0; i &lt;= text.length(); i++) out.add(i);
+            return out;
+        }
+        int[] pi = prefixFunction(pat);
+        int k = 0;                                   // how much of pat currently matches
+        for (int i = 0; i &lt; text.length(); i++) {
+            char ch = text.charAt(i);
+            while (k &gt; 0 &amp;&amp; ch != pat.charAt(k)) k = pi[k - 1];
+            if (ch == pat.charAt(k)) k++;
+            if (k == pat.length()) {
+                out.add(i - k + 1);
+                k = pi[k - 1];                       // allow overlapping matches
+            }
+        }
+        return out;
+    }
+
+    // LeetCode 459: is s some block repeated at least twice?
+    static boolean repeatedSubstringPattern(String s) {
+        if (s.isEmpty()) return false;
+        int period = s.length() - prefixFunction(s)[s.length() - 1];
+        return period &lt; s.length() &amp;&amp; s.length() % period == 0;
+    }
+
+    public static void main(String[] args) {
+        check(Arrays.equals(prefixFunction("ababaca"), new int[]{0, 0, 1, 2, 3, 0, 1}));
+        check(search("abababa", "aba").equals(List.of(0, 2, 4)));
+        check(repeatedSubstringPattern("abcabcabc") &amp;&amp; !repeatedSubstringPattern("abcab"));
+        Random rng = new Random(3);
+        for (int t = 0; t &lt; 3000; t++) {
+            StringBuilder tb = new StringBuilder(), pb = new StringBuilder();
+            int n = rng.nextInt(15), m = 1 + rng.nextInt(4);
+            for (int i = 0; i &lt; n; i++) tb.append(rng.nextBoolean() ? 'a' : 'b');
+            for (int i = 0; i &lt; m; i++) pb.append(rng.nextBoolean() ? 'a' : 'b');
+            String s = tb.toString(), p = pb.toString();
+            List&lt;Integer&gt; want = new ArrayList&lt;&gt;();
+            for (int i = 0; i + m &lt;= n; i++) if (s.startsWith(p, i)) want.add(i);
+            check(search(s, p).equals(want));
+            if (n &gt; 0) {
+                int border = 0;
+                for (int b = 0; b &lt; n; b++) if (s.substring(0, b).equals(s.substring(n - b))) border = b;
+                check(prefixFunction(s)[n - 1] == border);
+                boolean rep = false;
+                for (int b = 1; b &lt; n; b++) if (n % b == 0 &amp;&amp; s.substring(0, b).repeat(n / b).equals(s)) rep = true;
+                check(repeatedSubstringPattern(s) == rep);
+            }
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note"><strong>Why it is linear</strong> (a <a href="moves-proof.html">fuel gauge</a> argument): <code>k</code> goes up by at most one per text character, every fallback <code>k = π[k − 1]</code> makes it strictly smaller, and it never goes below zero. So the total number of fallbacks over the whole run is at most the total number of increments, which is at most n. Each inner <code>while</code> can loop several times, but the loops are paid for by earlier increments. That is amortised analysis, the same reasoning as for monotonic stacks (see <a href="dsa-stacks.html">Stacks &amp; monotonic structures</a>).</p>
+
+<p>The prefix function answers more than search questions:</p>
+<ul>
+  <li><strong>Smallest period</strong>: for a string s of length n, <code>n − π[n − 1]</code> is the smallest p with <code>s[i] = s[i + p]</code> everywhere. If p divides n and p &lt; n, s is a repeated block: that is <strong>Repeated Substring Pattern</strong> (LeetCode 459) in one line.</li>
+  <li><strong>Longest Happy Prefix</strong> (LeetCode 1392) is literally <code>π[n − 1]</code>.</li>
+  <li><strong>Shortest Palindrome</strong> (LeetCode 214: fewest characters to add in front to make a palindrome): compute π of <code>s + "#" + reverse(s)</code>; the last value is the longest palindromic prefix of s.</li>
+</ul>
+
+<details class="think">
+  <summary><span class="q">In the Shortest Palindrome trick, why is the separator <code>#</code> needed? Find the smallest input where omitting it gives a wrong answer.</span></summary>
+  <div class="a">
+    <p>Without a separator, a border of <code>s + reverse(s)</code> can run across the join and be longer than s itself, which no palindromic prefix of s can be. Take <code>s = "aa"</code>: <code>s + reverse(s) = "aaaa"</code>, whose longest border is 3, but the longest palindromic prefix of <code>"aa"</code> is 2. With <code>"aa#aa"</code> the longest border is 2, which is right. The separator must be a character that appears in neither string, so no border can cross it. This is the same reason the Z-function search below joins pattern and text with <code>\0</code>. General lesson: when you concatenate inputs to reuse an algorithm, check whether the algorithm can “see” across the seam.</p>
+  </div>
+</details>
+
+<div class="misfit" id="ff-str-skip-matched">
+  <p class="misfit-head"><span>Looks like it fits</span>After a mismatch, jumping past every character you already matched</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Those characters matched the start of the pattern, so no match can begin among them” sounds like KMP’s insight, without the prefix function.</dd>
+    <dt class="fail">Why it fails</dt><dd>A match can begin inside the matched part whenever that part has a border (a prefix that is also a suffix). Jumping past all of it assumes the pattern has no borders.</dd>
+    <dt>Breaking input</dt><dd>Text <code>"aaab"</code>, pattern <code>"aab"</code>: the first alignment matches <code>"aa"</code> and fails; jumping 2 places skips the match at index 1, and the search returns nothing.</dd>
+    <dt class="instead">Use instead</dt><dd>KMP: keep the longest border, <code>k = π[k − 1]</code>, and continue from the same text position.</dd>
+    <dt>Tell-tale sign</dt><dd>The pattern repeats a character or a block, so π is not all zeros.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-regex-literal">
+  <p class="misfit-head"><span>Looks like it fits</span><code>re.search(user_text, s)</code> or <code>Pattern.compile(userText)</code> for a plain substring search</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Regex is the search tool everyone reaches for, and on letters and digits it behaves exactly like a literal search.</dd>
+    <dt class="fail">Why it fails</dt><dd>Metacharacters change the meaning. <code>.</code> matches anything and <code>(</code> opens a group, so user text becomes a program: wrong matches, exceptions, and a door for the catastrophic patterns in <a href="#regex">the regex section</a>.</dd>
+    <dt>Breaking input</dt><dd>Searching for <code>"a.c"</code> in <code>"abc"</code> reports a match. Searching for <code>"f(x"</code> raises <code>re.error: missing ), unterminated subpattern</code>.</dd>
+    <dt class="instead">Use instead</dt><dd><code>in</code> / <code>str.find</code> / <code>indexOf</code> for literals. If a regex must wrap the text, escape it: <code>re.escape</code>, <code>Pattern.quote</code>.</dd>
+    <dt>Tell-tale sign</dt><dd>The pattern comes from data, not from your source code.</dd>
+  </dl>
+</div>
+
+<h2 id="rolling">Rolling hashes: Rabin–Karp</h2>
+
+<p>A different idea for matching: turn each length-m window of the text into a number (a <em>hash</em>), compare numbers instead of strings, and only compare the actual characters when the numbers agree. The trick that makes it fast is that the hash of the next window can be computed from the previous one in O(1), as the window <em>rolls</em> one character to the right.</p>
+
+<p>Treat a string as a number written in base B, reduced modulo a large prime M:</p>
+<pre data-norun><code class="language-text">hash(c0 c1 ... c(m-1)) = c0·B^(m-1) + c1·B^(m-2) + ... + c(m-1)      (mod M)
+
+roll right by one:   new = (old − c_out·B^(m-1)) · B + c_in               (mod M)</code></pre>
+
+<p>Removing the leftmost character subtracts its term, multiplying by B shifts every remaining character one place left, and adding the new character fills the last place. That is exactly how you would update a decimal number when a digit scrolls off the left and a new one arrives on the right (“4567” → “5678”: subtract 4000, multiply by 10, add 8).</p>
+
+<p><strong>Collisions.</strong> Different strings can share a hash. Two rules keep this harmless:</p>
+<ol>
+  <li><strong>Verify every hit.</strong> When hashes match, compare the characters. The algorithm is then always correct; collisions only cost time. (This is the difference between a <em>Las Vegas</em> algorithm, always right and usually fast, and a <em>Monte Carlo</em> one, always fast and usually right. Skipping verification turns Rabin–Karp into the second kind.)</li>
+  <li><strong>Choose the base at random, at runtime.</strong> For two different strings of length m, the difference of their hash polynomials has at most m − 1 roots modulo a prime M, so a random base makes them collide with probability at most (m − 1)/M. With M ≈ 10<sup>9</sup> and m = 1,000 that is about 10<sup>−6</sup> per comparison; using two independent moduli (double hashing) multiplies the two probabilities, about 10<sup>−12</sup>.</li>
+</ol>
+
+<div class="code-tabs">
+<pre><code class="language-python">import itertools
+import random
+
+M1, M2 = 1_000_000_007, 998_244_353      # two primes: a false match must fool both
+
+
+def rabin_karp(text: str, pat: str, rng: random.Random) -&gt; tuple[list[int], int]:
+    """All matches of pat in text. Returns (matches, false_alarms).
+
+    Hash of a window = sum(ord(c) * B^(m-1-i)) mod M. Sliding one step:
+    remove the leftmost char's term, shift by B, add the new char. Random bases
+    stop an adversary from precomputing collisions. Every hash hit is verified,
+    so the answer is always right; collisions only cost time.
+    """
+    n, m = len(text), len(pat)
+    if m == 0 or m &gt; n:
+        return ([] if m else list(range(n + 1))), 0
+    b1, b2 = rng.randrange(256, M1 - 1), rng.randrange(256, M2 - 1)
+    top1, top2 = pow(b1, m - 1, M1), pow(b2, m - 1, M2)   # weight of the leftmost char
+
+    def h(s: str) -&gt; tuple[int, int]:
+        x = y = 0
+        for c in s:
+            x = (x * b1 + ord(c)) % M1
+            y = (y * b2 + ord(c)) % M2
+        return x, y
+
+    target, (x, y) = h(pat), h(text[:m])
+    out, false_alarms = [], 0
+    for i in range(n - m + 1):
+        if (x, y) == target:
+            if text[i:i + m] == pat:
+                out.append(i)
+            else:
+                false_alarms += 1
+        if i + m &lt; n:                                     # roll the window right
+            x = ((x - ord(text[i]) * top1) * b1 + ord(text[i + m])) % M1
+            y = ((y - ord(text[i]) * top2) * b2 + ord(text[i + m])) % M2
+    return out, false_alarms
+
+
+def java_string_hash(s: str) -&gt; int:
+    """Java's String.hashCode: s[0]*31^(n-1) + ... + s[n-1], as a signed 32-bit int."""
+    h = 0
+    for c in s:
+        h = (31 * h + ord(c)) &amp; 0xFFFFFFFF
+    return h - (1 &lt;&lt; 32) if h &gt;= 1 &lt;&lt; 31 else h
+
+
+if __name__ == "__main__":
+    rng = random.Random(4)
+    assert rabin_karp("abracadabra", "abra", rng)[0] == [0, 7]
+    alarms = 0
+    for _ in range(2000):
+        t = "".join(rng.choice("ab") for _ in range(rng.randint(0, 20)))
+        p = "".join(rng.choice("ab") for _ in range(rng.randint(1, 4)))
+        got, fa = rabin_karp(t, p, rng)
+        alarms += fa
+        assert got == [i for i in range(len(t) - len(p) + 1) if t[i:i + len(p)] == p]
+    assert alarms == 0          # two random 30-bit hashes: collisions are vanishingly rare
+    # A fixed hash is attackable: "Aa" and "BB" collide in Java, so every
+    # 2^k concatenation of k blocks collides too (the HashDoS construction).
+    assert java_string_hash("Aa") == java_string_hash("BB") == 2112
+    blocks = ["".join(c) for c in itertools.product(["Aa", "BB"], repeat=10)]
+    assert len(blocks) == 1024 and len({java_string_hash(b) for b in blocks}) == 1
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class StrRabinKarp {
+
+    static final long M1 = 1_000_000_007L, M2 = 998_244_353L;   // a false match must fool both
+    static int falseAlarms = 0;
+
+    // All matches of pat in text. Random bases stop an adversary precomputing collisions;
+    // every hash hit is verified, so collisions cost time but never correctness.
+    static List&lt;Integer&gt; rabinKarp(String text, String pat, Random rng) {
+        int n = text.length(), m = pat.length();
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        if (m == 0 || m &gt; n) {
+            if (m == 0) for (int i = 0; i &lt;= n; i++) out.add(i);
+            return out;
+        }
+        long b1 = 256 + rng.nextInt((int) M1 - 257), b2 = 256 + rng.nextInt((int) M2 - 257);
+        long top1 = 1, top2 = 1;                       // weight of the leftmost char: B^(m-1)
+        for (int i = 0; i &lt; m - 1; i++) { top1 = top1 * b1 % M1; top2 = top2 * b2 % M2; }
+        long p1 = 0, p2 = 0, x = 0, y = 0;
+        for (int i = 0; i &lt; m; i++) {
+            p1 = (p1 * b1 + pat.charAt(i)) % M1;  p2 = (p2 * b2 + pat.charAt(i)) % M2;
+            x = (x * b1 + text.charAt(i)) % M1;   y = (y * b2 + text.charAt(i)) % M2;
+        }
+        for (int i = 0; i + m &lt;= n; i++) {
+            if (x == p1 &amp;&amp; y == p2) {
+                if (text.startsWith(pat, i)) out.add(i); else falseAlarms++;
+            }
+            if (i + m &lt; n) {                           // roll right; floorMod keeps it non-negative
+                x = Math.floorMod((x - text.charAt(i) * top1 % M1) * b1 + text.charAt(i + m), M1);
+                y = Math.floorMod((y - text.charAt(i) * top2 % M2) * b2 + text.charAt(i + m), M2);
+            }
+        }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        Random rng = new Random(4);
+        check(rabinKarp("abracadabra", "abra", rng).equals(List.of(0, 7)));
+        for (int t = 0; t &lt; 2000; t++) {
+            StringBuilder tb = new StringBuilder(), pb = new StringBuilder();
+            int n = rng.nextInt(21), m = 1 + rng.nextInt(4);
+            for (int i = 0; i &lt; n; i++) tb.append(rng.nextBoolean() ? 'a' : 'b');
+            for (int i = 0; i &lt; m; i++) pb.append(rng.nextBoolean() ? 'a' : 'b');
+            String s = tb.toString(), p = pb.toString();
+            List&lt;Integer&gt; want = new ArrayList&lt;&gt;();
+            for (int i = 0; i + m &lt;= n; i++) if (s.startsWith(p, i)) want.add(i);
+            check(rabinKarp(s, p, rng).equals(want));
+        }
+        check(falseAlarms == 0);
+        // String.hashCode is fixed and public: "Aa" and "BB" collide, so all 2^k
+        // concatenations of k such blocks collide too (the HashDoS construction).
+        check("Aa".hashCode() == 2112 &amp;&amp; "BB".hashCode() == 2112);
+        Set&lt;Integer&gt; hashes = new HashSet&lt;&gt;();
+        for (int mask = 0; mask &lt; 1024; mask++) {
+            StringBuilder sb = new StringBuilder();
+            for (int k = 0; k &lt; 10; k++) sb.append((mask &gt;&gt; k &amp; 1) == 1 ? "BB" : "Aa");
+            hashes.add(sb.toString().hashCode());
+        }
+        check(hashes.size() == 1);
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Java’s rolling step keeps every intermediate below 2<sup>63</sup>: both factors are below 1.1 × 10<sup>9</sup>, so their product is below about 1.2 × 10<sup>18</sup>. <code>Math.floorMod</code> fixes the negative remainder that Java’s <code>%</code> returns for negative numbers (Python’s <code>%</code> is already non-negative for a positive modulus). The second half of each test shows why the base must be secret: Java’s <code>String.hashCode</code> uses a fixed base 31, so anyone can build thousands of strings with the same hash.</p>
+
+<div class="misfit" id="ff-str-hash-no-verify">
+  <p class="misfit-head"><span>Looks like it fits</span>Rabin–Karp that trusts equal hashes</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Equal hashes almost always mean equal strings, and skipping the comparison saves O(m) per hit.</dd>
+    <dt class="fail">Why it fails</dt><dd>“Almost always” is a probability over random inputs. With a fixed, public base, an adversary picks the inputs, and collisions are easy to build.</dd>
+    <dt>Breaking input</dt><dd>Java’s <code>String.hashCode</code> (base 31): <code>"Aa"</code> and <code>"BB"</code> both hash to 2112, so a search for <code>"BB"</code> that trusts the hash reports a match in <code>"Aa"</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>Compare the characters on every hash hit (always correct, usually fast), with a base chosen at random at runtime.</dd>
+    <dt>Tell-tale sign</dt><dd>The code returns on hash equality without a character comparison.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-birthday">
+  <p class="misfit-head"><span>Looks like it fits</span>One modulus near 10<sup>9</sup> for “find any repeated substring”</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The bound above, about 10<sup>−6</sup> per comparison, sounds negligible.</dd>
+    <dt class="fail">Why it fails</dt><dd>That bound is per <em>pair</em>. Putting all n window hashes in a set compares every pair implicitly, about n²/2 of them, so expected false collisions are about n²/(2M): the birthday paradox. The count comes straight from <a href="math-counting.html#combinations">counting the pairs</a>, C(n, 2) ≈ n²/2, and then adding up a tiny collision chance across all of them; <a href="math-probability.html#expectation">expectation adds whether or not the events are independent</a>, which is what makes the estimate so easy and so easy to forget.</dd>
+    <dt>Breaking input</dt><dd>n = 30,000 windows, M = 10<sup>9</sup> + 7: n²/(2M) ≈ 0.45 expected false duplicates per window length. On one random 30,000-character string, 15 trials (5 random bases × 3 window lengths) produced 3 false duplicates. A binary search over about 15 lengths is likely to hit at least one.</dd>
+    <dt class="instead">Use instead</dt><dd>Verify every claimed duplicate by comparing characters, or hash with two independent moduli (about n²/(2M<sub>1</sub>M<sub>2</sub>) ≈ 4.5 × 10<sup>−10</sup>).</dd>
+    <dt>Tell-tale sign</dt><dd>Many windows compared with <em>each other</em> (a set or map of hashes), not one pattern compared with the text.</dd>
+  </dl>
+</div>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: hash flooding took down web frameworks</p>
+  <p>At the 28C3 conference in December 2011, Alexander Klink and Julian Wälde showed that many web platforms (PHP, Java, Python, Ruby, ASP.NET and others) stored request parameters in hash tables with predictable hash functions. By posting thousands of parameter names that all collide, an attacker turns each table insert into a scan of a long chain, making one request take CPU-seconds or more. The construction is the one in the code above: if <code>"Aa"</code> and <code>"BB"</code> collide, every string of k such blocks collides, 2<sup>k</sup> of them. The fixes differ: Python 3.3 turned on randomised string hashing by default; Java 8’s <code>HashMap</code> turns long bucket chains into balanced trees, so the worst case is O(log n) per operation instead of O(n). <b>Use it:</b> any structure keyed by attacker-controlled strings (headers, JSON keys, query parameters) needs either randomised hashing, a worst-case-safe structure, or a cap on the number of keys.</p>
+</aside>
+
+<p>Where rolling hashes earn their keep is <em>many substring comparisons</em>, which KMP does not address:</p>
+<ul>
+  <li><strong>Longest Duplicate Substring</strong> (LeetCode 1044): binary search on the length L (if a repeat of length L exists, one of length L − 1 does too, so the predicate is monotonic; see <a href="dsa-binary-search.html">Binary search on answers</a>), and for each L, hash every window into a set. O(n log n) expected.</li>
+  <li><strong>Repeated DNA Sequences</strong> (LeetCode 187): every length-10 window that occurs twice. With a 4-letter alphabet the 10-letter window fits exactly in 20 bits, so the “hash” is perfect: a rolling bitmask with no collisions at all.</li>
+  <li>Comparing two substrings of the same string for equality in O(1) after O(n) preprocessing (store prefix hashes and powers of B), which turns many O(n³) brute forces into O(n²).</li>
+</ul>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: rolling hashes run your backups and plagiarism checks</p>
+  <p><code>rsync</code> finds blocks a remote file already has by sliding a cheap rolling checksum over the local file and confirming candidates with a strong hash (the rsync algorithm, Andrew Tridgell and Paul Mackerras, 1996): Rabin–Karp’s “cheap filter, then verify”. Deduplicating backup systems cut files into chunks where a rolling hash of the last few dozen bytes hits a chosen bit pattern (<em>content-defined chunking</em>), so inserting one byte early in a file shifts only one chunk boundary instead of every block after it. Stanford’s MOSS plagiarism detector fingerprints code with hashes of k-grams, keeping a deterministic sample (“winnowing”, Schleimer, Wilkerson and Aiken, 2003). <b>Use it:</b> when you need “what changed?” or “have I seen this before?” over large byte streams, think in windows and fingerprints.</p>
+</aside>
+
+<h2 id="z">The Z-function, briefly</h2>
+
+<p>The <strong>Z-function</strong> is a sibling of the prefix function. <code>z[i]</code> is the length of the longest substring starting at i that matches a prefix of the whole string: for <code>aabxaab</code>, <code>z[4] = 3</code> because <code>aab</code> at position 4 matches the first three characters. To search for p in t, compute Z of <code>p + sep + t</code> and report every position where z reaches len(p).</p>
+
+<p>The linear-time trick is the one Manacher uses: keep the rightmost window <code>[l, r)</code> known to match a prefix. A new position i inside it mirrors position <code>i − l</code> near the start of the string, whose z-value you already know, so you start from that value (capped at the window’s edge) rather than from zero, and only extend beyond r with fresh comparisons. Since r only moves right, total work is O(n).</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+
+
+def z_function(s: str) -&gt; list[int]:
+    """z[i] = length of the longest common prefix of s and s[i:] (z[0] = 0 by convention).
+
+    [l, r) is the rightmost window known to match a prefix of s; inside it,
+    z[i] can start from the mirrored value z[i - l] instead of from zero.
+    """
+    n = len(s)
+    z = [0] * n
+    l = r = 0
+    for i in range(1, n):
+        if i &lt; r:
+            z[i] = min(r - i, z[i - l])
+        while i + z[i] &lt; n and s[z[i]] == s[i + z[i]]:
+            z[i] += 1
+        if i + z[i] &gt; r:
+            l, r = i, i + z[i]
+    return z
+
+
+def z_search(text: str, pat: str, sep: str = "\0") -&gt; list[int]:
+    """Matches of pat: positions where z of pat + sep + text reaches len(pat).
+    sep must not occur in either string."""
+    z = z_function(pat + sep + text)
+    m = len(pat)
+    return [i - m - 1 for i in range(m + 1, len(z)) if z[i] &gt;= m]
+
+
+if __name__ == "__main__":
+    assert z_function("aabxaab") == [0, 1, 0, 0, 3, 1, 0]
+    rng = random.Random(5)
+    for _ in range(3000):
+        s = "".join(rng.choice("ab") for _ in range(rng.randint(0, 14)))
+        for i in range(1, len(s)):
+            k = 0
+            while i + k &lt; len(s) and s[k] == s[i + k]:
+                k += 1
+            assert z_function(s)[i] == k
+        p = "".join(rng.choice("ab") for _ in range(rng.randint(1, 4)))
+        assert z_search(s, p) == [i for i in range(len(s) - len(p) + 1) if s[i:i + len(p)] == p]
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class StrZ {
+
+    // z[i] = longest common prefix of s and s.substring(i); z[0] = 0 by convention.
+    // [l, r) is the rightmost window known to match a prefix; inside it, start from z[i - l].
+    static int[] zFunction(String s) {
+        int n = s.length();
+        int[] z = new int[n];
+        for (int i = 1, l = 0, r = 0; i &lt; n; i++) {
+            if (i &lt; r) z[i] = Math.min(r - i, z[i - l]);
+            while (i + z[i] &lt; n &amp;&amp; s.charAt(z[i]) == s.charAt(i + z[i])) z[i]++;
+            if (i + z[i] &gt; r) { l = i; r = i + z[i]; }
+        }
+        return z;
+    }
+
+    // Matches of pat: where z of pat + sep + text reaches pat.length(). sep must be absent from both.
+    static List&lt;Integer&gt; search(String text, String pat) {
+        int[] z = zFunction(pat + '\0' + text);
+        int m = pat.length();
+        List&lt;Integer&gt; out = new ArrayList&lt;&gt;();
+        for (int i = m + 1; i &lt; z.length; i++) if (z[i] &gt;= m) out.add(i - m - 1);
+        return out;
+    }
+
+    public static void main(String[] args) {
+        check(Arrays.equals(zFunction("aabxaab"), new int[]{0, 1, 0, 0, 3, 1, 0}));
+        Random rng = new Random(5);
+        for (int t = 0; t &lt; 3000; t++) {
+            StringBuilder sb = new StringBuilder(), pb = new StringBuilder();
+            int n = rng.nextInt(15), m = 1 + rng.nextInt(4);
+            for (int i = 0; i &lt; n; i++) sb.append(rng.nextBoolean() ? 'a' : 'b');
+            for (int i = 0; i &lt; m; i++) pb.append(rng.nextBoolean() ? 'a' : 'b');
+            String s = sb.toString(), p = pb.toString();
+            int[] z = zFunction(s);
+            for (int i = 1; i &lt; n; i++) {
+                int k = 0;
+                while (i + k &lt; n &amp;&amp; s.charAt(k) == s.charAt(i + k)) k++;
+                check(z[i] == k);
+            }
+            List&lt;Integer&gt; want = new ArrayList&lt;&gt;();
+            for (int i = 0; i + m &lt;= n; i++) if (s.startsWith(p, i)) want.add(i);
+            check(search(s, p).equals(want));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">KMP or Z? They solve the same problems in the same time. The prefix function is natural for streaming text (it never needs the text in memory), and it is what most references build on. The Z-function is easier to reason about for “how much of the start matches here?” questions. Learn one deeply and recognise the other. In production, use the library: Python’s <code>str.find</code>/<code>in</code> and Java’s <code>String.indexOf</code> are fast, well-tested, and good enough for almost every real input.</p>
+
+<div class="misfit" id="ff-str-z-no-sep">
+  <p class="misfit-head"><span>Looks like it fits</span>The Z-function on <code>p + t</code> with no separator</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is shorter, and “z reaches len(p) here” still sounds like “the pattern starts here”.</dd>
+    <dt class="fail">Why it fails</dt><dd>Without a separator, a match can run across the join. In the text part, z can exceed len(p), so a test for <code>==</code> misses matches; inside p, z can reach len(p) by borrowing text characters, so a test for <code>&gt;=</code> reports matches that start inside the pattern.</dd>
+    <dt>Breaking input</dt><dd>p = <code>"aa"</code>, t = <code>"aaa"</code>: z of <code>"aaaaa"</code> is [5, 4, 3, 2, 1]. Testing <code>z[i] == 2</code> finds only index 1 and misses index 0. Testing <code>z[i] &gt;= 2</code> from i = 1 also reports index −1.</dd>
+    <dt class="instead">Use instead</dt><dd>Join with a character that occurs in neither string (the code above uses <code>\0</code>), and scan only positions inside t.</dd>
+    <dt>Tell-tale sign</dt><dd>Concatenated inputs fed to an algorithm that compares across positions.</dd>
+  </dl>
+</div>
+
+<h2 id="string-dp">When it is really dynamic programming</h2>
+
+<p>A large family of string problems compares <em>two</em> strings, or a string with a pattern, prefix by prefix. They look like string problems and are really 2D tables: the state is “how much of each string have I used”, and each cell depends on its neighbours. They live on the <a href="dsa-dp.html">Dynamic programming</a> page; here is the recognition list so you send them there quickly.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Problem</th><th>State</th><th>Cue</th></tr></thead>
+  <tbody>
+    <tr><td>Edit Distance (LeetCode 72)</td><td>dp[i][j] = edits to turn a[:i] into b[:j]</td><td>“minimum insertions, deletions, substitutions”</td></tr>
+    <tr><td>Longest Common Subsequence (1143)</td><td>dp[i][j] = LCS of a[:i], b[:j]</td><td>“not necessarily contiguous”, diff tools</td></tr>
+    <tr><td>Longest Palindromic Subsequence (516)</td><td>dp[i][j] over the interval s[i..j]</td><td>palindrome, but characters may be skipped</td></tr>
+    <tr><td>Word Break (139)</td><td>dp[i] = can s[:i] be segmented</td><td>a dictionary and “segment”</td></tr>
+    <tr><td>Regular Expression Matching (10), Wildcard Matching (44)</td><td>dp[i][j] = does s[:i] match p[:j]</td><td><code>*</code> that can mean zero or many</td></tr>
+    <tr><td>Distinct Subsequences (115)</td><td>dp[i][j] = ways to form t[:j] from s[:i]</td><td>“count the ways”</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Notice that Regular Expression Matching appears here and not in the regex section. A DP over (position in text, position in pattern) visits each pair once, so it runs in O(n·m) time however nasty the pattern. Backtracking engines explore the same pairs but can revisit them exponentially many times. That one sentence explains the outage in the next section.</p>
+
+<p>Two shortcuts make these problems look easier than they are. Both borrow a greedy rule from a simpler cousin.</p>
+
+<div class="misfit" id="ff-str-greedy-lcs">
+  <p class="misfit-head"><span>Looks like it fits</span>The Is Subsequence greedy pointer, applied to longest common subsequence</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>“Is a a subsequence of b?” is solved by matching each character of a to its earliest occurrence in b. LCS sounds like the same question with gaps allowed.</dd>
+    <dt class="fail">Why it fails</dt><dd>In Is Subsequence every character of a must match, so matching as early as possible is provably safe. In LCS you may skip characters of a, and matching an early one can use up the part of b that better matches needed.</dd>
+    <dt>Breaking input</dt><dd>a = <code>"cab"</code>, b = <code>"abc"</code>: greedy matches c to the last character of b and stops at 1. The LCS <code>"ab"</code> has length 2.</dd>
+    <dt class="instead">Use instead</dt><dd>The dp[i][j] table, O(n · m).</dd>
+    <dt>Tell-tale sign</dt><dd>“Longest common”, “minimum edits”: either string may skip characters.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-greedy-wordbreak">
+  <p class="misfit-head"><span>Looks like it fits</span>Word Break by taking the longest dictionary word at each position</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Longest match is how tokenisers and lexers work, and it is linear.</dd>
+    <dt class="fail">Why it fails</dt><dd>A lexer’s grammar is designed so that longest match is safe. A dictionary is not: the longest word now can leave a remainder that no word starts.</dd>
+    <dt>Breaking input</dt><dd>s = <code>"abcd"</code>, words <code>["ab", "abc", "cd"]</code>: greedy takes <code>"abc"</code> and is stuck on <code>"d"</code>, so it answers false. <code>"ab" + "cd"</code> works.</dd>
+    <dt class="instead">Use instead</dt><dd>dp[i] = “can s[:i] be segmented”, O(n · words).</dd>
+    <dt>Tell-tale sign</dt><dd>Dictionary words that are prefixes of other words.</dd>
+  </dl>
+</div>
+
+<h2 id="parsing">Parsing: tokens, then recursive descent</h2>
+
+<p><strong>Basic Calculator II</strong> (LeetCode 227) asks you to evaluate a string like <code>"3+2*2"</code>; <strong>Basic Calculator</strong> (224) adds parentheses and unary minus. These are interview problems, and they are also the small version of every config language, feature-flag rule, search filter (<code>status:open AND (team:payments OR team:risk)</code>) and template you will ever have to parse at work. The method that scales from one to the other is: split into tokens first, then write one function per precedence level.</p>
+
+<ol class="trace">
+  <li><span class="tag">S</span> Integers, <code>+ − * /</code>, parentheses, unary minus. Division truncates toward zero. <code>*</code> and <code>/</code> bind tighter than <code>+</code> and <code>−</code>; operators of equal precedence group left to right (<code>2 − 3 − 4</code> is <code>(2 − 3) − 4</code>).</li>
+  <li class="wrong"><span class="tag">V</span> One loop, left to right, applying each operator as it arrives.</li>
+  <li class="wrong"><span class="tag">E</span> <code>2 + 3 * 4</code> gives 20. The answer is 14. Left-to-right ignores precedence. <b>Counterexample</b> with three numbers.</li>
+  <li class="aha"><span class="tag">O</span> Precedence is structure. Write it as a grammar where each level is built from the level that binds tighter: an <em>expression</em> is terms joined by <code>+</code>/<code>−</code>; a <em>term</em> is factors joined by <code>*</code>/<code>/</code>; a <em>factor</em> is a number, a parenthesised expression, or a negated factor. Each line becomes one function. Precedence then falls out of which function calls which.</li>
+  <li><span class="tag">V</span> Tokenise first (numbers and single-character operators), so the parser never deals with whitespace or digit-by-digit reading. Then <code>expr()</code>, <code>term()</code>, <code>factor()</code>, each consuming tokens from a shared cursor.</li>
+  <li><span class="tag">E</span> Left associativity comes from the <code>while</code> loops (accumulate into <code>value</code> left to right). Recursion only happens through parentheses and unary minus, so the depth is bounded by nesting depth. Errors: unexpected token, missing <code>)</code>, trailing input, division by zero.</li>
+  <li><span class="tag">D</span> “Tokeniser plus a three-level recursive-descent parser, O(n). Precedence is encoded by the call structure, so adding <code>^</code> or comparison operators means adding one level.”</li>
+</ol>
+
+<figure class="fig-wide">
+  <div class="fig-frame">
+    <svg class="dg" viewBox="0 0 900 380" role="img" aria-label="Parse tree for 2 + 3 * (4 - 1). The plus is at the root because expr builds it last; the times is built by term; the parenthesised minus is reached through factor calling expr again. The value is 11.">
+      <text x="16" y="30" class="t-title">Who builds which node: precedence is the call structure</text>
+      <text x="16" y="50" class="t-small t-muted">2 + 3 * (4 − 1): the loosest operator ends up at the root, the tightest at the leaves</text>
+      <!-- grammar -->
+      <text x="16" y="222" class="t-small t-muted">grammar, one function per line:</text>
+      <text x="16" y="244" class="t-small">expr   := term (('+'|'-') term)*</text>
+      <text x="16" y="264" class="t-small">term   := factor (('*'|'/') factor)*</text>
+      <text x="16" y="284" class="t-small">factor := NUM | '(' expr ')' | '-' factor</text>
+      <!-- edges -->
+      <line x1="453" y1="101" x2="367" y2="159" class="edge"/>
+      <line x1="487" y1="101" x2="573" y2="159" class="edge"/>
+      <line x1="575" y1="183" x2="515" y2="237" class="edge"/>
+      <line x1="605" y1="183" x2="665" y2="237" class="edge"/>
+      <line x1="668" y1="266" x2="632" y2="314" class="edge"/>
+      <line x1="692" y1="266" x2="728" y2="314" class="edge"/>
+      <!-- nodes -->
+      <circle cx="470" cy="90" r="20" class="box-accent"/><text x="470" y="95" text-anchor="middle" class="t-accent">+</text>
+      <circle cx="350" cy="170" r="20" class="box"/><text x="350" y="175" text-anchor="middle">2</text>
+      <circle cx="590" cy="170" r="20" class="box-drill"/><text x="590" y="175" text-anchor="middle" class="t-drill">*</text>
+      <circle cx="500" cy="250" r="20" class="box"/><text x="500" y="255" text-anchor="middle">3</text>
+      <circle cx="680" cy="250" r="20" class="box-unknown"/><text x="680" y="255" text-anchor="middle" class="t-unknown">−</text>
+      <circle cx="620" cy="330" r="20" class="box"/><text x="620" y="335" text-anchor="middle">4</text>
+      <circle cx="740" cy="330" r="20" class="box"/><text x="740" y="335" text-anchor="middle">1</text>
+      <!-- annotations -->
+      <text x="500" y="86" class="t-small t-accent">built by expr(), last: value 2 + 9 = 11</text>
+      <text x="620" y="166" class="t-small t-drill">built by term(): 3 * 3 = 9</text>
+      <text x="710" y="246" class="t-small t-unknown">factor() saw “(”</text>
+      <text x="710" y="262" class="t-small t-unknown">and called expr()</text>
+      <text x="16" y="360" class="t-small t-muted">the left-to-right mistake computes ((2 + 3) * 3) = 15 here, and 20 for 2 + 3 * 4</text>
+    </svg>
+  </div>
+  <figcaption><b>The grammar is the algorithm.</b> <code>expr()</code> cannot see a <code>*</code>, because <code>term()</code> has already consumed it, so multiplication always ends up lower in the tree and is evaluated first. Parentheses work by sending <code>factor()</code> back to the top level, which is why recursion depth equals nesting depth.</figcaption>
+</figure>
+
+<div class="code-tabs">
+<pre><code class="language-python">import random
+import re
+
+TOKEN = re.compile(r"\s*(?:(\d+)|(.))")
+
+
+def tokenize(src: str) -&gt; list[str]:
+    """Numbers and single-character operators; whitespace is skipped."""
+    tokens = []
+    for num, op in TOKEN.findall(src):
+        if num:
+            tokens.append(num)
+        elif op.strip():
+            if op not in "+-*/()":
+                raise ValueError(f"unexpected character {op!r}")
+            tokens.append(op)
+    return tokens
+
+
+def trunc_div(a: int, b: int) -&gt; int:
+    """Integer division rounding toward zero, like Java and C (Python's // floors)."""
+    q = abs(a) // abs(b)
+    return q if (a &gt;= 0) == (b &gt;= 0) else -q
+
+
+class Parser:
+    """Recursive descent. One function per precedence level:
+
+        expr   := term (('+' | '-') term)*        lowest precedence, left-assoc
+        term   := factor (('*' | '/') factor)*
+        factor := NUMBER | '(' expr ')' | '-' factor
+    """
+
+    def __init__(self, src: str):
+        self.toks = tokenize(src)
+        self.i = 0
+
+    def peek(self) -&gt; str | None:
+        return self.toks[self.i] if self.i &lt; len(self.toks) else None
+
+    def take(self, expected: str | None = None) -&gt; str:
+        tok = self.peek()
+        if tok is None or (expected is not None and tok != expected):
+            raise ValueError(f"expected {expected or 'a token'} at token {self.i}, got {tok!r}")
+        self.i += 1
+        return tok
+
+    def parse(self) -&gt; int:
+        value = self.expr()
+        if self.peek() is not None:
+            raise ValueError(f"unexpected {self.peek()!r} at token {self.i}")
+        return value
+
+    def expr(self) -&gt; int:
+        value = self.term()
+        while self.peek() in ("+", "-"):
+            value = value + self.term() if self.take() == "+" else value - self.term()
+        return value
+
+    def term(self) -&gt; int:
+        value = self.factor()
+        while self.peek() in ("*", "/"):
+            if self.take() == "*":
+                value *= self.factor()
+            else:
+                d = self.factor()
+                if d == 0:
+                    raise ZeroDivisionError("division by zero")
+                value = trunc_div(value, d)
+        return value
+
+    def factor(self) -&gt; int:
+        tok = self.peek()
+        if tok == "(":
+            self.take("(")
+            value = self.expr()
+            self.take(")")
+            return value
+        if tok == "-":
+            self.take("-")
+            return -self.factor()
+        if tok is not None and tok.isdigit():
+            return int(self.take())
+        raise ValueError(f"unexpected {tok!r} at token {self.i}")
+
+
+def calculate(src: str) -&gt; int:
+    return Parser(src).parse()
+
+
+# ---- independent reference: random expression trees -------------------------
+PREC = {"+": 1, "-": 1, "*": 2, "/": 2}
+
+
+def random_tree(rng: random.Random, depth: int):
+    if depth == 0 or rng.random() &lt; 0.3:
+        return ("num", rng.randint(0, 9))
+    if rng.random() &lt; 0.15:
+        return ("neg", random_tree(rng, depth - 1))
+    op = rng.choice("+-*/")
+    left, right = random_tree(rng, depth - 1), random_tree(rng, depth - 1)
+    if op == "/" and value(right) == 0:
+        op = "+"
+    return (op, left, right)
+
+
+def value(t) -&gt; int:
+    if t[0] == "num":
+        return t[1]
+    if t[0] == "neg":
+        return -value(t[1])
+    op, a, b = t[0], value(t[1]), value(t[2])
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    return trunc_div(a, b)
+
+
+def render(t) -&gt; str:
+    """Fewest parentheses that keep the meaning, so precedence is really tested."""
+    if t[0] == "num":
+        return str(t[1])
+    if t[0] == "neg":
+        inner = render(t[1])
+        return "-" + (f"({inner})" if t[1][0] in PREC else inner)
+    op, left, right = t
+    ls, rs = render(left), render(right)
+    if left[0] in PREC and PREC[left[0]] &lt; PREC[op]:
+        ls = f"({ls})"
+    if right[0] in PREC and PREC[right[0]] &lt;= PREC[op]:   # right side: equal precedence needs parens
+        rs = f"({rs})"
+    return f"{ls} {op} {rs}"
+
+
+if __name__ == "__main__":
+    assert calculate("2 + 3 * (4 - 1)") == 11
+    assert calculate("2 - 3 - 4") == -5            # left-associative
+    assert calculate("7 / -2") == -3               # truncates toward zero
+    assert calculate("-(2 + 3) * 2") == -10
+    for bad in ["2 +", "(1", "1)", "1 2", "", "2 $ 3"]:
+        try:
+            calculate(bad)
+            raise AssertionError(f"accepted {bad!r}")
+        except ValueError:
+            pass
+    rng = random.Random(6)
+    for _ in range(3000):
+        t = random_tree(rng, 4)
+        assert calculate(render(t)) == value(t), render(t)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.util.*;
+
+public class StrCalculator {
+
+    // Recursive descent, one method per precedence level:
+    //   expr   := term (('+' | '-') term)*
+    //   term   := factor (('*' | '/') factor)*
+    //   factor := NUMBER | '(' expr ')' | '-' factor
+    static final class Parser {
+        private final List&lt;String&gt; toks = new ArrayList&lt;&gt;();
+        private int i = 0;
+
+        Parser(String src) {
+            for (int p = 0; p &lt; src.length(); ) {
+                char c = src.charAt(p);
+                if (Character.isWhitespace(c)) { p++; continue; }
+                if (c &gt;= '0' &amp;&amp; c &lt;= '9') {
+                    int q = p;
+                    while (q &lt; src.length() &amp;&amp; src.charAt(q) &gt;= '0' &amp;&amp; src.charAt(q) &lt;= '9') q++;
+                    toks.add(src.substring(p, q));
+                    p = q;
+                } else if ("+-*/()".indexOf(c) &gt;= 0) {
+                    toks.add(String.valueOf(c));
+                    p++;
+                } else {
+                    throw new IllegalArgumentException("unexpected character '" + c + "'");
+                }
+            }
+        }
+
+        String peek() { return i &lt; toks.size() ? toks.get(i) : null; }
+
+        String take(String expected) {
+            String t = peek();
+            if (t == null || (expected != null &amp;&amp; !t.equals(expected)))
+                throw new IllegalArgumentException("expected " + expected + " at token " + i + ", got " + t);
+            i++;
+            return t;
+        }
+
+        long parse() {
+            long v = expr();
+            if (peek() != null) throw new IllegalArgumentException("unexpected " + peek() + " at token " + i);
+            return v;
+        }
+
+        long expr() {
+            long v = term();
+            while ("+".equals(peek()) || "-".equals(peek()))
+                v = take(null).equals("+") ? v + term() : v - term();
+            return v;
+        }
+
+        long term() {
+            long v = factor();
+            while ("*".equals(peek()) || "/".equals(peek())) {
+                if (take(null).equals("*")) v *= factor();
+                else {
+                    long d = factor();
+                    if (d == 0) throw new ArithmeticException("division by zero");
+                    v /= d;                                    // Java's / truncates toward zero
+                }
+            }
+            return v;
+        }
+
+        long factor() {
+            String t = peek();
+            if ("(".equals(t)) { take("("); long v = expr(); take(")"); return v; }
+            if ("-".equals(t)) { take("-"); return -factor(); }
+            if (t != null &amp;&amp; Character.isDigit(t.charAt(0))) return Long.parseLong(take(null));
+            throw new IllegalArgumentException("unexpected " + t + " at token " + i);
+        }
+    }
+
+    static long calculate(String src) { return new Parser(src).parse(); }
+
+    // ---- independent reference: random expression trees ----
+    record Node(char op, long num, Node left, Node right) {}   // op: 'n' number, '~' negate
+
+    static int prec(char op) { return op == '+' || op == '-' ? 1 : op == '*' || op == '/' ? 2 : 3; }
+
+    static long value(Node t) {
+        return switch (t.op()) {
+            case 'n' -&gt; t.num();
+            case '~' -&gt; -value(t.left());
+            case '+' -&gt; value(t.left()) + value(t.right());
+            case '-' -&gt; value(t.left()) - value(t.right());
+            case '*' -&gt; value(t.left()) * value(t.right());
+            default -&gt; value(t.left()) / value(t.right());
+        };
+    }
+
+    static Node randomTree(Random rng, int depth) {
+        if (depth == 0 || rng.nextDouble() &lt; 0.3) return new Node('n', rng.nextInt(10), null, null);
+        if (rng.nextDouble() &lt; 0.15) return new Node('~', 0, randomTree(rng, depth - 1), null);
+        char op = "+-*/".charAt(rng.nextInt(4));
+        Node l = randomTree(rng, depth - 1), r = randomTree(rng, depth - 1);
+        if (op == '/' &amp;&amp; value(r) == 0) op = '+';
+        return new Node(op, 0, l, r);
+    }
+
+    // Fewest parentheses that keep the meaning, so precedence is really exercised.
+    static String render(Node t) {
+        if (t.op() == 'n') return Long.toString(t.num());
+        if (t.op() == '~') {
+            String in = render(t.left());
+            return "-" + (prec(t.left().op()) &lt;= 2 ? "(" + in + ")" : in);
+        }
+        String ls = render(t.left()), rs = render(t.right());
+        if (prec(t.left().op()) &lt; prec(t.op())) ls = "(" + ls + ")";
+        if (prec(t.right().op()) &lt;= prec(t.op())) rs = "(" + rs + ")";
+        return ls + " " + t.op() + " " + rs;
+    }
+
+    public static void main(String[] args) {
+        check(calculate("2 + 3 * (4 - 1)") == 11);
+        check(calculate("2 - 3 - 4") == -5);
+        check(calculate("7 / -2") == -3);
+        check(calculate("-(2 + 3) * 2") == -10);
+        for (String bad : new String[]{"2 +", "(1", "1)", "1 2", "", "2 $ 3"}) {
+            boolean threw = false;
+            try { calculate(bad); } catch (IllegalArgumentException e) { threw = true; }
+            check(threw);
+        }
+        Random rng = new Random(6);
+        for (int t = 0; t &lt; 3000; t++) {
+            Node tree = randomTree(rng, 4);
+            check(calculate(render(tree)) == value(tree));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The test does not trust hand-written cases. It generates random expression trees, evaluates them directly, prints them with the <em>fewest</em> parentheses that preserve meaning (so precedence and associativity are genuinely exercised), parses the text, and compares. Python needs its own <code>trunc_div</code> because <code>//</code> floors (<code>−7 // 2</code> is −4) while Java’s <code>/</code> truncates (<code>−7 / 2</code> is −3). The same expression can give different answers in the two languages; LeetCode 227 specifies truncation.</p>
+
+<div class="misfit" id="ff-str-eval">
+  <p class="misfit-head"><span>Looks like it fits</span><code>eval</code> as a calculator parser</p>
+  <dl>
+    <dt>Why it tempts</dt><dd><code>eval("2+3*4")</code> is 14. Precedence, parentheses and unary minus all work for free.</dd>
+    <dt class="fail">Why it fails</dt><dd>It evaluates the host language, not your grammar: different division rules, and any code at all.</dd>
+    <dt>Breaking input</dt><dd><code>eval("7/2")</code> is 3.5, where LeetCode 227 wants 3. <code>eval("__import__('os').getcwd()")</code> runs a system call; user text can do far worse.</dd>
+    <dt class="instead">Use instead</dt><dd>A recursive-descent parser. It accepts exactly the language you wrote down and nothing else: the parser is the allow-list. The same goes for <code>exec</code>, script engines and template engines with code execution.</dd>
+    <dt>Tell-tale sign</dt><dd>The text comes from users, files or requests.</dd>
+  </dl>
+</div>
+
+<details class="think">
+  <summary><span class="q">How would you add exponentiation <code>^</code>, which binds tighter than <code>*</code> and is right-associative (<code>2^3^2 = 2^9</code>)?</span></summary>
+  <div class="a">
+    <p>Add a level between term and factor: <code>power := factor ('^' power)?</code>. Right associativity comes from recursing on the right (<code>power</code> calls itself after the <code>^</code>) instead of looping. Then <code>term</code> joins <code>power</code>s with <code>*</code> and <code>/</code>. Decide where unary minus goes: in most languages <code>−2^2</code> is −4, meaning <code>^</code> binds tighter than unary minus, so unary minus should wrap <code>power</code>, not the other way round. This is the scalability argument for recursive descent: each new operator is one function and one decision about associativity. The alternative, Dijkstra’s shunting-yard algorithm (1961), handles the same grammar with an operator stack and a precedence table, and is the better choice when users can define operators at runtime.</p>
+  </div>
+</details>
+
+<p>Stack-based parsing covers the rest of the family: <strong>Decode String</strong> (LeetCode 394, <code>3[a2[c]]</code> → <code>accaccacc</code>) is recursive descent with one rule, and <strong>Valid Parentheses</strong> (20) is the degenerate case with only brackets. When the input is a real format (JSON, CSV, YAML, SQL), use the real parser. Hand-rolled CSV splitting on commas breaks on the first quoted field containing a comma: <code>'a,"b,c",d'.split(",")</code> gives four fields, not three.</p>
+
+<div class="misfit" id="ff-str-bracket-counters">
+  <p class="misfit-head"><span>Looks like it fits</span>One counter per bracket type for Valid Parentheses</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>With one bracket type a counter is enough (never negative, ends at zero), so a counter per type looks like the obvious generalisation.</dd>
+    <dt class="fail">Why it fails</dt><dd>Counters check how many of each bracket, not the order in which they close. Nesting is a last-opened, first-closed rule, and that needs memory of the order.</dd>
+    <dt>Breaking input</dt><dd><code>"([)]"</code>: both counters stay non-negative and end at zero, so it is accepted. It is invalid.</dd>
+    <dt class="instead">Use instead</dt><dd>A stack of expected closers.</dd>
+    <dt>Tell-tale sign</dt><dd>More than one kind of bracket, tag or block.</dd>
+  </dl>
+</div>
+
+<h2 id="regex">Regular expressions that hang</h2>
+
+<p>Back to the hook. Most regex engines in mainstream languages (Python’s <code>re</code>, Java’s <code>java.util.regex</code>, JavaScript, PCRE, .NET) are <strong>backtracking</strong> engines. They try one way to match, and when it fails they back up to the most recent choice and try the next option. That supports features like backreferences, and it makes the running time depend on how many ways the pattern can try to match the input. For most patterns that is linear. For some, it is polynomial with a high power or exponential.</p>
+
+<p>Two shapes cause nearly all of the trouble:</p>
+<ul>
+  <li><strong>Nested quantifiers</strong>, like <code>(a+)+b</code>. A run of n <code>a</code>s can be split into groups in 2<sup>n−1</sup> ways. If the match fails at the end (the input ends in <code>c</code>, not <code>b</code>), the engine tries every split before giving up.</li>
+  <li><strong>Adjacent quantifiers that can match the same characters</strong>, like <code>.*.*=.*</code>. Without an <code>=</code> in the input, an unanchored search tries every start position and every way of dividing the rest between the two <code>.*</code>s: about n³/6 attempts.</li>
+</ul>
+
+<p>Here is that counting made exact. The code below runs the two patterns the way a backtracking engine does, counting choices, and checks the counts against closed forms.</p>
+
+<div class="code-tabs">
+<pre><code class="language-python">def nested_plus_steps(s: str) -&gt; tuple[bool, int]:
+    """How a backtracking engine runs (a+)+b against s (full match).
+    Each 'step' is one choice of how many a's the inner a+ takes."""
+    steps = 0
+
+    def groups_from(i: int) -&gt; bool:
+        nonlocal steps
+        j = i
+        while j &lt; len(s) and s[j] == "a":
+            j += 1
+        for end in range(j, i, -1):              # greedy: longest run first, then shorter
+            steps += 1
+            if end == len(s) - 1 and s[end] == "b":
+                return True
+            if groups_from(end):                 # another (a+) group
+                return True
+        return False
+
+    return groups_from(0), steps
+
+
+def dot_star_steps(s: str) -&gt; tuple[bool, int]:
+    """How a backtracking engine runs an unanchored search for .*.*=.*
+    (the shape of the 2019 Cloudflare rule). With no '=' in s, every start
+    position and every split between the two .* gets tried."""
+    steps = 0
+    n = len(s)
+    for start in range(n + 1):                   # unanchored search: try each start
+        for first in range(n, start - 1, -1):     # first .* takes s[start:first]
+            for second in range(n, first - 1, -1):    # second .* takes s[first:second]
+                steps += 1
+                if second &lt; n and s[second] == "=":
+                    return True, steps
+    return False, steps
+
+
+def linear_check(s: str) -&gt; bool:
+    """Same language as (a+)+b, written without nested quantifiers: a+b."""
+    return len(s) &gt;= 2 and s[-1] == "b" and set(s[:-1]) == {"a"}
+
+
+if __name__ == "__main__":
+    for n in range(1, 21):
+        ok, steps = nested_plus_steps("a" * n + "c")     # fails at the very end
+        assert not ok and steps == 2 ** n - 1             # every way to split n a's into groups
+        assert nested_plus_steps("a" * n + "b") == (True, 1)
+    for n in range(0, 60):
+        ok, steps = dot_star_steps("x" * n)
+        assert not ok and steps == (n + 1) * (n + 2) * (n + 3) // 6   # C(n+3, 3): cubic
+    assert dot_star_steps("x=x")[0]
+    assert linear_check("aaab") and not linear_check("aaac") and not linear_check("b")
+    print("(a+)+b on 30 a's would take", 2 ** 30 - 1, "steps; .*.*=.* on 10,000 chars:",
+          10_001 * 10_002 * 10_003 // 6)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">public class StrRedos {
+
+    static long steps;
+
+    // How a backtracking engine runs (a+)+b against s (full match).
+    // One step = one choice of how many a's the inner a+ takes.
+    static boolean groupsFrom(String s, int i) {
+        int j = i;
+        while (j &lt; s.length() &amp;&amp; s.charAt(j) == 'a') j++;
+        for (int end = j; end &gt; i; end--) {              // greedy: longest run first
+            steps++;
+            if (end == s.length() - 1 &amp;&amp; s.charAt(end) == 'b') return true;
+            if (groupsFrom(s, end)) return true;         // another (a+) group
+        }
+        return false;
+    }
+
+    // Unanchored search for .*.*=.* (the shape of the 2019 Cloudflare rule).
+    // With no '=' present, every start and every split between the two .* is tried.
+    static boolean dotStar(String s) {
+        int n = s.length();
+        for (int start = 0; start &lt;= n; start++)
+            for (int first = n; first &gt;= start; first--)
+                for (int second = n; second &gt;= first; second--) {
+                    steps++;
+                    if (second &lt; n &amp;&amp; s.charAt(second) == '=') return true;
+                }
+        return false;
+    }
+
+    public static void main(String[] args) {
+        for (int n = 1; n &lt;= 20; n++) {
+            steps = 0;
+            check(!groupsFrom("a".repeat(n) + "c", 0) &amp;&amp; steps == (1L &lt;&lt; n) - 1);
+            steps = 0;
+            check(groupsFrom("a".repeat(n) + "b", 0) &amp;&amp; steps == 1);
+        }
+        for (int n = 0; n &lt; 60; n++) {
+            steps = 0;
+            check(!dotStar("x".repeat(n)) &amp;&amp; steps == (long) (n + 1) * (n + 2) * (n + 3) / 6);
+        }
+        check(dotStar("x=x"));
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">The counts are exact for these simplified matchers: 2<sup>n</sup> − 1 attempts for <code>(a+)+b</code> on n <code>a</code>s followed by a <code>c</code>, and C(n + 3, 3) for <code>.*.*=.*</code> on n characters with no <code>=</code>. Real engines add optimisations that change the constants and sometimes the shape (see the measurements below), but the explosion comes from the pattern, not the implementation.</p>
+
+<p>And the real engines, measured once on a laptop (Python 3.14, JDK 21). Absolute times will differ on your machine; the growth is what matters.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Pattern and input</th><th>Engine</th><th class="num">n = small</th><th class="num">medium</th><th class="num">large</th><th>Growth</th></tr></thead>
+  <tbody>
+    <tr><td><code>(a+)+b</code>, full match on n <code>a</code>s + <code>c</code></td><td>Python <code>re</code></td><td class="num">n=16: 1.5 ms</td><td class="num">n=20: 23 ms</td><td class="num">n=24: 372 ms</td><td>×2 per extra character</td></tr>
+    <tr><td><code>(a+)+b</code>, same input</td><td>Java 21</td><td class="num">&lt; 1 ms</td><td class="num">&lt; 1 ms</td><td class="num">&lt; 1 ms</td><td>defused by engine optimisations</td></tr>
+    <tr><td><code>.*.*=.*</code>, search in n <code>x</code>s</td><td>Python <code>re</code></td><td class="num">n=500: 15 ms</td><td class="num">n=1000: 111 ms</td><td class="num">n=2000: 820 ms</td><td>×8 per doubling (cubic)</td></tr>
+    <tr><td><code>.*.*=.*</code>, same input</td><td>Java 21</td><td class="num">n=500: 39 ms</td><td class="num">n=1000: 283 ms</td><td class="num">n=2000: 2.3 s</td><td>×8 per doubling (cubic)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Two lessons from the table. First, the same pattern can be harmless in one engine and catastrophic in another, so “we tested it” depends on which runtime ran the test. Second, polynomial blowups are not safe just because they are not exponential: a 2,000-character header is not unusual, and 2.3 seconds of CPU per request is an outage.</p>
+
+<pre data-norun><code class="language-python"># Try this yourself, but keep n small: each extra 'a' doubles the time in CPython's re.
+import re, time
+for n in range(16, 27, 2):
+    t = time.perf_counter()
+    re.fullmatch(r"(a+)+b", "a" * n + "c")
+    print(n, f"{time.perf_counter() - t:.3f}s")
+# The fix here is trivial: (a+)+b matches exactly the same strings as a+b.</code></pre>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know: the Cloudflare outage of 2 July 2019</p>
+  <p>Cloudflare pushed a new rule to the managed rule set of its web application firewall, and the rule went to every machine worldwide at once. The rule contained a regular expression whose critical part was <code>.*(?:.*=.*)</code>, the second shape above. On the traffic it saw, it backtracked so heavily that CPUs serving HTTP and HTTPS traffic across Cloudflare’s network went to nearly 100%, and sites behind Cloudflare returned 502 errors for roughly half an hour until the rules were globally disabled. Cloudflare’s own post-mortem (John Graham-Cumming, “Details of the Cloudflare outage on July 2, 2019”) walks through the backtracking step by step and is one of the best incident reports to read. Its follow-ups included changing how rules are rolled out and moving towards a regex engine with run-time guarantees.</p>
+</aside>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: regex matching can be guaranteed linear</p>
+  <p>Ken Thompson described in 1968 how to match a regular expression by simulating all possible states at once (an NFA) instead of trying them one at a time. That takes O(n·m) time for input length n and pattern size m, whatever the pattern. Google’s RE2, Go’s <code>regexp</code> package and Rust’s <code>regex</code> crate use this approach and promise linear-time matching. The price is that they do not support backreferences (<code>(\w+) \1</code>) and some lookaround, which are exactly the features that need backtracking. Russ Cox’s essay “Regular Expression Matching Can Be Simple And Fast” (2007) explains it with graphs that make the point at a glance. <b>Use it:</b> for any regex applied to untrusted input at scale, a linear-time engine removes the whole class of problem. If you must stay on a backtracking engine, use the defences below.</p>
+</aside>
+
+<p><strong>Defences, in order of strength:</strong></p>
+<ol>
+  <li><strong>Do not use a regex.</strong> A header that should be a UUID is checked by length and character class in a loop; a key-value pair is split on the first <code>=</code>.</li>
+  <li><strong>Bound the input length before matching.</strong> A cubic pattern on 200 characters is harmless.</li>
+  <li><strong>Remove ambiguity.</strong> No nested quantifiers over the same characters; no two adjacent <code>.*</code>; prefer negated classes (<code>[^=]*=</code>) to <code>.*=</code>, because <code>[^=]*</code> has only one way to match.</li>
+  <li><strong>Forbid backtracking where it is pointless</strong> with possessive quantifiers or atomic groups (<code>a++</code>, <code>(?&gt;…)</code>): available in Java for a long time and in Python’s <code>re</code> since 3.11.</li>
+  <li><strong>Use a linear-time engine</strong> (RE2 has Python bindings, and RE2/J is Google’s Java port) when patterns or inputs come from outside your team.</li>
+  <li><strong>Roll out new patterns gradually</strong>, the lesson from the Cloudflare report. A canary would have shown the CPU spike on a few machines rather than all of them.</li>
+</ol>
+
+<div class="misfit" id="ff-str-lazy-fix">
+  <p class="misfit-head"><span>Looks like it fits</span>Fixing catastrophic backtracking by making the quantifiers lazy (<code>+?</code>, <code>*?</code>)</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>The blowup is described as “greedy quantifiers backtracking”, so lazy quantifiers sound like the cure.</dd>
+    <dt class="fail">Why it fails</dt><dd>Lazy only changes the <em>order</em> in which the engine tries the splits. On an input that fails to match, it still has to try all of them before giving up.</dd>
+    <dt>Breaking input</dt><dd>Python, 22 <code>a</code>s then <code>c</code>: <code>(a+?)+?b</code> takes 83 ms against 90 ms for <code>(a+)+b</code>, and both double with every extra character. The possessive <code>(?:a+)++b</code> fails in under a millisecond.</dd>
+    <dt class="instead">Use instead</dt><dd>Remove the ambiguity (<code>a+b</code>), use possessive quantifiers or atomic groups, or a linear-time engine.</dd>
+    <dt>Tell-tale sign</dt><dd>A “fix” that leaves the nested or adjacent quantifiers in place.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-regex-nested">
+  <p class="misfit-head"><span>Looks like it fits</span>A regex to match nested brackets or tags</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Regexes handle flat structure so well that one more level of group looks like it should be enough.</dd>
+    <dt class="fail">Why it fails</dt><dd>A regular expression (without engine-specific recursion extensions) has no stack, so it cannot count arbitrary nesting depth. Each pattern handles a fixed maximum depth, and the next level up breaks it.</dd>
+    <dt>Breaking input</dt><dd><code>\((?:[^()]|\([^()]*\))*\)</code> accepts <code>"(a)"</code> and <code>"(a(b))"</code> but rejects <code>"(a(b(c)))"</code>.</dd>
+    <dt class="instead">Use instead</dt><dd>A stack or recursive descent (<a href="#parsing">Parsing</a>), and a real parser for HTML, XML or JSON.</dd>
+    <dt>Tell-tale sign</dt><dd>“Nested”, “balanced”, “matching closing tag”.</dd>
+  </dl>
+</div>
+
+<aside class="callout didyouknow">
+  <p class="callout-title" data-icon="?">Did you know</p>
+  <p>Stack Overflow had a roughly half-hour outage in July 2016 caused by a regex that trimmed whitespace from the end of a post, of the form <code>[\s‌]+$</code>. A post containing about 20,000 consecutive whitespace characters (not at the end) made the engine try every start position within the run, each scanning to the end of the run before failing: quadratic, around 200 million steps, on a page that was being health-checked. Their write-up is short and worth reading. Quadratic is enough.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">Back to the hook: the header validator. Without knowing the pattern, what three questions would you ask in the incident channel to confirm a regex problem within five minutes?</span></summary>
+  <div class="a">
+    <p>(1) Does CPU time per request correlate with the length of one specific field? Pull the slowest requests and their header lengths. (2) Does the pattern contain nested quantifiers or adjacent quantifiers over overlapping character sets (<code>(x+)+</code>, <code>.*.*</code>, <code>(\w+\s?)*</code>)? (3) Can you reproduce it locally by running the pattern on the captured value with a timer, doubling the input and watching the time? If doubling the input multiplies the time by 4 or 8, it is polynomial backtracking; if adding one character doubles it, it is exponential. Mitigation first (length cap or disable the validator behind a flag), fix second (rewrite the pattern without ambiguity). This is <a href="debugging.html">debugging as science</a>: a hypothesis, a cheap discriminating test, and a mitigation that does not wait for the root cause.</p>
+  </div>
+</details>
+
+<h2 id="unicode">Unicode: what is a “character”?</h2>
+
+<p>Four different things get called a character, and every length bug in production comes from mixing them up:</p>
+
+<dl class="terms">
+  <dt>Byte</dt>
+  <dd>What is stored and sent. In UTF-8, one character takes 1 to 4 bytes. Storage limits, payload limits and database column sizes are usually in bytes.</dd>
+  <dt>Code unit</dt>
+  <dd>The unit of a particular encoding. Java’s <code>char</code> is a UTF-16 code unit (16 bits), and <code>String.length()</code> counts code units.</dd>
+  <dt>Code point</dt>
+  <dd>A number assigned by Unicode, U+0000 to U+10FFFF. Python’s <code>str</code> is a sequence of code points, and <code>len()</code> counts them. Code points above U+FFFF (most emoji) need <em>two</em> UTF-16 code units, a <em>surrogate pair</em>.</dd>
+  <dt>Grapheme cluster</dt>
+  <dd>What a user perceives as one character. It can be several code points: a letter plus combining accents, an emoji plus a skin-tone modifier, or several emoji joined by zero-width joiners into a family.</dd>
+</dl>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Text</th><th>User sees</th><th class="num">Python <code>len</code> (code points)</th><th class="num">Java <code>length()</code> (UTF-16 units)</th><th class="num">UTF-8 bytes</th></tr></thead>
+  <tbody>
+    <tr><td><code>a</code></td><td>1</td><td class="num">1</td><td class="num">1</td><td class="num">1</td></tr>
+    <tr><td><code>é</code> as U+00E9 (composed, NFC)</td><td>1</td><td class="num">1</td><td class="num">1</td><td class="num">2</td></tr>
+    <tr><td><code>é</code> as e + U+0301 (decomposed, NFD)</td><td>1</td><td class="num">2</td><td class="num">2</td><td class="num">3</td></tr>
+    <tr><td><code>€</code></td><td>1</td><td class="num">1</td><td class="num">1</td><td class="num">3</td></tr>
+    <tr><td>thumbs-up emoji U+1F44D</td><td>1</td><td class="num">1</td><td class="num">2</td><td class="num">4</td></tr>
+    <tr><td>thumbs-up + medium skin tone</td><td>1</td><td class="num">2</td><td class="num">4</td><td class="num">8</td></tr>
+    <tr><td>family: man ZWJ woman ZWJ girl</td><td>1</td><td class="num">5</td><td class="num">8</td><td class="num">18</td></tr>
+    <tr><td><code>नमस्ते</code> (Hindi, “namaste”)</td><td>one word</td><td class="num">6</td><td class="num">6</td><td class="num">18</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>The consequences you will actually hit:</p>
+<ul>
+  <li><strong>Equality.</strong> The two <code>é</code>s above look identical, and <code>==</code> / <code>equals</code> says they differ. Text from different keyboards, operating systems and copy-paste sources arrives in different forms. Normalise (usually to NFC) before comparing, hashing or using as a key. For identifiers like usernames, also case-fold, and consider NFKC, which folds compatibility characters such as the <code>ﬁ</code> ligature into <code>fi</code>.</li>
+  <li><strong>Truncation.</strong> Cutting a Java string at an arbitrary index can split a surrogate pair and leave half an emoji, which encodes as a replacement character or fails strict validation. Cutting UTF-8 bytes at an arbitrary position can split a multi-byte character. Cutting at a code point boundary can still split a grapheme (an emoji from its skin tone, a consonant from its vowel sign).</li>
+  <li><strong>Limits.</strong> “Max 50 characters” in the UI and “max 50 bytes” in the database disagree as soon as a user types in Hindi or Tamil (3 bytes per code point in UTF-8) or adds an emoji (4). DynamoDB’s 400 KB item limit, for example, counts the UTF-8 bytes of attribute names and values. Decide which unit each limit uses, and enforce the byte limit on bytes.</li>
+  <li><strong>Reversal and indexing.</strong> Reversing a Java string <code>char</code> by <code>char</code> breaks surrogate pairs; <code>StringBuilder.reverse()</code> handles them. Reversing by code point (Python’s <code>s[::-1]</code>) keeps single-code-point emoji intact, but moves a skin-tone modifier in front of its emoji and detaches combining marks from their letters.</li>
+  <li><strong>Case.</strong> Case mapping is language-dependent and can change length. <code>"ß".upper()</code> is <code>"SS"</code>. In Java, <code>"TITLE".toLowerCase()</code> uses the default locale, and on a machine with a Turkish locale it produces <code>tıtle</code> with a dotless ı, so a lookup of <code>"title"</code> fails. Use <code>Locale.ROOT</code> for identifiers and protocol keywords.</li>
+</ul>
+
+<div class="misfit" id="ff-str-reverse">
+  <p class="misfit-head"><span>Looks like it fits</span>Reversing user text with <code>s[::-1]</code>, <code>StringBuilder.reverse()</code> or a <code>char</code> loop</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is one expression, and it passes every ASCII test.</dd>
+    <dt class="fail">Why it fails</dt><dd>Code points and code units are not what the user calls characters. Reversal moves a combining mark onto the wrong letter, and a Java <code>char</code> loop also splits surrogate pairs into invalid text.</dd>
+    <dt>Breaking input</dt><dd><code>"noël"</code> (noël, decomposed): both <code>s[::-1]</code> and <code>StringBuilder.reverse()</code> give l, U+0308, e, o, n, which renders with the diaeresis on the l. A Java <code>char</code>-by-<code>char</code> reversal of <code>"ab👍"</code> leaves two lone surrogates.</dd>
+    <dt class="instead">Use instead</dt><dd>Reverse grapheme clusters (<code>BreakIterator</code> in Java, <code>\X</code> from the third-party <code>regex</code> module in Python), or question why user text is being reversed at all.</dd>
+    <dt>Tell-tale sign</dt><dd>The input is human text, not ASCII identifiers.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-length-limit">
+  <p class="misfit-head"><span>Looks like it fits</span><code>length()</code> or <code>len()</code> for a “max N characters” rule</p>
+  <dl>
+    <dt>Why it tempts</dt><dd>It is the method called length.</dd>
+    <dt class="fail">Why it fails</dt><dd>Java’s <code>length()</code> counts UTF-16 code units, Python’s <code>len</code> counts code points, users count graphemes, and storage counts bytes. Four numbers, one word.</dd>
+    <dt>Breaking input</dt><dd><code>"👍".length()</code> is 2 in Java. The family emoji is 8 in Java, 5 in Python, 18 UTF-8 bytes, and 1 on screen.</dd>
+    <dt class="instead">Use instead</dt><dd>Pick the unit per layer: graphemes for the UI limit, UTF-8 bytes for storage limits, and validate rather than truncate.</dd>
+    <dt>Tell-tale sign</dt><dd>The word “characters” in a requirement.</dd>
+  </dl>
+</div>
+
+<div class="misfit" id="ff-str-lower-compare">
+  <p class="misfit-head"><span>Looks like it fits</span>Case-insensitive comparison with <code>lower()</code> or <code>equalsIgnoreCase</code></p>
+  <dl>
+    <dt>Why it tempts</dt><dd>Lower-casing both sides works for every English test.</dd>
+    <dt class="fail">Why it fails</dt><dd>Case mapping is not one-to-one and can change length: “ß” upper-cases to “SS”. Lower-casing cannot bring the two spellings together, and the default-locale <code>toLowerCase</code> in Java changes meaning on a Turkish machine.</dd>
+    <dt>Breaking input</dt><dd><code>"Straße".lower() == "STRASSE".lower()</code> is False; with <code>casefold()</code> both become <code>"strasse"</code>. Java’s <code>"Straße".equalsIgnoreCase("STRASSE")</code> is false.</dd>
+    <dt class="instead">Use instead</dt><dd>Python: normalise (NFC) then <code>casefold()</code> for user text. Java: <code>toLowerCase(Locale.ROOT)</code> for identifiers; for human text, a <code>Collator</code> set to <code>SECONDARY</code> strength (ignores case, keeps accents) treats the two as equal.</dd>
+    <dt>Tell-tale sign</dt><dd>Comparing names, addresses or any text typed by users.</dd>
+  </dl>
+</div>
+
+<div class="code-tabs">
+<pre><code class="language-python">import unicodedata
+
+THUMBS = "\U0001F44D"                        # one emoji, outside the BMP
+THUMBS_TONE = "\U0001F44D\U0001F3FD"         # emoji + skin-tone modifier
+FAMILY = "\U0001F468‍\U0001F469‍\U0001F467"   # man ZWJ woman ZWJ girl
+E_ACUTE_NFC = "é"                       # é as one code point
+E_ACUTE_NFD = "é"                      # e + combining acute accent
+
+
+def utf8_len(s: str) -&gt; int:
+    return len(s.encode("utf-8"))
+
+
+def truncate_utf8(s: str, max_bytes: int) -&gt; str:
+    """Longest prefix of s whose UTF-8 encoding fits in max_bytes,
+    never cutting a code point in half. (It can still split a grapheme,
+    such as an emoji from its skin-tone modifier.)"""
+    b = s.encode("utf-8")
+    if len(b) &lt;= max_bytes:
+        return s
+    cut = max_bytes
+    while cut &gt; 0 and (b[cut] &amp; 0xC0) == 0x80:   # 10xxxxxx = continuation byte
+        cut -= 1
+    return b[:cut].decode("utf-8")
+
+
+if __name__ == "__main__":
+    # len() counts code points, not bytes and not what a user sees.
+    assert len(THUMBS) == 1 and utf8_len(THUMBS) == 4
+    assert len(THUMBS_TONE) == 2 and len(FAMILY) == 5 and utf8_len(FAMILY) == 18
+    assert [utf8_len(c) for c in "aé€" + THUMBS] == [1, 2, 3, 4]
+    assert len("नमस्ते") == 6 and utf8_len("नमस्ते") == 18          # Devanagari: 3 bytes each
+    # Same text, different code points: compare after normalising.
+    assert E_ACUTE_NFC != E_ACUTE_NFD
+    assert unicodedata.normalize("NFC", E_ACUTE_NFD) == E_ACUTE_NFC
+    assert len(unicodedata.normalize("NFD", E_ACUTE_NFC)) == 2
+    # Case mapping can change length.
+    assert "ß".upper() == "SS" and "straße".casefold() == "strasse"
+    # Safe byte truncation.
+    s = "ab" + THUMBS + "c"                                   # 1 + 1 + 4 + 1 bytes
+    assert truncate_utf8(s, 5) == "ab" and truncate_utf8(s, 6) == "ab" + THUMBS
+    for k in range(0, utf8_len(FAMILY) + 2):
+        t = truncate_utf8(FAMILY, k)
+        assert utf8_len(t) &lt;= k and FAMILY.startswith(t)
+    print("all checks passed")
+</code></pre>
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.text.BreakIterator;
+import java.text.Normalizer;
+import java.util.Locale;
+
+public class StrUnicode {
+
+    static final String THUMBS = "👍";                       // U+1F44D: one surrogate pair
+    static final String FAMILY = "👨‍👩‍👧";
+    static final String E_NFC = "é", E_NFD = "é";
+
+    static int utf8Len(String s) { return s.getBytes(StandardCharsets.UTF_8).length; }
+
+    static int graphemes(String s) {
+        BreakIterator it = BreakIterator.getCharacterInstance();
+        it.setText(s);
+        int count = 0;
+        while (it.next() != BreakIterator.DONE) count++;
+        return count;
+    }
+
+    // Longest prefix whose UTF-8 form fits in maxBytes, never splitting a code point.
+    static String truncateUtf8(String s, int maxBytes) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        if (b.length &lt;= maxBytes) return s;
+        int cut = maxBytes;
+        while (cut &gt; 0 &amp;&amp; (b[cut] &amp; 0xC0) == 0x80) cut--;     // 10xxxxxx = continuation byte
+        return new String(b, 0, cut, StandardCharsets.UTF_8);
+    }
+
+    // Naive reverse by char: splits surrogate pairs. StringBuilder.reverse keeps them together.
+    static String naiveReverse(String s) {
+        char[] c = s.toCharArray();
+        for (int i = 0, j = c.length - 1; i &lt; j; i++, j--) { char t = c[i]; c[i] = c[j]; c[j] = t; }
+        return new String(c);
+    }
+
+    public static void main(String[] args) {
+        // length() counts UTF-16 code units, not characters.
+        check(THUMBS.length() == 2 &amp;&amp; THUMBS.codePointCount(0, THUMBS.length()) == 1);
+        check(utf8Len(THUMBS) == 4 &amp;&amp; utf8Len("é") == 2 &amp;&amp; utf8Len("€") == 3 &amp;&amp; utf8Len("a") == 1);
+        check(FAMILY.length() == 8 &amp;&amp; FAMILY.codePointCount(0, FAMILY.length()) == 5 &amp;&amp; utf8Len(FAMILY) == 18);
+        check(graphemes(FAMILY) == 1);                       // one visible character (JDK 20+)
+        // Equal-looking text, different code points.
+        check(!E_NFC.equals(E_NFD));
+        check(Normalizer.normalize(E_NFD, Normalizer.Form.NFC).equals(E_NFC));
+        // Locale-sensitive case mapping: use Locale.ROOT for identifiers.
+        check("TITLE".toLowerCase(Locale.ROOT).equals("title"));
+        check("TITLE".toLowerCase(Locale.forLanguageTag("tr")).equals("tıtle"));   // dotless i
+        check("ß".toUpperCase(Locale.ROOT).equals("SS"));
+        // Reversal.
+        check(!naiveReverse(THUMBS).equals(THUMBS));
+        check(new StringBuilder(THUMBS).reverse().toString().equals(THUMBS));
+        // Byte-safe truncation.
+        String s = "ab" + THUMBS + "c";
+        check(truncateUtf8(s, 5).equals("ab") &amp;&amp; truncateUtf8(s, 6).equals("ab" + THUMBS));
+        for (int k = 0; k &lt;= utf8Len(FAMILY) + 1; k++) {
+            String t = truncateUtf8(FAMILY, k);
+            check(utf8Len(t) &lt;= k &amp;&amp; FAMILY.startsWith(t));
+        }
+        System.out.println("all checks passed");
+    }
+
+    static void check(boolean ok) {
+        if (!ok) throw new AssertionError("check failed");
+    }
+}
+</code></pre>
+</div>
+<p class="code-note">Every number in the table above is asserted in these blocks, so they are checked, not remembered. Counting grapheme clusters needs a library that follows the Unicode segmentation rules: Java’s <code>BreakIterator.getCharacterInstance()</code> (and <code>\X</code> in <code>java.util.regex</code>) handle emoji sequences on recent JDKs (the family emoji counts as one on JDK 21); Python’s standard library has no grapheme segmentation, so use the third-party <code>regex</code> module’s <code>\X</code> or a dedicated package. Counts for Indic scripts can differ between Unicode versions, so test with the scripts your users actually write.</p>
+
+<aside class="callout unknown">
+  <p class="callout-title" data-icon="?">Unknown unknown: the Turkish i</p>
+  <p>Turkish has four i’s: dotted and dotless, each in upper and lower case. Unicode case mapping in a Turkish locale therefore maps <code>I</code> to <code>ı</code> and <code>i</code> to <code>İ</code>. Code that lower-cases a protocol keyword, an enum name or an HTTP header with the default locale works everywhere until it runs on a server or a user’s machine set to Turkish, and then <code>"TITLE".toLowerCase()</code> no longer equals <code>"title"</code>. It is one of the most famous internationalisation bugs, and it has hit widely used Java libraries. <b>Use it:</b> for anything that is an identifier rather than human prose, call <code>toLowerCase(Locale.ROOT)</code> in Java, and in Python prefer <code>casefold()</code> for caseless comparison of user text.</p>
+</aside>
+
+<details class="think">
+  <summary><span class="q">A product manager says: “Names are limited to 30 characters, and a user with a Tamil name and one emoji got cut off.” Which of the four units should the limit use, and where should each check live?</span></summary>
+  <div class="a">
+    <p>Users think in graphemes, so the <em>UI</em> limit should count grapheme clusters (or at least code points), and it should never cut through one. Storage thinks in bytes, so the <em>storage</em> limit should be in bytes, sized for the worst case: 30 graphemes of Tamil can be well over 100 UTF-8 bytes, and a single family emoji is 18. The bug pattern is usually a UI counting one unit and a backend truncating by another (often Java’s <code>length()</code> or a byte-level column limit), silently cutting the name. The fix: pick the unit per layer, document it, validate (reject) rather than silently truncate, and if you must truncate, use a function like <code>truncate_utf8</code> that respects code point boundaries. This is step S of SOLVED applied to a one-line requirement: “30 characters” was ambiguous until someone asked which characters.</p>
+  </div>
+</details>
+
+<h2 id="false-friends">Looks like it fits, but doesn’t</h2>
+
+<p>String bugs rarely come from not knowing a technique. They come from a technique that fits the words of the problem but not its assumptions: the alphabet, the shape of the pattern, the number of comparisons, the meaning of “character”. Each row links to its full entry above. Cover the right three columns and try to produce the breaking input yourself.</p>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Looks like</th><th>Why it fails</th><th>Breaking input</th><th>Use instead</th></tr></thead>
+  <tbody>
+    <tr><td><a href="#ff-str-concat-alias"><code>s += t</code> measured as linear in CPython</a></td><td>In-place resize needs no other reference</td><td>40,000 appends: 1.5 ms vs 2.9 s with an alias</td><td><code>"".join</code>, <code>StringBuilder</code></td></tr>
+    <tr><td><a href="#ff-str-scan-in-loop"><code>count</code> / <code>in</code> / <code>indexOf</code> inside a loop</a></td><td>Each call scans the string</td><td>Doubling n quadruples the time</td><td>Count once, then look up</td></tr>
+    <tr><td><a href="#ff-str-26-slots">26-slot array on mixed input</a></td><td>Assumes lowercase; Python wraps negatives</td><td><code>"Z"</code> counted as <code>'t'</code></td><td>Map, or validate first</td></tr>
+    <tr><td><a href="#ff-str-cheap-signature">Sum, XOR or set as anagram key</a></td><td>Different counts collide</td><td><code>"ad"</code> vs <code>"bc"</code></td><td>Full counts</td></tr>
+    <tr><td><a href="#ff-str-odd-centres">Odd centres only</a></td><td>Even palindromes centre between letters</td><td><code>"abba"</code> → 1</td><td>All 2n − 1 centres</td></tr>
+    <tr><td><a href="#ff-str-lcs-reverse">Longest common substring with reverse(s)</a></td><td>Reduction holds one way only</td><td><code>"abcdba"</code> → <code>"ab"</code></td><td>Expand around centres</td></tr>
+    <tr><td><a href="#ff-str-skip-matched">Skip all matched characters on mismatch</a></td><td>Matches can start inside a border</td><td><code>"aab"</code> in <code>"aaab"</code> → missed</td><td>KMP fallback via π</td></tr>
+    <tr><td><a href="#ff-str-regex-literal">Regex for a literal search</a></td><td>Metacharacters change meaning</td><td><code>"a.c"</code> matches <code>"abc"</code></td><td><code>in</code>, <code>find</code>, or escape</td></tr>
+    <tr><td><a href="#ff-str-hash-no-verify">Trusting equal hashes</a></td><td>Collisions are easy with a fixed base</td><td><code>"Aa"</code> vs <code>"BB"</code></td><td>Verify every hit</td></tr>
+    <tr><td><a href="#ff-str-birthday">One ~10<sup>9</sup> modulus over all windows</a></td><td>Birthday paradox: n²/(2M)</td><td>n = 30,000: ≈ 0.45 per length</td><td>Verify, or two moduli</td></tr>
+    <tr><td><a href="#ff-str-z-no-sep">Z on <code>p + t</code> without a separator</a></td><td>Matches run across the join</td><td><code>"aa"</code> in <code>"aaa"</code></td><td>Separator, scan t only</td></tr>
+    <tr><td><a href="#ff-str-greedy-lcs">Is Subsequence greedy for LCS</a></td><td>Early matches block better ones</td><td><code>"cab"</code>, <code>"abc"</code> → 1, not 2</td><td>dp[i][j]</td></tr>
+    <tr><td><a href="#ff-str-greedy-wordbreak">Longest word first for Word Break</a></td><td>Remainder may be unsplittable</td><td><code>"abcd"</code>, [ab, abc, cd]</td><td>dp[i]</td></tr>
+    <tr><td><a href="#ff-str-eval"><code>eval</code> as a parser</a></td><td>Runs the host language</td><td><code>eval("7/2")</code> = 3.5; arbitrary code</td><td>Recursive descent</td></tr>
+    <tr><td><a href="#ff-str-bracket-counters">A counter per bracket type</a></td><td>Counts ignore order</td><td><code>"([)]"</code> accepted</td><td>Stack</td></tr>
+    <tr><td><a href="#ff-str-lazy-fix">Lazy quantifiers as a ReDoS fix</a></td><td>Same splits, different order</td><td><code>(a+?)+?b</code> still doubles per char</td><td>Unambiguous or possessive pattern</td></tr>
+    <tr><td><a href="#ff-str-regex-nested">Regex for nested brackets</a></td><td>No stack, fixed depth</td><td><code>"(a(b(c)))"</code> rejected</td><td>Stack or parser</td></tr>
+    <tr><td><a href="#ff-str-reverse"><code>s[::-1]</code> on user text</a></td><td>Reverses code points, not graphemes</td><td>Decomposed “noël” → diaeresis on l</td><td>Reverse graphemes</td></tr>
+    <tr><td><a href="#ff-str-length-limit"><code>length()</code> for “N characters”</a></td><td>Code units ≠ graphemes ≠ bytes</td><td><code>"👍".length()</code> = 2</td><td>Choose the unit per layer</td></tr>
+    <tr><td><a href="#ff-str-lower-compare"><code>lower()</code> to compare</a></td><td>Case mapping is not one-to-one</td><td>“Straße” vs “STRASSE”</td><td><code>casefold()</code>, <code>Locale.ROOT</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="transfer">Same ideas at work</h2>
+
+<h3 id="logs">Log parsing</h3>
+
+<p>Your CloudWatch logs and Kinesis records are strings that some program has to take apart. The string techniques above map directly:</p>
+<ul>
+  <li><strong>Tokenise, do not regex everything.</strong> A line like <code>2026-10-30T09:12:01Z INFO order=123 status=PAID latency_ms=84</code> is a timestamp, a level and key-value pairs. Split on the first two spaces, then split each pair on its <em>first</em> <code>=</code> (<code>split("=", 1)</code> in Python, <code>split("=", 2)</code> in Java). Values containing <code>=</code> survive, and the cost is linear with no backtracking.</li>
+  <li><strong>Prefer structured logs.</strong> If you control the writer, emit JSON lines and parse them with a JSON parser. The best parser is the one you did not write.</li>
+  <li><strong>Watch the costs in loops.</strong> Building output with <code>+=</code>, slicing substrings per token, and compiling a regex inside the loop are the three usual reasons a log-processing Lambda is ten times slower than it should be. In Python, compile patterns once at module level; in Java, keep <code>Pattern</code> objects in <code>static final</code> fields (a <code>Pattern</code> is thread-safe; a <code>Matcher</code> is not).</li>
+  <li><strong>Bytes versus characters at the boundary.</strong> Kinesis records and Lambda payloads are bytes. Decode once at the edge with an explicit charset (<code>StandardCharsets.UTF_8</code>, <code>.decode("utf-8")</code>), never with the platform default, and decide what happens to invalid bytes (reject, or replace and count).</li>
+</ul>
+
+<h3 id="search">Search</h3>
+
+<p>KMP and Rabin–Karp find a pattern in one text. Search engines answer “which of a billion documents contain these words?”, and they never scan the documents at query time. They build an <strong>inverted index</strong> ahead of time: a map from each term to the list of documents containing it, after tokenising and normalising (lower-casing, Unicode normalisation, sometimes stemming). Substring search inside words uses <strong>n-gram indexes</strong>: PostgreSQL’s <code>pg_trgm</code> indexes every three-character sequence, so <code>LIKE '%olar%'</code> can use an index instead of a full scan. Autocomplete uses tries or sorted term lists. These are the <a href="sys-structures.html">data structures inside real systems</a>; the string-level lesson is that preprocessing the text once beats searching it many times.</p>
+
+<h3 id="diffing">Diffing</h3>
+
+<p><code>git diff</code> and code review tools compute a shortest edit script between two files, treated as sequences of lines. That is the longest-common-subsequence family from <a href="dsa-dp.html">dynamic programming</a>, made fast in practice by Eugene Myers’ O(ND) algorithm (1986), where D is the number of differences: nearly identical files diff almost in linear time. When a diff looks strange (a moved function shown as a giant delete and insert), that is the algorithm minimising edits, not understanding code; git’s <code>--patience</code> and <code>--histogram</code> options use different heuristics that often read better for code.</p>
+
+<h3 id="validation">Input validation</h3>
+
+<p>Everything on this page is input validation in disguise. A checklist for any field that comes from outside:</p>
+<ol>
+  <li><strong>Limit the length first</strong>, in the unit that matters (bytes for storage, graphemes for the UI). Every other check is cheaper and safer on bounded input.</li>
+  <li><strong>Decode and normalise</strong> (UTF-8, then NFC, case-fold if it is an identifier) before comparing, hashing or checking uniqueness. Otherwise two visually identical usernames can both be registered.</li>
+  <li><strong>Allow-list, do not block-list.</strong> Describe what is valid (a grammar, a character class, a length range) instead of trying to enumerate what is dangerous.</li>
+  <li><strong>Use a parser or a linear-time check</strong>, never <code>eval</code>, and never a backtracking regex with ambiguous quantifiers on unbounded input.</li>
+  <li><strong>Reject rather than silently fix.</strong> Silent truncation and silent character stripping turn validation bugs into data-corruption bugs.</li>
+</ol>
+
+<aside class="callout call">
+  <p class="callout-title" data-icon="☎">On a call</p>
+  <p>When someone reports “text looks wrong” (garbled characters, a name cut short, two records that should match but do not, a validator that sometimes takes forever), run three questions out loud: <em>Which unit is each layer counting?</em> <em>Is the text normalised before it is compared?</em> <em>Is there a regex on the path, and is its input bounded?</em> Between them they cover most string incidents, and each points to a cheap test: print the byte length and code points of the failing value, compare its NFC form, time the regex on it.</p>
+</aside>
+
+<div class="script">
+  <div class="line before"><div class="who">Before</div><p>“I think it’s some kind of encoding issue. Unicode is tricky. Maybe we should switch the column to a different charset?”</p></div>
+  <div class="line after"><div class="who">After</div><p>“The name is under 30 characters on screen but over 80 bytes in UTF-8, because Tamil takes three bytes per code point and the emoji takes four, and the column limit is 64 bytes. The API counts Java <code>length()</code>, which is neither. So the UI accepts it and the database layer truncates it. Fix: validate in bytes at the API and show a clear error. I can have a patch and a test with that exact name today.”</p></div>
+</div>
+
+<h2 id="practice">Practice</h2>
+
+<aside class="callout drill">
+  <p class="callout-title" data-icon="✓">Drill: write the four templates cold</p>
+  <p>Once a week for three weeks, on a blank file, write from memory in your weaker language: the anagram window with an <code>off</code> counter, expand-around-centre, the prefix function, and a three-level recursive-descent parser. Then paste in the randomised test from this page and run it. Time yourself; the goal is under ten minutes for all four with no bug. Templates you can write cold are templates you can adapt on a call.</p>
+</aside>
+
+<ul class="checklist" data-key="dsa-strings-practice">
+  <li data-id="lc242"><a href="https://leetcode.com/problems/valid-anagram/">242. Valid Anagram</a> <span class="diff e">Easy</span> <span class="ci-meta">Count array vs Counter; what changes if the input is Unicode?</span></li>
+  <li data-id="lc125"><a href="https://leetcode.com/problems/valid-palindrome/">125. Valid Palindrome</a> <span class="diff e">Easy</span> <span class="ci-meta">Two pointers that skip non-alphanumerics.</span></li>
+  <li data-id="lc680"><a href="https://leetcode.com/problems/valid-palindrome-ii/">680. Valid Palindrome II</a> <span class="diff e">Easy</span> <span class="ci-meta">At the first mismatch, branch twice; never more.</span></li>
+  <li data-id="lc28"><a href="https://leetcode.com/problems/find-the-index-of-the-first-occurrence-in-a-string/">28. Find the Index of the First Occurrence in a String</a> <span class="diff e">Easy</span> <span class="ci-meta">Write KMP here, then compare with the built-in.</span></li>
+  <li data-id="lc20"><a href="https://leetcode.com/problems/valid-parentheses/">20. Valid Parentheses</a> <span class="diff e">Easy</span> <span class="ci-meta">The smallest parser: a stack of expected closers.</span></li>
+  <li data-id="lc49"><a href="https://leetcode.com/problems/group-anagrams/">49. Group Anagrams</a> <span class="diff m">Medium</span> <span class="ci-meta">Canonical form as the hash key.</span></li>
+  <li data-id="lc438"><a href="https://leetcode.com/problems/find-all-anagrams-in-a-string/">438. Find All Anagrams in a String</a> <span class="diff m">Medium</span> <span class="ci-meta">Fixed window, diff array, off counter.</span></li>
+  <li data-id="lc567"><a href="https://leetcode.com/problems/permutation-in-string/">567. Permutation in String</a> <span class="diff m">Medium</span> <span class="ci-meta">Same template, return at the first match.</span></li>
+  <li data-id="lc3"><a href="https://leetcode.com/problems/longest-substring-without-repeating-characters/">3. Longest Substring Without Repeating Characters</a> <span class="diff m">Medium</span> <span class="ci-meta">Variable window; store last index per character to jump left.</span></li>
+  <li data-id="lc5"><a href="https://leetcode.com/problems/longest-palindromic-substring/">5. Longest Palindromic Substring</a> <span class="diff m">Medium</span> <span class="ci-meta">2n − 1 centres, half-open bounds.</span></li>
+  <li data-id="lc647"><a href="https://leetcode.com/problems/palindromic-substrings/">647. Palindromic Substrings</a> <span class="diff m">Medium</span> <span class="ci-meta">Count expansion steps.</span></li>
+  <li data-id="lc459"><a href="https://leetcode.com/problems/repeated-substring-pattern/">459. Repeated Substring Pattern</a> <span class="diff e">Easy</span> <span class="ci-meta">Period = n − π[n−1]; also try the (s+s)[1:-1] trick and prove it.</span></li>
+  <li data-id="lc187"><a href="https://leetcode.com/problems/repeated-dna-sequences/">187. Repeated DNA Sequences</a> <span class="diff m">Medium</span> <span class="ci-meta">Rolling 20-bit mask: a perfect hash.</span></li>
+  <li data-id="lc227"><a href="https://leetcode.com/problems/basic-calculator-ii/">227. Basic Calculator II</a> <span class="diff m">Medium</span> <span class="ci-meta">Two precedence levels; truncating division.</span></li>
+  <li data-id="lc394"><a href="https://leetcode.com/problems/decode-string/">394. Decode String</a> <span class="diff m">Medium</span> <span class="ci-meta">Recursive descent on k[...] or two stacks.</span></li>
+  <li data-id="lc8"><a href="https://leetcode.com/problems/string-to-integer-atoi/">8. String to Integer (atoi)</a> <span class="diff m">Medium</span> <span class="ci-meta">A tiny tokeniser with overflow clamping: list edge cases first.</span></li>
+  <li data-id="lc165"><a href="https://leetcode.com/problems/compare-version-numbers/">165. Compare Version Numbers</a> <span class="diff m">Medium</span> <span class="ci-meta">Tokenise on dots; missing parts are zero.</span></li>
+  <li data-id="lc468"><a href="https://leetcode.com/problems/validate-ip-address/">468. Validate IP Address</a> <span class="diff m">Medium</span> <span class="ci-meta">Allow-list validation without a regex.</span></li>
+  <li data-id="lc76"><a href="https://leetcode.com/problems/minimum-window-substring/">76. Minimum Window Substring</a> <span class="diff h">Hard</span> <span class="ci-meta">Variable window with a “missing” counter, cousin of off.</span></li>
+  <li data-id="lc214"><a href="https://leetcode.com/problems/shortest-palindrome/">214. Shortest Palindrome</a> <span class="diff h">Hard</span> <span class="ci-meta">π of s + "#" + reverse(s); explain the separator.</span></li>
+  <li data-id="lc1392"><a href="https://leetcode.com/problems/longest-happy-prefix/">1392. Longest Happy Prefix</a> <span class="diff h">Hard</span> <span class="ci-meta">It is π[n−1]. Also solve with a rolling hash.</span></li>
+  <li data-id="lc1044"><a href="https://leetcode.com/problems/longest-duplicate-substring/">1044. Longest Duplicate Substring</a> <span class="diff h">Hard</span> <span class="ci-meta">Binary search on length plus rolling hash; verify hits.</span></li>
+  <li data-id="lc224"><a href="https://leetcode.com/problems/basic-calculator/">224. Basic Calculator</a> <span class="diff h">Hard</span> <span class="ci-meta">Parentheses and unary minus: the full recursive descent.</span></li>
+  <li data-id="lc10"><a href="https://leetcode.com/problems/regular-expression-matching/">10. Regular Expression Matching</a> <span class="diff h">Hard</span> <span class="ci-meta">DP over (i, j): why it cannot blow up like a backtracking engine.</span></li>
+</ul>
+
+<div class="quiz" data-title="Check yourself">
+  <div class="quiz-q">
+    <p class="quiz-prompt">A Java service builds a 1 MB report with <code>report += line</code> inside a loop over 10,000 lines. What is the main cost?</p>
+    <ol class="quiz-options">
+      <li>Nothing; the JIT optimises it away.</li>
+      <li data-correct>Each iteration copies the whole report so far, so total copying grows quadratically with the report size.</li>
+      <li>Garbage collection of the line strings.</li>
+      <li>UTF-16 encoding overhead.</li>
+    </ol>
+    <p class="quiz-explain">Strings are immutable, so every <code>+=</code> creates a new string containing everything so far. Summed over the loop that is about L²/2 character copies for a final length L. A <code>StringBuilder</code> (or <code>"".join</code> in Python) makes it linear.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In the anagram window, what does the integer <code>off</code> represent?</p>
+    <ol class="quiz-options">
+      <li>The number of characters in the window.</li>
+      <li>The offset of the window from the start of the string.</li>
+      <li data-correct>The number of letters whose count in the window differs from their count in the pattern.</li>
+      <li>The number of matches found so far.</li>
+    </ol>
+    <p class="quiz-explain">The window is an anagram exactly when no letter is unbalanced, that is, when <code>off == 0</code>. Maintaining that one number makes each slide O(1) and avoids comparing whole count tables.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">What is π for the pattern <code>aabaaa</code>?</p>
+    <ol class="quiz-options">
+      <li><code>[0, 1, 0, 1, 2, 3]</code></li>
+      <li data-correct><code>[0, 1, 0, 1, 2, 2]</code></li>
+      <li><code>[0, 0, 0, 1, 2, 2]</code></li>
+      <li><code>[0, 1, 0, 1, 1, 2]</code></li>
+    </ol>
+    <p class="quiz-explain">At the last position the candidate border <code>aab</code> fails (<code>b ≠ a</code>), so fall back to π[1] = 1, compare <code>p[1] = a</code> with <code>a</code>: match, giving 2. The longest border of <code>aabaaa</code> is <code>aa</code>. Falling back through borders, rather than restarting at zero, is the whole algorithm.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Rabin–Karp reports a hash match. What must happen next for the algorithm to be always correct?</p>
+    <ol class="quiz-options">
+      <li>Nothing: equal hashes mean equal strings.</li>
+      <li>Recompute the hash with a second base.</li>
+      <li data-correct>Compare the actual characters of the window and the pattern.</li>
+      <li>Skip ahead by the pattern length.</li>
+    </ol>
+    <p class="quiz-explain">Different strings can share a hash. Verifying each hit makes the algorithm always correct, and with a random base the expected number of false alarms is tiny, so verification costs almost nothing on average.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Which regex is most likely to cause catastrophic backtracking on a long input that does not match?</p>
+    <ol class="quiz-options">
+      <li><code>^[a-z0-9-]{1,63}$</code></li>
+      <li><code>^\d{4}-\d{2}-\d{2}$</code></li>
+      <li data-correct><code>^(\w+\s?)*$</code></li>
+      <li><code>^[^=]*=.*$</code></li>
+    </ol>
+    <p class="quiz-explain"><code>(\w+\s?)*</code> nests a quantifier inside another, and because <code>\s?</code> is optional, a run of word characters can be split into groups in exponentially many ways; on a long word followed by a character that cannot match, a backtracking engine tries them all (we measured this shape doubling per character in Python). The others have exactly one way to match each input; <code>[^=]*=</code> is the safe rewrite of <code>.*=</code>.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">In Java, <code>"👍".length()</code> (one thumbs-up emoji) returns:</p>
+    <ol class="quiz-options">
+      <li>1</li>
+      <li data-correct>2</li>
+      <li>4</li>
+      <li>It depends on the default charset.</li>
+    </ol>
+    <p class="quiz-explain">Java strings are sequences of UTF-16 code units, and the emoji is above U+FFFF, so it needs a surrogate pair. <code>codePointCount</code> gives 1, UTF-8 encoding gives 4 bytes, Python’s <code>len</code> gives 1. Four different numbers for one visible character.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Two usernames look identical on screen, but your uniqueness check lets both register. The most likely cause:</p>
+    <ol class="quiz-options">
+      <li>A hash collision in the database index.</li>
+      <li data-correct>They use different Unicode forms (for example composed and decomposed accents), and the check compares without normalising.</li>
+      <li>One of them has a trailing newline.</li>
+      <li>UTF-8 versus UTF-16 storage.</li>
+    </ol>
+    <p class="quiz-explain">U+00E9 and e + U+0301 render the same and compare different. Normalise (NFC, or NFKC plus case-folding for identifiers) before checking uniqueness. A trailing newline is possible too, which is why you also trim and validate the character set.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Why does a recursive-descent parser get operator precedence right without a precedence table?</p>
+    <ol class="quiz-options">
+      <li>It evaluates right to left.</li>
+      <li data-correct>Each precedence level is a separate function that builds its operands by calling the next tighter level, so tighter operators are always grouped first.</li>
+      <li>It sorts the operators before evaluating.</li>
+      <li>It uses Python’s or Java’s built-in precedence.</li>
+    </ol>
+    <p class="quiz-explain"><code>expr</code> joins terms, <code>term</code> joins factors. By the time <code>expr</code> sees a <code>+</code>, every <code>*</code> on either side has already been consumed by <code>term</code>. Precedence is encoded in the call structure.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">Longest Duplicate Substring, n = 30,000. For each candidate length, the code puts every window’s rolling hash (one random base, modulus 10<sup>9</sup> + 7) into a set and declares a duplicate as soon as a hash repeats. Why can this return a wrong answer even though a single comparison collides with probability about 10<sup>−6</sup>?</p>
+    <ol class="quiz-options">
+      <li>Because the base is random.</li>
+      <li>Because binary search on length is not valid for this problem.</li>
+      <li data-correct>Because the set compares every pair of windows, about n²/2 pairs, so expected false collisions per length are about n²/(2M) ≈ 0.45.</li>
+      <li>Because Python’s <code>%</code> can return negative values.</li>
+    </ol>
+    <p class="quiz-explain">This is the birthday paradox. A per-comparison bound is safe when you compare one pattern with the text; it is not safe when every window is compared with every other. Verify claimed duplicates by comparing characters, or use two moduli. Binary search on length is valid (a repeat of length L implies one of length L − 1), and Python’s <code>%</code> is non-negative for a positive modulus.</p>
+  </div>
+  <div class="quiz-q">
+    <p class="quiz-prompt">A teammate computes the longest common subsequence of two strings by walking a pointer through b and matching each character of a at its earliest remaining occurrence, the same loop that solves Is Subsequence. Which pair breaks it?</p>
+    <ol class="quiz-options">
+      <li>a = <code>"abc"</code>, b = <code>"abc"</code></li>
+      <li>a = <code>"ace"</code>, b = <code>"abcde"</code></li>
+      <li data-correct>a = <code>"cab"</code>, b = <code>"abc"</code></li>
+      <li>a = <code>""</code>, b = <code>"abc"</code></li>
+    </ol>
+    <p class="quiz-explain">Greedy matches <code>c</code> to the last character of b, after which nothing is left: answer 1. Skipping <code>c</code> gives <code>"ab"</code>, length 2. Greedy is safe for Is Subsequence because every character of a must match; LCS lets you skip, so an early match can be a bad trade. The other pairs have a as a subsequence of b, where greedy happens to be right.</p>
+  </div>
+</div>
+
+<section class="takeaways">
+  <h2 id="carry">Carry this</h2>
+  <ol>
+    <li>Ask two questions first: what is the alphabet, and what does “character” mean here (byte, code unit, code point, grapheme)?</li>
+    <li>Never build strings with <code>+=</code> in a loop: <code>StringBuilder</code> in Java, <code>"".join</code> in Python. Pass indices instead of slicing in hot loops.</li>
+    <li>Anagram or permutation in a window: fixed window, difference counts, one <code>off</code> counter.</li>
+    <li>Palindromes: try all 2n − 1 centres and expand. DP only for subsequences.</li>
+    <li>Pattern search and periods: the prefix function. On a mismatch, fall back to the longest border; the fuel-gauge argument makes it linear.</li>
+    <li>Many substring comparisons: rolling hash with a random base, and verify every hit.</li>
+    <li>Expressions and nested formats: tokenise, then one function per precedence level. Never <code>eval</code>.</li>
+    <li>Regex on untrusted input: bound the length, remove ambiguous quantifiers, prefer a linear-time engine, roll out gradually.</li>
+    <li>Normalise before comparing, count bytes for storage, and use <code>Locale.ROOT</code> for identifiers.</li>
+  </ol>
+</section>
+
+<h2 id="deeper">Go deeper</h2>
+<ul>
+  <li>Dan Gusfield, <em>Algorithms on Strings, Trees, and Sequences</em> (1997). The reference for the Z-function, KMP, suffix trees and their relatives. Read chapters 1–2 for the Z-function view of matching.</li>
+  <li>Russ Cox, “Regular Expression Matching Can Be Simple And Fast” (2007), and its follow-ups. Why backtracking engines blow up and how Thompson’s construction avoids it.</li>
+  <li>Cloudflare, “Details of the Cloudflare outage on July 2, 2019”. A model post-mortem, with the regex backtracking explained step by step.</li>
+  <li>Joel Spolsky, “The Absolute Minimum Every Software Developer Absolutely, Positively Must Know About Unicode and Character Sets (No Excuses!)” (2003). Old, short, still the best on-ramp; then read the Unicode Standard Annex #29 on text segmentation when you need graphemes.</li>
+  <li>Next in this guide: <a href="dsa-ladder.html">The problem ladder</a>, to put all of Part 2 into a sequenced practice plan.</li>
+</ul>
+
+</article>
+</body>
+</html>
