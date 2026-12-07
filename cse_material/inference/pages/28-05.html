@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Add a Paged KV Allocator — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="28-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>28 Build a Mini Inference Engine</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~4 min read · 899 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">28.05</span>
+          </div>
+          <h1>Add a Paged KV Allocator</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A second request arrives while the first is still generating. Waiting for an entire static batch to finish leaves capacity unused when some requests end early. Continuous admission lets new work enter as resources become available, but it also makes fairness and terminal cleanup part of the engine loop.</p><p class="ie-markdown-paragraph">Implement the checkpoint scheduler in your working copy. It uses a bounded active set, a waiting deque and a round-robin token-work budget. The unit of scheduling is one consumed fixture position; an integer tick is a loop iteration, not a duration or GPU kernel.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Admission and work</h2><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">submit</code> validates a request, reserves a unique ID and appends the request to waiting. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">tick</code> admits waiting requests while active slots are available, then takes the next active request for one position of work. An unfinished request returns to the tail of the active deque.</p><p class="ie-markdown-paragraph">A prompt position advances prefill without necessarily producing an output event. Once the prompt is consumed, the runner returns next-token scores. A later decode step consumes the previous output before selecting another token, following the generation contract already verified.</p><p class="ie-markdown-paragraph">Keep token-work budget and active-request limit as separate controls. The budget limits consumed positions per tick, while the active limit bounds admitted request state. Raising one does not automatically create capacity in the other, and neither guarantees enough physical pages.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A delayed arrival</h2><p class="ie-markdown-paragraph">The constructed example uses a one-position budget and one active slot. A arrives first; B is submitted after the initial tick. Predict whether B can displace A immediately under this particular policy.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>admission_demo.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># admission_demo.py: constructed arrivals and integer scheduler ticks</span>
+<span class="ie-syntax-keyword">from</span> mini_engine <span class="ie-syntax-keyword">import</span> Engine
+engine=Engine(token_budget=<span class="ie-syntax-number">1</span>,max_active=<span class="ie-syntax-number">1</span>)
+engine.submit(<span class="ie-syntax-string">'A'</span>,[<span class="ie-syntax-number">1</span>,<span class="ie-syntax-number">2</span>,<span class="ie-syntax-number">3</span>],<span class="ie-syntax-number">2</span>)
+engine.tick()
+engine.submit(<span class="ie-syntax-string">'B'</span>,[<span class="ie-syntax-number">7</span>],<span class="ie-syntax-number">4</span>)
+engine.run()
+<span class="ie-syntax-keyword">for</span> name <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'A'</span>,<span class="ie-syntax-string">'B'</span>):
+    row=engine.results[name]
+    print(name,<span class="ie-syntax-string">'finish_tick'</span>,row[<span class="ie-syntax-string">'tick'</span>],<span class="ie-syntax-string">'reason'</span>,row[<span class="ie-syntax-string">'reason'</span>],<span class="ie-syntax-string">'output'</span>,row[<span class="ie-syntax-string">'output'</span>])
+print(<span class="ie-syntax-string">'ticks_are_scheduler_steps_not_milliseconds'</span>)</code></pre><pre class="ie-code-output">A finish_tick 4 reason length output [2, 2]
+B finish_tick 5 reason eos output [7]
+ticks_are_scheduler_steps_not_milliseconds</pre></figure><p class="ie-markdown-paragraph">A finishes at tick four after consuming its three prompt positions and one generated continuation. B then consumes its one-position prompt and generates EOS at tick five. Its earlier submission does not override the one-active-request admission limit.</p><p class="ie-markdown-paragraph">Those ticks describe deterministic work ordering. The CPU time of a position depends on context length and implementation, so five ticks are not five milliseconds. Retain actual elapsed time separately if the next experiment concerns latency.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Terminal transitions</h2><p class="ie-markdown-paragraph">The scheduler records complete, failed or cancelled states under the logical request ID. Completion includes a reason such as EOS or output length. The runner is released before the request leaves the active ownership set, preserving the resource contract across outcomes.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Transition</th><th>Required state change</th><th>Recovery check</th></tr></thead><tbody><tr><td>Waiting to active</td><td>Attach a request-owned runner</td><td>Correct prefix and consumed length</td></tr><tr><td>Active to active</td><td>Append one position and preserve identity</td><td>Work budget decreases once</td></tr><tr><td>Active to complete</td><td>Record output and stop reason, release ownership</td><td>No further token events</td></tr><tr><td>Waiting/active to cancelled</td><td>Remove from its queue and release if allocated</td><td>Repeated cancellation changes nothing</td></tr><tr><td>Allocation failure to failed</td><td>Retain partial outcome and release owned state</td><td>Other requests can continue</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The reference scheduler fails a request on unrecoverable fixture page exhaustion instead of implementing production preemption. Preserve that explicit limitation. Calling every memory-pressure response recomputation would describe an algorithm this mini engine does not implement.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Fairness and batching limits</h2><p class="ie-markdown-paragraph">Round-robin position assignment is simple to inspect, but positions can have different costs. A long-context attention step can take more CPU work than an early prompt append. Equal turns therefore do not establish equal wall-clock service or a latency SLO.</p><p class="ie-markdown-paragraph">The serial fixture also does not coalesce its selected rows into one device call. It teaches continuous admission and ownership while leaving vectorized execution to an extension. When adding a device batch, preserve the same budget and result mapping rather than changing scheduling and numerical semantics together.</p><p class="ie-markdown-paragraph">In a controlled comparison, keep prompts, arrival ticks, output limits and page capacity fixed while changing one scheduler control. Record completion steps, actual timings and failed/cancelled outcomes separately. A higher admission limit can improve overlap or cause more memory failures, depending on the workload.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: change admission</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Keep the example's one-position budget but allow two active requests. At which tick can B first run after its submission, under the checkpoint's deque order?</li><li class="ie-markdown-paragraph">Cancel A while it is active, then cancel A again. What should the second call change, and which resource invariant must the first call preserve?</li><li class="ie-markdown-paragraph">Two requests receive equal numbers of turns, but one has a much longer attention context. Does the policy establish equal wall-clock service?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">At tick two, A is already ahead in the active deque and takes the one available turn after B is admitted. B can run at tick three. This answer follows the checkpoint's exact queue order rather than a general guarantee for every continuous scheduler.</p><p class="ie-markdown-paragraph">The first cancellation removes A and releases its owned runner state while retaining one terminal result. A repeated cancellation should return no new transition and perform no second release. Double release would violate page ownership once the allocator is added.</p><p class="ie-markdown-paragraph">No. A turn counts a consumed position, whose attention work can vary with context length. Measure elapsed service and client outcomes under the workload before claiming fairness in time. Equal discrete turns are only the policy's stated allocation rule.</p></details></section></div></article><p class="py-8 text-sm text-muted-foreground" role="status">Loading lesson…</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="28-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Add Continuous Batching &amp; Scheduling</div></a>
+          <a class="nav-card" href="28-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Add Streaming &amp; an API</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

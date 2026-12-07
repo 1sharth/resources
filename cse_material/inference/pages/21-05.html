@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Measure Transfer Cost &amp; the Crossover Point — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="21-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>21 Prefill/Decode Disaggregation</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1167 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">21.05</span>
+          </div>
+          <h1>Measure Transfer Cost &amp; the Crossover Point</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A split run improves long prompts and slows short prompts. One average hides where the architecture changes from a cost to a benefit. Estimate the crossing point, then design measurements that can reject the estimate when queueing or transport behavior changes.</p><p class="ie-markdown-paragraph">The artifact is a crossover plot or table with its assumptions beside it. Start with logical KV bytes, measure effective movement and exposed waiting separately, then compare the saved colocated work with the new costs. Keep answer correctness and output length fixed across rows.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Payload and movement</h2><p class="ie-markdown-paragraph">The BF16 Llama cache uses 131,072 logical bytes per prompt token, as established in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the prefill, decode and memory module</a>. A 4,096-token prompt therefore has 512 MiB of logical KV across all layers. This counts both K and V, without weights, activations or transport metadata.</p><p class="ie-markdown-paragraph">Actual movement can include whole blocks, layout padding, repeated reads and protocol traffic. A local prefix hit can remove some required transfers. Obtain wire/device-copy bytes from the relevant transport or trace rather than calling the logical tensor size a network counter.</p><p class="ie-markdown-paragraph">Use bytes divided by measured transfer duration for effective bandwidth. State whether the duration includes registration, setup, synchronization or queueing. A link's advertised bit rate is only a hardware ceiling, and decimal GB/s differs from binary GiB/s.</p><p class="ie-markdown-paragraph">For the first-token budget, measure the exposed part of transfer. It may be shorter than the transfer operation when useful work overlaps, but that overlap must occur on the same request's critical path. Another request using the GPU does not make this request's dependency disappear.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A fitted model</h2><p class="ie-markdown-paragraph">For a narrow range of prompt lengths, suppose isolation saves 0.008 ms of colocated work per input token. Suppose the split path adds 10 ms of queue/dispatch delay and 2 ms of transfer startup. Choose effective bandwidth of 25 GB/s for arithmetic, with no overlap.</p><p class="ie-markdown-paragraph">The saved-time slope must exceed the transfer-time slope before a longer prompt can recover the fixed costs. Under those assumptions, divide the fixed cost by the difference between slopes to estimate the crossing length. The following program executes that calculation.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>crossover.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># crossover.py: constructed linear latency model, milliseconds</span>
+bytes_per_token = <span class="ie-syntax-number">131072</span>
+bandwidth = 25e9  <span class="ie-syntax-comment"># effective bytes/s, chosen for arithmetic</span>
+startup_ms = <span class="ie-syntax-number">2</span>
+queue_penalty_ms = <span class="ie-syntax-number">10</span>
+saved_ms_per_token = <span class="ie-syntax-number">0.008</span>
+wire_ms_per_token = <span class="ie-syntax-number">1000</span> * bytes_per_token / bandwidth
+threshold = (startup_ms + queue_penalty_ms) / (saved_ms_per_token - wire_ms_per_token)
+print(<span class="ie-syntax-string">"transfer_ms_per_token"</span>, f<span class="ie-syntax-string">"{wire_ms_per_token:.8f}"</span>)
+print(<span class="ie-syntax-string">"crossover_prompt_tokens"</span>, f<span class="ie-syntax-string">"{threshold:.1f}"</span>)
+print(<span class="ie-syntax-string">"prompt payload_MiB transfer_ms net_first_token_gain_ms"</span>)
+<span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">2048</span>, <span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">8192</span>):
+    transfer = startup_ms + n * wire_ms_per_token
+    gain = n * saved_ms_per_token - queue_penalty_ms - transfer
+    print(n, f<span class="ie-syntax-string">"{n * bytes_per_token / 2**20:.0f}"</span>,
+          f<span class="ie-syntax-string">"{transfer:.3f}"</span>, f<span class="ie-syntax-string">"{gain:.3f}"</span>)</code></pre><pre class="ie-code-output">transfer_ms_per_token 0.00524288
+crossover_prompt_tokens 4352.4
+prompt payload_MiB transfer_ms net_first_token_gain_ms
+2048 256 12.737 -6.353
+4096 512 23.475 -0.707
+8192 1024 44.950 10.586</pre></figure><p class="ie-markdown-paragraph">The constructed model crosses near 4,352 tokens. Below that point its fixed costs and bytes dominate the savings. The 8,192-token arithmetic row is a model projection; the worker lab's 8,192-position ceiling also includes output, so that prompt cannot be submitted with a 64-token continuation under the default configuration.</p><p class="ie-markdown-paragraph">The linear saved-time assumption is local. Attention cost, batching, cache reuse and queueing can change with length, so a crossing fitted around 4K need not predict 64K. Negative slope difference means no positive crossing in this model, rather than an infinitely useful long-prompt regime.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Measurement rows</h2><p class="ie-markdown-paragraph">Use the exact 2K and 4K workload shapes from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-02.html" data-discover="true">the prefill and decode resource needs lesson</a>, then add valid lengths near a suspected crossing. Keep the total context within the configured model limit. Repeat with the same output lengths and arrival trace on the split pair and two colocated replicas.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Quantity</th><th>Collection boundary</th><th>Interpretation</th></tr></thead><tbody><tr><td>Logical KV bytes</td><td>Model geometry times actual prompt positions</td><td>Payload estimate</td></tr><tr><td>Transport bytes and transfer interval</td><td>Connector/transport trace</td><td>Effective movement rate at that boundary</td></tr><tr><td>D submission to first output</td><td>Client record</td><td>Upper envelope containing several costs</td></tr><tr><td>Split minus colocated TTFT</td><td>Matched unprofiled runs</td><td>User-visible first-output change</td></tr><tr><td>Requests meeting both goals</td><td>Full submission window</td><td>Service benefit including failures</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Do not subtract a standalone prefill time from a mixed-load first-token time and call the difference transfer. The mixed run contains different queues and interference. Use request-level evidence to attribute components, then use the unprofiled full path to decide whether they matter to the user.</p><p class="ie-markdown-paragraph">First measure with one caller to reduce queue effects. Then repeat at the project's fixed offered arrival rate. If the crossing moves under load, retain both curves and explain which queue or resource changed instead of replacing one with a supposedly universal threshold.</p><p class="ie-markdown-paragraph">If transport timing is unavailable, report client latency and logical payload only. That still answers whether the observed configuration helps users. It leaves the bandwidth and overlap explanation unverified, so the mechanism-evidence gate remains open.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A controlled change</h2><p class="ie-markdown-paragraph">An intervention should change one cause of movement cost. On hardware with an independently configurable local transport path, compare verified paths while holding model and workload constant. If the host does not support that control, vary prompt length and treat link behavior as observed rather than manipulated.</p><p class="ie-markdown-paragraph">Avoid adding arbitrary sleep and calling the result a network benchmark. A delay can test the arithmetic or a routing policy, but it does not reproduce contention, packet behavior or device transfer. Label such a run as a simulator and keep it out of measured bandwidth claims.</p><p class="ie-markdown-paragraph">Correctness can fail even when a timing curve improves. Compare the exact prompt IDs and greedy output IDs, then inspect a fixed answer-quality rubric. If output changes, preserve both records and investigate before accepting a faster configuration.</p><p class="ie-markdown-paragraph">The crossover applies to a particular objective. Lower TTFT can coexist with worse decode spacing or lower total goodput. State which objective determines routing and retain the others as constraints.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: test the crossing</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Halve effective bandwidth to 12.5 GB/s while retaining the constructed saved-time slope. Is there a positive prompt length that recovers the fixed costs in this linear model?</li><li class="ie-markdown-paragraph">Restore 25 GB/s and suppose a trace proves that half the byte-transfer duration overlaps useful work on this request. Startup and queue penalty remain fully exposed. Estimate the new crossing.</li><li class="ie-markdown-paragraph">A 4K row shows better successful-request TTFT but loses two of twenty submitted jobs. How should it appear in the architecture comparison?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Bandwidth answer.</strong> Transfer costs 0.01048576 ms/token, exceeding the 0.008 ms/token saving. With positive fixed costs, no positive length wins under these assumptions. Revisit the architecture or measured slopes rather than interpreting a negative threshold as a valid context size.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Overlap answer.</strong> The exposed byte slope becomes 0.00262144 ms/token. The crossing is about 2,231.1 tokens from <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">12 / (0.008 − 0.00262144)</code>. This conclusion requires the stated same-request overlap and leaves startup/queueing fully charged.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failure answer.</strong> Record an 18/20 completion rate and include the failed jobs in the goodput denominator. Keep successful timings as diagnostic evidence, but the row fails an all-completed acceptance contract. Repair or reduce load and collect another complete row before ranking it as an accepted improvement.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="21-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Transfer KV Between Workers</div></a>
+          <a class="nav-card" href="21-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Scale and Route Prefill/Decode Independently</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

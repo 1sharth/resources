@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Measure Long-Context Scaling — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-01" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1268 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.01</span>
+          </div>
+          <h1>Measure Long-Context Scaling</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A longer prompt can fail before the first token, delay the first token, or make every later token slower. Those outcomes require different evidence. This lesson produces a context sweep that keeps them separate: a capacity sheet, client timings at matched lengths, and a record of every refusal or failed request.</p><p class="ie-markdown-paragraph">Use the base Llama 3.1 8B model from the course, with its <a class="ie-link" href="https://huggingface.co/NousResearch/Meta-Llama-3.1-8B/blob/1f47e50cdbe801ad8a5174156ec3a0655108fb9f/config.json" target="_blank" rel="noreferrer">pinned mirror config</a>. It supports at most 131,072 positions. That limit includes the input and generated continuation; the model's advertised window does not reserve memory or demonstrate useful answers throughout that window.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Capacity before timing</h2><p class="ie-markdown-paragraph">The calculation from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-06.html" data-discover="true">the KV capacity lesson</a> charges 131,072 BF16 KV bytes per token across all 32 layers. Here the cache budget is an explicitly constructed 8 GiB, after weights, activations and workspace. A block contains 16 tokens, and every request may generate another 64 tokens.</p><p class="ie-markdown-paragraph">Budget the full continuation, round each request to whole blocks, then divide the available cache by that rounded cost. This is a conservative reservation exercise; actual schedulers allocate as requests grow. It is still useful for preventing a sweep from confusing insufficient capacity with poor performance.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>context_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># context_budget.py: constructed 8 GiB cache budget, not a GPU capture</span>
+<span class="ie-syntax-keyword">import</span> math
+
+budget = <span class="ie-syntax-number">8</span> * <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>
+bytes_per_token = <span class="ie-syntax-number">2</span> * <span class="ie-syntax-number">32</span> * <span class="ie-syntax-number">8</span> * <span class="ie-syntax-number">128</span> * <span class="ie-syntax-number">2</span>
+block = <span class="ie-syntax-number">16</span>
+output_tokens = <span class="ie-syntax-number">64</span>
+print(<span class="ie-syntax-string">"input peak_tokens KV_GiB max_resident_requests"</span>)
+<span class="ie-syntax-keyword">for</span> prompt <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">16384</span>, <span class="ie-syntax-number">32768</span>, <span class="ie-syntax-number">65536</span>):
+    peak = math.ceil((prompt + output_tokens) / block) * block
+    cost = peak * bytes_per_token
+    print(prompt, peak, f<span class="ie-syntax-string">"{cost / 2**30:.6f}"</span>, budget // cost)</code></pre><pre class="ie-code-output">input peak_tokens KV_GiB max_resident_requests
+4096 4160 0.507812 15
+16384 16448 2.007812 3
+32768 32832 4.007812 1
+65536 65600 8.007812 0</pre></figure><p class="ie-markdown-paragraph">The 65,536-token input already fills 8 GiB before generation. Its continuation makes the constructed budget insufficient. At 32,768 input tokens, two requests also exceed the budget once both continuations are included. Keep the output allowance visible when choosing concurrency.</p><p class="ie-markdown-paragraph">This table counts cache payload and block rounding. It excludes allocator overhead, temporary tensors and engine reservations. Verify the real server's startup capacity and backend before running; an 80 GB H100 does not give the application 80 GiB of usable KV storage.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A controlled sweep</h2><p class="ie-markdown-paragraph">Keep one model revision, BF16 weights/cache, one GPU layout, one attention backend, output length 64 and one caller throughout the first sweep. Keep the server context ceiling fixed across rows so changing prompt length does not also change engine initialization. Disable prefix reuse for this experiment, because a warm shared prefix would change the amount of prefill being measured.</p><p class="ie-markdown-paragraph">Use the server environment established in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="06-06.html" data-discover="true">the PyTorch and vLLM lab</a>, pinned to vLLM 0.11.0. In a local terminal on the learner's GPU host, start the following command only after the memory check. Set MODEL_DIR to a complete local snapshot of the pinned base-model revision, including tokenizer files; do not point it at a directory containing only config.json.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>serve_context.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># serve_context.sh: learner GPU command, source-checked, not executed here
+: "${MODEL_DIR:?Set MODEL_DIR to the pinned complete model snapshot}"
+vllm serve "$MODEL_DIR" --served-model-name context-base \
+      --host 127.0.0.1 --port 8000 --dtype bfloat16 \
+      --kv-cache-dtype auto --max-model-len 65600 \
+      --max-num-seqs 1 --max-num-batched-tokens 2048 \
+      --no-enable-prefix-caching --seed 0</code></pre></figure><p class="ie-markdown-paragraph">The 65,600-token ceiling permits the largest listed input plus the 64-token continuation. If startup refuses, retain the error and reduce the whole experiment's ceiling and input grid together. Recheck startup capacity and record the changed experiment. Increasing a context flag cannot supply missing memory.</p><p class="ie-markdown-paragraph">In a second terminal, issue one warmup at each length and then three repeats of eight requests. Each invocation below caps in-flight requests at one; the offered rate of infinity means the next queued benchmark job starts as soon as the slot becomes free. It does not describe a Poisson arrival experiment or many concurrent callers.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>sweep_context.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># sweep_context.sh: run against the ready local server above
+set -eu
+: "${MODEL_DIR:?Use the same pinned model/tokenizer snapshot}"
+mkdir context-sweep
+for n in 4096 16384 32768 65536; do
+  for repeat in warmup 1 2 3; do
+    count=8
+    if [ "$repeat" = warmup ]; then count=1; fi
+    vllm bench serve --backend vllm --base-url http://127.0.0.1:8000 \
+      --model context-base --tokenizer "$MODEL_DIR" \
+      --dataset-name random --random-input-len "$n" \
+      --random-output-len 64 --random-range-ratio 0 \
+      --num-prompts "$count" --max-concurrency 1 --request-rate inf \
+      --ignore-eos --seed 0 --save-result --save-detailed \
+      --result-dir context-sweep --result-filename "$n-$repeat.json"
+  done
+ done</code></pre></figure><p class="ie-markdown-paragraph">A new result directory is required so a second experiment cannot silently overwrite the first. Stop the foreground server with Ctrl-C when finished and verify its GPU workers exit. No remote endpoint, paid machine or GPU execution is supplied by this page.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reading the result boundary</h2><p class="ie-markdown-paragraph">At this tag, random dataset generation decodes token IDs, re-encodes them and truncates the result. The zero range removes intentional length variation, but text/token conversion can still alter length. The saved input lengths are client-generated metadata. Inspect them alongside server-reported prompt usage before treating the requested length as the measured one. Retain the actual length distribution if it differs; exact token-count work can use the explicit token-ID input in the module lab.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Evidence to retain</th><th>What it answers</th><th>What it cannot establish alone</th></tr></thead><tbody><tr><td>Startup cache capacity and effective model ceiling</td><td>Can the configured engine accept this workload?</td><td>Whether requests meet latency or quality goals</td></tr><tr><td>Completed count, errors and output lengths</td><td>Did every requested job finish as specified?</td><td>Whether the successful subset represents failures</td></tr><tr><td>Client TTFT and end-to-end duration</td><td>How long did the caller wait?</td><td>Device-only prefill time</td></tr><tr><td>Per-request TPOT, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">(duration − TTFT) / (output_tokens − 1)</code></td><td>Average decode spacing after the first token</td><td>Tail inter-token gaps or GPU kernel time</td></tr><tr><td>Total output tokens divided by measured run duration</td><td>Aggregate output throughput</td><td>Single-request token latency</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Keep each repeat separately. With only eight requests per repeat, a reported high percentile is sensitive to individual samples; use the raw values and increase the sample size before making a production tail claim. Any failed job makes the row incomplete. Never improve a result by removing its failures from the comparison.</p><p class="ie-markdown-paragraph">The random prompts exercise shape and capacity. They carry no answer-quality evidence. A separate fixed set of long documents and questions must check whether useful information survives at early, middle and late positions.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: repair the comparison</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Under the same constructed 8 GiB cache budget, change the output allowance to 1,024. Calculate the cache cost and maximum resident requests at 16,384 input tokens before running the edited script.</li><li class="ie-markdown-paragraph">A 32K row reports lower TTFT than the 16K row after a shared document was sent once. Which controls and saved evidence would you inspect before attributing the improvement to context scaling?</li><li class="ie-markdown-paragraph">Two repeats have identical successful-request TPOT. One completed all eight jobs; the other completed seven and rejected one. Can those rows be ranked as equally good? State the correction to the result sheet.</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Budget answer.</strong> The rounded peak is 17,408 tokens and its cache occupies 2.125 GiB. Three such requests fit the constructed 8 GiB; four require 8.5 GiB. The model ceiling must also accommodate the changed output allowance.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Cache answer.</strong> Verify the effective prefix-caching setting, whether the two rows used the same server instance/configuration, actual prompt lengths, and the amount of computed versus reused prefix. Repeat the cold-prefix experiment with the intended setting and identical initialization. A cached computation cannot be used as a cold-prefill scaling point.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failure answer.</strong> The second row has a 7/8 completion rate and fails the all-completed contract. Retain its error, denominator and timings for diagnosis; do not rank successful-only TPOT as an equivalent workload result. Reduce load or repair the failure, then collect a fresh complete row.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="19-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Lab — Profile and Optimize an MoE Workload</div></a>
+          <a class="nav-card" href="20-02.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Long-Context Prefill &amp; Attention Bottlenecks</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

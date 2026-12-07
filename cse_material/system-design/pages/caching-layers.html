@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Caching layers — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="caching-layers" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>05 Caching and fast reads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 746 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/lru-cache.html" style="text-decoration:none">Build: LRU Cache ↗</a>
+          </div>
+          <h1>Caching layers</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">caching</span><span class="tag-chip">architecture</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A cache keeps an answer so the next request can avoid some work: reading a database row, calling another service, resizing an image or recomputing a report. The useful question is which work a hit removes. That determines where the copy belongs.</p>
+<p>We’ll compare the places a cache can live, follow a read that fills one, and distinguish a database’s page cache from a disposable SQL table.</p>
+<h2>Keep the source separate</h2>
+<p>Suppose a catalog service copies product <code>p7</code> into a cache. Finding a usable copy is a <strong>hit</strong>; finding none is a <strong>miss</strong>. The product database remains the source of truth. Losing the cached copy should leave somewhere to recover the answer.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Source-of-truth store vs stale cache copy">
+  <defs>
+    <marker id="cache-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="cache-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="cache-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Source Ledger</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">product:p7 = authoritative</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache Node</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">copy (TTL / invalidation lag)</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#cache-dash)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--accent)" font-family="var(--font-mono)" font-size="10.5">async copy / TTL</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Caches hold derived copies; callers must tolerate staleness or invalidate on write.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Authoritative source ledger vs derived cache copy</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>That makes the copy replaceable, but does not make its contents permanently correct. If the product changes, the old copy needs a rule for when readers must stop using it. Name the allowed staleness before choosing a cache lifetime.</p>
+<p>The key must distinguish answers that are different. A public product description might use its product ID and locale. An account’s private report also needs its account boundary; a report-name-only key could expose one customer’s data to another.</p>
+<h2>Choose the work to avoid</h2>
+<p>These layers are alternatives you can combine when each earns its place. They are not a checklist of infrastructure every request should traverse.</p>
+<div class="table-wrap"><table><thead><tr><th>Placement</th><th>A hit can avoid</th><th>What needs care</th></tr></thead><tbody><tr><td>Client</td><td>Fetching or recomputing local data</td><td>Stale state and switching accounts</td></tr><tr><td>CDN</td><td>Sending a reusable public response from the origin</td><td>Invalidation and personalized responses</td></tr><tr><td>Gateway or reverse proxy</td><td>Running the application for a reusable response</td><td>Authorization and correct request matching</td></tr><tr><td>API process memory</td><td>A repeated lookup or computation</td><td>Separate copies and fills in every instance</td></tr><tr><td>API disk</td><td>Regenerating a larger artifact</td><td>Space limits and cleanup across deployments</td></tr><tr><td>Redis or Memcached</td><td>Repeated source lookups across instances</td><td>Network delay, outages and invalidation</td></tr><tr><td>Database buffer pool</td><td>Reading database pages from storage</td><td>Engine-specific memory management</td></tr><tr><td>Materialized view</td><td>Repeating a join or aggregation</td><td>Refresh cost and out-of-date results</td></tr></tbody></table></div>
+<p>A buffer-pool hit still leaves the database executing the query. A cached query result can avoid that execution. A reusable HTTP response can skip the application entirely. Each moves the boundary of work saved, and therefore the behavior being skipped.</p>
+<p>For example, our <a href="url-shortener-system-design.html">shortener design</a> records every accepted redirect reaching the application. Caching its destination lookup preserves that write. Reusing a whole redirect before it reaches the application would bypass it.</p>
+<p>An HTTP cache also needs the response’s reuse rules, not just a URL lookup. A response that varies by a request header needs matching variants; private and public answers must not become interchangeable.</p>
+<h2>Follow a cache-aside read</h2>
+<p>With <strong>cache-aside</strong>, the application checks the cache, reads the source on a miss and saves the result for another request. This diagram follows a successful lookup of an existing product. It omits authorization and error handling to isolate the fill.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 844.0 402.0" role="img" aria-label="Filling a product cache on a miss">
+  <defs>
+    <marker id="cachinglayer-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="cachinglayer-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Application</text><rect x="42.0" y="348.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Application</text><line x1="266.0" y1="54.0" x2="266.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache</text><rect x="198.0" y="348.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache</text><line x1="422.0" y1="54.0" x2="422.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Product database</text><rect x="354.0" y="348.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Product database</text><line x1="578.0" y1="54.0" x2="578.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C-</text><rect x="510.0" y="348.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C-</text><line x1="734.0" y1="54.0" x2="734.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="666.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><rect x="666.0" y="348.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Get p7</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cachinglayer-m-2-solid)"/><text x="344.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Miss</text><line x1="575.0" y1="144.0" x2="114.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cachinglayer-m-2-solid)"/><text x="266.0" y="177.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read p7</text><line x1="113.0" y1="186.0" x2="418.0" y2="186.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cachinglayer-m-2-solid)"/><text x="422.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Product</text><line x1="731.0" y1="228.0" x2="114.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cachinglayer-m-2-solid)"/><text x="188.0" y="261.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Store product copy</text><line x1="113.0" y1="270.0" x2="262.0" y2="270.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cachinglayer-m-2-solid)"/><text x="344.0" y="303.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Stored</text><line x1="575.0" y1="312.0" x2="114.0" y2="312.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cachinglayer-m-2-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Filling a product cache on a miss</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>A process-local map avoids a network exchange. A shared cache lets different application instances reuse the same fill and can outlive an application restart. Shared ownership adds a dependency, so choose it when that reuse is worth the cost.</p>
+<p>For changing data, you might delete a copy after a source update, give it a time limit, or update it through the write path. Writing both stores does not by itself make them atomic: a failure or concurrent fill can leave them disagreeing. The concurrency lesson follows that race.</p>
+<h2>A SQL-shaped cache</h2>
+<p>MySQL’s <code>MEMORY</code> engine offers a transient table with SQL access. It can suit a disposable derived dataset when retaining an existing schema and query shape simplifies the application. The <a href="https://fanout.sh/system/archive/caching-layers?recording=sd-60" target="_blank" rel="noopener noreferrer">MEMORY engine recording</a> explores this option.</p>
+<p>In MySQL 8.4, the rows disappear on server restart while the table definition survives. This differs from InnoDB’s buffer pool, which holds pages belonging to durable tables. A materialized view is different again: it stores a query’s results until refreshed.</p>
+<p><code>MEMORY</code> lacks transactions, uses table-level locks and cannot store <code>TEXT</code> or <code>BLOB</code> columns. Even <code>VARCHAR</code> occupies a fixed-length row representation. Table size is bounded by configured memory limits; extra rows do not automatically spill to disk.</p>
+<p>SQL reuse can be convenient, but these restrictions may cost more than they save. Compare the actual queries and schema with InnoDB or direct key access before assuming an in-memory table will be faster.</p>
+<p>For any placement, measure the avoided operation, miss cost and total response time. A high hit ratio helps only if it removes meaningful work and the answers remain usable.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="hot-cold-storage-archival.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Hot and cold storage, archival</div></a>
+          <a class="nav-card" href="distributed-cache-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Distributed cache design</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

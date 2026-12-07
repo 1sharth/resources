@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Expert Parallelism &amp; Expert Placement — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="19-03" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>19 Mixture-of-Experts Inference</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1348 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">19.03</span>
+          </div>
+          <h1>Expert Parallelism &amp; Expert Placement</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A router returns logical expert IDs. A GPU can execute those assignments only after the engine knows which weights it owns. With tensor parallelism each device holds a slice of every expert; with expert parallelism each device holds complete experts and receives the tokens assigned to them.</p><p class="ie-markdown-paragraph">The decision here is a placement plan: list devices, attention groups, expert owners and the cache paid by a request on each rank. Keep that plan in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">moe.md</code>. It should predict what a startup inspection can confirm before any throughput comparison.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The fourth axis</h2><p class="ie-markdown-paragraph">The existing TP, PP and DP layouts divide matrix features, layers and request batches. Expert parallelism, abbreviated EP, divides the experts in a layer. An expert's gate, up and down matrices stay together on its owning rank in the v0.11.0 EP implementation.</p><p class="ie-markdown-paragraph">Attention can use a different layout from the expert block. In the coordinated MoE deployment, DP gives engines independent request batches and caches, while their expert layers cooperate. This is the shared-expert dependency explained in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="19-01.html" data-discover="true">the dense and MoE models lesson</a>, rather than the independent complete replicas used for dense capacity scaling.</p><p class="ie-markdown-paragraph">At vLLM v0.11.0, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">FusedMoEParallelConfig.make</code> flattens the configured <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">DP × TP</code> devices into an expert-layer group. Without <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--enable-expert-parallel</code>, that group tensor-shards every expert. With the flag, it becomes the EP group and the expert-local tensor width becomes one. The flag adds no devices, and it does not change the attention TP width.</p><p class="ie-markdown-paragraph">These equations describe a PP=1 deployment. A pipeline would additionally assign layers to stages; do not multiply the EP size by the pipeline size and assume every layer owns that many expert ranks.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A per-device plan</h2><p class="ie-markdown-paragraph">Mixtral's experts occupy 90.194313216 GB at BF16, derived in the previous budget. Each complete expert in one layer occupies 0.352321536 GB. Eight experts divide evenly over either two or four ranks.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Constructed layout, PP=1</th><th>Devices</th><th>Experts owned per layer with EP</th><th>Expert weights per device</th><th>KV bytes per token on a worker serving that request</th></tr></thead><tbody><tr><td>DP=1, TP=2, EP enabled</td><td>2</td><td>4</td><td>45.097156608 GB</td><td>65,536</td></tr><tr><td>DP=2, TP=1, EP enabled</td><td>2</td><td>4</td><td>45.097156608 GB</td><td>131,072</td></tr><tr><td>DP=2, TP=2, EP enabled</td><td>4</td><td>2</td><td>22.548578304 GB</td><td>65,536</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The expert column excludes attention, embeddings, routers and norms. With DP=2 and TP=1, every device also holds the 3.211272192 GB non-expert budget, bringing weights to 48.3084288 GB per device before runtime allocations. With TP=2, attention and vocabulary matrices shard, but router and norm replication prevents simply halving every non-expert byte.</p><p class="ie-markdown-paragraph">Cache follows the attention layout. A request has all 32 layers and eight KV heads on one TP=1 worker, so it pays the original 131,072 bytes per cached token there. Four expert owners do not imply a four-way cache split. An independent DP engine's cache cannot be added to the request's budget.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">From global IDs to local slots</h2><p class="ie-markdown-paragraph">The default placement strategy is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">linear</code>. For eight experts on four ranks, rank 0 owns global experts 0 and 1, rank 1 owns 2 and 3, and so on. The local kernel sees compact local slots; its <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">expert_map</code> uses <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">−1</code> for global experts the rank does not own.</p><p class="ie-markdown-paragraph">Run the following standard-library reproduction of <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">determine_expert_map</code> for the linear case. The uneven nine-expert case is a constructed algorithm exercise, not a Mixtral configuration. It exposes a documentation trap: the function's docstring says leftovers go to the last rank, but the implementation assigns them to the first ranks.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>expert_map.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># expert_map.py: CPU reproduction of tagged linear placement</span>
+
+<span class="ie-syntax-keyword">def</span> placement(experts, ranks):
+    base, remainder = divmod(experts, ranks)
+    <span class="ie-syntax-keyword">for</span> rank <span class="ie-syntax-keyword">in</span> range(ranks):
+        count = base + (rank &lt; remainder)
+        start = rank * base + min(rank, remainder)
+        owned = list(range(start, start + count))
+        mapping = [owned.index(e) <span class="ie-syntax-keyword">if</span> e <span class="ie-syntax-keyword">in</span> owned <span class="ie-syntax-keyword">else</span> -<span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">for</span> e <span class="ie-syntax-keyword">in</span> range(experts)]
+        print(f<span class="ie-syntax-string">"rank {rank}: global={owned} map={mapping}"</span>)
+
+print(<span class="ie-syntax-string">"8 experts, 4 ranks"</span>)
+placement(<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">4</span>)
+print(<span class="ie-syntax-string">"9 experts, 4 ranks (constructed)"</span>)
+placement(<span class="ie-syntax-number">9</span>, <span class="ie-syntax-number">4</span>)</code></pre><pre class="ie-code-output">8 experts, 4 ranks
+rank 0: global=[0, 1] map=[0, 1, -1, -1, -1, -1, -1, -1]
+rank 1: global=[2, 3] map=[-1, -1, 0, 1, -1, -1, -1, -1]
+rank 2: global=[4, 5] map=[-1, -1, -1, -1, 0, 1, -1, -1]
+rank 3: global=[6, 7] map=[-1, -1, -1, -1, -1, -1, 0, 1]
+9 experts, 4 ranks (constructed)
+rank 0: global=[0, 1, 2] map=[0, 1, 2, -1, -1, -1, -1, -1, -1]
+rank 1: global=[3, 4] map=[-1, -1, -1, 0, 1, -1, -1, -1, -1]
+rank 2: global=[5, 6] map=[-1, -1, -1, -1, -1, 0, 1, -1, -1]
+rank 3: global=[7, 8] map=[-1, -1, -1, -1, -1, -1, -1, 0, 1]</pre></figure><p class="ie-markdown-paragraph">A <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">−1</code> entry means this rank contributes no result for that expert. It does not mean the assignment may be dropped: another rank owns the expert, and the combined output must include its contribution. Verify ownership by checking that every global expert appears exactly once when no redundant copies are configured.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Requested placement and actual placement</h2><p class="ie-markdown-paragraph">The engine accepts <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--expert-placement-strategy round_robin</code>, but the FusedMoE constructor restricts that strategy to models with multiple expert groups, no redundant experts and EPLB disabled. Mixtral does not supply those expert groups. At this tag the request falls back to linear with a warning.</p><p class="ie-markdown-paragraph">Inspect the constructor guard as well as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">determine_expert_map</code>; the helper can implement a strategy the model path will never select. This is also why a command-line option recorded in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">moe.md</code> is weaker evidence than the actual mapping printed at startup.</p><p class="ie-markdown-paragraph">For the DP=2, TP=1 plan, the configuration fragment is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--data-parallel-size 2 --tensor-parallel-size 1 --enable-expert-parallel</code>. Both flags are defined in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">engine/arg_utils.py</code>; EP defaults to false in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">config/parallel.py</code>. The complete learner launch, with model revision, bounded context and capture steps, belongs to <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="19-06.html" data-discover="true">the MoE lab</a>.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Prediction for DP=2, TP=1, EP enabled</th><th>Observation that checks it</th></tr></thead><tbody><tr><td>EP group size 2, four of eight experts local</td><td>FusedMoE startup message beginning [EP Rank and containing Local/global number of experts</td></tr><tr><td>Linear placement actually selected</td><td>Expert placement strategy field in the same message</td></tr><tr><td>Global experts 0–3 on rank 0; 4–7 on rank 1</td><td>Experts local to global index map field in that message</td></tr><tr><td>Per-worker model memory available for comparison</td><td>Compare the approximate weight budget with the Model loading took allocation report (GiB); it is not an exact parameter counter</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The first three observations come from a message assembled by <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">FusedMoE.__init__</code>; the table names fields rather than inventing a captured log. Actual free memory and KV allocation remain startup observations, not numbers deduced from ownership alone.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: revise the placement sheet</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change the map exercise to ten logical experts on four ranks, independently of the Mixtral hardware plan. On rank 1, which local slot receives global expert 5? What is global expert 1's map entry there, and where is its owner?</li><li class="ie-markdown-paragraph">Change the requirement to two independent full-service deployments for failure isolation, each with TP=2 on four total devices. Explain why a single DP=2, TP=2, EP=4 deployment does not satisfy the same independence requirement.</li><li class="ie-markdown-paragraph">A startup record lists a requested round-robin strategy for Mixtral but contains linear expert maps. What source path settles whether this is a bug, and what observation must replace the requested flag in the record?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Map answer.</strong> The ten-expert distribution is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[3, 3, 2, 2]</code>. Rank 1 starts at global expert 3 and owns <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[3, 4, 5]</code>, so expert 5 uses local slot 2. Expert 1 maps to <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">−1</code> there and belongs to rank 0, local slot 1. A local slot number has meaning only together with its rank.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Isolation answer.</strong> The single coordinated deployment shares each layer's experts across all four devices, so requests in either DP engine depend on the shared group. Two separately launched TP=2 services each hold a complete model across their own pair and have separate expert groups. This duplicates weights and permits separate service restarts; a shared host can still remain a common failure boundary.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Fallback answer.</strong> Read the round-robin guard in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">FusedMoE.__init__</code>, then the map helper it calls. Record the warning and actual linear map, and identify the absent multiple-expert-group condition. The accepted CLI spelling proves parsing, not that the model executed the requested strategy.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="19-02.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Token Routing &amp; Expert Activation</div></a>
+          <a class="nav-card" href="19-04.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Load Imbalance &amp; Hot Experts</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

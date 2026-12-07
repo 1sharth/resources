@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab — Hold an SLO Under Changing Traffic — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-08" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~13 min read · 2801 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.08</span>
+          </div>
+          <h1>Lab — Hold an SLO Under Changing Traffic</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The fleet passes a quiet trace, then misses its objective during a burst. Adding replicas eventually helps, but startup delay and request placement determine which users experience the shortage. This lab makes those decisions visible in one replayable experiment.</p><p class="ie-markdown-paragraph">Produce a comparison directory containing raw request records, controller timelines, configuration, trace hashes and a decision note. First establish a fixed-capacity baseline, then change routing or scaling one factor at a time. Finish with a condition under which your chosen policy fails or needs a different resource budget.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Execution contract</h2><p class="ie-markdown-paragraph">The complete program below is a deterministic CPU simulator using Python 3.11 or later and only the standard library. It starts no server, downloads no model and allocates no GPU. All service times are chosen for the simulation, so its results establish queue/control behavior rather than inference performance or model quality.</p><p class="ie-markdown-paragraph">Each tick is 0.1 seconds. Every replica executes one serial job at a time; there is no continuous batching, tensor parallelism or KV-memory model. Short jobs cost two ticks, long jobs eight, and a reusable long-job prefix saves three ticks under the constructed service law.</p><p class="ie-markdown-paragraph">The simulation objective is completion within twenty ticks for at least ninety percent of all offered requests, separately for short and long cohorts. Rejected and unfinished jobs fail the objective. The <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">good</code> field means this latency condition only; it must not be relabeled as quality-qualified inference goodput.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Fixed input</th><th>Contract</th></tr></thead><tbody><tr><td>Arrivals</td><td>Quiet ticks 0–39, burst 40–99, tail 100–159</td></tr><tr><td>Workload</td><td>82 jobs: 54 short and 28 long</td></tr><tr><td>Ready floor</td><td>Two unless explicitly changed</td></tr><tr><td>Allocation cap</td><td>Four live instances, including starting and draining</td></tr><tr><td>Admission</td><td>At most twelve assigned active/waiting jobs per target</td></tr><tr><td>Startup</td><td>Thirty ticks after a new allocation by default</td></tr><tr><td>Stop boundary</td><td>Stop arrivals at 160, drain, hard observation horizon 600</td></tr></tbody></table></div><p class="ie-markdown-paragraph">No future arrivals are visible to the routing or reactive scaling policy. Job cost is known exactly, which gives the work-aware router information a real service must estimate. Prefix state is per replica, release-filtered and populated on completion, with no eviction in this small finite experiment.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Policy mechanics</h2><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">rr</code> rotates through eligible targets. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">work</code> uses exact active remaining time plus uncached costs for queued jobs. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">stale</code> uses that backlog sampled every ten ticks without reservations, deliberately exposing the concentration failure from the queue lesson.</p><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">locality</code> subtracts the expected three-tick hit benefit for the arriving long job when that replica already has its prefix. All policies use the same actual cache/service law; locality changes selection only. The scoring estimate remains conservative about queued jobs and can still choose poorly.</p><p class="ie-markdown-paragraph">The reactive controller samples outstanding request count every ten ticks, targets three per replica and clamps to the ready floor and cap. Lower desired counts require twenty ticks of sustained lower sampled demand. Starting allocations count toward pending intent, and draining instances continue to occupy the allocation cap.</p><p class="ie-markdown-paragraph">At a tick, completions and readiness happen first, then controller changes, new arrivals and service starts. This ordering makes ties reproducible. New requests cannot enter draining instances, while already assigned work completes before those instances stop.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Complete simulator</h2><p class="ie-markdown-paragraph">Save this as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">fleet_lab.py</code> in a new local directory. Keep the printed file intact for the baseline; use a separately named copy for service-law changes. The CLI refuses to overwrite an existing result file.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fleet_lab.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># fleet_lab.py</span>
+<span class="ie-syntax-string">"""Deterministic CPU queue simulator. One tick = 0.1 s; no inference engine."""</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">from</span> collections <span class="ie-syntax-keyword">import</span> Counter, deque
+<span class="ie-syntax-keyword">import</span> hashlib
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+
+
+<span class="ie-syntax-keyword">def</span> workload(unique=<span class="ie-syntax-constant">False</span>):
+    rows = []
+    <span class="ie-syntax-keyword">for</span> t <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">160</span>):
+        count = (<span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">if</span> t % <span class="ie-syntax-number">4</span> == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">0</span>) <span class="ie-syntax-keyword">if</span> t &lt; <span class="ie-syntax-number">40</span> <span class="ie-syntax-keyword">else</span> (
+            (<span class="ie-syntax-number">2</span> <span class="ie-syntax-keyword">if</span> t % <span class="ie-syntax-number">2</span> == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">0</span>) <span class="ie-syntax-keyword">if</span> t &lt; <span class="ie-syntax-number">100</span> <span class="ie-syntax-keyword">else</span> (<span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">if</span> t % <span class="ie-syntax-number">5</span> == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">0</span>))
+        <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(count):
+            i = len(rows)
+            long = i % <span class="ie-syntax-number">3</span> == <span class="ie-syntax-number">0</span>
+            rows.append(dict(id=i, arrival=t, cohort=<span class="ie-syntax-string">'long'</span> <span class="ie-syntax-keyword">if</span> long <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">'short'</span>,
+                             cost=<span class="ie-syntax-number">8</span> <span class="ie-syntax-keyword">if</span> long <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">2</span>,
+                             prefix=f<span class="ie-syntax-string">'unique-{i}'</span> <span class="ie-syntax-keyword">if</span> unique <span class="ie-syntax-keyword">else</span> f<span class="ie-syntax-string">'p{i % 3}'</span>,
+                             release=<span class="ie-syntax-string">'fixture-r1'</span>))
+    <span class="ie-syntax-keyword">return</span> rows
+
+
+<span class="ie-syntax-keyword">def</span> run(policy=<span class="ie-syntax-string">'work'</span>, scaling=<span class="ie-syntax-string">'fixed'</span>, startup=<span class="ie-syntax-number">30</span>, unique=<span class="ie-syntax-constant">False</span>, floor=<span class="ie-syntax-number">2</span>):
+    <span class="ie-syntax-keyword">if</span> policy <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'rr'</span>, <span class="ie-syntax-string">'work'</span>, <span class="ie-syntax-string">'stale'</span>, <span class="ie-syntax-string">'locality'</span>):
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'unknown policy'</span>)
+    <span class="ie-syntax-keyword">if</span> scaling <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'fixed'</span>, <span class="ie-syntax-string">'reactive'</span>) <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">1</span> &lt;= floor &lt;= <span class="ie-syntax-number">4</span> <span class="ie-syntax-keyword">or</span> startup &lt; <span class="ie-syntax-number">1</span>:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'invalid configuration'</span>)
+    trace = workload(unique)
+    arrivals = {}
+    <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> trace:
+        arrivals.setdefault(row[<span class="ie-syntax-string">'arrival'</span>], []).append(row)
+    replicas, records, timeline = [], [], []
+    desired, rr, low_since = floor, <span class="ie-syntax-number">0</span>, <span class="ie-syntax-constant">None</span>
+    horizon, queue_limit, slo = <span class="ie-syntax-number">600</span>, <span class="ie-syntax-number">12</span>, <span class="ie-syntax-number">20</span>
+
+    <span class="ie-syntax-keyword">def</span> add(t, ready):
+        replicas.append(dict(id=len(replicas), state=<span class="ie-syntax-string">'ready'</span> <span class="ie-syntax-keyword">if</span> ready <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">'starting'</span>,
+                             born=t, ready_at=t <span class="ie-syntax-keyword">if</span> ready <span class="ie-syntax-keyword">else</span> t + startup,
+                             stopped=<span class="ie-syntax-constant">None</span>, release=<span class="ie-syntax-string">'fixture-r1'</span>, queue=deque(),
+                             active=<span class="ie-syntax-constant">None</span>, end=t, cache=set(), sample=<span class="ie-syntax-number">0</span>))
+
+    <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(floor):
+        add(<span class="ie-syntax-number">0</span>, <span class="ie-syntax-constant">True</span>)
+
+    <span class="ie-syntax-keyword">def</span> backlog(r, t):
+        active = max(<span class="ie-syntax-number">0</span>, r[<span class="ie-syntax-string">'end'</span>] - t) <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">0</span>
+        <span class="ie-syntax-keyword">return</span> active + sum(j[<span class="ie-syntax-string">'cost'</span>] <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> r[<span class="ie-syntax-string">'queue'</span>])
+
+    <span class="ie-syntax-keyword">def</span> retire(r, t):
+        r[<span class="ie-syntax-string">'state'</span>] = <span class="ie-syntax-string">'stopped'</span>
+        r[<span class="ie-syntax-string">'stopped'</span>] = t
+
+    <span class="ie-syntax-keyword">for</span> t <span class="ie-syntax-keyword">in</span> range(horizon + <span class="ie-syntax-number">1</span>):
+        <span class="ie-syntax-comment"># Complete before admissions. Cache becomes reusable only on completion.</span>
+        <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas:
+            <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'end'</span>] &lt;= t:
+                j = r[<span class="ie-syntax-string">'active'</span>]
+                j.update(finish=t, outcome=<span class="ie-syntax-string">'complete'</span>, latency=t - j[<span class="ie-syntax-string">'arrival'</span>])
+                r[<span class="ie-syntax-string">'cache'</span>].add((j[<span class="ie-syntax-string">'release'</span>], j[<span class="ie-syntax-string">'prefix'</span>]))
+                r[<span class="ie-syntax-string">'active'</span>] = <span class="ie-syntax-constant">None</span>
+            <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] == <span class="ie-syntax-string">'starting'</span> <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'ready_at'</span>] &lt;= t:
+                r[<span class="ie-syntax-string">'state'</span>] = <span class="ie-syntax-string">'ready'</span>
+            <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] == <span class="ie-syntax-string">'draining'</span> <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> r[<span class="ie-syntax-string">'queue'</span>]:
+                retire(r, t)
+
+        <span class="ie-syntax-keyword">if</span> t % <span class="ie-syntax-number">10</span> == <span class="ie-syntax-number">0</span>:
+            <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas:
+                r[<span class="ie-syntax-string">'sample'</span>] = backlog(r, t)
+            outstanding = sum(len(r[<span class="ie-syntax-string">'queue'</span>]) + int(r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>)
+                              <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas)
+            <span class="ie-syntax-keyword">if</span> scaling == <span class="ie-syntax-string">'reactive'</span> <span class="ie-syntax-keyword">and</span> t &lt; <span class="ie-syntax-number">160</span>:
+                wanted = min(<span class="ie-syntax-number">4</span>, max(floor, (outstanding + <span class="ie-syntax-number">2</span>) // <span class="ie-syntax-number">3</span>))
+                <span class="ie-syntax-keyword">if</span> wanted &gt;= desired:
+                    desired, low_since = wanted, <span class="ie-syntax-constant">None</span>
+                <span class="ie-syntax-keyword">else</span>:
+                    low_since = t <span class="ie-syntax-keyword">if</span> low_since <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">else</span> low_since
+                    <span class="ie-syntax-keyword">if</span> t - low_since &gt;= <span class="ie-syntax-number">20</span>:
+                        desired, low_since = wanted, <span class="ie-syntax-constant">None</span>
+            <span class="ie-syntax-keyword">if</span> t &gt;= <span class="ie-syntax-number">160</span>:
+                desired = <span class="ie-syntax-number">0</span>  <span class="ie-syntax-comment"># finite experiment: drain everything after arrivals</span>
+            current = [r <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'ready'</span>, <span class="ie-syntax-string">'starting'</span>)]
+            <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> reversed(current[desired:]):
+                <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] == <span class="ie-syntax-string">'starting'</span>:
+                    retire(r, t)
+                <span class="ie-syntax-keyword">else</span>:
+                    r[<span class="ie-syntax-string">'state'</span>] = <span class="ie-syntax-string">'draining'</span>
+            current = [r <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'ready'</span>, <span class="ie-syntax-string">'starting'</span>)]
+            live = sum(r[<span class="ie-syntax-string">'state'</span>] != <span class="ie-syntax-string">'stopped'</span> <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas)
+            <span class="ie-syntax-comment"># Draining instances still occupy the four-instance allocation cap.</span>
+            <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(min(max(<span class="ie-syntax-number">0</span>, desired - len(current)), <span class="ie-syntax-number">4</span> - live)):
+                add(t, <span class="ie-syntax-constant">False</span>)
+
+        <span class="ie-syntax-keyword">for</span> original <span class="ie-syntax-keyword">in</span> arrivals.get(t, []):
+            j = dict(original)
+            records.append(j)
+            eligible = [r <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] == <span class="ie-syntax-string">'ready'</span>
+                        <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'release'</span>] == j[<span class="ie-syntax-string">'release'</span>]
+                        <span class="ie-syntax-keyword">and</span> len(r[<span class="ie-syntax-string">'queue'</span>]) + int(r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>) &lt; queue_limit]
+            <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> eligible:
+                j.update(outcome=<span class="ie-syntax-string">'rejected'</span>, reason=<span class="ie-syntax-string">'no_eligible_slot'</span>)
+                <span class="ie-syntax-keyword">continue</span>
+            <span class="ie-syntax-keyword">if</span> policy == <span class="ie-syntax-string">'rr'</span>:
+                r = eligible[rr % len(eligible)]
+                rr += <span class="ie-syntax-number">1</span>
+            <span class="ie-syntax-keyword">else</span>:
+                <span class="ie-syntax-keyword">def</span> score(r):
+                    load = r[<span class="ie-syntax-string">'sample'</span>] <span class="ie-syntax-keyword">if</span> policy == <span class="ie-syntax-string">'stale'</span> <span class="ie-syntax-keyword">else</span> backlog(r, t)
+                    saved = <span class="ie-syntax-number">3</span> <span class="ie-syntax-keyword">if</span> policy == <span class="ie-syntax-string">'locality'</span> <span class="ie-syntax-keyword">and</span> j[<span class="ie-syntax-string">'cost'</span>] == <span class="ie-syntax-number">8</span> <span class="ie-syntax-keyword">and</span> (
+                        j[<span class="ie-syntax-string">'release'</span>], j[<span class="ie-syntax-string">'prefix'</span>]) <span class="ie-syntax-keyword">in</span> r[<span class="ie-syntax-string">'cache'</span>] <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">0</span>
+                    <span class="ie-syntax-keyword">return</span> load + j[<span class="ie-syntax-string">'cost'</span>] - saved, r[<span class="ie-syntax-string">'id'</span>]
+                r = min(eligible, key=score)
+            j[<span class="ie-syntax-string">'replica'</span>] = r[<span class="ie-syntax-string">'id'</span>]
+            r[<span class="ie-syntax-string">'queue'</span>].append(j)
+
+        <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas:
+            <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'state'</span>] <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'ready'</span>, <span class="ie-syntax-string">'draining'</span>) <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'queue'</span>]:
+                j = r[<span class="ie-syntax-string">'queue'</span>].popleft()
+                hit = (j[<span class="ie-syntax-string">'release'</span>], j[<span class="ie-syntax-string">'prefix'</span>]) <span class="ie-syntax-keyword">in</span> r[<span class="ie-syntax-string">'cache'</span>] <span class="ie-syntax-keyword">and</span> j[<span class="ie-syntax-string">'cost'</span>] == <span class="ie-syntax-number">8</span>
+                service = j[<span class="ie-syntax-string">'cost'</span>] - (<span class="ie-syntax-number">3</span> <span class="ie-syntax-keyword">if</span> hit <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">0</span>)
+                j.update(start=t, wait=t - j[<span class="ie-syntax-string">'arrival'</span>], hit=hit, service=service)
+                r[<span class="ie-syntax-string">'active'</span>], r[<span class="ie-syntax-string">'end'</span>] = j, t + service
+        <span class="ie-syntax-keyword">if</span> t % <span class="ie-syntax-number">10</span> == <span class="ie-syntax-number">0</span>:
+            timeline.append(dict(tick=t, desired=desired,
+                                 **dict(Counter(r[<span class="ie-syntax-string">'state'</span>] <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas)),
+                                 outstanding=sum(len(r[<span class="ie-syntax-string">'queue'</span>]) + int(r[<span class="ie-syntax-string">'active'</span>] <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>)
+                                                 <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas)))
+    <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> records:
+        <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-string">'outcome'</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> j:
+            j[<span class="ie-syntax-string">'outcome'</span>] = <span class="ie-syntax-string">'unfinished'</span>
+        j[<span class="ie-syntax-string">'good'</span>] = j[<span class="ie-syntax-string">'outcome'</span>] == <span class="ie-syntax-string">'complete'</span> <span class="ie-syntax-keyword">and</span> j[<span class="ie-syntax-string">'latency'</span>] &lt;= slo
+    <span class="ie-syntax-keyword">assert</span> len(records) == len(trace)
+    <span class="ie-syntax-keyword">assert</span> len({j[<span class="ie-syntax-string">'id'</span>] <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> records}) == len(trace)
+    groups = {}
+    <span class="ie-syntax-keyword">for</span> cohort <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'all'</span>, <span class="ie-syntax-string">'short'</span>, <span class="ie-syntax-string">'long'</span>):
+        jobs = [j <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> records <span class="ie-syntax-keyword">if</span> cohort == <span class="ie-syntax-string">'all'</span> <span class="ie-syntax-keyword">or</span> j[<span class="ie-syntax-string">'cohort'</span>] == cohort]
+        completed = sorted(j[<span class="ie-syntax-string">'latency'</span>] <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> jobs <span class="ie-syntax-keyword">if</span> j[<span class="ie-syntax-string">'outcome'</span>] == <span class="ie-syntax-string">'complete'</span>)
+        groups[cohort] = dict(offered=len(jobs), good=sum(j[<span class="ie-syntax-string">'good'</span>] <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> jobs),
+                             rejected=sum(j[<span class="ie-syntax-string">'outcome'</span>] == <span class="ie-syntax-string">'rejected'</span> <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> jobs),
+                             unfinished=sum(j[<span class="ie-syntax-string">'outcome'</span>] == <span class="ie-syntax-string">'unfinished'</span> <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> jobs),
+                             p95_completed_ticks=completed[(<span class="ie-syntax-number">95</span> * len(completed) + <span class="ie-syntax-number">99</span>)//<span class="ie-syntax-number">100</span> - <span class="ie-syntax-number">1</span>]
+                             <span class="ie-syntax-keyword">if</span> completed <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-constant">None</span>)
+    allocated_ticks = sum((r[<span class="ie-syntax-string">'stopped'</span>] <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'stopped'</span>] <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">else</span> horizon) - r[<span class="ie-syntax-string">'born'</span>]
+                          <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas)
+    <span class="ie-syntax-keyword">return</span> dict(evidence=<span class="ie-syntax-string">'CPU simulation; no model quality or GPU timing'</span>,
+                config=dict(policy=policy, scaling=scaling, startup=startup, unique=unique,
+                            floor=floor, cap=<span class="ie-syntax-number">4</span>, queue_limit=queue_limit, slo_ticks=slo,
+                            tick_seconds=<span class="ie-syntax-number">0.1</span>, horizon=horizon),
+                trace_sha256=hashlib.sha256(json.dumps(trace, sort_keys=<span class="ie-syntax-constant">True</span>).encode()).hexdigest(),
+                groups=groups, allocated_ticks=allocated_ticks,
+                records=records, timeline=timeline,
+                replicas=[{k: r[k] <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'id'</span>, <span class="ie-syntax-string">'born'</span>, <span class="ie-syntax-string">'ready_at'</span>, <span class="ie-syntax-string">'stopped'</span>, <span class="ie-syntax-string">'state'</span>)}
+                          <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> replicas])
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(<span class="ie-syntax-string">'--policy'</span>, choices=[<span class="ie-syntax-string">'rr'</span>, <span class="ie-syntax-string">'work'</span>, <span class="ie-syntax-string">'stale'</span>, <span class="ie-syntax-string">'locality'</span>], default=<span class="ie-syntax-string">'work'</span>)
+    p.add_argument(<span class="ie-syntax-string">'--scaling'</span>, choices=[<span class="ie-syntax-string">'fixed'</span>, <span class="ie-syntax-string">'reactive'</span>], default=<span class="ie-syntax-string">'fixed'</span>)
+    p.add_argument(<span class="ie-syntax-string">'--startup'</span>, type=int, choices=range(<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">121</span>), default=<span class="ie-syntax-number">30</span>)
+    p.add_argument(<span class="ie-syntax-string">'--floor'</span>, type=int, choices=range(<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">5</span>), default=<span class="ie-syntax-number">2</span>)
+    p.add_argument(<span class="ie-syntax-string">'--unique'</span>, action=<span class="ie-syntax-string">'store_true'</span>)
+    p.add_argument(<span class="ie-syntax-string">'--out'</span>, type=Path, required=<span class="ie-syntax-constant">True</span>)
+    a = p.parse_args()
+    result = run(a.policy, a.scaling, a.startup, a.unique, a.floor)
+    <span class="ie-syntax-keyword">with</span> a.out.open(<span class="ie-syntax-string">'x'</span>) <span class="ie-syntax-keyword">as</span> f:
+        json.dump(result, f, indent=<span class="ie-syntax-number">2</span>)
+    print(<span class="ie-syntax-string">'policy scaling offered good rejected unfinished allocated_ticks'</span>)
+    g = result[<span class="ie-syntax-string">'groups'</span>][<span class="ie-syntax-string">'all'</span>]
+    print(a.policy, a.scaling, g[<span class="ie-syntax-string">'offered'</span>], g[<span class="ie-syntax-string">'good'</span>], g[<span class="ie-syntax-string">'rejected'</span>],
+          g[<span class="ie-syntax-string">'unfinished'</span>], result[<span class="ie-syntax-string">'allocated_ticks'</span>])
+    print(<span class="ie-syntax-string">'short'</span>, result[<span class="ie-syntax-string">'groups'</span>][<span class="ie-syntax-string">'short'</span>][<span class="ie-syntax-string">'good'</span>], <span class="ie-syntax-string">'/'</span>, result[<span class="ie-syntax-string">'groups'</span>][<span class="ie-syntax-string">'short'</span>][<span class="ie-syntax-string">'offered'</span>],
+          <span class="ie-syntax-string">'long'</span>, result[<span class="ie-syntax-string">'groups'</span>][<span class="ie-syntax-string">'long'</span>][<span class="ie-syntax-string">'good'</span>], <span class="ie-syntax-string">'/'</span>, result[<span class="ie-syntax-string">'groups'</span>][<span class="ie-syntax-string">'long'</span>][<span class="ie-syntax-string">'offered'</span>])</code></pre></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Baseline and interventions</h2><p class="ie-markdown-paragraph">Run from the directory containing fleet_lab.py. Each command is finite and CPU-only. The directory creation fails if the evidence directory already exists; choose a fresh name for another experiment so previous results remain intact.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>23-08 example 2</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">mkdir results
+python3 fleet_lab.py --out results/baseline.json
+python3 fleet_lab.py --policy stale --out results/stale.json
+python3 fleet_lab.py --scaling reactive --out results/reactive.json
+python3 fleet_lab.py --floor 4 --out results/warm.json
+python3 fleet_lab.py --policy locality --out results/locality.json</code></pre></figure><p class="ie-markdown-paragraph">The following table records actual executions of this CPU simulator. Counts include every offered job. Allocated ticks sum each instance's starting, ready and draining lifetime; the fixed four-replica run therefore uses a different resource budget from the two-replica routing comparisons.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Run</th><th>All within limit / offered</th><th>Short within limit / offered</th><th>Long within limit / offered</th><th>Rejected</th><th>Allocated ticks</th></tr></thead><tbody><tr><td>work, fixed two</td><td>53 / 82</td><td>37 / 54</td><td>16 / 28</td><td>0</td><td>322</td></tr><tr><td>stale, fixed two</td><td>44 / 82</td><td>29 / 54</td><td>15 / 28</td><td>1</td><td>322</td></tr><tr><td>work, reactive two to four</td><td>63 / 82</td><td>43 / 54</td><td>20 / 28</td><td>0</td><td>474</td></tr><tr><td>work, fixed four warm</td><td>82 / 82</td><td>54 / 54</td><td>28 / 28</td><td>0</td><td>644</td></tr><tr><td>locality, fixed two</td><td>52 / 82</td><td>36 / 54</td><td>16 / 28</td><td>0</td><td>322</td></tr></tbody></table></div><p class="ie-markdown-paragraph">All five runs finish their accepted work before the horizon. The warm-four case passes the constructed objective, while the reactive case improves counts but still fails both cohorts. The locality rule also loses slightly to the work baseline here, despite using a cache hint.</p><p class="ie-markdown-paragraph">Inspect individual records to explain those differences. Find the first missed request, compare its arrival, start and finish, and locate the ready count at that interval in the timeline. A lower completed-request p95 alone cannot compensate for rejected jobs excluded from that percentile.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Transfer experiments</h2><p class="ie-markdown-paragraph">Change startup to ninety ticks using <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--startup 90</code> while retaining reactive scaling. Then compare <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--unique</code> at the same floor and routing policy. Changing prefix uniqueness changes the workload hash, so compare those runs within their own matched-trace group.</p><p class="ie-markdown-paragraph">For a heavier workload, copy the file and change the long-job cost from eight to sixteen. The hit discount is deliberately conditional on cost eight, so update that service-law choice explicitly or retain the resulting no-hit condition and label it. Record the code change alongside the workload hash.</p><p class="ie-markdown-paragraph">Write <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">decision.md</code> beside the JSON files: state the objective, compared trace hashes, per-cohort verdict, allocated-time difference, first missed request and changed-condition result. Include a pass or fail for each cohort, not just the aggregate.</p><p class="ie-markdown-paragraph">Do not infer a universal winner from one trace. The serial service law and perfect job-cost knowledge favor certain decisions. A useful conclusion identifies which observation would require changing the policy or increasing the warm budget.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Evidence checks and recovery</h2><p class="ie-markdown-paragraph">Retain the program bytes with each comparison and verify identical trace hashes for routing/scaling-only changes. Check that every offered ID appears once, no target receives work before readiness, and allocated live count never exceeds four. Keep rejected and unfinished records when calculating objective compliance.</p><p class="ie-markdown-paragraph">The result includes each replica's birth, scheduled readiness and stop boundary, as well as periodic state counts. A starting allocation can be cancelled before its scheduled readiness, so do not treat every ready_at value as proof that it served. Actual assignments and state transitions determine eligibility.</p><p class="ie-markdown-paragraph">If a command fails because the output exists, preserve it and use another filename. Syntax errors should be repaired before comparing results; a partial or failed execution is not a zero-load run. There are no services or remote resources to terminate for the simulator.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Transfer to learner-owned inference</h2><p class="ie-markdown-paragraph">A hardware extension needs an already authorized learner-owned fleet, the <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">production serving module</a> release/readiness/drain evidence, and a tested routing platform such as the ones inspected in this module. No Ray/vLLM/KServe installation combination is claimed validated here. Resolve that compatibility and the resource/cost cap before starting model workloads.</p><p class="ie-markdown-paragraph">Keep model/tokenizer revision, effective engine configuration, prompt IDs, sampling/output contract and quality rubric fixed across candidates. Replay offered arrivals independently of completions, with bounded outstanding work, explicit timeouts and a record for every rejection, error or cancellation. Preserve actual routing and engine identities.</p><p class="ie-markdown-paragraph">Measure client first-token delay, token-delivery intervals and completed output separately from device time. Confirm full valid responses before calling a request successful. Use repeated fixed-capacity comparisons for routing, then account for starting/ready/draining replica time when testing autoscaling.</p><p class="ie-markdown-paragraph">This extension requires real raw records, actual quality scores and verified cleanup of learner-owned resources. The simulator report cannot satisfy those gates. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">The reliability and security module</a> develops the fault, retry, telemetry and security cases needed before a broader service claim.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Freeze the comparison</strong><small>Retain simulator bytes, trace hashes, fixed-budget baseline and every offered outcome.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Explain a routing failure</strong><small>Use request assignments and waits to explain stale telemetry or locality loss.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Account for warm capacity</strong><small>Compare desired, starting, ready and draining state with the cohort objective and allocated time.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Challenge the selected policy</strong><small>Replay slower startup or unique prefixes and state the condition that changes the decision.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Verify the hardware extension separately</strong><small>Only after learner-owned execution: actual release, valid outputs, quality, client timing, failures and cleanup.</small></button></div></div><figcaption>CPU simulation establishes the first four evidence gates. The hardware extension requires separate learner-owned execution.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: defend a fleet decision</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Which supplied run passes the simulation objective, and what extra allocation does it use relative to the two-replica work baseline?</li><li class="ie-markdown-paragraph">Why can a controller improve total timely completions while still failing the declared service objective?</li><li class="ie-markdown-paragraph">A hardware report copies the simulator's good field and claims production goodput. Which missing evidence invalidates that conclusion?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The four-warm-replica run passes both cohorts and uses 644 allocated ticks versus 322. It doubles the allocated-time budget in this trace. The result supports a reserve trade-off under the simulation assumptions, not a same-cost routing speedup.</p><p class="ie-markdown-paragraph">The objective requires at least ninety percent timely completion separately for both cohorts. Reactive scaling reaches only 43 of 54 short jobs and 20 of 28 long jobs. Startup exposure leaves misses even though the aggregate improves over the fixed-two baseline.</p><p class="ie-markdown-paragraph">The field checks constructed completion latency only. Production evidence needs the actual workload/engine identity, valid complete outputs, task-quality checks, client timing, every offered outcome and resource accounting. No GPU or model behavior was measured by this simulator.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="23-07.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Kubernetes, GPU Scheduling &amp; KServe</div></a>
+          <a class="nav-card" href="24-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Inference Metrics, Prometheus &amp; Grafana</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

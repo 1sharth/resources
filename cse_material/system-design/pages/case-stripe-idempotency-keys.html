@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Case: Stripe&#x27;s idempotency keys — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="case-stripe-idempotency-keys" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>18 Engineering case studies</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">case</span>
+            <span class="meta-pill">Part 3 · Case studies</span>
+            <span class="meta-pill">~5 min read · 1118 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Case: Stripe&#x27;s idempotency keys</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">case</span><span class="tag-chip">stripe</span><span class="tag-chip">idempotency</span></div>
+        </header>
+
+        <div class="prose">
+          <p>An idempotency key tells a server which intended operation a request belongs to. That matters when the server completes work but its reply never reaches the caller: another attempt should recover the result without creating another operation. Stripe&#x27;s design makes this concrete. We&#x27;ll follow the key across a lost reply, distinguish replay from retrying new work, and examine where the recovery promise ends.</p>
+<h2>What they had</h2>
+<p>Stripe provides APIs that other businesses call to perform payment operations. Brandur Leach&#x27;s February 2017 engineering post explained why a caller-generated key helps those integrations recover from network failures. The key travels in the <code>Idempotency-Key</code> header, alongside the request parameters.</p>
+<p>This case uses the API v1 idempotency and error contract documented in September 2026. The public interface tells us what a caller can rely on; it does not reveal Stripe&#x27;s database schema or transaction layout. A request ID, an operation key and the resulting business object each have a different job.</p>
+<h2>What broke, or would not scale</h2>
+<p>The difficult failure is a missing answer. After a read timeout, the caller may not know whether work started, finished, or never reached the server. The <a href="service-to-service-communication.html">lost-reply experiment</a> demonstrated that uncertainty with a committed event. A payment integration faces the same information gap with a more consequential effect.</p>
+<p>Suppose a customer orders a second copy of a book. The amount and customer may match their earlier order, but this is intentional new work. Conversely, a restarted worker may resend the first order by accident. Comparing payloads alone cannot distinguish those situations. The application has to preserve the identity of the intended operation.</p>
+<p>That identity must outlive the failed attempt. Disabling a browser&#x27;s submit button helps with accidental clicks while the page is open. It cannot tell a replacement worker what a previous worker sent, or prevent a delayed job from running again.</p>
+<h2>The numbers they published</h2>
+<p>The useful numbers are interface limits, not throughput figures:</p>
+<div class="table-wrap"><table><thead><tr><th>Contract limit</th><th>Meaning for the caller</th></tr></thead><tbody><tr><td>Up to 255 characters per key</td><td>Keep the generated token within the accepted size.</td></tr><tr><td>Eligible for pruning after at least 24 hours</td><td>Do not assume an unresolved operation remains recoverable by key indefinitely.</td></tr></tbody></table></div>
+<p>The reference permits removal after that age; it does not promise removal at an exact instant. Once a key has been pruned, reuse can start another request. A local order may remain unresolved longer than the provider keeps its response, so the order needs a recovery path beyond replay.</p>
+<h2>The decision</h2>
+<h3>Save the intended operation before sending</h3>
+<p>For our integration, keep the key with the work record before making the remote call. The following JSON is an authored local record, not a Stripe request or internal table. Its short key is a teaching placeholder; a real key needs enough randomness to avoid accidental reuse.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json · local-operation.json</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="local-operation.json" tabindex="0"><code class="language-json">{
+  &quot;order&quot;: &quot;book-order-42&quot;,
+  &quot;operation_key&quot;: &quot;example-op-7c2&quot;,
+  &quot;state&quot;: &quot;awaiting_result&quot;,
+  &quot;parameters&quot;: {
+    &quot;amount&quot;: 1800,
+    &quot;currency&quot;: &quot;usd&quot;
+  }
+}</code></pre>
+</figure>
+<p>The record is intentionally incomplete as a payment request. It shows the association we need to preserve: this order, this operation and these parameters. A restarted worker can recover that association. A key generated afresh inside every attempt cannot provide the same continuity.</p>
+<p>If the order changes while recovery is pending, keep the old parameters available. Resolve what happened to the earlier operation before deciding which new work to request. Otherwise the application can lose the evidence needed to explain why two different requests were sent.</p>
+<h3>Recover the retained response</h3>
+<p>Stripe retains the first executing request&#x27;s status and body for a key, including failures. Reuse with different parameters is rejected. Validation failures and conflicts with concurrent execution do not save a result when endpoint execution has not begun.</p>
+<p>Here is a successful operation whose reply is lost. The sequence describes observable behavior, without proposing how Stripe stores it:</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 468.0" role="img" aria-label="Recovering an operation after a lost reply">
+  <defs>
+    <marker id="casestripeid-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="casestripeid-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="414.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">App</text><rect x="42.0" y="414.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="435.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">App</text><line x1="266.0" y1="54.0" x2="266.0" y2="414.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Stripe</text><rect x="198.0" y="414.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="435.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Stripe</text><line x1="422.0" y1="54.0" x2="422.0" y2="414.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><rect x="354.0" y="414.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="435.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><text x="120.0" y="93.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Save operation and key K</text><path d="M110.0 102.0 L144.0 102.0 L144.0 120.0 L113.0 120.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casestripeid-m-1-solid)"/><text x="188.0" y="157.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Request with K</text><line x1="113.0" y1="166.0" x2="262.0" y2="166.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casestripeid-m-1-solid)"/><text x="276.0" y="199.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Execute and retain result</text><path d="M266.0 208.0 L300.0 208.0 L300.0 226.0 L269.0 226.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casestripeid-m-1-solid)"/><text x="188.0" y="263.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Same K and parameters</text><line x1="113.0" y1="272.0" x2="262.0" y2="272.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casestripeid-m-1-solid)"/><text x="266.0" y="305.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retained status and body</text><line x1="419.0" y1="314.0" x2="114.0" y2="314.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casestripeid-m-1-solid)"/><text x="120.0" y="347.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Record the result</text><path d="M110.0 356.0 L144.0 356.0 L144.0 374.0 L113.0 374.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casestripeid-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Recovering an operation after a lost reply</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Notice the last step. Learning the remote answer and saving it locally are separate events. If the application stops between them, its recovery must still recognize the original work. The provider&#x27;s key does not automatically update the local order.</p>
+<p>Stripe&#x27;s <code>Request-Id</code> helps identify an individual request in logs and support investigations. Keep received diagnostic IDs alongside the operation record. They help explain the exchanges; they do not replace the application&#x27;s stable operation identity.</p>
+<h3>Handle a saved error carefully</h3>
+<p>A <code>500</code> response is indeterminate: effects may exist. Stripe discourages switching to a new key to repeat such work. Its reconciliation may produce objects and later webhooks while the cached response stays unchanged; successful repair is not guaranteed.</p>
+<p>This is why “replay returned the same error” is not proof that the purchase never happened. Keep the local order unresolved until the payment-specific evidence settles it. Our <a href="payment-system-design.html">payment design</a> discusses receipts and reconciliation separately from individual HTTP attempts.</p>
+<p>A <code>429</code> is different: Stripe&#x27;s rate limiter runs before its idempotency layer, so a later request with the same key can produce a different result. The execution boundary matters more than the broad label “error.” Do not generalize either rule to every non-success status.</p>
+<p>The SDK retry machinery also considers <code>Stripe-Should-Retry</code> when supplied. A custom client must respect that guidance and the documented error category. A missing header is not permission to retry forever.</p>
+<h3>Give retries an owner and a budget</h3>
+<p>The historical post recommends increasing delays and jitter so failing clients do not return together in a synchronized burst. The Python SDK exposes a maximum retry setting and generates keys when the caller omits them. That helps with retries inside a call; application restarts still need the saved work record.</p>
+<p>Choose where the overall attempt budget lives. If a worker makes four calls and each allows two SDK retries, it can offer up to twelve HTTP attempts. That is our illustrative budget calculation, not a Stripe traffic measurement. Account for the inner attempts before adding another retry loop.</p>
+<h2>What changed after</h2>
+<p>The public contract gives integrations a defined recovery action for an ambiguous exchange. It does not guarantee that every operation succeeds or that the business outcome can always be read from one HTTP response. There is no before-and-after performance result in these sources to attribute to the mechanism.</p>
+<p>For our book order, review three situations. The successful reply disappears: recover the saved key and parameters. A <code>500</code> arrives: retain uncertainty and reconcile the business effect. A worker finds an unresolved order days later: investigate the earlier operation rather than assuming the old key still prevents fresh work.</p>
+<p>In each situation, the useful question is what the application knows about the intended operation. The number of times its HTTP function returned is only part of that evidence.</p>
+<h2>Fundamentals used</h2>
+<ul><li><a href="api-design-contracts.html">API contracts</a> give responses a dependable meaning beyond their shape.</li><li><a href="service-to-service-communication.html">Service communication</a> separates completed work from received acknowledgement.</li><li><a href="retries-timeouts-idempotency.html">Retries and idempotency</a> distinguish the operation from its budgeted attempts.</li><li><a href="rate-limiter-placement-and-keys.html">Rate limiter placement</a> explains why safe replay still needs admission control.</li></ul>
+<p>As a final check, find the place in an integration where its key is created. Can a restart recover it? Can new user intent accidentally inherit it? Can an old job outlive the provider&#x27;s retention? Those three questions expose mistakes that a happy-path retry test will miss.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="case-instagram-early-architecture.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Case: Instagram&#x27;s first architecture</div></a>
+          <a class="nav-card" href="case-discord-message-storage.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Case: how Discord stores trillions of messages</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

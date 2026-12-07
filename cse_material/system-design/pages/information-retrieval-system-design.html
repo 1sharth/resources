@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Information retrieval system design — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="information-retrieval-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>09 Search and retrieval</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1337 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/tiny-search-engine.html" style="text-decoration:none">Build: Tiny Search Engine ↗</a>
+          </div>
+          <h1>Information retrieval system design</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">search</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A reader remembers a lesson about keeping copies near the people who use them, but cannot remember its title. An exact identifier lookup gives you no way to answer that request. Search has to turn the words the reader remembers into a set of possible documents, then decide which to show first.</p>
+<p>We&#x27;ll define the searchable document, follow a query through a derived index, and separate a missing match from a ranking problem.</p>
+<h2>The searchable unit</h2>
+<p>A known lesson ID asks for one exact item. A query such as <code>cache copies</code> describes a topic, leaving the service to choose possible answers. The useful distinction is the request, not whether the implementation uses SQL. PostgreSQL, for example, supports full-text matching and ranking inside the database.</p>
+<div class="table-wrap"><table><thead><tr><th>Request</th><th>What a correct response must do</th></tr></thead><tbody><tr><td>Fetch lesson <code>d5</code></td><td>Return that item if it exists and is permitted</td></tr><tr><td>List published lessons in a module</td><td>Preserve the explicit filters and chosen ordering</td></tr><tr><td>Search for <code>cache copies</code></td><td>Find plausible answers and, once ranking is added, order them by usefulness</td></tr></tbody></table></div>
+<p>A search service still uses exact predicates for permissions, categories and availability. A relevance score does not replace those conditions.</p>
+<p>Call one returnable item a document, and the whole searchable collection a corpus. Our document has an identifier, a version and a text field. The identifier lets the response point back to the source item; the version identifies which source text produced the searchable representation.</p>
+<p>A query is the caller&#x27;s submitted text. Relevance means usefulness for the caller&#x27;s particular information need, something a word match can only approximate.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m16-corpus.json" target="_blank" rel="noopener noreferrer">chosen corpus</a> contains eight short teaching documents. They are authored inputs, not scraped pages. We search only their text, keep all documents public for this initial exercise, and return identifiers without snippets, pagination or spelling correction. Restricting the searchable unit makes a failed match inspectable: you can read every source sentence yourself.</p>
+<h2>Fields and analysis</h2>
+<p>A field is one part of the document. Keeping fields separate lets the search distinguish a word in a title from a passing mention in the body. Before adding them to our one-field fixture, decide what each field is for:</p>
+<div class="table-wrap"><table><thead><tr><th>Field in a larger lesson catalog</th><th>Use</th></tr></thead><tbody><tr><td>Title and body</td><td>Analyzed text; title matches may receive a tested boost</td></tr><tr><td>Module and language</td><td>Exact filters</td></tr><tr><td>Published date</td><td>A sort key when the caller asks for newest first</td></tr><tr><td>Access policy</td><td>A hard constraint on what can be exposed</td></tr><tr><td>Source ID and version</td><td>Resolve the item and diagnose a stale searchable copy</td></tr></tbody></table></div>
+<p>A boost changes relative scoring; it does not guarantee every title match ranks first. Whether terms must occur in one field or may be spread across fields is another deliberate choice. The next examples keep one text field so these choices do not obscure the index itself.</p>
+<p>The replay lowercases text and extracts runs of ASCII letters or digits. Each extracted word is a token. It retains single-letter tokens, including <code>a</code>, and performs no stemming: <code>cache</code> and <code>caches</code> remain different tokens. This is a rule for the small English fixture, not a general language analyzer.</p>
+<p>Apply compatible analysis to documents and queries. If the document becomes <code>cache</code> but the query becomes <code>caches</code>, the dictionary lookup still misses. Language-aware tokenization, synonyms and stemming can help, but can also erase distinctions in names or product codes. The <a href="query-understanding-pipeline.html">query-understanding lesson</a> examines those choices.</p>
+<h2>Ownership and the query path</h2>
+<p>A list of document identifiers selected for further consideration is a candidate set. Selection and ordering have separate responsibilities: selection decides which documents are eligible, while ordering chooses their positions. For now, matching either submitted token makes a document eligible, and identifier order makes the output deterministic. Numerical relevance scores arrive in the TF-IDF lesson.</p>
+<p>The source owns the text. A builder reads that text and constructs a second representation that can be thrown away and rebuilt, much as the disposable cache in Module 05 can be reconstructed from its authority. A query handler consults that representation and resolves the selected identifiers back to documents. It must eventually enforce the current access policy before exposing anything, even if the representation says a document matches.</p>
+<p>Follow the two paths in the drawing. Index construction reads source documents; the request path analyzes the query, selects candidates and orders results. These are responsibilities, not a requirement for separate services. The replay uses identifier order in place of a relevance ranker and keeps every document public.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 385.0 580.0" role="img" aria-label="Build the index, then retrieve and order candidates">
+  <defs>
+    <marker id="informationr-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="informationr-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M103.6 52.2 L111.7 63.1 L122.4 77.5 L131.6 89.9 L138.2 98.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M150.9 135.2 L150.9 145.3 L150.9 158.4 L150.9 170.1 L150.9 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M306.9 135.2 L306.9 145.3 L306.9 158.4 L306.9 170.1 L306.9 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M278.5 216.4 L255.6 228.9 L223.1 246.6 L197.5 260.5 L187.4 265.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M152.4 218.2 L153.3 228.4 L154.4 241.7 L155.4 253.5 L156.4 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M157.5 301.2 L157.2 311.3 L156.9 324.4 L156.6 336.1 L156.3 347.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M143.8 384.0 L136.0 394.8 L125.7 409.2 L116.3 422.3 L109.8 431.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M83.9 52.2 L76.2 71.1 L64.9 99.0 L64.9 99.0 L64.9 99.0 L31.9 199.0 L31.9 199.0 L31.9 199.0 L31.9 199.0 L31.9 284.0 L31.9 284.0 L66.9 384.0 L66.9 384.0 L66.9 384.0 L73.6 402.2 L80.2 420.2 L84.1 431.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><path d="M92.9 481.0 L92.9 492.0 L92.9 505.0 L92.9 516.5 L92.9 527.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#informationr-m-1-solid)"/><rect x="17.7" y="16.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="90.9" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Source documents</text><rect x="81.4" y="99.0" width="139.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="150.9" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Analyze + build</text><rect x="88.8" y="182.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="150.9" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Derived index</text><rect x="260.9" y="99.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="306.9" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Query</text><rect x="244.8" y="182.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="306.9" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Analyze query</text><rect x="81.0" y="265.0" width="153.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="157.9" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Select candidates</text><rect x="82.7" y="348.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="155.9" y="370.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Order candidates</text><rect x="16.0" y="431.0" width="153.8" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="92.9" y="452.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Resolve permitted</text><text x="92.9" y="467.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">documents</text><rect x="46.9" y="528.0" width="92.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="92.9" y="550.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Results</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Build the index, then retrieve and order candidates</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The distinction gives a useful failure boundary. A missing search result might mean no source document matches, but it could also mean the derived copy is incomplete or behind. The fixed replay builds the whole representation before querying, so it does not exercise update lag. <a href="search-index-synchronization.html">Index synchronization</a> adds the publication and version checks that a changing source requires.</p>
+<h2>A query you can inspect</h2>
+<p>Searching <code>cache copies</code> with an either-term rule admits documents containing <code>cache</code>, <code>copies</code>, or both. Requiring both is a stricter alternative. These are Boolean rules: membership follows a yes-or-no condition. The capture labels either-term matching OR and every-term matching AND. Neither rule claims the first returned item is the most useful one.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m16-search.py" target="_blank" rel="noopener noreferrer">Python replay</a> reads the adjacent corpus file. Run it from the repository root, or keep both downloads together and adjust the script path.</p>
+<p>Vocabulary counts distinct retained tokens. Each lookup entry pairs a term with a document. The next lesson calls these entries postings and opens their layout. The nonmatches line belongs to the <code>cache copies</code> query. The final line compares scanned token occurrences with visited lookup entries, excluding index construction from the lookup count.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 public/course-assets/system-design/m16-search.py retrieval</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">documents=8 tokens=50 vocabulary=39
+exact id d5: database index maps keys to rows
+query=&#x27;cache copies&#x27; terms=[&#x27;cache&#x27;, &#x27;copies&#x27;] OR=[&#x27;d1&#x27;, &#x27;d4&#x27;, &#x27;d7&#x27;] AND=[&#x27;d1&#x27;]
+query=&#x27;caches&#x27; terms=[&#x27;caches&#x27;] OR=[] AND=[]
+query=&#x27;&#x27; terms=[] OR=[] AND=[]
+nonmatches: [&#x27;d2&#x27;, &#x27;d3&#x27;, &#x27;d5&#x27;, &#x27;d6&#x27;, &#x27;d8&#x27;]
+scan: documents=8 token_occurrences=50; prebuilt lookup: terms=2 postings=4</code></pre>
+</figure>
+<p>The <code>caches</code> result follows directly from the tokenizer. The source contains <code>cache</code>, and this representation does not equate the two forms. An empty query returns an empty answer by the chosen contract. Treating empty input as “show all documents” would be a separate browsing feature with its own limits and access rules.</p>
+<h2>Work moved to construction</h2>
+<p>There are two decisions behind the capture:</p>
+<ul><li>Representation: inspect source text on each request or maintain a searchable copy.</li><li>Result contract: expose exact matches, broad candidates or an ordered recommendation.</li></ul>
+<p>A scan is an honest starting point for this bounded corpus. It visits all fifty token occurrences and avoids a second structure that must be maintained. The prebuilt lookup visits four entries for the two query terms, but someone first had to read the corpus and build it. Those counts describe different phases of work; they establish no elapsed-time ratio, memory saving or production throughput.</p>
+<p>Choose a scan when the corpus is small enough for the measured request path and updates are easier to serve directly. Choose the maintained representation when repeated searches justify moving work to ingestion, with a budget for rebuilds and freshness. The decision resembles <a href="database-indexing.html">database indexing</a>: an index saves repeated read work by retaining additional state and adding maintenance work.</p>
+<p>For result semantics, keep exact identifier lookup available when callers know an identifier. Use strict token conditions when every word expresses a requirement. Use broader candidates followed by ranking when callers are describing a topic imperfectly, and make that behavior visible. Relevance fallback must never broaden the caller&#x27;s permissions.</p>
+<h2>Search quality after the first index</h2>
+<p>A returned document is not necessarily a useful answer. A person may click the first result because it is prominent, then return and rewrite the query. Keep query, result-position and subsequent-action records connected when evaluating this behavior; a click total without the shown alternatives is difficult to interpret.</p>
+<p>An empty result also needs diagnosis. Check whether the source item exists, whether its version reached the index, whether analysis produced matching terms, and whether required filters exclude it. A typo or missing synonym needs a different repair from indexing lag. Keep sensitive query text and restricted-document diagnostics inside an appropriate access and retention policy.</p>
+<p>Choose relevance signals for the product: words for an exact technical phrase, semantic similarity for alternate wording, or geography for nearby places. Evaluate changes against known information needs and examples of good answers. The <a href="search-feedback-and-relevance-signals.html">feedback</a> and <a href="search-evaluation-metrics.html">evaluation</a> lessons build that loop; merely returning more documents is not the objective.</p>
+<p>For now, the four-entry lookup tells us which documents contain the submitted words. <a href="inverted-index-and-posting-lists.html">The next lesson</a> opens that representation before we add numerical ranking.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="flash-sale-inventory-locking.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Flash sale inventory locking</div></a>
+          <a class="nav-card" href="inverted-index-and-posting-lists.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Inverted index and posting lists</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

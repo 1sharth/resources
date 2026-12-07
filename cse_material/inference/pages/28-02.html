@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Add KV Cache — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="28-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>28 Build a Mini Inference Engine</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~4 min read · 920 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">28.02</span>
+          </div>
+          <h1>Add KV Cache</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The reference runner prepares the same prompt features again for every generated token. The next request needs the old context, but it does not need those old keys and values recomputed. Retain them as request-owned state and check that the resulting logits stay equivalent.</p><p class="ie-markdown-paragraph">Use the extracted bundle from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="28-01.html" data-discover="true">the model runner lesson</a>. Replace the reference strategy with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">CachedRunner</code> in your working copy, preserving the same append, length, logits and release interface. The expected result is less feature preparation at unchanged fixture outputs, with attention still reading the retained context.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Incremental state</h2><p class="ie-markdown-paragraph">For the fixture, a token's key/value row depends on its ID and absolute position. Once computed at that position, the row is immutable for the request. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">CachedRunner.append</code> computes exactly that new row and appends it to the retained list.</p><p class="ie-markdown-paragraph">The last retained key also supplies the fixture's query, and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">attention_logits</code> reads all current rows. Caching therefore removes repeated row preparation while leaving the attention reduction over context. It does not make each next-token calculation constant-time in context length.</p><p class="ie-markdown-paragraph">A real transformer stores separate keys and values per layer and may use a different position mechanism. The fixture preserves the ownership and equivalence problem with a smaller representation. Do not convert its Python object count into a BF16 model-memory estimate.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Equivalent outputs</h2><p class="ie-markdown-paragraph">Before running the comparison, count how many prefix rows the reference prepares for three outputs from a three-position prompt. Count the incremental appends separately. The example prints both counters after the runners have released their request state.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>cache_demo.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># cache_demo.py: identical fixture computation under two state strategies</span>
+<span class="ie-syntax-keyword">from</span> mini_engine <span class="ie-syntax-keyword">import</span> ReferenceRunner, CachedRunner, generate
+a,b=ReferenceRunner(),CachedRunner()
+x,y=generate([<span class="ie-syntax-number">1</span>,<span class="ie-syntax-number">2</span>,<span class="ie-syntax-number">3</span>],<span class="ie-syntax-number">3</span>,a),generate([<span class="ie-syntax-number">1</span>,<span class="ie-syntax-number">2</span>,<span class="ie-syntax-number">3</span>],<span class="ie-syntax-number">3</span>,b)
+print(<span class="ie-syntax-string">'outputs_equal'</span>,x==y,<span class="ie-syntax-string">'output'</span>,x)
+print(<span class="ie-syntax-string">'reference_feature_rows'</span>,a.feature_rows,<span class="ie-syntax-string">'cached_feature_rows'</span>,b.feature_rows)
+print(<span class="ie-syntax-string">'cached_rows_after_release'</span>,b.length)</code></pre><pre class="ie-code-output">outputs_equal True output [2, 2, 2]
+reference_feature_rows 12 cached_feature_rows 5
+cached_rows_after_release 0</pre></figure><p class="ie-markdown-paragraph">The reference prepares contexts of lengths three, four and five, totaling twelve feature rows. The cached runner prepares the original three rows and two subsequently consumed output rows, totaling five. Both return the same three symbols; the last returned symbol is not consumed for another step.</p><p class="ie-markdown-paragraph">The cached runner's zero length after release verifies its list cleanup under this exercise. The retained feature-row counter remains available for the report. State residency and cumulative work are different measurements and should not be represented by the same variable.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Numerical checks</h2><p class="ie-markdown-paragraph">Compare full score vectors before comparing selected tokens. A small error can leave the greedy winner unchanged on one prompt while changing it on a nearly tied prompt. The bundle checks reference and cached scores across every prefix of 120 deterministic input cases, using a tolerance of <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">1e-12</code> for this Python-float fixture.</p><p class="ie-markdown-paragraph">That tolerance is not a requirement for BF16 or quantized GPU execution. A real backend comparison needs a precision-specific numerical contract and a task-quality check. Keep the fixture's exact construction and the real model's floating-point behavior in separate evidence records.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Check</th><th>What it detects</th><th>What it does not establish</th></tr></thead><tbody><tr><td>Same logits at each prefix</td><td>Missing, duplicated or incorrectly positioned fixture state</td><td>Accuracy of a trained model</td></tr><tr><td>Same generated IDs</td><td>Selection and stop agreement on tested inputs</td><td>Agreement for every possible score vector</td></tr><tr><td>Fewer prepared rows</td><td>Avoided feature recomputation</td><td>Elimination of attention reads</td></tr><tr><td>Empty owned state after release</td><td>Local cleanup in the list-backed runner</td><td>Physical GPU allocator behavior</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Include a changed-token prefix and a changed absolute position. Reusing a row for the wrong position can produce a valid-shaped cache with the wrong values. The fact that two requests contain the same token IDs somewhere does not make their complete cache states interchangeable.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Isolation and failure</h2><p class="ie-markdown-paragraph">Allocate one mutable cache per request. A single global list would mix histories when batching arrives in the next lesson. Cache reuse across requests needs an explicit compatibility and ownership protocol, which <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="28-07.html" data-discover="true">the prefix cache ownership lesson</a> adds for immutable full pages.</p><p class="ie-markdown-paragraph">Keep input validation and context limits before state mutation. If a token is invalid, the request should not silently gain a partially prepared row. If a later operation fails, release the runner through the same cleanup boundary as a successful generation.</p><p class="ie-markdown-paragraph">Inspect the simplest implementation before optimizing its storage. A Python list makes row order and lifetime visible, so it is a useful correctness checkpoint. Paging changes physical ownership later; it should preserve this runner's score behavior for the same logical context.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: alter cached state</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Use the same three-position prompt but request four outputs. What reference and cached preparation counts follow if EOS does not appear?</li><li class="ie-markdown-paragraph">Two requests share a mutable cache list and append different next tokens. Which invariant fails even if the two lists initially held identical prefixes?</li><li class="ie-markdown-paragraph">Cached and reference logits differ slightly but choose the same greedy token in one case. Is that enough to accept the cache implementation?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The reference prepares lengths three, four, five and six, totaling eighteen rows. The cached path prepares the original three plus three consumed outputs, totaling six. The fourth returned output does not need another append when generation ends.</p><p class="ie-markdown-paragraph">Each request must own the mutable continuation of its own history. Appending one request's token changes the state observed by the other, so initial prefix equality cannot justify shared mutation. Use separate mutable tails or a verified immutable-sharing protocol.</p><p class="ie-markdown-paragraph">No. Compare score vectors under the declared tolerance and inspect changed prefixes, positions and near-tie cases. Matching one selected token can hide an incorrect cache that happens not to alter that winner. Resolve the numerical defect before measuring avoided work.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="28-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Build the Model Runner &amp; Generation Loop</div></a>
+          <a class="nav-card" href="28-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Add Request Batching</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

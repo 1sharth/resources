@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hashtag extraction and the tag store — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="hashtag-extraction-and-tag-store" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>11 Realtime, social and feeds</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1063 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Hashtag extraction and the tag store</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">social</span><span class="tag-chip">indexing</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A hashtag connects a piece of caption text to a page of matching posts. Recognizing <code>#Cache</code> is the first step. Serving that page also requires storing membership, updating it when captions change, and deciding what readers may see while the index catches up.</p>
+<p>We&#x27;ll define a small parsing rule, follow one caption edit through the index, and then extend the storage model for popular tags. The post remains the source of its caption and visibility; the tag store helps locate candidates.</p>
+<h2>Define the text policy</h2>
+<p>A regular expression can implement a policy, but cannot choose it. Decide which characters and boundaries count, how case and Unicode are normalized, and what happens to repeated, reserved or banned tags.</p>
+<p>Also choose a maximum number of tags per caption. Rejecting excess tags, ignoring extras and accepting them all produce different discovery behavior. The small example below bounds caption length but has no separate tag-count limit or banned-tag list.</p>
+<p>Its rule is deliberately ASCII-only: a tag starts with a letter and contains at most 32 letters, digits or underscores. Lowercase normalization makes <code>#Cache</code> and <code>#CACHE</code> the same tag; repeated occurrences create one membership for the post.</p>
+<div class="table-wrap"><table><thead><tr><th>Caption fragment</th><th>Extracted membership</th></tr></thead><tbody><tr><td><code>#Cache, #CACHE</code></td><td><code>cache</code>, once</td></tr><tr><td><code>(#sql)</code></td><td><code>sql</code></td></tr><tr><td><code>#x_2!</code></td><td><code>x_2</code></td></tr><tr><td><code>#9bad</code>, <code>#</code>, <code>word#bad</code>, <code>##bad</code></td><td>None</td></tr><tr><td><code>#café</code></td><td>None, including no partial <code>caf</code></td></tr></tbody></table></div>
+<p>The preceding boundary must be the start, ASCII space/tab/newline/carriage return, or one of <code>(</code>, <code>,</code>, <code>;</code>, <code>:</code>, <code>!</code>, <code>?</code>. The following boundary must be the end, the same whitespace, or <code>)</code>, <code>,</code>, <code>;</code>, <code>:</code>, <code>.</code>, <code>!</code>, <code>?</code>.</p>
+<p>These exact boundaries belong to the exercise. A multilingual product needs a broader tested rule, including combining marks and normalization. Unicode&#x27;s hashtag guidance provides a starting point; changing a regex to <code>\w+</code> is not a complete language policy.</p>
+<p>Use the same extraction rules for live writes and rebuilds. If normalization changes, version that policy and migrate existing membership deliberately. Otherwise a rebuild can change which posts appear under a tag without any caption edit.</p>
+<h2>Store tags as relationships</h2>
+<p>A simple index stores <code>(post_id, normalized_tag)</code> with a unique pair. That directly answers “which tags belong to this post?” Add an index beginning with the tag for the reverse question, “which posts use this tag?”</p>
+<p>For a shared vocabulary with metadata, introduce a dictionary:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">words(id, normalized_word UNIQUE, display_label, blocked)
+post_tags(post_id, word_id, created_at)
+UNIQUE(post_id, word_id)</code></pre>
+</figure>
+<p>Stable tag IDs let membership rows refer to one dictionary entry. Display labels and moderation metadata can change there. Changing the canonical word itself is more consequential: decide whether the old spelling is an alias, a new tag or a merge with another identity.</p>
+<p>A dictionary can reduce repeated strings and index size, but adds lookups. Batch-resolve a caption&#x27;s distinct tags, insert missing words under the unique constraint, then fetch their IDs. Concurrent extractors may discover the same word; uniqueness must settle that race.</p>
+<p>The runnable example uses normalized text directly, not this dictionary extension. Neither model requires parsing every caption when someone opens a tag page.</p>
+<h2>Replace membership when a caption changes</h2>
+<p>Bo edits p1 from “#Cache #SQL” to “#Cache #Graph”. The source accepts version 2 and records that version&#x27;s full state. The extractor later replaces p1&#x27;s entire membership set, rather than merely adding <code>graph</code> and forgetting to remove <code>sql</code>.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 264.0" role="img" aria-label="A caption edit replaces its tag set">
+  <defs>
+    <marker id="hashtagextra-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="hashtagextra-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M115.1 52.2 L115.1 62.3 L115.1 75.4 L115.1 87.1 L115.1 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#hashtagextra-m-1-solid)"/><path d="M115.1 135.2 L115.1 145.1 L115.1 158.0 L115.1 170.6 L115.1 181.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#hashtagextra-m-1-solid)"/><rect x="38.2" y="16.0" width="153.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Caption version 2</text><rect x="16.0" y="99.0" width="198.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Extract cache and graph</text><rect x="30.8" y="182.0" width="168.6" height="66.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="115.1" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Replace p1 tags</text><text x="115.1" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">and applied version</text><text x="115.1" y="234.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">together</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A caption edit replaces its tag set</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Delete old pairs, insert the new set and advance the applied version in one transaction. If insertion fails halfway through, rollback preserves the previous set and version. Readers never see a committed mixture of two caption versions.</p>
+<p>The <a href="search-index-synchronization.html">index synchronization lesson</a> supplies the ordering rule: ignore older source versions. A repeated applied version must contain the same source state; changed content under that version is a conflict.</p>
+<p>The full replacement state also lets a worker apply version 2 before version 1. A stream containing only “add graph” would need the missing earlier membership or another reconstruction path.</p>
+<p>In a larger service, retain a durable change with the post write before handing work to a queue. Saving a caption and making an unrelated best-effort publish call leaves a gap if the process fails between them.</p>
+<h2>Read through a changing index</h2>
+<p>Our tag query requires the applied version to match the current post version, then checks visibility, source deletion and active accounts. If Bo has edited p1 but the extractor is behind, the query omits it.</p>
+<p>That prevents stale <code>sql</code> membership from appearing. It can also temporarily omit the still-valid <code>cache</code> membership. This is an explicit freshness tradeoff, not a complete answer during lag. An exact answer would need a source fallback or a refusal when completeness cannot be established.</p>
+<p>Source deletion hides the post immediately under the same eligibility checks. The extractor later removes the physical tag pairs. Moderation can use a similar stronger serving-time check while ordinary counts and discovery lists catch up.</p>
+<p>Run the standard-library <a href="https://fanout.sh/course-assets/system-design/m22-social.py" target="_blank" rel="noopener noreferrer">social replay</a> with its <a href="https://fanout.sh/course-assets/system-design/m22-common.py" target="_blank" rel="noopener noreferrer">shared helpers</a> in the same directory. It creates a private SQLite database and exercises extraction, the edit, late version 1 and deletion version 3.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m22-social.py tags</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">&#x27;#Cache, #CACHE (#sql); #x_2!&#x27;: [&quot;cache&quot;,&quot;sql&quot;,&quot;x_2&quot;]
+&#x27;word#bad #9bad # #café ##bad&#x27;: []
+&#x27;#Go #go #Go&#x27;: [&quot;go&quot;]
+&#x27;plain text&#x27;: []
+v1: [&quot;cache&quot;,&quot;sql&quot;]
+before projection: sql=[]
+v2: [&quot;cache&quot;,&quot;graph&quot;]
+late v1: old or repeated
+deleted source: graph=[]
+v3 removal: []
+retained post/tag relations: 0</code></pre>
+</figure>
+<p>After version 3 is projected, no physical post/tag pairs remain. Before projection, current source checks already kept the deleted post out of the tag page. Candidate lookup and permission are separate jobs, just as in the <a href="feed-generation-push-pull-hybrid.html">feed lesson</a>.</p>
+<h2>Give tag pages their own access path</h2>
+<p>A relational join is a reasonable starting point. If the main query becomes “latest eligible posts for this tag,” a derived collection can keep a sortable creation position alongside each post ID:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">partition key: tag_id
+sort key: sortable_created_at#post_id</code></pre>
+</figure>
+<p>Use an encoding whose byte order matches time order and a stable ID to break ties. In a DynamoDB-style design, query one partition key in reverse sort-key order and continue with the returned pagination key. This describes a proposed access path; the SQLite example does not run DynamoDB.</p>
+<p>Keep separate views for latest posts, popular posts and counts. Popularity changes independently of publication time. A cached landing page or periodically ranked list can avoid repeating that work on every read, subject to current permission and moderation checks.</p>
+<p>A trending tag can concentrate writes on one key. One option is <code>tag_id#bucket</code>, with the bucket computed from post ID. Reads then query the buckets and merge their ordered results. The extra read fanout and cursor state are the price of distributing writes.</p>
+<p>Bucketed counters and asynchronous aggregation can also reduce contention. Define what they count first: one post containing <code>#Go</code> three times contributes one membership here. It is not three posts, three readers or three impressions.</p>
+<p>Choose freshness separately for each surface. The author can see the saved caption immediately; a tag page may lag; a trend list may update less often. A moderation block should not wait merely because the trend worker runs slowly. The <a href="bucketed-time-window-aggregation.html">trend-window lesson</a> covers time-bounded aggregates once these source and membership rules are settled.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="newly-unread-indicator.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: a newly-unread indicator</div></a>
+          <a class="nav-card" href="reaction-modeling.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Reaction modeling</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

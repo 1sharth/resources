@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tiered KV Storage &amp; Cache Movement — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1190 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.05</span>
+          </div>
+          <h1>Tiered KV Storage &amp; Cache Movement</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A cache directory can list a block before its bytes are safe to read. A transfer can finish after its destination has been reused. These failures produce incorrect state even when the capacity calculation and transport bandwidth are correct. This lesson traces a block through reservation, movement and release so a reader can identify when it becomes usable and when it becomes evictable.</p><p class="ie-markdown-paragraph">The relevant question is about ownership during movement. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="20-04.html" data-discover="true">the KV offload lesson</a> priced the transfer; here the artifact is a state trace with a reason for every allowed read and eviction.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Identity before location</h2><p class="ie-markdown-paragraph">For a causal model, the KV for a token depends on the preceding context. The same token chunk after a different prefix generally produces different cached state. A reusable block therefore needs an identity that binds it to its prefix and the compatible computation, not merely a file name or a token substring.</p><p class="ie-markdown-paragraph">At vLLM v0.11.0, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">hash_block_tokens</code> incorporates the parent block hash, current token IDs and extra keys. The extra-key construction includes relevant adapter/multimodal identity and can include a request cache salt. The chain makes a block's identity depend on its preceding prefix.</p><p class="ie-markdown-paragraph">Within an engine, the model/configuration is already a surrounding boundary. A store shared across processes must also separate incompatible model revisions, tensor layouts, dtypes, scale conventions and other execution semantics. A hash existing in storage does not establish that a different engine can interpret its bytes correctly.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A block in motion</h2><p class="ie-markdown-paragraph">Use the following small state machine to expose four operations: reserve a store, finish that store, hold a read, and evict. It is an executed CPU teaching model, not the native manager implementation. Assertions represent invalid transitions so the exercise fails visibly if a reader changes their ordering.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>cache_lifecycle.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># cache_lifecycle.py: one-block CPU state-machine exercise</span>
+<span class="ie-syntax-keyword">from</span> dataclasses <span class="ie-syntax-keyword">import</span> dataclass
+
+@dataclass
+<span class="ie-syntax-keyword">class</span> Block:
+    state: str = <span class="ie-syntax-string">"absent"</span>
+    readers: int = <span class="ie-syntax-number">0</span>
+
+    <span class="ie-syntax-keyword">def</span> reserve_store(self):
+        <span class="ie-syntax-keyword">assert</span> self.state == <span class="ie-syntax-string">"absent"</span>
+        self.state = <span class="ie-syntax-string">"writing"</span>
+
+    <span class="ie-syntax-keyword">def</span> finish_store(self, success):
+        <span class="ie-syntax-keyword">assert</span> self.state == <span class="ie-syntax-string">"writing"</span>
+        self.state = <span class="ie-syntax-string">"ready"</span> <span class="ie-syntax-keyword">if</span> success <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">"absent"</span>
+
+    <span class="ie-syntax-keyword">def</span> load(self):
+        <span class="ie-syntax-keyword">assert</span> self.state == <span class="ie-syntax-string">"ready"</span>
+        self.readers += <span class="ie-syntax-number">1</span>
+
+    <span class="ie-syntax-keyword">def</span> finish_load(self):
+        <span class="ie-syntax-keyword">assert</span> self.readers &gt; <span class="ie-syntax-number">0</span>
+        self.readers -= <span class="ie-syntax-number">1</span>
+
+    <span class="ie-syntax-keyword">def</span> evict(self):
+        <span class="ie-syntax-keyword">assert</span> self.state == <span class="ie-syntax-string">"ready"</span> <span class="ie-syntax-keyword">and</span> self.readers == <span class="ie-syntax-number">0</span>
+        self.state = <span class="ie-syntax-string">"absent"</span>
+
+<span class="ie-syntax-keyword">def</span> refused(action):
+    <span class="ie-syntax-keyword">try</span>:
+        action()
+    <span class="ie-syntax-keyword">except</span> AssertionError:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">True</span>
+    <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">False</span>
+
+b = Block()
+b.reserve_store()
+print(<span class="ie-syntax-string">"load during write refused:"</span>, refused(b.load))
+b.finish_store(<span class="ie-syntax-constant">True</span>)
+b.load()
+print(<span class="ie-syntax-string">"eviction during load refused:"</span>, refused(b.evict))
+b.finish_load()
+b.evict()
+print(<span class="ie-syntax-string">"after release and eviction:"</span>, b.state)
+b.reserve_store()
+b.finish_store(<span class="ie-syntax-constant">False</span>)
+print(<span class="ie-syntax-string">"failed store is a miss:"</span>, refused(b.load))</code></pre><pre class="ie-code-output">load during write refused: True
+eviction during load refused: True
+after release and eviction: absent
+failed store is a miss: True</pre></figure><p class="ie-markdown-paragraph">The writing state distinguishes allocated space from completed bytes. A successful store makes the block ready; a failed store returns it to absent. An active reader prevents eviction until it releases its reference. These are separate properties: a block may be ready and still unavailable for eviction.</p><p class="ie-markdown-paragraph">The script tracks one reader count and one storage copy. A real implementation must also protect source GPU buffers, destination reservations, transfer events and request cancellation. The simple model makes those obligations easier to locate in source without pretending to implement them all.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The pinned source trace</h2><p class="ie-markdown-paragraph">Start with the externally visible event: a request matches tokens in the offloaded store but cannot yet compute with them. Predict the required state before opening the functions below. There must be a valid source copy, reserved destination blocks and a completion signal connecting the transfer to scheduling.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Trace point at v0.11.0</th><th>State to inspect</th><th>Why it matters</th></tr></thead><tbody><tr><td><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">LRUOffloadingManager.lookup</code></td><td>Ready contiguous block matches</td><td>An unfinished copy cannot count as a hit</td></tr><tr><td><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">prepare_load</code></td><td>Incremented block reference counts</td><td>The source cannot be evicted while being read</td></tr><tr><td>Connector <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">update_state_after_alloc</code></td><td>Source specification and GPU destination block IDs</td><td>The copy has a reserved destination</td></tr><tr><td>Worker transfer completion and connector output</td><td>Finished load/store IDs</td><td>A queued asynchronous copy is not completion</td></tr><tr><td><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">complete_load</code></td><td>Decremented reference counts</td><td>Completed readers release the source</td></tr><tr><td><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">complete_store(success=False)</code></td><td>Unready entries removed and allocation freed</td><td>Failed writes do not leave apparently reusable blocks</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Follow the connector's load completion toward the scheduler as well. A request waiting for external KV must remain waiting until its loaded state is ready. GPU block allocation alone is insufficient, because the allocated memory may still contain old data.</p><p class="ie-markdown-paragraph">In the native manager, readiness and reference counts are represented through its backend block status rather than the script's string states. Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">prepare_store</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">complete_store</code> together: one reserves capacity and records pending state; the other makes success visible or removes the failed entry. Reading only the allocation method misses half the protocol.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Failure and recovery</h2><p class="ie-markdown-paragraph">Suppose a reusable block is evicted from GPU after a CPU store is submitted. If the GPU allocation is recycled before the copy has safely consumed it, the store can capture another request's state. The protection must last through the transfer's dependency, not merely through the function call that queued it.</p><p class="ie-markdown-paragraph">Similarly, cancellation does not imply that in-flight device operations have stopped. A destination allocation or source reference can be released only after the implementation has joined, cancelled or otherwise safely completed the transfer. Record how that happens in the actual connector rather than assuming the request lifecycle and transfer lifecycle end together.</p><p class="ie-markdown-paragraph">A cache recovery path should retain the distinction between a miss and corruption. A missing copy can trigger recomputation if the engine supports it. A copy whose identity or completion cannot be trusted must be rejected; consuming it can silently change model output.</p><p class="ie-markdown-paragraph">For a durable external tier, checksums and compatible metadata can detect some bad payloads before use. They do not prove that the right causal prefix was stored. The content identity, transfer completion and payload integrity checks cover different failure modes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: break the ordering</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change the script so it calls <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">finish_store(False)</code> and then tries to load. What should happen, and why is returning zero-filled KV an incorrect recovery?</li><li class="ie-markdown-paragraph">Two requests load the same ready block. After the first load completes, an eviction attempt arrives. Predict the reference count and whether eviction is allowed; then execute the variant.</li><li class="ie-markdown-paragraph">A remote store indexes a block only by the last 16 token IDs. Two documents end with those same IDs but have different earlier text. What must the identity include, and what additional compatibility boundary is needed if two model revisions share the store?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failure answer.</strong> Loading must be refused because the store did not produce a valid ready copy. Zero-filled KV would change the model's attention history while pretending to be a hit. Recover as a miss/recomputation where supported, or return a visible failure.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Reader answer.</strong> Two loads raise the reader count to two. Completing one leaves one active reference, so eviction remains forbidden. Only after the second completion reaches zero can the block be evicted. The CPU variant enforces both transitions.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Identity answer.</strong> Bind the block to its preceding prefix, for example through the parent's chained hash, as well as its own tokens and relevant extra keys. A shared store also needs a model/configuration namespace that prevents incompatible revisions or cache layouts from matching. Equal suffix tokens do not imply equal KV tensors.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="20-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">CPU, SSD &amp; Remote KV Offload</div></a>
+          <a class="nav-card" href="20-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Cache Admission, Eviction &amp; Locality</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

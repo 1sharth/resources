@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab — Cached vs Uncached Generation &amp; Model Fit — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="03-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>03 Prefill, Decode, KV Cache &amp; Memory</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 2 · How LLM inference works</span>
+            <span class="meta-pill">~4 min read · 788 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">03.07</span>
+          </div>
+          <h1>Lab — Cached vs Uncached Generation &amp; Model Fit</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The module made three claims a capacity plan spends real money on: caching turns quadratic work linear, a serving GPU's budget is capacity minus residents, and concurrency is that budget divided by context. This lab puts all three against your own hardware and files the results next to <code class="ie-inline-code">server.md</code> from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-06.html" data-discover="true">the reproducible server lab</a>. The gate grammar is from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-09.html" data-discover="true">the setup lab</a>; the deliverable extends the record.</p><p class="ie-markdown-paragraph">One file, <code class="ie-inline-code">memory.md</code>, kept in the <code class="ie-inline-code">llm-server</code> repo beside <code class="ie-inline-code">server.md</code>; the stages below fill it in (values representative):</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>memory.md · representative</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text"># memory.md — measured 2026-08-25 (representative)
+box:            gpubox · H100 (from setup.md)
+uncached 32:    33.8 s   cached 32: 2.7 s   (both CPU ref)   same text: yes
+steps:          uncached grow 7x · cached flat after the prefill step
+cache/token:    131072 bytes  (2 × 32 × 8 × 128 × 2, from real shapes)
+weights+rt:     17,024 MiB (≈17.9 GB)   allowance: 2 GB   budget: ~60 GB
+envelope:       4K → 111 req · 32K → 13 req · 128K → 3 req</code></pre></figure><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 1: the two loops, timed</h2><p class="ie-markdown-paragraph">On the box, run the course's two generation loops against the same prompt: the uncached <code class="ie-inline-code">generate_tiny</code> from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-05.html" data-discover="true">the generation-loop lesson</a> and the cached loop from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-04.html" data-discover="true">the KV-cache implementation</a>, both at 32 tokens, timing each step. Two measurement rules travel with this stage. Run each loop in its own fresh process, with one throwaway warm-up generation before the timed one; timing both in one process lets memory effects contaminate the comparison. And on a fast GPU, lengthen the run until the contrast shows: at short sequences the weight stream dominates every pass (the own arithmetic from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-03.html" data-discover="true">decode measurement</a>), so use 256 or 512 tokens where 32 would hide the triangle.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> The record shows the cached total decisively smaller, the two outputs character-identical (the cache changes the work, never the answer; on some GPU stacks a near-tie can flip one late token, in which case record where they diverged), and the uncached run's later steps taking visibly longer than its early ones while the cached run's steps stay flat after its first, prefill step. Record all three in <code class="ie-inline-code">memory.md</code>.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 2: the price of a token, from your own tensors</h2><p class="ie-markdown-paragraph">Run one forward pass with <code class="ie-inline-code">use_cache=True</code> and compute the per-token price from the real shapes, evaluating the chain from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-06.html" data-discover="true">KV memory and concurrency limits</a> on live tensors:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>price.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-keyword">with</span> torch.inference_mode():
+    out = model(**enc, use_cache=<span class="ie-syntax-constant">True</span>)
+k = out.past_key_values.layers[<span class="ie-syntax-number">0</span>].keys        <span class="ie-syntax-comment"># [1, kv_heads, seq, head_dim]</span>
+layers = len(out.past_key_values.layers)
+per_token = <span class="ie-syntax-number">2</span> * layers * k.shape[<span class="ie-syntax-number">1</span>] * k.shape[<span class="ie-syntax-number">3</span>] * k.element_size()
+print(per_token, <span class="ie-syntax-string">"bytes per token"</span>)</code></pre></figure><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> <code class="ie-inline-data">131072</code> for the course model, derived from your tensors rather than the page. If you serve a different model in the repo from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-06.html" data-discover="true">the reproducible server lab</a>, record its number instead; the chain is the same.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 3: your box's budget</h2><p class="ie-markdown-paragraph">Measure the residents from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-05.html" data-discover="true">model and runtime memory</a>: <code class="ie-inline-code">nvidia-smi</code> after the load (weights plus runtime footprint, the <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-04.html" data-discover="true">GPU monitoring</a> reading), and <code class="ie-inline-code">torch.cuda.mem_get_info()</code> for free memory from inside the process, which should roughly agree with capacity minus that reading.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> <code class="ie-inline-code">memory.md</code> records weights-plus-runtime as measured, and the serving budget as capacity minus that figure minus a workspace allowance you choose and write down. An assumed number written down beats a precise number remembered wrong.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 4: the envelope</h2><p class="ie-markdown-paragraph">Divide your measured budget by the per-request cache at three contexts (4K, 32K, and your model's maximum), per <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-06.html" data-discover="true">KV memory and concurrency limits</a>. The three rows say how many requests fit at each length: the operating envelope, the number a capacity plan starts from.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> The three-row envelope is in <code class="ie-inline-code">memory.md</code>, one line per context: what your box can hold, measured rather than assumed.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate (economics).</strong> Stop the instance. The record persists; the meter should not.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Cache pays</strong><small>cached &lt; uncached · identical text · flat vs growing steps</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Per-token price</strong><small>131072 bytes derived from your own tensors</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Budget measured</strong><small>weights+runtime from nvidia-smi · allowance written down</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Envelope filed</strong><small>requests at 4K / 32K / max context in memory.md</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Instance stopped</strong><small>stopped before the meter kept running</small></button></div></div><figcaption>One box per gate, saved in this browser so the lab can span sessions. Checking the last box is the lab's finish line.</figcaption></figure><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">Prefill, decode, and KV memory</a> is complete: the loop's waste named, both phases timed, the cache built and priced, and a capacity plan you computed yourself. What the module did not do is share the GPU between requests; your envelope says how many fit, not how to serve them together. That is the measurement discipline from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">inference benchmarking</a> and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">inference engines</a>, and both start from the numbers now sitting in <code class="ie-inline-code">memory.md</code>.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="03-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Calculate KV Memory, Context &amp; Concurrency Limits</div></a>
+          <a class="nav-card" href="04-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">TTFT, TPOT, ITL, E2E &amp; Throughput</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

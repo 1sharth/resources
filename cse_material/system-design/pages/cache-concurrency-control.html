@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cache concurrency control — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="cache-concurrency-control" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>05 Caching and fast reads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 768 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/lru-cache.html" style="text-decoration:none">Build: LRU Cache ↗</a>
+          </div>
+          <h1>Cache concurrency control</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">caching</span><span class="tag-chip">concurrency</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Concurrent cache access raises two different problems: callers can duplicate the work of rebuilding a missing answer, and a delayed caller can overwrite a newer answer. Making each cache command atomic does not automatically solve either problem.</p>
+<p>We’ll distinguish command-level updates from whole-operation coordination, share one loader among several callers, and reproduce a stale refill after invalidation.</p>
+<h2>What needs to be atomic?</h2>
+<p>An ordinary cache holds replaceable copies. A counter enforcing a quota or a receipt preventing duplicate work has a stronger responsibility. Losing or racing that state can change what the application allows, not merely cause another lookup.</p>
+<p>Redis’s main command execution is largely serialized, although the process also uses threads for I/O and background work. Commands can therefore be individually atomic while a client’s sequence of separate commands still interleaves with another client.</p>
+<p>Prefer one atomic operation, such as <code>INCR</code> or set-if-absent, when it expresses the whole update. For a larger read-modify-write operation, choose a coordination boundary:</p>
+<div class="table-wrap"><table><thead><tr><th>Approach</th><th>How it handles a conflict</th><th>Tradeoff</th></tr></thead><tbody><tr><td>Pessimistic lock</td><td>Hold ownership across the read and write</td><td>Other callers wait; a slow holder delays them</td></tr><tr><td>Optimistic check</td><td>Read a version, then write only if it still matches</td><td>Conflicts abort work and may require a bounded retry</td></tr></tbody></table></div>
+<p>Redis’s <code>WATCH</code> makes <code>EXEC</code> conditional on watched keys remaining unchanged. <code>MULTI</code> queues commands for execution together; it does not provide SQL-style rollback for a command that fails during execution.</p>
+<p>A write in a separate database does not change a watched Redis key automatically. Any protocol spanning source changes and cache publication must include the writers on both sides.</p>
+<h2>Share one unfinished load</h2>
+<p>On a miss, a loader fetches the source value. If four callers miss on the same profile before a loader finishes, four independent loads repeat the work. A global lock prevents overlap but also delays unrelated keys.</p>
+<p>Instead, keep a map from key to unfinished loader task. Callers for that key wait for the same result; other keys can proceed separately. This is request coalescing, often called singleflight.</p>
+<p>The key must include anything that changes the answer, including authorization scope. Sharing work under an overly broad key can share the wrong result.</p>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/cache-concurrency-demo.py" target="_blank" rel="noopener noreferrer">concurrency replay</a>. Its mutable <code>profile:7</code> starts with the display name Ada. Real Python tasks wait on explicit signals, so the chosen overlap is reproducible without timing assumptions.</p>
+<p>These captures used Python 3.14.6 on September 17, 2026:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 cache-concurrency-demo.py misses</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">independent: callers=4 loaders_started=4 callers_waiting=4
+completed=4 values=Ada,Ada,Ada,Ada pending=0
+shared: callers=4 loaders_started=1 callers_waiting=4
+completed=4 values=Ada,Ada,Ada,Ada pending=0</code></pre>
+</figure>
+<p>Sharing reduces loader starts from four to one. All four callers still retain waiting state. This is one event loop with an in-memory source, not a database throughput test or coordination across application instances.</p>
+<h2>Own the loader’s lifetime</h2>
+<p>Remove a pending task when it completes, fails or is cancelled. Cleanup must remove only that task’s entry, so it cannot erase a newer loader installed under the same key.</p>
+<p>One caller leaving need not cancel work its peers still need. This replay uses <code>asyncio.shield</code> to keep the shared loader running when an individual waiter is cancelled. Cancelling the loader itself still affects its waiters.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 cache-concurrency-demo.py failures</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">loader_failure: errors=2 pending=0
+waiter_cancelled: remaining=1 loader_cancelled=false
+peer_result=Ada pending=0
+loader_cancelled: callers_cancelled=2 pending=0</code></pre>
+</figure>
+<p>The implementation retains the task, observes its errors and clears it in cleanup. A completion callback also handles cancellation before the loader begins. Its finite fixture has a watchdog; production code additionally needs limits on pending keys, waiters per key and loader duration.</p>
+<p>Do not turn a shared failure into an immediate independent retry from every waiter. That recreates the source load coalescing was intended to avoid.</p>
+<h2>Reject a late refill</h2>
+<p>Sharing a loader does not make its captured answer current. Here an old reader captures Ada, then a writer changes the source to Grace and deletes the cache entry. The reader resumes and puts Ada back.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 844.0 404.0" role="img" aria-label="A late reader restores an outdated cache value">
+  <defs>
+    <marker id="cacheconcurr-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="cacheconcurr-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="350.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Reader</text><rect x="42.0" y="350.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="371.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Reader</text><line x1="266.0" y1="54.0" x2="266.0" y2="350.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Profile source</text><rect x="198.0" y="350.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="371.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Profile source</text><line x1="422.0" y1="54.0" x2="422.0" y2="350.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Writer</text><rect x="354.0" y="350.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="371.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Writer</text><line x1="578.0" y1="54.0" x2="578.0" y2="350.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache</text><rect x="510.0" y="350.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="371.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache</text><line x1="734.0" y1="54.0" x2="734.0" y2="350.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="666.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><rect x="666.0" y="350.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="371.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read profile</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cacheconcurr-m-1-solid)"/><text x="422.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Ada</text><line x1="731.0" y1="144.0" x2="114.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cacheconcurr-m-1-solid)"/><rect x="52.0" y="166.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="117.0" y="182.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Pause before refill</text><text x="344.0" y="221.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Change to Grace</text><line x1="419.0" y1="230.0" x2="270.0" y2="230.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cacheconcurr-m-1-solid)"/><text x="500.0" y="263.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Delete copy</text><line x1="425.0" y1="272.0" x2="574.0" y2="272.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cacheconcurr-m-1-solid)"/><text x="344.0" y="305.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Store captured Ada</text><line x1="113.0" y1="314.0" x2="574.0" y2="314.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#cacheconcurr-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A late reader restores an outdated cache value</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Holding a shared lock throughout the read and refill could keep the writer waiting. An optimistic alternative lets the read proceed but rejects publication if a relevant write intervened.</p>
+<p>The fixture stores a generation number beside the source. A reader captures both under a local lock. The writer takes that lock, changes the name, advances the generation and deletes the copy. Publication compares the captured generation and writes the cache under the same lock.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 cache-concurrency-demo.py refill</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">unguarded: source=Grace old_reader=Ada published=true cache=Ada
+guarded: source=Grace old_reader=Ada published=false cache=MISS
+next_read=Grace generation=1</code></pre>
+</figure>
+<p>The guarded fill leaves a miss instead of resurrecting Ada. Comparison and publication must stay atomic; releasing the lock between them would reopen the race. The generation must also remain meaningful while older readers can finish.</p>
+<p>This protects cache publication. It does not retroactively change the value the old reader captured. A promise about what that already-running request may return needs a separate read contract.</p>
+<p>Every participant in this example shares one lock and state. A separate process, a bypassing writer, or a crash between a database commit and invalidation lies outside that guarantee. Choose the complete operation that needs coordination before choosing a lock.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="ttl-expiration-and-cache-reapers.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">TTL expiration and cache reapers</div></a>
+          <a class="nav-card" href="cache-availability-and-database-fallback.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Cache availability and database fallback</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

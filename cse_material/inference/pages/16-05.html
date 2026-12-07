@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>N-Gram &amp; Prompt-Lookup Speculation — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="16-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>16 Speculative Decoding</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 6 · Runtime &amp; kernel engineering</span>
+            <span class="meta-pill">~8 min read · 1666 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">16.05</span>
+          </div>
+          <h1>N-Gram &amp; Prompt-Lookup Speculation</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A drafter has to be paid for before it can pay off, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="16-04.html" data-discover="true">the speculation under load lesson</a> closes on the question that bill raises: what a drafter looks like when it costs almost nothing. The cheapest one in service answers it by removing the model.</p><p class="ie-markdown-paragraph">The rule fits in a breath. Take everything this request has produced so far, prompt included. Look at the last few tokens. If that same run of tokens occurred earlier in the text, propose whatever followed it there. No second network runs, no extra weights load, and nothing was trained: a draft costs a string match over token IDs. vLLM calls the method <code class="ie-inline-code">ngram</code>, and the older name, still carried by its knobs, is prompt lookup.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Why a request repeats itself</h2><p class="ie-markdown-paragraph">A rule that can only propose text the request has already produced should almost never fire. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-03.html" data-discover="true">The workload design lesson</a> is where the course established otherwise, and established it as a fact about workloads rather than about models: repetition sits at the front of requests. Summarization quotes its source. A question about a document lifts phrases out of the passage retrieved for it. Code editing reproduces most of the file it is changing. Multi-turn chat re-sends its own history, so every turn after the first arrives carrying the answers to the ones before it.</p><p class="ie-markdown-paragraph">The published formulation of the idea is Yang et al.'s LLMA, which picks a span out of a reference already sitting in the context, copies its tokens into the decoder, and checks them inside one step. That paper reports over 2x speed-up with generation identical to greedy decoding, on its own models and scenarios (arXiv <code class="ie-inline-data">2304.04487v1</code>). Its abstract attaches the condition to the claim directly: significant overlap between the in-context reference and the output.</p><p class="ie-markdown-paragraph">The name this lesson carries arrives by a different route. Apoorv Saxena's prompt-lookup-decoding repository, published in November 2023, replaced the draft model with string matching over the prompt, and describes itself as a simple speculative decoding technique integrated in vLLM and transformers. A repository is a weaker source than a paper, so it is cited here for lineage and vocabulary rather than for a measurement.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The rule, run over real tokens</h2><p class="ie-markdown-paragraph">Fifteen lines is a generous budget for the matching rule, which makes it something this module can do rather than describe. What follows is a re-implementation of the rule as vLLM <code class="ie-inline-data">0.11.0</code> states it, not the engine's own code, and what it prints is a run of these lines, never a record of anything an engine did.</p><p class="ie-markdown-paragraph">The input is one request in the shape <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-03.html" data-discover="true">the workload design lesson</a> described: a short document, a question, and an answer that quotes the document back. The token IDs are real, produced by the course's own tokenizer, which prepends <code class="ie-inline-data">128000</code> the way <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-02.html" data-discover="true">the model inspection lesson</a> recorded. Both lookup bounds are set to the engine's defaults, and <code class="ie-inline-code">K</code> is the number of tokens to take after a match.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>ngram_rule.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># ngram_rule.py — the matching rule, re-implemented from vLLM 0.11.0's description</span>
+<span class="ie-syntax-keyword">from</span> tokenizers <span class="ie-syntax-keyword">import</span> Tokenizer
+
+REQUEST = (
+    <span class="ie-syntax-string">"Document: The capital of France is a city of many faces. It is\n"</span>
+    <span class="ie-syntax-string">"Question: Quote the document back exactly.\n"</span>
+    <span class="ie-syntax-string">"Answer: The capital of France is a city of many faces. It is"</span>
+)
+MIN_N = MAX_N = <span class="ie-syntax-number">5</span>   <span class="ie-syntax-comment"># prompt_lookup_min, prompt_lookup_max</span>
+K = <span class="ie-syntax-number">3</span>               <span class="ie-syntax-comment"># num_speculative_tokens</span>
+
+
+<span class="ie-syntax-keyword">def</span> propose(tokens, min_n, max_n, k):
+    <span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> range(min(max_n, len(tokens)), min_n - <span class="ie-syntax-number">1</span>, -<span class="ie-syntax-number">1</span>):
+        suffix = tokens[-n:]
+        <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(len(tokens) - n):
+            <span class="ie-syntax-keyword">if</span> tokens[start:start + n] == suffix:
+                <span class="ie-syntax-keyword">return</span> tokens[start + n:start + n + k]
+    <span class="ie-syntax-keyword">return</span> []
+
+
+tok = Tokenizer.from_file(<span class="ie-syntax-string">"tokenizer.json"</span>)
+ids = tok.encode(REQUEST).ids          <span class="ie-syntax-comment"># begins with BOS 128000</span>
+
+drafted = [(i, propose(ids[:i], MIN_N, MAX_N, K)) <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">1</span>, len(ids))]
+hits = [(i, d) <span class="ie-syntax-keyword">for</span> i, d <span class="ie-syntax-keyword">in</span> drafted <span class="ie-syntax-keyword">if</span> d]
+
+print(f<span class="ie-syntax-string">"{len(ids)} tokens, {len(drafted)} positions walked"</span>)
+print(f<span class="ie-syntax-string">"  a draft:  {len(hits):&gt;2}  positions {hits[0][0]}-{hits[-1][0]}"</span>)
+print(f<span class="ie-syntax-string">"  no match: {len(drafted) - len(hits):&gt;2}  positions 1-{hits[0][0] - 1}"</span>)
+print(f<span class="ie-syntax-string">"  contiguous: {[i for i, _ in hits] == list(range(hits[0][0], hits[-1][0] + 1))}"</span>)
+print()
+<span class="ie-syntax-keyword">for</span> i, draft <span class="ie-syntax-keyword">in</span> [hits[<span class="ie-syntax-number">0</span>], hits[<span class="ie-syntax-number">1</span>], hits[-<span class="ie-syntax-number">1</span>]]:
+    print(f<span class="ie-syntax-string">"position {i}  matched {tok.decode(ids[i - MIN_N:i])!r}"</span>)
+    print(f<span class="ie-syntax-string">"             proposes {draft} = {tok.decode(draft)!r}"</span>)</code></pre><pre class="ie-code-output">40 tokens, 39 positions walked
+  a draft:   9  positions 31-39
+  no match: 30  positions 1-30
+  contiguous: True
+
+position 31  matched ': The capital of France'
+             proposes [374, 264, 3363] = ' is a city'
+position 32  matched ' The capital of France is'
+             proposes [264, 3363, 315] = ' a city of'
+position 39  matched ' of many faces. It'
+             proposes [374, 198, 14924] = ' is\nQuestion'</pre></figure><p class="ie-markdown-paragraph">Thirty of the thirty-nine positions produce nothing, and they are the ones you would expect. While the document and the question are being read, no run of five tokens has occurred twice, so there is nothing to match against. From position 31 the answer has re-emitted a five-token run the request has already seen, and every position from there to the end produces a draft.</p><p class="ie-markdown-paragraph">The last one carries the lesson. At position 39 the match is <code class="ie-inline-data"> of many faces. It</code>, and what followed that run the first time was <code class="ie-inline-data"> is</code>, a newline, and <code class="ie-inline-data">Question</code>. The draft runs off the end of the quoted material and into the request's own scaffolding. Nothing in the rule marks where a quotation stops, because nothing in the rule represents a quotation at all: it matched five tokens and read off the three that came next. Those three would be checked and discarded, which is the cost side of a draft that was free to produce.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What the engine ships</h2><p class="ie-markdown-paragraph">The proposer is <code class="ie-inline-code">vllm/v1/spec_decode/ngram_proposer.py</code>, 276 lines of numpy and numba, whose only import from vLLM is the configuration object. Every proposer in that directory offers a <code class="ie-inline-code">load_model</code> method; this one's body is a comment reading <code class="ie-inline-data"># No model to load.</code> and a <code class="ie-inline-code">pass</code> (<code class="ie-inline-data">:163-165</code>). The configuration agrees: when the method is <code class="ie-inline-code">ngram</code>, the field that normally names a draft model is set to the string <code class="ie-inline-code">"ngram"</code> (<code class="ie-inline-data">config/speculative.py:234-235</code>).</p><p class="ie-markdown-paragraph">The knobs live in that same configuration file. <code class="ie-inline-code">prompt_lookup_min</code> and <code class="ie-inline-code">prompt_lookup_max</code> bound how long a match may be. Set neither and both become <code class="ie-inline-data">5</code> (<code class="ie-inline-data">:251-255</code>); set one and the other takes its value (<code class="ie-inline-data">:256-261</code>); validation then requires each to be at least 1, with the minimum no larger than the maximum (<code class="ie-inline-data">:264-273</code>).</p><p class="ie-markdown-paragraph">One line of documentation has drifted away from the code beneath it: the minimum's own docstring says it defaults to 1 (<code class="ie-inline-data">:102</code>), and no path in the file produces that. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">The latency metrics lesson</a> made the habit explicit for benchmark tools, and it transfers to engine flags without amendment: read the definition where it executes.</p><p class="ie-markdown-paragraph"><code class="ie-inline-code">num_speculative_tokens</code> is the <code class="ie-inline-code">K</code> above, and the source is careful at the boundary: if fewer than that many tokens follow the match, it returns what there is (<code class="ie-inline-data">ngram_proposer.py:22-25</code>).</p><p class="ie-markdown-paragraph">What a draft actually contains is decided inside the matcher, by a search order and a tie-break. The search runs longest first: the docstring asks for the longest n-gram matching the suffix whose length lies within the two bounds, inclusive (<code class="ie-inline-data">:197-202</code>). With the bounds widened, a six-token repeat is preferred to the five-token repeat sitting inside it.</p><p class="ie-markdown-paragraph">The tie-break is the one most readers would guess backwards. Among matches of equal length the code takes the earliest occurrence in the text rather than the most recent, and a comment beside the line that does it says so (<code class="ie-inline-data">:241-243</code>). At the default bounds every match is exactly five tokens long, which makes the tie-break the operative rule: the draft comes from the first time the request said this, not the last.</p><p class="ie-markdown-paragraph">One more line prices the whole design honestly. The proposer only considers more than one thread once the batch holds at least <code class="ie-inline-data">8192</code> tokens (<code class="ie-inline-data">:35-37</code>), because below that the threading costs more than the matching does. Above it, the same file caps the count at one thread anyway, with a TODO to raise the cap later (<code class="ie-inline-data">:44-49</code>). A drafter cheap enough that parallelizing it is usually the wrong call is a different kind of object from a model.</p><p class="ie-markdown-paragraph">One naming seam is visible in the config itself: the bracketed spelling <code class="ie-inline-data">[ngram]</code> that the repository's README still recommends is accepted and normalized on the way in (<code class="ie-inline-data">config/speculative.py:247-249</code>).</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What a drafter assumes</h2><p class="ie-markdown-paragraph">The first question to ask about any drafter is what it assumes about the output, and this one's assumption is unusually easy to state: the output will quote its input. Where that holds, the drafts are long and mostly right. Where it does not, on open-ended writing, on translation, on reasoning that composes sentences the prompt never contained, the match either fails to fire or lands on a stale continuation, and the yield settles back toward one token per step. The acceptance rate <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="16-03.html" data-discover="true">the acceptance and draft length lesson</a> defines belongs to a drafter, a model, and a workload together, and this drafter's rate swings with the workload far harder than a trained one's.</p><p class="ie-markdown-paragraph">A neighboring idea sits close enough to need separating. An engine can also skip recomputing text it has already processed, which is a different technique with a module of its own (<a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the prefix caching module</a>): that one reuses work already done, while this one guesses work not yet done.</p><p class="ie-markdown-paragraph">None of it changes the check. Where candidates come from and which of them survive are separate questions, and only the first one has a new answer here.</p><p class="ie-markdown-paragraph">That is also the ceiling. A drafter that can only repeat the request will never propose a phrasing the request has not used, and on most text that is most of what comes next. Getting past it is what training buys: <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="16-06.html" data-discover="true">the learned drafters lesson</a>'s drafters are paid for once, in training, and carried inside the model afterwards.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="16-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Speculation Under Different Concurrency Levels</div></a>
+          <a class="nav-card" href="16-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Medusa, EAGLE &amp; Multi-Token Prediction</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

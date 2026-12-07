@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flash sale inventory locking — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="flash-sale-inventory-locking" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>08 Async work and streams</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1316 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/ttl-cache-reaper.html" style="text-decoration:none">Build: TTL Cache Reaper ↗</a>
+          </div>
+          <h1>Flash sale inventory locking</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">inventory</span><span class="tag-chip">transactions</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Two shoppers can see the same last unit on a product page. Their views can both be accurate when rendered, yet only one request may reserve that unit. The stock owner needs an atomic decision that survives retries, expiry and a payment result arriving after ownership has changed.</p>
+<p>We&#x27;ll reserve the last poster, let the hold expire, then reject a late confirmation after a replacement buyer takes over.</p>
+<h2>The stock agreement</h2>
+<p><a href="ecommerce-product-listing-system-design.html">The product listing</a> deliberately reported stock without reserving it. A cart also need not reserve anything unless the product promises that it does. Here we choose an explicit reservation operation: a successful response temporarily assigns one unit to a named buyer, while a confirmed purchase consumes it permanently within this fixture.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Two carts referencing one physical unit before atomic reservation">
+  <defs>
+    <marker id="inv-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="inv-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="inv-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Shopping Carts (x2)</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">non-exclusive intent</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Inventory Row (qty = 1)</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">single atomic decrement</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#inv-solid)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10.5">checkout lock / CAS</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Cart additions do not reserve inventory; serialize stock decrement at hold/checkout.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Optimistic cart state vs atomic inventory reservation</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>For this checkout, reserve before starting payment. Payment can be slow, fail or be abandoned; a bounded hold avoids asking two buyers to pay for a unit only one can receive. The cart and product-page display remain separate from that acceptance.</p>
+<p>For one product, keep initial stock equal to available units plus retained reservations plus confirmed purchases. A retained reservation is one whose state still occupies stock. An expired deadline makes it eligible for release, but a delayed cleanup may leave it conservatively counted as reserved until a transaction changes that state. This loses temporary availability without granting the same unit twice.</p>
+<p>The chosen fixture starts with one poster. A reservation has a stable identifier, buyer, state, expiry tick and increasing ownership token. The identifier distinguishes a retry from another purchase request. The token guards the ownership already granted to this reservation.</p>
+<h2>The transaction boundary</h2>
+<p>Reading available stock and decrementing it later leaves both shoppers able to read one. Instead, the database changes available stock only if enough remains, and creates the reservation in the same transaction. The reservation record and counter must commit together; a counter decrement without a recoverable owner would strand stock.</p>
+<p>The replay uses private SQLite connections and <code>BEGIN IMMEDIATE</code>, which takes a write transaction before evaluating the condition. SQLite permits one writer at a time. In the earlier <a href="database-locking-and-isolation.html">database locking lesson</a>, Postgres offered row-level coordination; choose the database primitive that keeps the whole invariant inside the actual transaction.</p>
+<p>Confirmation checks the reservation&#x27;s identity, token, held state and unexpired deadline together before moving it to confirmed. Expiry moves held reservations to expired and restores the corresponding count in one transaction. Repeating expiry changes no further rows, so it cannot manufacture another unit.</p>
+<p>The state diagram follows one reservation. Only <code>held</code> occupies temporary stock. Moving it to <code>expired</code> releases that unit; confirmation instead consumes the hold without making the unit available.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 234.0" role="img" aria-label="A held unit is confirmed or released">
+  <defs>
+    <marker id="flashsaleinv-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="flashsaleinv-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M125.3 52.2 L125.3 62.3 L125.3 75.4 L125.3 87.1 L125.3 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#flashsaleinv-m-2-solid)"/><path d="M112.8 134.4 L104.2 145.6 L92.6 160.8 L82.8 173.5 L76.0 182.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#flashsaleinv-m-2-solid)"/><rect x="22.6" y="145.8" width="140.0" height="30.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="92.6" y="157.8" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Current token before</text><text x="92.6" y="170.8" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">deadline</text><path d="M138.1 134.4 L146.8 145.6 L158.6 160.8 L168.5 173.5 L175.4 182.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#flashsaleinv-m-2-solid)"/><rect x="91.8" y="145.8" width="133.5" height="30.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="158.6" y="157.8" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Release at or after</text><text x="158.6" y="170.8" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">deadline</text><rect x="59.5" y="16.0" width="131.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="125.3" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Atomic reserve</text><rect x="79.3" y="99.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="125.3" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Held</text><rect x="16.0" y="182.0" width="94.6" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="63.3" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Confirmed</text><rect x="142.3" y="182.0" width="92.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="188.3" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Expired</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A held unit is confirmed or released</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>A known payment refusal can also release a still-held reservation through a conditional transaction in a full checkout. An uncertain payment outcome needs reconciliation; it should not be relabeled a known refusal. The replay below exercises timeout release.</p>
+<h2>Competing for one unit</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m15-workflows.py" target="_blank" rel="noopener noreferrer">workflow replay</a> starts two actual threads with separate database connections from a shared barrier to reserve the one unit. Their outcomes are sorted because which buyer wins depends on scheduling, while the invariant must hold for either winner.</p>
+<p>The chosen reservation lifetime is five logical ticks, not a recommended checkout duration. The first hold expires at tick five, the replacement receives token two, and its confirmation runs at tick six. <code>reopen</code> reads the committed database through another connection.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m15-workflows.py inventory</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">initial: available=1 reserved=0 confirmed=0 total=1
+competing reserves: held,unavailable
+after race: available=0 reserved=1 confirmed=0 total=1
+same reservation retry: replay
+expiry at tick 5 released=1
+repeat expiry released=0
+after expiry: available=1 reserved=0 confirmed=0 total=1
+replacement: held token=2
+old confirmation: rejected
+new confirmation: confirmed
+reopen: available=0 reserved=0 confirmed=1 total=1</code></pre>
+</figure>
+<p>The program checks the conservation equation inside every mutation, including unsuccessful reservations and confirmations. A successful race result establishes this controlled concurrent boundary, not a throughput or fairness claim. Reopening checks persisted state but does not test physical power-loss survival.</p>
+<h2>Ownership after expiry</h2>
+<p>An old worker can wake up after the replacement reservation begins. The <a href="distributed-locks-and-leases.html">lease lesson</a> showed why a client-side expiry check is insufficient: the worker can pause after checking and resume much later. Here the receiving database checks the current reservation state in the transaction that would confirm it.</p>
+<p>A reaper, a worker that visits expired rows, improves stock availability but does not define the deadline. The confirmation operation checks the deadline even if no reaper has run. Reservation creation also releases eligible expired holds before attempting its conditional decrement, giving a new shopper a way to recover stock when periodic cleanup is late.</p>
+<p>A browser countdown is a display of this agreement. Its clock and network delay cannot authorize a purchase. Return the server&#x27;s expiry information for the interface, then let the stock transaction decide when a confirmation arrives. If the product wants a grace period, put that policy at the same authority and explain how it affects later buyers.</p>
+<h2>Admission and allocation</h2>
+<p>Queueing shoppers can protect the database from an arrival burst, and a waiting room can make admission policy visible. It adds waiting and recovery state, while the stock transaction still decides who owns a unit. A queue receipt or position is therefore a promise about admission unless the system explicitly connects it to an authoritative reservation.</p>
+<p>A conditional decrement is a compact default for interchangeable units. A row-lock transaction is useful when several related checks must use the same protected state, such as stock in a chosen warehouse and an order limit. Both need short transactions; calling a payment provider while holding them adds remote uncertainty to database contention.</p>
+<p>A separate distributed lock adds another owner whose failure behavior must agree with the stock store. It can coordinate expensive preparation, but using it as the sole oversell defense would require proving persistence, expiry and stale-writer behavior across that boundary. Start with the database transaction, and add admission controls when measured contention or product fairness requires them.</p>
+<h2>Other allocation primitives</h2>
+<div class="table-wrap"><table><thead><tr><th>Primitive</th><th>What still has to be true</th></tr></thead><tbody><tr><td>SQL conditional update or row lock</td><td>Stock and the reservation commit in the same transaction</td></tr><tr><td>DynamoDB conditional write</td><td>The condition protects the affected item; a separate reservation item needs a transaction with stock</td></tr><tr><td>Redis script</td><td>The stock test and reservation mutation run together; persistence and failover must preserve accepted ownership</td></tr><tr><td>etcd or ZooKeeper lease</td><td>A separate stock store still needs to reject an expired owner&#x27;s writes</td></tr><tr><td>SQS inventory tickets</td><td>Redelivery and expiry still require an authoritative ownership decision</td></tr></tbody></table></div>
+<p>A Redis <code>SET ... NX EX</code> key is a timed lock, not a complete inventory ledger. Deleting it must check the owner&#x27;s value, and asynchronous failover can lose an acquired lock. An expiry callback also cannot stand in for a durable release record. Keep a reconciliation path for overdue holds and conservation mismatches.</p>
+<p>Preloading one queue message per unit can meter contenders, but receiving a message does not permanently consume the unit. After visibility timeout, another worker can receive it while the old worker continues. Deleting before stock is committed creates a different lost-handoff gap. Use a stable ticket identity and authoritative conditional allocation if you choose this design; a FIFO label does not make payment and inventory one transaction. Stock changes and recovery also become harder to operate.</p>
+<h2>Payment arriving late</h2>
+<p>After expiry, the original buyer may still produce evidence that a provider accepted payment. Refusing the old confirmation protects the stock invariant, but leaves a separate obligation to that buyer. The system must either obtain replacement stock under a new agreement or request compensation, such as a refund, without taking the unit from its current owner.</p>
+<p>For this exercise, confirmation represents an accepted local purchase instruction; no provider is called. The later <a href="ticket-booking-system-design.html">ticket booking design</a> makes the late-payment branch concrete with a fake provider and a recorded refund obligation. The payment design then shows how that obligation survives uncertain provider responses.</p>
+<p>The invariant is now something you can check after each transition, rather than a claim attached to a lock. Keep reservation identity stable, make release conditional on the old held state, and require confirmation to pass the authority&#x27;s current deadline check. The booking design applies these operations to a particular seat instead of an interchangeable poster.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="fanout-patterns.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Fanout patterns</div></a>
+          <a class="nav-card" href="information-retrieval-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Information retrieval system design</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

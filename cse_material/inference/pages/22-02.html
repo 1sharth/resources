@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model Weights, Caches &amp; Cold Starts — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="22-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>22 Production Serving &amp; Model Lifecycle</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~6 min read · 1285 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">22.02</span>
+          </div>
+          <h1>Model Weights, Caches &amp; Cold Starts</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The first request takes much longer after a replacement, even though the model files are already on disk. A local snapshot removes one possible delay, but the process may still read cold pages, move weights to the GPU, allocate cache and prepare kernels. Attribute those stages before choosing a remedy.</p><p class="ie-markdown-paragraph">Your artifact is a startup timeline with cache state recorded at each run. It must distinguish bytes available on storage from a model resident on the device. A single number called cold start cannot explain which work a replacement will repeat.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Several kinds of warm</h2><p class="ie-markdown-paragraph">The artifact cache stores downloaded model files and image layers. The operating system may also retain recently read file pages in host memory. Those are separate from weights resident on a GPU inside a live inference process.</p><p class="ie-markdown-paragraph">The engine allocates request KV and may retain reusable prefixes. Compilation caches and graph captures have their own identity and lifetime. Reusing a downloaded weight shard does not preserve any of these process/device states automatically.</p><p class="ie-markdown-paragraph">Keep the same model revision, precision and launch flags from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-01.html" data-discover="true">the service packaging lesson</a>. If one run changes the context ceiling or scheduling capacity, initialization may allocate different buffers. Record the configuration change before comparing startup times.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>State before launch</th><th>Work potentially avoided</th><th>Work still possible</th></tr></thead><tbody><tr><td>Image/model absent</td><td>None from those caches</td><td>Download, unpack, read, load, initialize, warm</td></tr><tr><td>Files present, pages unknown</td><td>Artifact acquisition</td><td>Storage reads, host processing, device load</td></tr><tr><td>Files recently read</td><td>Some physical storage reads</td><td>Host copies, device load and engine initialization</td></tr><tr><td>Process and weights resident</td><td>Most process/model startup</td><td>New shapes, cache misses and first-use kernels</td></tr><tr><td>Matching compiled artifacts</td><td>Some compilation work</td><td>Validation, allocation, capture and uncovered shapes</td></tr></tbody></table></div><p class="ie-markdown-paragraph">A warm request is meaningful only with its state boundary. State whether the process is reused, which request shapes ran already, and whether prefix reuse is enabled. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">The prefill/decode disaggregation module</a> disabled prefix caching so repeated prompts did not silently remove prompt work; preserve that control in this startup experiment.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Overlapping stages</h2><p class="ie-markdown-paragraph">Stages can overlap during acquisition and loading. Adding their individual durations can therefore exceed elapsed wall time. Use one monotonic clock for a local timeline, or document clock synchronization before joining timestamps from different machines.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>startup_timeline.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># startup_timeline.py: constructed seconds on one monotonic clock</span>
+stages = {<span class="ie-syntax-string">"download"</span>: (<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">18</span>), <span class="ie-syntax-string">"read_and_load"</span>: (<span class="ie-syntax-number">12</span>, <span class="ie-syntax-number">32</span>),
+          <span class="ie-syntax-string">"initialize"</span>: (<span class="ie-syntax-number">32</span>, <span class="ie-syntax-number">40</span>), <span class="ie-syntax-string">"warmup"</span>: (<span class="ie-syntax-number">40</span>, <span class="ie-syntax-number">55</span>), <span class="ie-syntax-string">"smoke"</span>: (<span class="ie-syntax-number">55</span>, <span class="ie-syntax-number">58</span>)}
+naive = sum(end - start <span class="ie-syntax-keyword">for</span> start, end <span class="ie-syntax-keyword">in</span> stages.values())
+wall = max(end <span class="ie-syntax-keyword">for</span> start, end <span class="ie-syntax-keyword">in</span> stages.values()) - min(start <span class="ie-syntax-keyword">for</span> start, end <span class="ie-syntax-keyword">in</span> stages.values())
+print(<span class="ie-syntax-string">"sum_of_stage_durations"</span>, naive)
+print(<span class="ie-syntax-string">"elapsed_to_ready"</span>, wall)
+print(<span class="ie-syntax-string">"overlap_seconds"</span>, naive - wall)
+<span class="ie-syntax-keyword">for</span> label, durations <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">"assets_absent"</span>, (<span class="ie-syntax-number">18</span>, <span class="ie-syntax-number">20</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">15</span>, <span class="ie-syntax-number">3</span>)),
+                         (<span class="ie-syntax-string">"assets_local"</span>, (<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">20</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">15</span>, <span class="ie-syntax-number">3</span>)),
+                         (<span class="ie-syntax-string">"host_pages_warm"</span>, (<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">9</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">15</span>, <span class="ie-syntax-number">3</span>))):
+    print(label, <span class="ie-syntax-string">"serial_estimate_s"</span>, sum(durations))</code></pre><pre class="ie-code-output">sum_of_stage_durations 64
+elapsed_to_ready 58
+overlap_seconds 6
+assets_absent serial_estimate_s 64
+assets_local serial_estimate_s 46
+host_pages_warm serial_estimate_s 35</pre></figure><p class="ie-markdown-paragraph">The first timeline overlaps download with loading for six seconds. Its 58-second elapsed interval is shorter than the 64-second sum of stage durations. The later rows are separately constructed serial estimates, so they must not be presented as observations from that overlapped timeline.</p><p class="ie-markdown-paragraph">Those estimates illustrate a diagnostic question: how much remains after download is removed? Even with local assets, the example still spends time loading, initializing and warming. A faster artifact store cannot eliminate every remaining stage.</p><p class="ie-markdown-paragraph">Treat hashing, antivirus scans, file copying and earlier experiments as possible cache warmers. The package inventory reads model bytes and can change a subsequent storage measurement. Keep inventory verification in the provenance record while describing the resulting host-page state honestly.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A reproducible startup record</h2><p class="ie-markdown-paragraph">For each attempt, save the launch time, first successful engine health response, representative warmup completion and first validated client output. Keep original logs and process exit status alongside the derived intervals. A failed launch is a startup outcome, not a missing sample.</p><p class="ie-markdown-paragraph">Use the foreground container from the previous lesson and save its logs in another terminal while it runs. The real lifecycle facade in the project records request validation separately from engine health. Its CPU fixture exercises the state transitions without supplying model-load timings.</p><p class="ie-markdown-paragraph">Compare a fresh process with local files against another fresh process after those files were just read. Label the second as likely host-page-warm unless actual storage/page evidence establishes it. Do not claim a physically cold run merely because the container or Python process is new.</p><p class="ie-markdown-paragraph">Avoid clearing shared host caches to manufacture a cold state. That would affect unrelated work and can obscure the deployment conditions the experiment is supposed to represent. Use a disposable, learner-owned environment for a truly empty-node experiment, or keep that row explicitly unmeasured.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Choosing an intervention</h2><p class="ie-markdown-paragraph">If acquisition dominates, pre-position immutable artifacts or improve their delivery path. Preserve revision verification so a fast local cache cannot serve the wrong model. Storage capacity and cache eviction become part of deployment planning.</p><p class="ie-markdown-paragraph">If device loading dominates, keeping a warm replica may provide more benefit than caching downloads. That reserve consumes GPU capacity even while idle. The decision belongs in the service's startup/availability budget, with fleet sizing developed in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the routing and autoscaling module</a>.</p><p class="ie-markdown-paragraph">If initialization or compilation dominates, inspect the engine's effective shapes and graph policy. A compatible compilation cache may help, but stale artifacts must be invalidated after relevant changes. The next lesson defines useful warmup and readiness evidence.</p><p class="ie-markdown-paragraph">A process that restarts on every request has a different service contract from a resident server. The earlier workbench's CPU adapter deliberately starts a fresh model process per request. Its historical capture supports that diagnostic path, not a claim that the model stays warm between requests.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Recovery and reporting</h2><p class="ie-markdown-paragraph">Set an overall startup deadline before the experiment and preserve partial records on expiry. Report whether the process failed, remained alive without health, or passed health but failed a representative request. These states lead to different next checks.</p><p class="ie-markdown-paragraph">A startup budget should include the delay users actually experience during replacement. An old replica may keep serving while a new one initializes, changing availability exposure without reducing the new process's startup duration. Record both facts rather than subtracting one from the other.</p><p class="ie-markdown-paragraph">The result is useful when it identifies a stage-specific intervention and a condition under which that intervention stops helping. Keep the raw timeline so a later configuration can be compared at the same boundaries.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: attribute the delay</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">In the constructed timeline, move read_and_load to 18–38, initialize to 38–46, warmup to 46–61 and smoke to 61–64. What happens to elapsed startup and overlap?</li><li class="ie-markdown-paragraph">A new container starts twice as fast after its model directory was checksummed. Does that establish a better engine loader?</li><li class="ie-markdown-paragraph">A new worker takes 50 seconds to warm while the old worker serves all requests. What should the startup and availability sections of the report say?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Timeline answer.</strong> Elapsed startup becomes 64 seconds and there is no overlap in the listed stages. The stage-duration sum stays 64 seconds. Moving work onto the critical path changed elapsed time without changing the amount of listed work.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Cache answer.</strong> No. The checksum read may have warmed host pages, reducing physical storage reads. Repeat at matched state or label the comparison as a cache-state change; retain storage and process evidence before crediting the loader.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Availability answer.</strong> Report 50 seconds of worker warmup and the observed service outcomes during replacement. If all requests met their goals, the rollout hid that startup from users by retaining old capacity. It did not make the new worker start instantaneously.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="22-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Package the Inference Service</div></a>
+          <a class="nav-card" href="22-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Warm-Up, Compilation &amp; Readiness</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project — Productionize Your Optimized Server — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="22-08" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>22 Production Serving &amp; Model Lifecycle</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~17 min read · 3619 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">22.08</span>
+          </div>
+          <h1>Project — Productionize Your Optimized Server</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The server meets its steady-state benchmark, but a replacement interrupts active streams and advertises readiness before warmup finishes. Productionizing the server requires a release contract and lifecycle evidence around the optimized engine. A faster kernel does not supply those controls automatically.</p><p class="ie-markdown-paragraph">Build a local release packet and demonstrate cold admission, warmup, draining, cancellation and a recoverable release change. The deliverable is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">productionization-decision.md</code>, the package manifest and complete lifecycle records. This project supplies a small teaching facade and acceptance client; it does not deploy a Fanout service.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Entry and evidence modes</h2><p class="ie-markdown-paragraph">Use the package from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-01.html" data-discover="true">the service packaging lesson</a> for real engine work: the captured Linux amd64 vLLM image, pinned complete Llama 3.1 8B snapshot, one learner-owned H100 80 GB and the declared engine flags. Keep the container on loopback port 8000. Verify its model identity and health before selecting the vLLM adapter.</p><p class="ie-markdown-paragraph">The default fixture mode requires Python 3.11 or later and no model, container or GPU. It emits deliberately paced synthetic token IDs to test lifecycle behavior. Its observed CPU timings describe that fixture only and must not appear as inference performance.</p><p class="ie-markdown-paragraph">Create a new local directory and save both programs below there. Install the facade dependencies in its own virtual environment so this experiment does not change the model server's runtime. The versions were checked and the CPU path executed during authoring.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>setup_lifecycle.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># setup_lifecycle.sh: local facade environment, separate from the engine image
+set -eu
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install 'fastapi==0.118.0' 'uvicorn==0.37.0' 'httpx==0.28.1'
+python -m pip check
+python -m pip freeze &gt; facade-packages.txt</code></pre></figure><p class="ie-markdown-paragraph">The facade uses one process and binds only to IPv4 loopback. Its control routes intentionally serve a local lab; they are not an authenticated public administration API. Replicated state, public ingress controls and production orchestration belong to later modules.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Lifecycle facade</h2><p class="ie-markdown-paragraph">Cold instances refuse generation until warmup passes. Warmup validates exact prompt IDs, counts and finish reasons at lengths 1, 256 and 2,048, then exercises four simultaneous long-prompt requests. The functional contract has bounded calls; it does not claim a one-second latency SLO from those checks.</p><p class="ie-markdown-paragraph">Readiness combines the validated lifecycle state with a current engine health response. Once a ready instance observes an unhealthy backend, it enters failed state and requires a fresh facade lifecycle. A healthy engine response cannot override a drain already in progress.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>lifecycle_lab.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># lifecycle_lab.py: loopback teaching facade; fixture or learner-owned vLLM</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> asyncio
+<span class="ie-syntax-keyword">import</span> contextlib
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> time
+<span class="ie-syntax-keyword">import</span> uuid
+<span class="ie-syntax-keyword">from</span> contextlib <span class="ie-syntax-keyword">import</span> asynccontextmanager
+<span class="ie-syntax-keyword">import</span> httpx
+<span class="ie-syntax-keyword">import</span> uvicorn
+<span class="ie-syntax-keyword">from</span> fastapi <span class="ie-syntax-keyword">import</span> FastAPI, HTTPException, Request
+<span class="ie-syntax-keyword">from</span> fastapi.responses <span class="ie-syntax-keyword">import</span> JSONResponse, StreamingResponse
+<span class="ie-syntax-keyword">from</span> starlette.background <span class="ie-syntax-keyword">import</span> BackgroundTask
+
+
+<span class="ie-syntax-keyword">def</span> create_app(mode, release, backend=<span class="ie-syntax-string">'http://127.0.0.1:8000'</span>):
+    phase, active = <span class="ie-syntax-string">'cold'</span>, set()
+    lock = asyncio.Lock()
+    client = httpx.AsyncClient(timeout=<span class="ie-syntax-number">10</span>, trust_env=<span class="ie-syntax-constant">False</span>)
+    <span class="ie-syntax-keyword">def</span> event(kind, **fields):
+        value = dict(event=kind, release=release, mode=mode,
+                     monotonic_s=time.monotonic(), **fields)
+        print(json.dumps(value), flush=<span class="ie-syntax-constant">True</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> health():
+        <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'fixture'</span>:
+            <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">True</span>
+        <span class="ie-syntax-keyword">try</span>:
+            response = <span class="ie-syntax-keyword">await</span> client.get(backend + <span class="ie-syntax-string">'/health'</span>)
+            <span class="ie-syntax-keyword">return</span> response.status_code == <span class="ie-syntax-number">200</span>
+        <span class="ie-syntax-keyword">except</span> httpx.HTTPError:
+            <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">False</span>
+    <span class="ie-syntax-keyword">def</span> body(prompt, count, stream):
+        <span class="ie-syntax-keyword">return</span> dict(model=<span class="ie-syntax-string">'course-base'</span>, prompt=prompt, max_tokens=count,
+                    temperature=<span class="ie-syntax-number">0</span>, seed=<span class="ie-syntax-number">0</span>, ignore_eos=<span class="ie-syntax-constant">True</span>,
+                    return_token_ids=<span class="ie-syntax-constant">True</span>, add_special_tokens=<span class="ie-syntax-constant">False</span>,
+                    stream=stream, **({<span class="ie-syntax-string">'stream_options'</span>: {<span class="ie-syntax-string">'include_usage'</span>: <span class="ie-syntax-constant">True</span>}}
+                                      <span class="ie-syntax-keyword">if</span> stream <span class="ie-syntax-keyword">else</span> {}))
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> warm_one(length):
+        started = time.monotonic()
+        prompt = [<span class="ie-syntax-number">128000</span>] + [<span class="ie-syntax-number">791</span>] * (length - <span class="ie-syntax-number">1</span>)
+        <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'fixture'</span>:
+            <span class="ie-syntax-keyword">await</span> asyncio.sleep(<span class="ie-syntax-number">0.05</span>)
+            event(<span class="ie-syntax-string">'warm_complete'</span>, prompt_tokens=length, elapsed_s=time.monotonic()-started)
+            <span class="ie-syntax-keyword">return</span>
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(<span class="ie-syntax-number">30</span>):
+            response = <span class="ie-syntax-keyword">await</span> client.post(backend + <span class="ie-syntax-string">'/v1/completions'</span>,
+                                         json=body(prompt, <span class="ie-syntax-number">32</span>, <span class="ie-syntax-constant">False</span>))
+            response.raise_for_status()
+            value = response.json()
+            choice = value[<span class="ie-syntax-string">'choices'</span>][<span class="ie-syntax-number">0</span>]
+            <span class="ie-syntax-keyword">assert</span> choice[<span class="ie-syntax-string">'prompt_token_ids'</span>] == prompt
+            <span class="ie-syntax-keyword">assert</span> value[<span class="ie-syntax-string">'usage'</span>][<span class="ie-syntax-string">'prompt_tokens'</span>] == length
+            <span class="ie-syntax-keyword">assert</span> value[<span class="ie-syntax-string">'usage'</span>][<span class="ie-syntax-string">'completion_tokens'</span>] == len(choice[<span class="ie-syntax-string">'token_ids'</span>]) == <span class="ie-syntax-number">32</span>
+            <span class="ie-syntax-keyword">assert</span> choice[<span class="ie-syntax-string">'finish_reason'</span>] == <span class="ie-syntax-string">'length'</span>
+            event(<span class="ie-syntax-string">'warm_complete'</span>, prompt_tokens=length, elapsed_s=time.monotonic()-started)
+    @asynccontextmanager
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> lifespan(app):
+        <span class="ie-syntax-keyword">yield</span>
+        <span class="ie-syntax-keyword">await</span> client.aclose()
+    app = FastAPI(lifespan=lifespan)
+    @app.get(<span class="ie-syntax-string">'/live'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> live():
+        <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'live'</span>: <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-string">'release'</span>: release, <span class="ie-syntax-string">'mode'</span>: mode}
+    @app.get(<span class="ie-syntax-string">'/status'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> status():
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+            <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'phase'</span>: phase, <span class="ie-syntax-string">'active'</span>: len(active), <span class="ie-syntax-string">'release'</span>: release, <span class="ie-syntax-string">'mode'</span>: mode}
+    @app.get(<span class="ie-syntax-string">'/ready'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> ready():
+        <span class="ie-syntax-keyword">nonlocal</span> phase
+        healthy = <span class="ie-syntax-keyword">await</span> health()
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+            <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> healthy <span class="ie-syntax-keyword">and</span> phase == <span class="ie-syntax-string">'ready'</span>:
+                phase = <span class="ie-syntax-string">'failed'</span>
+            ok = phase == <span class="ie-syntax-string">'ready'</span> <span class="ie-syntax-keyword">and</span> healthy
+        <span class="ie-syntax-keyword">return</span> JSONResponse({<span class="ie-syntax-string">'ready'</span>: ok, <span class="ie-syntax-string">'release'</span>: release}, status_code=<span class="ie-syntax-number">200</span> <span class="ie-syntax-keyword">if</span> ok <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">503</span>)
+    @app.post(<span class="ie-syntax-string">'/admin/warm'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> warm():
+        <span class="ie-syntax-keyword">nonlocal</span> phase
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+            <span class="ie-syntax-keyword">if</span> phase != <span class="ie-syntax-string">'cold'</span>:
+                <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">409</span>, <span class="ie-syntax-string">'Warmup requires a fresh cold instance'</span>)
+            phase = <span class="ie-syntax-string">'warming'</span>
+        event(<span class="ie-syntax-string">'warming'</span>)
+        <span class="ie-syntax-keyword">try</span>:
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(<span class="ie-syntax-number">120</span>):
+                <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-keyword">await</span> health(), <span class="ie-syntax-string">'Backend unhealthy'</span>
+                <span class="ie-syntax-keyword">for</span> length <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">256</span>, <span class="ie-syntax-number">2048</span>):
+                    <span class="ie-syntax-keyword">await</span> warm_one(length)
+                <span class="ie-syntax-keyword">await</span> asyncio.gather(*(warm_one(<span class="ie-syntax-number">2048</span>) <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">4</span>)))
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+                <span class="ie-syntax-keyword">if</span> phase != <span class="ie-syntax-string">'warming'</span>:
+                    <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">409</span>, <span class="ie-syntax-string">'Drain superseded warmup'</span>)
+                phase = <span class="ie-syntax-string">'ready'</span>
+            event(<span class="ie-syntax-string">'ready'</span>)
+            <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'ready'</span>: <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-string">'release'</span>: release}
+        <span class="ie-syntax-keyword">except</span> BaseException:
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+                <span class="ie-syntax-keyword">if</span> phase == <span class="ie-syntax-string">'warming'</span>:
+                    phase = <span class="ie-syntax-string">'failed'</span>
+            event(<span class="ie-syntax-string">'warm_failed'</span>, phase=phase)
+            <span class="ie-syntax-keyword">raise</span>
+    @app.post(<span class="ie-syntax-string">'/admin/drain'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> drain():
+        <span class="ie-syntax-keyword">nonlocal</span> phase
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+            phase = <span class="ie-syntax-string">'draining'</span>
+            remaining = len(active)
+        event(<span class="ie-syntax-string">'draining'</span>, active=remaining)
+        <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'phase'</span>: phase, <span class="ie-syntax-string">'active'</span>: remaining}
+    @app.post(<span class="ie-syntax-string">'/generate'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> generate(request: Request):
+        payload = <span class="ie-syntax-keyword">await</span> request.json()
+        <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> isinstance(payload, dict) <span class="ie-syntax-keyword">or</span> set(payload) != {<span class="ie-syntax-string">'prompt'</span>, <span class="ie-syntax-string">'max_tokens'</span>}:
+            <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">400</span>, <span class="ie-syntax-string">'Expected prompt and max_tokens only'</span>)
+        prompt, count = payload[<span class="ie-syntax-string">'prompt'</span>], payload[<span class="ie-syntax-string">'max_tokens'</span>]
+        <span class="ie-syntax-keyword">if</span> (<span class="ie-syntax-keyword">not</span> isinstance(prompt, list) <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">1</span> &lt;= len(prompt) &lt;= <span class="ie-syntax-number">4032</span>
+                <span class="ie-syntax-keyword">or</span> any(type(x) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> int <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">0</span> &lt;= x &lt; <span class="ie-syntax-number">128256</span> <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> prompt)
+                <span class="ie-syntax-keyword">or</span> type(count) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> int <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">1</span> &lt;= count &lt;= <span class="ie-syntax-number">64</span>):
+            <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">400</span>, <span class="ie-syntax-string">'Invalid token IDs or output limit'</span>)
+        request_id = uuid.uuid4().hex
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+            <span class="ie-syntax-keyword">if</span> phase != <span class="ie-syntax-string">'ready'</span>:
+                <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">503</span>, <span class="ie-syntax-string">'Admission closed'</span>)
+            <span class="ie-syntax-keyword">if</span> len(active) &gt;= <span class="ie-syntax-number">4</span>:
+                <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">429</span>, <span class="ie-syntax-string">'Four active requests already admitted'</span>)
+            active.add(request_id)
+        event(<span class="ie-syntax-string">'admitted'</span>, request_id=request_id)
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> release_slot():
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+                existed = request_id <span class="ie-syntax-keyword">in</span> active
+                active.discard(request_id)
+            <span class="ie-syntax-keyword">if</span> existed:
+                event(<span class="ie-syntax-string">'released'</span>, request_id=request_id)
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> stream():
+            outcome = <span class="ie-syntax-string">'cancelled'</span>
+            <span class="ie-syntax-keyword">try</span>:
+                <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(<span class="ie-syntax-number">30</span>):
+                    <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'fixture'</span>:
+                        <span class="ie-syntax-keyword">for</span> index <span class="ie-syntax-keyword">in</span> range(count):
+                            <span class="ie-syntax-keyword">await</span> asyncio.sleep(<span class="ie-syntax-number">0.05</span>)
+                            value = {<span class="ie-syntax-string">'choices'</span>: [{<span class="ie-syntax-string">'index'</span>: <span class="ie-syntax-number">0</span>, <span class="ie-syntax-string">'token_ids'</span>: [<span class="ie-syntax-number">100</span> + index],
+                                                 <span class="ie-syntax-string">'text'</span>: <span class="ie-syntax-string">'fixture '</span>, <span class="ie-syntax-string">'finish_reason'</span>: <span class="ie-syntax-constant">None</span>,
+                                                 <span class="ie-syntax-string">'prompt_token_ids'</span>: prompt <span class="ie-syntax-keyword">if</span> index == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-constant">None</span>}]}
+                            <span class="ie-syntax-keyword">yield</span> <span class="ie-syntax-string">'data: '</span> + json.dumps(value) + <span class="ie-syntax-string">'\n\n'</span>
+                        <span class="ie-syntax-keyword">yield</span> <span class="ie-syntax-string">'data: '</span> + json.dumps({<span class="ie-syntax-string">'choices'</span>: [{<span class="ie-syntax-string">'index'</span>: <span class="ie-syntax-number">0</span>, <span class="ie-syntax-string">'token_ids'</span>: [],
+                            <span class="ie-syntax-string">'text'</span>: <span class="ie-syntax-string">''</span>, <span class="ie-syntax-string">'finish_reason'</span>: <span class="ie-syntax-string">'length'</span>}],
+                            <span class="ie-syntax-string">'usage'</span>: {<span class="ie-syntax-string">'prompt_tokens'</span>: len(prompt), <span class="ie-syntax-string">'completion_tokens'</span>: count}}) + <span class="ie-syntax-string">'\n\n'</span>
+                        <span class="ie-syntax-keyword">yield</span> <span class="ie-syntax-string">'data: [DONE]\n\n'</span>
+                    <span class="ie-syntax-keyword">else</span>:
+                        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> client.stream(<span class="ie-syntax-string">'POST'</span>, backend + <span class="ie-syntax-string">'/v1/completions'</span>,
+                                json=body(prompt, count, <span class="ie-syntax-constant">True</span>),
+                                headers={<span class="ie-syntax-string">'X-Request-Id'</span>: request_id}) <span class="ie-syntax-keyword">as</span> response:
+                            response.raise_for_status()
+                            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> response.aiter_lines():
+                                <span class="ie-syntax-keyword">yield</span> line + <span class="ie-syntax-string">'\n'</span>
+                    outcome = <span class="ie-syntax-string">'stream_closed'</span>
+            <span class="ie-syntax-keyword">except</span> Exception <span class="ie-syntax-keyword">as</span> error:
+                outcome = type(error).__name__
+                <span class="ie-syntax-keyword">yield</span> <span class="ie-syntax-string">'data: '</span> + json.dumps({<span class="ie-syntax-string">'error'</span>: <span class="ie-syntax-string">'backend_or_deadline_failure'</span>}) + <span class="ie-syntax-string">'\n\n'</span>
+            <span class="ie-syntax-keyword">finally</span>:
+                event(<span class="ie-syntax-string">'stream_end'</span>, request_id=request_id, outcome=outcome)
+                <span class="ie-syntax-keyword">await</span> release_slot()
+        <span class="ie-syntax-keyword">return</span> StreamingResponse(stream(), media_type=<span class="ie-syntax-string">'text/event-stream'</span>,
+                headers={<span class="ie-syntax-string">'X-Release-Id'</span>: release, <span class="ie-syntax-string">'X-Evidence-Mode'</span>: mode,
+                         <span class="ie-syntax-string">'Cache-Control'</span>: <span class="ie-syntax-string">'no-store'</span>},
+                background=BackgroundTask(release_slot))
+    <span class="ie-syntax-keyword">return</span> app, drain
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> main(args):
+    app, drain = create_app(args.mode, args.release)
+    server = uvicorn.Server(uvicorn.Config(app, host=<span class="ie-syntax-string">'127.0.0.1'</span>, port=args.port,
+                                          timeout_graceful_shutdown=<span class="ie-syntax-number">10</span>, access_log=<span class="ie-syntax-constant">False</span>))
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> expire():
+        <span class="ie-syntax-keyword">await</span> asyncio.sleep(args.lifetime)
+        <span class="ie-syntax-keyword">await</span> drain()
+        server.should_exit = <span class="ie-syntax-constant">True</span>
+    timer = asyncio.create_task(expire())
+    <span class="ie-syntax-keyword">try</span>:
+        <span class="ie-syntax-keyword">await</span> server.serve()
+    <span class="ie-syntax-keyword">finally</span>:
+        timer.cancel()
+        <span class="ie-syntax-keyword">with</span> contextlib.suppress(asyncio.CancelledError):
+            <span class="ie-syntax-keyword">await</span> timer
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(<span class="ie-syntax-string">'--mode'</span>, choices=[<span class="ie-syntax-string">'fixture'</span>, <span class="ie-syntax-string">'vllm'</span>], default=<span class="ie-syntax-string">'fixture'</span>)
+    parser.add_argument(<span class="ie-syntax-string">'--release'</span>, required=<span class="ie-syntax-constant">True</span>)
+    parser.add_argument(<span class="ie-syntax-string">'--port'</span>, type=int, default=<span class="ie-syntax-number">8766</span>)
+    parser.add_argument(<span class="ie-syntax-string">'--lifetime'</span>, type=int, default=<span class="ie-syntax-number">180</span>)
+    args = parser.parse_args()
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">1</span> &lt;= args.lifetime &lt;= <span class="ie-syntax-number">1800</span>:
+        parser.error(<span class="ie-syntax-string">'lifetime must be 1..1800 seconds'</span>)
+    asyncio.run(main(args))</code></pre></figure><p class="ie-markdown-paragraph">Admission and draining share a lock, so the active set cannot acquire a new request after draining takes effect. A stream retains its slot through iteration and cleanup. Idempotent release handles both generator finalization and response cleanup without decrementing the same ownership twice.</p><p class="ie-markdown-paragraph">The facade forwards vLLM SSE lines rather than interpreting network chunks as tokens. If a backend error happens after headers, it emits an error event without fabricating terminal success. The acceptance client still checks actual token IDs, usage and the terminal marker.</p><p class="ie-markdown-paragraph">A <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">stream_closed</code> log means the forwarding iterator ended. It is not an assertion that the client received a correct complete answer. Compare it with the client's terminal validation, and treat missing DONE, errors or count mismatches as failed attempts.</p><p class="ie-markdown-paragraph">Each generated response has a thirty-second deadline; warmup has a 120-second total limit with bounded individual backend calls. The facade exits after its configured lifetime, with ten seconds of graceful HTTP shutdown allowance. A lifetime expiry can cancel unfinished work, so it is a stopping boundary rather than a promise of successful completion.</p><p class="ie-markdown-paragraph">The facade never terminates the separately started model container. Closing an upstream request and releasing a local slot also does not prove GPU cancellation. Retain real backend abort/resource evidence before claiming that part of cleanup is verified.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Acceptance client</h2><p class="ie-markdown-paragraph">The client starts and owns a fresh facade process for each scenario. It records that process's exit code, keeps logs and refuses an existing output directory. Its fixture run checks completed draining, disconnect cleanup and a drain that races with warmup.</p><p class="ie-markdown-paragraph">In vLLM mode it additionally uses the six quality rows from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the prefill/decode disaggregation module</a>'s frozen workload file, requesting 32 outputs for this new evaluation contract. It records their complete text, token IDs and rubrics as unscored. The hardware warmup-race scenario is deliberately omitted because the fixture's pacing is what makes that race deterministic.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>exercise_lifecycle.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># exercise_lifecycle.py: owns only its short-lived local facade processes</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> asyncio
+<span class="ie-syntax-keyword">import</span> contextlib
+<span class="ie-syntax-keyword">import</span> hashlib
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> re
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> socket
+<span class="ie-syntax-keyword">import</span> subprocess
+<span class="ie-syntax-keyword">import</span> sys
+<span class="ie-syntax-keyword">import</span> time
+<span class="ie-syntax-keyword">import</span> httpx
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> wait_state(client, base, predicate, seconds=<span class="ie-syntax-number">5</span>):
+    end = time.monotonic() + seconds
+    <span class="ie-syntax-keyword">while</span> time.monotonic() &lt; end:
+        <span class="ie-syntax-keyword">try</span>:
+            response = <span class="ie-syntax-keyword">await</span> client.get(base + <span class="ie-syntax-string">'/status'</span>)
+            value = response.json()
+            <span class="ie-syntax-keyword">if</span> predicate(value):
+                <span class="ie-syntax-keyword">return</span> value
+        <span class="ie-syntax-keyword">except</span> (httpx.HTTPError, ValueError):
+            <span class="ie-syntax-keyword">pass</span>
+        <span class="ie-syntax-keyword">await</span> asyncio.sleep(<span class="ie-syntax-number">0.02</span>)
+    <span class="ie-syntax-keyword">raise</span> AssertionError(<span class="ie-syntax-string">'State deadline exceeded'</span>)
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> collect(client, base, prompt, count, release, mode, cancel=<span class="ie-syntax-constant">False</span>):
+    ids, text, usage, finish, done = [], <span class="ie-syntax-string">''</span>, <span class="ie-syntax-constant">None</span>, <span class="ie-syntax-constant">None</span>, <span class="ie-syntax-constant">False</span>
+    prompt_seen = <span class="ie-syntax-constant">False</span>
+    start, first, last = time.monotonic(), <span class="ie-syntax-constant">None</span>, <span class="ie-syntax-constant">None</span>
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> client.stream(<span class="ie-syntax-string">'POST'</span>, base + <span class="ie-syntax-string">'/generate'</span>,
+                             json={<span class="ie-syntax-string">'prompt'</span>: prompt, <span class="ie-syntax-string">'max_tokens'</span>: count}) <span class="ie-syntax-keyword">as</span> response:
+        response.raise_for_status()
+        <span class="ie-syntax-keyword">assert</span> response.headers[<span class="ie-syntax-string">'x-release-id'</span>] == release
+        <span class="ie-syntax-keyword">assert</span> response.headers[<span class="ie-syntax-string">'x-evidence-mode'</span>] == mode
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> response.aiter_lines():
+            <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> line.startswith(<span class="ie-syntax-string">'data:'</span>):
+                <span class="ie-syntax-keyword">continue</span>
+            data = line[<span class="ie-syntax-number">5</span>:].strip()
+            <span class="ie-syntax-keyword">if</span> data == <span class="ie-syntax-string">'[DONE]'</span>:
+                done = <span class="ie-syntax-constant">True</span>
+                <span class="ie-syntax-keyword">break</span>
+            value = json.loads(data)
+            <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-string">'error'</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> value, value
+            <span class="ie-syntax-keyword">if</span> value.get(<span class="ie-syntax-string">'usage'</span>):
+                usage = value[<span class="ie-syntax-string">'usage'</span>]
+            <span class="ie-syntax-keyword">for</span> choice <span class="ie-syntax-keyword">in</span> value.get(<span class="ie-syntax-string">'choices'</span>, []):
+                <span class="ie-syntax-keyword">assert</span> choice[<span class="ie-syntax-string">'index'</span>] == <span class="ie-syntax-number">0</span>
+                tokens = choice.get(<span class="ie-syntax-string">'token_ids'</span>) <span class="ie-syntax-keyword">or</span> []
+                <span class="ie-syntax-keyword">if</span> choice.get(<span class="ie-syntax-string">'prompt_token_ids'</span>) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+                    <span class="ie-syntax-keyword">assert</span> choice[<span class="ie-syntax-string">'prompt_token_ids'</span>] == prompt
+                    prompt_seen = <span class="ie-syntax-constant">True</span>
+                <span class="ie-syntax-keyword">if</span> tokens:
+                    last = time.monotonic()
+                    first = last <span class="ie-syntax-keyword">if</span> first <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">else</span> first
+                    ids.extend(tokens)
+                    <span class="ie-syntax-keyword">if</span> cancel:
+                        <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'cancelled_after_tokens'</span>: len(ids)}
+                text += choice.get(<span class="ie-syntax-string">'text'</span>, <span class="ie-syntax-string">''</span>)
+                finish = choice.get(<span class="ie-syntax-string">'finish_reason'</span>) <span class="ie-syntax-keyword">or</span> finish
+    <span class="ie-syntax-keyword">assert</span> done <span class="ie-syntax-keyword">and</span> prompt_seen <span class="ie-syntax-keyword">and</span> finish == <span class="ie-syntax-string">'length'</span>, <span class="ie-syntax-string">'Incomplete stream or prompt identity'</span>
+    <span class="ie-syntax-keyword">assert</span> usage <span class="ie-syntax-keyword">and</span> usage[<span class="ie-syntax-string">'prompt_tokens'</span>] == len(prompt)
+    <span class="ie-syntax-keyword">assert</span> usage[<span class="ie-syntax-string">'completion_tokens'</span>] == len(ids) == count
+    <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'fixture'</span>:
+        <span class="ie-syntax-keyword">assert</span> ids == list(range(<span class="ie-syntax-number">100</span>, <span class="ie-syntax-number">100</span> + count))
+    <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'token_ids'</span>: ids, <span class="ie-syntax-string">'text'</span>: text, <span class="ie-syntax-string">'usage'</span>: usage,
+            <span class="ie-syntax-string">'ttft_s'</span>: first - start, <span class="ie-syntax-string">'tpot_s'</span>: (last - first) / (count - <span class="ie-syntax-number">1</span>)}
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> scenario(args, case, client, report):
+    <span class="ie-syntax-keyword">with</span> socket.socket() <span class="ie-syntax-keyword">as</span> sock:
+        sock.bind((<span class="ie-syntax-string">'127.0.0.1'</span>, <span class="ie-syntax-number">0</span>))
+        port = sock.getsockname()[<span class="ie-syntax-number">1</span>]
+    base = f<span class="ie-syntax-string">'http://127.0.0.1:{port}'</span>
+    command = [sys.executable, str(Path(__file__).with_name(<span class="ie-syntax-string">'lifecycle_lab.py'</span>)),
+               <span class="ie-syntax-string">'--mode'</span>, args.mode, <span class="ie-syntax-string">'--release'</span>, args.release, <span class="ie-syntax-string">'--port'</span>, str(port),
+               <span class="ie-syntax-string">'--lifetime'</span>, <span class="ie-syntax-string">'180'</span>]
+    tasks = []
+    <span class="ie-syntax-keyword">with</span> (args.output / f<span class="ie-syntax-string">'{case}.log'</span>).open(<span class="ie-syntax-string">'x'</span>) <span class="ie-syntax-keyword">as</span> log:
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        <span class="ie-syntax-keyword">try</span>:
+            <span class="ie-syntax-keyword">await</span> wait_state(client, base, <span class="ie-syntax-keyword">lambda</span> s: s[<span class="ie-syntax-string">'phase'</span>] == <span class="ie-syntax-string">'cold'</span>)
+            <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> client.get(base + <span class="ie-syntax-string">'/live'</span>)).status_code == <span class="ie-syntax-number">200</span>
+            <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> client.get(base + <span class="ie-syntax-string">'/ready'</span>)).status_code == <span class="ie-syntax-number">503</span>
+            warm = asyncio.create_task(client.post(base + <span class="ie-syntax-string">'/admin/warm'</span>))
+            tasks.append(warm)
+            <span class="ie-syntax-keyword">if</span> case == <span class="ie-syntax-string">'warm-race'</span>:
+                <span class="ie-syntax-keyword">await</span> wait_state(client, base, <span class="ie-syntax-keyword">lambda</span> s: s[<span class="ie-syntax-string">'phase'</span>] == <span class="ie-syntax-string">'warming'</span>)
+                (<span class="ie-syntax-keyword">await</span> client.post(base + <span class="ie-syntax-string">'/admin/drain'</span>)).raise_for_status()
+                <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> warm).status_code == <span class="ie-syntax-number">409</span>
+                <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> client.get(base + <span class="ie-syntax-string">'/ready'</span>)).status_code == <span class="ie-syntax-number">503</span>
+                <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'case'</span>: case, <span class="ie-syntax-string">'result'</span>: <span class="ie-syntax-string">'drain_won'</span>}
+            (<span class="ie-syntax-keyword">await</span> warm).raise_for_status()
+            <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> client.get(base + <span class="ie-syntax-string">'/ready'</span>)).status_code == <span class="ie-syntax-number">200</span>
+            <span class="ie-syntax-keyword">if</span> case == <span class="ie-syntax-string">'disconnect'</span>:
+                result = <span class="ie-syntax-keyword">await</span> collect(client, base, [<span class="ie-syntax-number">128000</span>, <span class="ie-syntax-number">791</span>], <span class="ie-syntax-number">64</span>,
+                                       args.release, args.mode, cancel=<span class="ie-syntax-constant">True</span>)
+                <span class="ie-syntax-keyword">await</span> wait_state(client, base, <span class="ie-syntax-keyword">lambda</span> s: s[<span class="ie-syntax-string">'active'</span>] == <span class="ie-syntax-number">0</span>)
+                <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'case'</span>: case, <span class="ie-syntax-string">'result'</span>: <span class="ie-syntax-string">'slot_released'</span>, **result}
+            <span class="ie-syntax-keyword">if</span> args.mode == <span class="ie-syntax-string">'vllm'</span>:
+                <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> report[<span class="ie-syntax-string">'quality_inputs'</span>]:
+                    result = <span class="ie-syntax-keyword">await</span> collect(client, base, row[<span class="ie-syntax-string">'prompt'</span>], <span class="ie-syntax-number">32</span>,
+                                           args.release, args.mode)
+                    report[<span class="ie-syntax-string">'quality_results'</span>].append({<span class="ie-syntax-string">'name'</span>: row[<span class="ie-syntax-string">'name'</span>],
+                        <span class="ie-syntax-string">'rubric'</span>: row[<span class="ie-syntax-string">'rubric'</span>], <span class="ie-syntax-string">'score'</span>: <span class="ie-syntax-string">'unscored'</span>, **result})
+            running = asyncio.create_task(collect(client, base, [<span class="ie-syntax-number">128000</span>, <span class="ie-syntax-number">791</span>], <span class="ie-syntax-number">32</span>,
+                                                 args.release, args.mode))
+            tasks.append(running)
+            <span class="ie-syntax-keyword">await</span> wait_state(client, base, <span class="ie-syntax-keyword">lambda</span> s: s[<span class="ie-syntax-string">'active'</span>] == <span class="ie-syntax-number">1</span>)
+            (<span class="ie-syntax-keyword">await</span> client.post(base + <span class="ie-syntax-string">'/admin/drain'</span>)).raise_for_status()
+            <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> client.get(base + <span class="ie-syntax-string">'/ready'</span>)).status_code == <span class="ie-syntax-number">503</span>
+            rejected = <span class="ie-syntax-keyword">await</span> client.post(base + <span class="ie-syntax-string">'/generate'</span>,
+                                        json={<span class="ie-syntax-string">'prompt'</span>: [<span class="ie-syntax-number">128000</span>, <span class="ie-syntax-number">791</span>], <span class="ie-syntax-string">'max_tokens'</span>: <span class="ie-syntax-number">32</span>})
+            <span class="ie-syntax-keyword">assert</span> rejected.status_code == <span class="ie-syntax-number">503</span>
+            result = <span class="ie-syntax-keyword">await</span> running
+            <span class="ie-syntax-keyword">await</span> wait_state(client, base, <span class="ie-syntax-keyword">lambda</span> s: s[<span class="ie-syntax-string">'active'</span>] == <span class="ie-syntax-number">0</span>)
+            <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'case'</span>: case, <span class="ie-syntax-string">'result'</span>: <span class="ie-syntax-string">'accepted_finished_new_rejected'</span>, **result}
+        <span class="ie-syntax-keyword">finally</span>:
+            <span class="ie-syntax-keyword">for</span> task <span class="ie-syntax-keyword">in</span> tasks:
+                <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> task.done():
+                    task.cancel()
+                <span class="ie-syntax-keyword">with</span> contextlib.suppress(asyncio.CancelledError, Exception):
+                    <span class="ie-syntax-keyword">await</span> task
+            process.terminate()
+            <span class="ie-syntax-keyword">try</span>:
+                <span class="ie-syntax-keyword">await</span> asyncio.to_thread(process.wait, timeout=<span class="ie-syntax-number">15</span>)
+            <span class="ie-syntax-keyword">except</span> subprocess.TimeoutExpired:
+                process.kill()
+                <span class="ie-syntax-keyword">await</span> asyncio.to_thread(process.wait, timeout=<span class="ie-syntax-number">5</span>)
+            report.setdefault(<span class="ie-syntax-string">'facade_exits'</span>, []).append({<span class="ie-syntax-string">'case'</span>: case,
+                                                          <span class="ie-syntax-string">'exit_code'</span>: process.returncode})
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> main(args):
+    args.output.mkdir(parents=<span class="ie-syntax-constant">True</span>, exist_ok=<span class="ie-syntax-constant">False</span>)
+    report = {<span class="ie-syntax-string">'mode'</span>: args.mode, <span class="ie-syntax-string">'release'</span>: args.release, <span class="ie-syntax-string">'cases'</span>: [],
+              <span class="ie-syntax-string">'quality_inputs'</span>: [], <span class="ie-syntax-string">'quality_results'</span>: [], <span class="ie-syntax-string">'status'</span>: <span class="ie-syntax-string">'started'</span>}
+    <span class="ie-syntax-keyword">if</span> args.mode == <span class="ie-syntax-string">'vllm'</span>:
+        <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> re.fullmatch(r<span class="ie-syntax-string">'[0-9a-f]{64}'</span>, args.release):
+            <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'vllm mode requires the 64-character release digest'</span>)
+        <span class="ie-syntax-keyword">if</span> args.workload <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+            <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'vllm mode requires the Module 21 workload.json'</span>)
+        raw = args.workload.read_bytes()
+        report[<span class="ie-syntax-string">'workload_sha256'</span>] = hashlib.sha256(raw).hexdigest()
+        report[<span class="ie-syntax-string">'quality_inputs'</span>] = [r <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> json.loads(raw)[<span class="ie-syntax-string">'rows'</span>] <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'kind'</span>] == <span class="ie-syntax-string">'quality'</span>]
+        <span class="ie-syntax-keyword">assert</span> len(report[<span class="ie-syntax-string">'quality_inputs'</span>]) == <span class="ie-syntax-number">6</span>
+    <span class="ie-syntax-keyword">try</span>:
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> httpx.AsyncClient(timeout=<span class="ie-syntax-number">130</span>, trust_env=<span class="ie-syntax-constant">False</span>) <span class="ie-syntax-keyword">as</span> client:
+            <span class="ie-syntax-comment"># The warmup race uses the deliberately paced fixture only.</span>
+            cases = [<span class="ie-syntax-string">'drain'</span>, <span class="ie-syntax-string">'disconnect'</span>] + ([<span class="ie-syntax-string">'warm-race'</span>] <span class="ie-syntax-keyword">if</span> args.mode == <span class="ie-syntax-string">'fixture'</span> <span class="ie-syntax-keyword">else</span> [])
+            <span class="ie-syntax-keyword">for</span> case <span class="ie-syntax-keyword">in</span> cases:
+                <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(<span class="ie-syntax-number">170</span>):
+                    result = <span class="ie-syntax-keyword">await</span> scenario(args, case, client, report)
+                    report[<span class="ie-syntax-string">'cases'</span>].append(result)
+                    print(case, result[<span class="ie-syntax-string">'result'</span>])
+        report[<span class="ie-syntax-string">'status'</span>] = <span class="ie-syntax-string">'lifecycle_passed'</span>
+        print(<span class="ie-syntax-string">'mode'</span>, args.mode, <span class="ie-syntax-string">'quality'</span>, <span class="ie-syntax-string">'unscored'</span>, <span class="ie-syntax-string">'GPU_cleanup'</span>, <span class="ie-syntax-string">'unverified'</span>)
+    <span class="ie-syntax-keyword">except</span> BaseException <span class="ie-syntax-keyword">as</span> error:
+        report.update(status=<span class="ie-syntax-string">'failed'</span>, error=repr(error))
+        <span class="ie-syntax-keyword">raise</span>
+    <span class="ie-syntax-keyword">finally</span>:
+        (args.output / <span class="ie-syntax-string">'report.json'</span>).write_text(json.dumps(report, indent=<span class="ie-syntax-number">2</span>))
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(<span class="ie-syntax-string">'output'</span>, type=Path)
+    parser.add_argument(<span class="ie-syntax-string">'--mode'</span>, choices=[<span class="ie-syntax-string">'fixture'</span>, <span class="ie-syntax-string">'vllm'</span>], default=<span class="ie-syntax-string">'fixture'</span>)
+    parser.add_argument(<span class="ie-syntax-string">'--release'</span>, default=<span class="ie-syntax-string">'fixture-release-A'</span>)
+    parser.add_argument(<span class="ie-syntax-string">'--workload'</span>, type=Path)
+    asyncio.run(main(parser.parse_args()))</code></pre></figure><p class="ie-markdown-paragraph">The client checks release and evidence-mode headers before interpreting a response. These labels join records to the release packet; they do not attest that the engine loaded the declared files. Bind them to the inspected image/model/configuration evidence from the earlier lessons.</p><p class="ie-markdown-paragraph">TTFT and TPOT in the report are client delivery measurements. Token IDs can arrive together in one SSE event, and the facade adds forwarding overhead. Use a matched direct-engine run to attribute that overhead before changing a performance conclusion.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Executed CPU path</h2><p class="ie-markdown-paragraph">Run the fixture command in the activated facade environment. It starts only short-lived local Python processes, emits constructed tokens and leaves the GPU/model path unused. The printed outcome below is from an executed CPU integration run.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>22-08 example 4</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python exercise_lifecycle.py evidence-fixture-A --release fixture-release-A</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>CPU preparation output</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">drain accepted_finished_new_rejected
+disconnect slot_released
+warm-race drain_won
+mode fixture quality unscored GPU_cleanup unverified</code></pre></figure><p class="ie-markdown-paragraph">Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">report.json</code> and each scenario log. The drain case must show one accepted stream completing while a later request is refused. The disconnect case must release its slot, and the warmup race must leave readiness false after drain wins.</p><p class="ie-markdown-paragraph">A missing state observation fails the scenario instead of guessing that the event occurred. If an actual engine finishes too quickly for the drain test to observe active work, retain the failed test and choose a documented longer request. Do not add artificial delay and report it as model timing.</p><p class="ie-markdown-paragraph">Change one fixture condition before rerunning in a new output directory. Useful interventions include a wrong returned release ID, removal of DONE, or a warmup failure. Predict which acceptance check should fail and retain the original error rather than loosening the check to obtain a pass.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Real engine path</h2><p class="ie-markdown-paragraph">Start the verified container from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-01.html" data-discover="true">the service packaging lesson</a> in a separate foreground terminal. Its public model name must be <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">course-base</code>, and its token/context/precision settings must match the release packet. The facade environment can remain separate from the engine environment.</p><p class="ie-markdown-paragraph">Set RELEASE_ID to the actual execution-contract digest created using <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-05.html" data-discover="true">the release identity lesson</a>, rather than the fixture label. Supply the unchanged <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the prefill/decode disaggregation module</a> workload file; only its six quality rows are used here. Their new 32-token output limit belongs in this project's evaluation identity.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>22-08 example 6</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># Learner GPU path; source-checked and not executed during authoring
+: "${RELEASE_ID:?Set the approved execution-contract digest}"
+python exercise_lifecycle.py evidence-engine-A --mode vllm \
+  --release "$RELEASE_ID" --workload /absolute/path/to/workload.json</code></pre></figure><p class="ie-markdown-paragraph">Review each quality result against its stored rubric and compare with the approved baseline under the same prompt/output contract. Lifecycle success alone does not pass task quality or latency goals. Preserve errors, numerical/output differences and all unscored rows until resolved.</p><p class="ie-markdown-paragraph">Observe backend request cancellation and memory/process behavior for the disconnect case. The client proves facade ownership release only. If the engine continues work or resource cleanup is unclear, keep that hardware gate open and investigate before claiming a production-ready lifecycle.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Release change and recovery</h2><p class="ie-markdown-paragraph">Create a candidate package with one declared change, such as a different scheduling limit, and compute its new release identity. Keep image/model/configuration evidence for both versions. Run the same lifecycle, quality and unprofiled workload checks in separate owned sessions.</p><p class="ie-markdown-paragraph">Use the canary decision rules from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-06.html" data-discover="true">the canary releases lesson</a> to accept, hold or reject the candidate. This local exercise does not expose live users. Record class-level service outcomes instead of promoting from one aggregate result.</p><p class="ie-markdown-paragraph">For recovery, restore the exact approved package and rerun readiness plus a validated request. In this single-engine setup, changing the backend requires stopping one owned container and starting the other. Report the resulting downtime; a zero-downtime claim would require separately provisioned ready capacity and routing.</p><p class="ie-markdown-paragraph">Finish active work or apply the declared cancellation boundary before stopping the owned model container. Retain its logs and verify the expected GPU process exited. The acceptance client automatically stops only its facade children and cannot prove that the independently launched engine has been cleaned up.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Decision packet</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Artifact</th><th>Acceptance evidence</th></tr></thead><tbody><tr><td>Package and identities</td><td>Image/platform, asset inventory, engine flags, request protocol and host record</td></tr><tr><td>Startup/readiness</td><td>State timeline, warmup coverage, output validation and remaining latency limits</td></tr><tr><td>Drain/cancellation</td><td>Late admission refused, original outcome retained, facade release and backend evidence separated</td></tr><tr><td>Candidate comparison</td><td>Same evaluation inputs, all failures, scored rubrics and request-class outcomes</td></tr><tr><td>Recovery</td><td>Approved release restored, new readiness/output check and actual interruption duration</td></tr><tr><td>Cleanup</td><td>Facade exit records and separately verified owned engine termination</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Write the decision in terms of demonstrated properties. A CPU-only packet can pass protocol and control-flow analysis while leaving model compatibility, quality, GPU cleanup and performance unverified. A real engine packet still needs the class-level service evidence before receiving a broader production-readiness claim.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Reproducible package</strong><small>I retained the runtime, asset, configuration, request-protocol and host identities used by this release.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Readiness evidence</strong><small>The actual engine passed the declared warmup/output contract, and I recorded its remaining service limits.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Drain and cancellation</strong><small>I verified refused late admission, original outcomes, facade slot release and separate backend cleanup evidence.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Candidate and recovery</strong><small>Both releases have scored rubrics and matched service records, and restoration of the approved release was observed.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Decision and cleanup</strong><small>The report states demonstrated properties and gaps, and all owned facade and engine processes have exited.</small></button></div></div><figcaption>Record hardware gates only after your own runs; CPU analysis alone leaves those gates open.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: defend production readiness</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">The fixture passes every scenario, but no model server was started. Which parts of the packet can be accepted and which remain open?</li><li class="ie-markdown-paragraph">The candidate's lifecycle tests pass, but one quality rubric fails under the frozen contract. Should the package be promoted solely because draining improved?</li><li class="ie-markdown-paragraph">Recovery succeeds after a thirty-second interruption while the old image loads. What should the report say about rollback and zero downtime?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Fixture answer.</strong> Accept the observed local lifecycle protocol, output framing checks and facade cleanup evidence. Model/image compatibility, real quality, engine cancellation, GPU reclamation and inference performance remain open. Synthetic timings cannot fill those gaps.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Promotion answer.</strong> No. The candidate fails the stated quality contract even if a lifecycle property improved. Hold or reject it, retain the failing output and investigate before collecting a new complete comparison.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Recovery answer.</strong> Report a successful restoration with thirty seconds of observed interruption. It is not zero-downtime recovery. Keeping a verified old replica ready would require additional capacity and routing evidence beyond this single-engine exercise.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="22-07.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Multi-Model &amp; Multi-Replica Serving</div></a>
+          <a class="nav-card" href="23-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Load Balance Across Replicas</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

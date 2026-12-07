@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Queue lag — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="queue-lag" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>08 Async work and streams</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 914 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Queue lag</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">queues</span><span class="tag-chip">backpressure</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Queue lag describes how far background work is behind. A fast accepting API can hide a stalled notification or indexing pipeline. Queue depth tells us how much work remains; age tells us how long a user may already have been waiting.</p>
+<p>We&#x27;ll choose useful measurements, step through a burst with limited capacity, and decide whether rising lag calls for more workers, fewer retries or a change to admission.</p>
+<h2>Count work and measure its age</h2>
+<p>Three queued jobs may have just arrived, or one may have been stuck for hours. Depth alone cannot distinguish those cases. Completed-job latency also misses jobs that have not completed.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Low queue depth masking head-of-line or poison-pill message age">
+  <defs>
+    <marker id="qage-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="qage-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="qage-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Queue Depth = 3</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">looks shallow by count</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Oldest Age = 42m</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">SLA breach / stuck job</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--status-warn)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#qage-warn)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--status-warn)" font-family="var(--font-mono)" font-size="10.5">alert on age, not count</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Queue length alone hides stalled consumers; track oldest unacknowledged message age.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Queue depth vs oldest-message age</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<div class="table-wrap"><table><thead><tr><th>Signal</th><th>What to check</th></tr></thead><tbody><tr><td>Backlog, in jobs</td><td>Which states count: ready, delayed, running, or all unfinished work?</td></tr><tr><td>Oldest unfinished age, in time</td><td>How long has the oldest obligation in that population existed?</td></tr><tr><td>Stream consumer lag</td><td>Which partition and position are compared? Offset distance is not a duration.</td></tr><tr><td>Processing latency, in time</td><td>From original acceptance to the intended effect, including waiting and retries.</td></tr><tr><td>Retry backlog and dead-letter count</td><td>How much work is delayed by failure, and how much has left ordinary retries?</td></tr></tbody></table></div>
+<p>Check the broker&#x27;s definitions. SQS separates visible, delayed and in-flight counts. Its standard-queue oldest-age metric can exclude repeatedly failing messages. A raw receive count includes redeliveries, so it is not a count of distinct completed jobs.</p>
+<p>Keep application-level identity and original acceptance time when retries or queue transfers would otherwise reset the clock. A dead-letter queue contains work needing intervention; moving a job there is not successful completion.</p>
+<h2>Step through a burst</h2>
+<p>This interaction counts <strong>all accepted but unfinished jobs</strong>, including those in service. Its six intervals are logical units. Arrivals join at an interval&#x27;s start; the selected number of jobs completes at its end, oldest first. Each job consumes one slot. Spare slots cannot be saved for a later burst.</p>
+<p>Start with <strong>Early burst</strong> and capacity <strong>2</strong>. Run the first two intervals: the first is idle, then six jobs arrive, two finish and four remain. Continue until the burst clears. Reset and try capacity <strong>1</strong> to see unfinished work remain at the window&#x27;s end.</p>
+<div class="interactive-widget" data-interactive="QueueLag"></div>
+<p>The other profiles move the burst later or admit three jobs during each of the first four intervals. There are no retries, priorities, refused arrivals or network workers in this model. Its capacity control changes an exact schedule; it does not predict what another server would achieve.</p>
+<h2>Account for the time spent</h2>
+<p>Run the same early burst in the <a href="https://fanout.sh/course-assets/system-design/m14-queues.py" target="_blank" rel="noopener noreferrer">Python replay</a>:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m14-queues.py queue-lag burst</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">burst: arrivals=[0, 6, 0, 0, 0, 0], capacity=2
+boundary | arrivals | finished | backlog | oldest age | unused total
+1 | 0 | 0 | 0 | none | 2
+2 | 6 | 2 | 4 | 1 | 2
+3 | 0 | 2 | 2 | 2 | 2
+4 | 0 | 2 | 0 | none | 2
+5 | 0 | 0 | 0 | none | 4
+6 | 0 | 0 | 0 | none | 6
+end: accepted=6, completed=6, sojourn sum=12, unfinished age sum=0, area=12</code></pre>
+</figure>
+<p>The six jobs finish in pairs after one, two and three intervals. Their total time is <code>2 × 1 + 2 × 2 + 2 × 3 = 12</code> job-time units, giving a mean of two intervals. “Sojourn” means the entire time from arrival to completion.</p>
+<p>Counting each job during every interval it occupies gives the same total, called area in the replay. If the window ends early, keep the accumulated ages of unfinished jobs too:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">area = completed durations + unfinished ages</code></pre>
+</figure>
+<p>For this cleared cohort, average population is <code>12 / 6 = 2</code> jobs. Completion rate is <code>6 / 6 = 1</code> job per interval; multiplying it by mean duration two gives the same population. This is a finite accounting example of Little&#x27;s law. It starts empty and includes every accepted job&#x27;s full lifetime.</p>
+<p>A current depth sample divided by a recent arrival rate is not a forecast of when old jobs will finish. For long-run averages, use the same population boundary and compatible observation windows, and check the flow&#x27;s stability. The interaction retains the unfinished-age term so a truncated window cannot quietly omit waiting jobs.</p>
+<h2>Diagnose before adding consumers</h2>
+<p>Rising lag can have several causes:</p>
+<ul><li><strong>Insufficient useful capacity.</strong> Arrivals keep exceeding completions. Add workers only when jobs can run independently and downstream storage has room. Low CPU does not prove spare capacity if workers are waiting on a dependency.</li><li><strong>Retries consuming the service budget.</strong> Separate first attempts from retries, inspect failures, and bound retry work. More attempts can make the queue busier without completing more distinct jobs.</li><li><strong>A poison message blocking ordered work.</strong> Inspect the affected partition or message group. Repair or isolate the failed event under an explicit ordering policy; skipping it may invalidate later updates.</li><li><strong>A hot workload hiding in a healthy average.</strong> Break down lag by the relevant tenant or partition. Protect fresh traffic and backfills from consuming each other&#x27;s entire budget.</li></ul>
+<p>Autoscaling on CPU alone misses several of these cases. Measure additional successful completions after changing capacity. If the shared database is saturated, adding pollers can add contention; <a href="backpressure.html">admission control</a> or reducing redundant work may help more.</p>
+<h2>Give the product a freshness target</h2>
+<p>Choose an observable outcome, not a queue-depth limit. For an illustrative notification service, the team might require <strong>99% of eligible notifications to reach the delivery provider within two minutes of acceptance, measured over 28 days</strong>. These are chosen product targets, not recommended defaults; provider acceptance does not mean the recipient read the notification.</p>
+<p>Count accepted obligations in the denominator, including failures and jobs still unfinished when their deadline passes. Don&#x27;t report only the fast jobs that completed. An indexing service can instead measure when a committed version becomes searchable, or whether user reads see sufficiently fresh data.</p>
+<p>Use pending age as an early warning, completed durations to show delivered service, and retries/dead letters to explain failures. Keep promises such as “instant” consistent with the actual asynchronous path. <a href="distributed-task-scheduler.html">Scheduling</a> next adds due times and recovery to the worker model.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="event-bus-for-product-events.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Event bus for product events</div></a>
+          <a class="nav-card" href="distributed-task-scheduler.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Distributed task scheduler</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

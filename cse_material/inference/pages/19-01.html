@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How MoE Inference Differs From Dense Models — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="19-01" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>19 Mixture-of-Experts Inference</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1280 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">19.01</span>
+          </div>
+          <h1>How MoE Inference Differs From Dense Models</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A model can select a submodel of roughly 13 billion parameters per token and still require more than 90 GB for its weights. Buying memory from the smaller number leaves most of the model nowhere to live. Mixture-of-experts inference separates two budgets that were close together for the dense course model: the weights stored and the weights selected for a token.</p><p class="ie-markdown-paragraph">Here the reader's task is to audit that budget from a configuration file. Keep the result in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">moe.md</code>, beside the <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">parallel.md</code> record from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="18-09.html" data-discover="true">the parallelism lab</a>. The comparison uses Mixtral-8x7B, whose repeated expert blocks make both counts inspectable.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The model pin</h2><p class="ie-markdown-paragraph">Use <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">mistralai/Mixtral-8x7B-v0.1</code> at revision <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">fc7ac94680e38d7348cfa806e51218e6273104b0</code>. This is the base model. Its ungated configuration and the vLLM v0.11.0 model implementation establish the fields below; none of the examples requires downloading the weights.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Configuration or implementation field</th><th>Value</th><th>Accounting role</th></tr></thead><tbody><tr><td>num_hidden_layers; hidden_size</td><td>32; 4,096</td><td>Every layer has attention and an expert block</td></tr><tr><td>num_local_experts; num_experts_per_tok</td><td>8; 2</td><td>Eight candidates per layer; two selected for each token</td></tr><tr><td>intermediate_size; hidden_act</td><td>14,336; silu</td><td>Each expert has gate, up and down matrices</td></tr><tr><td>num_attention_heads; num_key_value_heads</td><td>32; 8</td><td>Grouped-query attention, head width 128</td></tr><tr><td>vocab_size; tie_word_embeddings</td><td>32,000; false</td><td>Two separate vocabulary matrices</td></tr><tr><td>Shared experts</td><td>None</td><td>Verified in MixtralMoE, beyond the config fields</td></tr><tr><td>sliding_window; max_position_embeddings</td><td>null; 32,768</td><td>Full causal attention within the configured context</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The eight experts occupy the feed-forward position in each layer. Attention, the router that selects experts, and normalization still run for every token. Each layer makes its own selection from its own eight experts, so a token has 64 expert evaluations across 32 layers. It does not select two complete transformer models.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Resident weights</h2><p class="ie-markdown-paragraph">For hidden width <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">d = 4096</code> and expert width <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">i = 14336</code>, one expert holds <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">3di = 176,160,768</code> parameters. The three matrices perform the same gated feed-forward calculation introduced in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the Transformer blocks lesson</a>. All 256 experts therefore contribute 45,097,156,608 parameters.</p><p class="ie-markdown-paragraph">Attention contributes <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">2d² + 2d(8 × 128) = 41,943,040</code> parameters per layer: query and output are full-width, while key and value use eight heads. The router adds <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">d × 8 = 32,768</code>. Each vocabulary matrix holds <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">32000d</code>, and the two norms per layer plus the final norm contribute <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">65d</code>.</p><p class="ie-markdown-paragraph">Run this with Python 3 and its standard library. The fields are transcribed from the immutable config; the extra matrix and norm terms come from the model implementation. All bytes use two bytes per BF16 parameter and decimal GB.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>moe_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># moe_budget.py: shape calculation, not a model execution</span>
+layers, d, intermediate, experts, active, vocab = <span class="ie-syntax-number">32</span>, <span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">14336</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">32000</span>
+expert = <span class="ie-syntax-number">3</span> * d * intermediate
+attention = <span class="ie-syntax-number">2</span> * d * d + <span class="ie-syntax-number">2</span> * d * (<span class="ie-syntax-number">8</span> * <span class="ie-syntax-number">128</span>)
+router = d * experts
+norms = (<span class="ie-syntax-number">2</span> * layers + <span class="ie-syntax-number">1</span>) * d
+vocabulary = <span class="ie-syntax-number">2</span> * vocab * d
+common = layers * (attention + router) + norms + vocabulary
+resident = common + layers * experts * expert
+selected = common + layers * active * expert
+projection = layers * (attention + router + active * expert) + vocab * d
+print(f<span class="ie-syntax-string">"one expert: {expert:,} parameters"</span>)
+print(f<span class="ie-syntax-string">"resident: {resident:,} parameters; {resident * 2 / 1e9:.6f} GB"</span>)
+print(f<span class="ie-syntax-string">"active convention: {selected:,}; {selected * 2 / 1e9:.6f} GB"</span>)
+print(f<span class="ie-syntax-string">"projection work: {projection * 2 / 1e9:.6f} GFLOPs/token"</span>)</code></pre><pre class="ie-code-output">one expert: 176,160,768 parameters
+resident: 46,702,792,704 parameters; 93.405585 GB
+active convention: 12,879,925,248; 25.759850 GB
+projection work: 25.497174 GFLOPs/token</pre></figure><p class="ie-markdown-paragraph">The resident total is about 5.82 times the dense canon's 16.06 GB. That is the weight budget before KV cache, activations, runtime, communication buffers and allocator overhead. Expert sparsity alone does not make the BF16 model fit on one nominal 80 GB H100.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Selected work and memory traffic</h2><p class="ie-markdown-paragraph">The script's active convention retains all non-expert parameters and replaces eight experts with two in every layer. It yields about 12.88 billion parameters, including both vocabulary matrices. This convention describes a selected submodel; it is not the number of parameters multiplied for each token.</p><p class="ie-markdown-paragraph">An input embedding looks up one row. The output projection uses the vocabulary matrix when logits are requested. Removing the input vocabulary matrix and norms gives the printed projection subtotal, about 25.50 GFLOPs per token using the earlier <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">2 FLOPs/weight</code> approximation. Attention over cached positions, activations, softmax, routing and communication add work outside that subtotal.</p><p class="ie-markdown-paragraph">Nor is 25.76 GB a promised HBM read volume. A batch can select more than two distinct experts in a layer, while tokens sharing an expert can reuse its weights. With independent uniformly distributed top-2 choices, the expected number of distinct experts across <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">T</code> tokens is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">8 × (1 − (3/4)^T)</code>. This is a teaching assumption about routing, not a measured distribution from Mixtral.</p><p class="ie-markdown-paragraph">At one token the expectation is two experts; at eight tokens it is about 7.20. The memory stays resident in both cases, but the batch touches a different fraction of it. This is why the dense model's weight-streaming floor cannot be transferred by substituting the MoE active count into the same bandwidth division.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The idle rank's obligation</h2><p class="ie-markdown-paragraph">The coordinated DP deployment introduced in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="18-07.html" data-discover="true">the data parallelism lesson</a> gives each engine its own requests and KV cache. For this MoE model, expert layers cooperate across those engines. A token admitted on engine 0 can require expert computation on another rank whose request queue is empty.</p><p class="ie-markdown-paragraph">All participating ranks must enter matching collective operations in the same order. An idle engine that skips its forward pass can leave a busy engine waiting in the expert exchange. The v0.11.0 DP loop therefore executes a dummy batch when the deployment is active but that engine scheduled no real work. GPUWorker calls <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">model_runner._dummy_run(1)</code> for that dummy batch, and the engine checks collective idleness every 32 steps.</p><p class="ie-markdown-paragraph">The dummy pass keeps the computation schedule aligned; it is not a completed request and must not count as goodput. The coordinator manages activity and engine counts, while the tensor transfers occur through the worker communication groups. Independent deployments of a complete MoE model can still run independently; the dependency here belongs to the shared expert deployment.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: audit a fit claim</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">A proposed two-device deployment reserves 8 GB per device for all non-weight allocations and assigns exactly half the model weights to each device. Each device has a chosen 48 GB usable budget. Does the weight-only arithmetic pass? State the assumption that still needs checking if it does.</li><li class="ie-markdown-paragraph">Change the workload to 32 simultaneous tokens with independent uniform top-2 choices. Compute the expected distinct experts per layer. Explain why dividing resident storage by four would misrepresent this batch.</li><li class="ie-markdown-paragraph">During a request on engine 0, engine 1 reports zero running requests but has GPU activity. Name one source check and one accounting error to avoid before calling that a scheduling bug.</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Fit answer.</strong> Each device needs <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">93.405585408 / 2 + 8 = 54.702792704</code> GB under the proposed allocation. The chosen 48 GB budget fails by about 6.70 GB per device. Even a passing sum would require verification of actual placement and measured non-weight allocations; equal division was supplied as an assumption.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Batch answer.</strong> The expectation is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">8 × (1 − (3/4)^32) ≈ 7.9992</code> experts. Each token still selects two, but almost every expert is touched somewhere in the batch under this distribution. Storage includes all experts regardless of which were selected, and this expectation does not establish execution time or HBM traffic.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Activity answer.</strong> Follow <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">DPEngineCoreProc.run_busy_loop</code> to <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">execute_dummy_batch</code>, then <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">GPUWorker.execute_dummy_batch</code>. Queue counts measure real requests; device activity includes the synchronization work. Counting dummy tokens as user output would inflate goodput. Persistent activity after the deployment becomes idle requires a different investigation.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="18-09.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Lab — Choose and Benchmark a Parallelism Strategy</div></a>
+          <a class="nav-card" href="19-02.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Token Routing &amp; Expert Activation</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

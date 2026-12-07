@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A file-backed dictionary — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="file-backed-dictionary-storage-engine" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 765 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>A file-backed dictionary</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Suppose we need an API that returns a word&#x27;s meaning. Definitions change in a weekly batch, reads dominate, and the exercise excludes a database. The data file may be large, but the words and their locations can fit in memory.</p>
+<p>We&#x27;ll build the read path around that difference, then work through publishing an update. Several API servers should be able to read the same completed dictionary without each holding every definition in RAM.</p>
+<h2>What belongs on each server?</h2>
+<p>The workload leaves us several choices:</p>
+<div class="table-wrap"><table><thead><tr><th>Arrangement</th><th>Cost or limitation for this dictionary</th></tr></thead><tbody><tr><td>Load the complete dictionary</td><td>Simple lookups, but every server needs RAM for all values</td></tr><tr><td>One file or object per word</td><td>Independent updates, but many artifacts to publish and manage</td></tr><tr><td>Scan one large file per lookup</td><td>Simple format, but search work grows with the file</td></tr><tr><td>Mutable B-tree</td><td>Supports ordered updates; more machinery than a weekly rebuild needs</td></tr><tr><td>Memory index and immutable data file</td><td>Small lookup structure, with an extra read for the value</td></tr></tbody></table></div>
+<p>Choose the last option while the full index fits memory and batch rebuilds are affordable. Keep the data file locally if replicated disk space and distribution are acceptable; object storage can instead hold a shared copy and serve selected byte ranges.</p>
+<h2>A word points to bytes</h2>
+<p>Build the file and index together. As the builder writes each UTF-8 meaning, it records the starting byte offset and encoded length. This tiny uncompressed example packs two meanings without separators:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">index for dictionary-v1:
+  apple  -&gt; offset 0, length 5
+  banana -&gt; offset 5, length 12
+
+data bytes: fruityellow fruit</code></pre>
+</figure>
+<p>The lengths separate <code>fruit</code> from <code>yellow fruit</code>. A server loads this version&#x27;s index at startup. For banana it finds <code>(5, 12)</code>, then reads those bytes from dictionary-v1. If the key is absent from the complete index, it returns absence without reading the data file.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 1002.0 402.0" role="img" aria-label="A lookup in dictionary v1">
+  <defs>
+    <marker id="filebackeddi-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="filebackeddi-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="99.0" y1="54.0" x2="99.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="41.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="99.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">User</text><rect x="41.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="99.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">User</text><line x1="233.0" y1="54.0" x2="233.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="175.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API</text><rect x="175.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API</text><line x1="367.0" y1="54.0" x2="367.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="309.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="367.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Loaded v1 index</text><rect x="309.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="367.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Loaded v1 index</text><line x1="501.0" y1="54.0" x2="501.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="443.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="501.0" y="34.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Dictionary v1</text><text x="501.0" y="48.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">object</text><rect x="443.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="501.0" y="362.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Dictionary v1</text><text x="501.0" y="376.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">object</text><line x1="635.0" y1="54.0" x2="635.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="577.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="635.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Index-</text><rect x="577.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="635.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Index-</text><line x1="769.0" y1="54.0" x2="769.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="711.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="769.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Data-</text><rect x="711.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="769.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Data-</text><line x1="903.0" y1="54.0" x2="903.0" y2="348.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="845.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="903.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API-</text><rect x="845.0" y="348.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="903.0" y="369.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API-</text><text x="166.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Meaning of banana</text><line x1="102.0" y1="102.0" x2="229.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filebackeddi-m-1-solid)"/><text x="300.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Find banana</text><line x1="236.0" y1="144.0" x2="363.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filebackeddi-m-1-solid)"/><text x="434.0" y="177.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Offset 5, length 12</text><line x1="632.0" y1="186.0" x2="237.0" y2="186.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filebackeddi-m-1-solid)"/><text x="367.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Range bytes 5-16</text><line x1="236.0" y1="228.0" x2="497.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filebackeddi-m-1-solid)"/><text x="501.0" y="261.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">yellow fruit, 12 bytes</text><line x1="766.0" y1="270.0" x2="237.0" y2="270.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filebackeddi-m-1-solid)"/><text x="501.0" y="303.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">yellow fruit</text><line x1="900.0" y1="312.0" x2="103.0" y2="312.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filebackeddi-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A lookup in dictionary v1</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>That successful uncached lookup uses one memory lookup and one value request, after loading the index. It is not a promise of one physical disk read or fixed latency. Validate the returned version, range and length; <a href="byte-range-indexed-object-storage.html">the byte-range lesson</a> handles the HTTP details.</p>
+<p>Budget the index from key bytes, offsets, lengths and the map&#x27;s own overhead. At an assumed 40 bytes per complete in-memory entry, 500,000 words would need 20 MB. Measure the actual representation: object headers and spare hash-table capacity can make a compact serialized index much larger after loading. Replicating that index across API servers is the cost of keeping lookup local.</p>
+<h2>Rebuild from the weekly changes</h2>
+<p>Sort the old dictionary and the week&#x27;s changes by the same key ordering. Resolve multiple changes to one word before the merge, using an explicit update order. Then walk both sorted inputs:</p>
+<ul><li>An old-only word keeps its definition.</li><li>A changed word uses the new definition, or is omitted if the change deletes it.</li><li>A new-only word is inserted.</li></ul>
+<p>Write dictionary-v2 and its index during this pass. New offsets come from the bytes actually emitted; changing apple&#x27;s length moves later definitions. A streaming merge avoids loading all values together, though producing sorted inputs may itself require external sorting.</p>
+<p>Validate the completed pair, then publish a version selector naming both. Readers load the new index and switch the file identity with it. Retain v1 while any reader still uses its index. Replacing v1&#x27;s bytes beneath those offsets could return another word&#x27;s text without causing a parse error.</p>
+<h2>Practice publishing a complete candidate</h2>
+<p>Before implementing the remote design, the <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">storage-engine download</a> exercises a smaller local snapshot. It stores the whole two-word map as JSON, so this version loads values into memory and has no offset index.</p>
+<p>Its helper writes a candidate in the same directory, flushes Python&#x27;s buffer, calls <code>os.fsync</code>, replaces the published filename with <code>os.replace</code>, then synchronizes the directory. A successful same-filesystem rename provides an atomic name change; durable publication also depends on the synchronization succeeding and the filesystem&#x27;s guarantees. Errors propagate.</p>
+<p>Snapshot mode writes an intentionally truncated candidate before publishing a complete replacement:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py snapshot</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">snapshot bytes: 41
+reopened: {&quot;apple&quot;:&quot;fruit&quot;,&quot;banana&quot;:&quot;yellow fruit&quot;}
+truncated candidate rejected; published apple: fruit
+replacement bytes: 45 ; reopened apple: red fruit</code></pre>
+</figure>
+<p>The old published dictionary survives rejection of the incomplete candidate. The complete replacement adds four encoded bytes. These sizes count compact JSON punctuation too; they are unrelated to the 17-byte raw value pack above.</p>
+<p>The helper writes generated JSON. An importer also needs to validate the expected string-map shape and input limits before publication. A valid JSON array is not a dictionary. A malformed published file is a storage error, not an empty dictionary or a missing word.</p>
+<p>A reader already holding the old map can keep answering from it while a new reader loads the replacement. Our weekly publication allows that overlap; instant visibility on every server would need a stronger refresh contract. This local truncation-and-reopen experiment does not test object storage or power loss.</p>
+<p>The <a href="custom-binary-file-format.html">next lesson</a> puts explicit boundaries into the stored bytes. <a href="immutable-versioned-data-files.html">Versioned files</a> then keep those bytes and their readers together during replacement and cleanup.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="storage-engine-tradeoffs.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Storage engine tradeoffs</div></a>
+          <a class="nav-card" href="custom-binary-file-format.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Custom binary file format</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

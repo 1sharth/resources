@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Storage engine tradeoffs — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="storage-engine-tradeoffs" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 709 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Storage engine tradeoffs</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Storage engines move work between reads, writes and maintenance. Appending a replacement is simple, but leaves an old value to reclaim. Updating an ordered page helps later lookups, but can require rewriting more than the changed record.</p>
+<p>We&#x27;ll compare the main layouts, then run the same small workload through three search paths. The useful question is where each layout spends work under the <a href="storage-engine-design-constraints.html">same storage contract</a>.</p>
+<h2>What gets amplified?</h2>
+<p>A request&#x27;s logical size can be much smaller than the storage work it causes. Three costs help describe that gap:</p>
+<ul><li><strong>Read amplification:</strong> extra data or locations examined to answer a read. Count bytes, blocks or probes consistently; they are different measurements.</li><li><strong>Write amplification:</strong> bytes written at a chosen storage layer relative to the logical bytes changed, including maintenance writes such as compaction.</li><li><strong>Space amplification:</strong> storage occupied relative to the live data, including obsolete versions and metadata. Temporary space during a merge matters too.</li></ul>
+<p>Recovery time and operational work sit alongside those costs. A fast steady-state lookup is less useful if rebuilding its index exceeds your restart budget. Tune against point and range reads, write rate, value size and retention, alongside throughput.</p>
+<h2>Four common layouts</h2>
+<p>These are starting points for a workload, not a ranking of implementations.</p>
+<div class="table-wrap"><table><thead><tr><th>Layout</th><th>Useful property</th><th>Cost to budget</th></tr></thead><tbody><tr><td>B-tree</td><td>Ordered index for point and range reads</td><td>Page updates, splits and recovery</td></tr><tr><td>LSM tree</td><td>Buffered updates written as sorted runs</td><td>Searching multiple runs, merging and temporary space</td></tr><tr><td>Log-structured hash table</td><td>Memory directory points to the current value</td><td>Full-directory RAM, rebuilding and poor ordered-range access</td></tr><tr><td>Bare append log</td><td>Sequential history for replay</td><td>Scanning for current values, retention and serving indexes</td></tr></tbody></table></div>
+<p>A <a href="b-tree.html">B-tree</a> narrows a search through separators. Updates change pages; splits and the journal or WAL add work beyond the changed value. Caching and the engine&#x27;s update protocol determine how much becomes physical I/O.</p>
+<p>An <a href="lsm-tree-storage-engine.html">LSM tree</a> first collects changes in memory, then flushes sorted files. Reads reconcile newer and older versions. Compaction merges files to reduce that search and reclaim obsolete data, using additional reads and writes. Different merge policies accept different amounts of rewriting, retained space and read work.</p>
+<p><a href="bitcask-storage-engine.html">Bitcask&#x27;s</a> original log-structured hash table keeps a full key directory in memory. Appending values makes the active write location simple; the directory makes exact lookup efficient. Hash order does not provide key order for a range scan. A bare log omits that directory, so reconstructing the current value requires walking its history.</p>
+<h2>Hold the requested result constant</h2>
+<p>Our exercise applies nine operations:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">put a=1, put b=2, put c=3
+put b=4, delete a, put d=5
+put e=6, delete c, put b=7</code></pre>
+</figure>
+<p>The final map is <code>b=7, d=5, e=6</code>. Every layout must return 7 for b and absence for a and c, regardless of the old records it retains.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">downloadable replay</a> writes an append file and sorted run files, then reopens them. It checks agreement for every touched key and one missing key. Its third path binary-searches the sorted current keys in memory; it is not a persistent B-tree.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py tradeoffs</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">operations: 9
+append file bytes: 101 ; records examined for b: 9
+sorted run bytes: 109 ; records examined for b: 1
+balanced current-key search comparisons for b: 2
+all answers for b: &quot;7&quot;
+tree comparison excludes file writes, recovery and page I/O</code></pre>
+</figure>
+<p>The append path decodes all nine records to resolve the latest values. The run model flushes after collecting three distinct keys, then searches newest runs first. Its newest run starts with b=7, so that logical search examines one record. Binary search over b, d and e compares d, then b.</p>
+<p>Those counts describe search work after decoding. The script has already loaded the files; one inspected record is not one disk read. A key found only in an older run, or absent everywhere, would require more run searching.</p>
+<p>The files also differ by eight bytes. The append file has one four-byte header; three run files have three headers. This sequence leaves all nine operations in the runs because every flush occurs before an update can replace the same key in that buffer. A different workload could discard buffered versions earlier.</p>
+<h2>Choose the next experiment</h2>
+<p>The replay exposes search decisions and encoded file sizes. It does not measure compaction, tree persistence or device latency, so it cannot rank complete engines.</p>
+<p>For ordered queries, test ranges as well as point reads. For sustained updates, measure maintenance while writes continue, including its space peak and effect on read latency. For a memory directory, measure the full index and recovery time at the intended key count.</p>
+<p>Our own engine begins with <a href="file-backed-dictionary-storage-engine.html">a file-backed dictionary</a>. Rewriting its whole map will make the first cost obvious; logs and indexes will then solve a problem we have actually observed.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="storage-engine-design-constraints.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Storage engine design constraints</div></a>
+          <a class="nav-card" href="file-backed-dictionary-storage-engine.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">A file-backed dictionary</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

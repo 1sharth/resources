@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a file sync service — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="file-sync-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>17 Media and operations designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~12 min read · 2579 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a file sync service</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">file-sync</span><span class="tag-chip">design</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A file-sync service carries changes between a remote folder and devices that may be offline. It has to move the right bytes, distinguish an edit from a retry, and preserve work when two devices change the same file.</p>
+<p>We&#x27;ll follow Ada&#x27;s laptop and phone through one file&#x27;s history:</p>
+<ul><li>Detect which side changed using the last synchronized version.</li><li>Prepare reusable blocks before publishing a complete revision.</li><li>Recover a lost reply and reconnect after rename or deletion.</li><li>Separate received changes, applied files and reclaimable storage.</li></ul>
+<p>The downloadable example uses real local files, SQLite and loopback HTTP. The broader client, notification and storage architecture is our proposed design. It is not a reconstruction of Dropbox&#x27;s infrastructure.</p>
+<h2>What should the folder promise?</h2>
+<p>Start with one private namespace: a file tree whose devices share an access boundary. Ada can create, replace, rename and delete files. A disconnected device can keep editing, but a later sync must not silently replace another accepted edit.</p>
+<p>A successful server commit means a complete revision is available. It does not mean the phone has downloaded it. Show uploading, waiting for publication, downloading, applied and conflicted states separately; a byte counter reaching 100% cannot establish all of them.</p>
+<p>For now, leave shared-folder membership, symbolic links, arbitrary directory moves and character-by-character collaboration outside the implementation. Binary files need an explicit conflict policy; a text editor&#x27;s merge algorithm is not a general answer for photographs or archives.</p>
+<p>The local example restricts paths to single lowercase ASCII names and files to 64 bytes. Its 64-position history and 256-blob caps keep every state inspectable. These are exercise limits, not capacity targets for the proposed service.</p>
+<h2>The device needs a memory of the last sync</h2>
+<p>Looking only at local and remote content tells us they differ. It does not tell us which side changed. Keep the last synchronized revision and content identity alongside observations of both sides.</p>
+<p>For our proposed client, the simplest cases look like this. “Unchanged” means equal to the last synchronized content; these rows concern content edits, before rename and deletion enter the model.</p>
+<div class="table-wrap"><table><thead><tr><th>Local observation</th><th>Remote observation</th><th>Next action</th></tr></thead><tbody><tr><td>Unchanged</td><td>Unchanged</td><td>No content transfer</td></tr><tr><td>Changed</td><td>Unchanged</td><td>Propose the local edit against its base</td></tr><tr><td>Unchanged</td><td>Changed</td><td>Download and apply the remote revision</td></tr><tr><td>Changed</td><td>Changed, same bytes as local</td><td>Reconcile metadata and permission; avoid redundant bytes</td></tr><tr><td>Changed</td><td>Changed, different bytes</td><td>Preserve both and resolve the conflict</td></tr></tbody></table></div>
+<p>Dropbox&#x27;s 2020 Nucleus account describes local, remote and last-synced trees for this purpose. The last-synced tree supplies the comparison base. Our small replica retains only a known revision and digest for <code>notes.txt</code>; it does not implement that full planner.</p>
+<p>A client also needs to notice change. Filesystem notifications can trigger a scan, with periodic rescans covering missed events. Syncthing documents both mechanisms. A scan can use size and modification time to select work, then hash the candidate bytes.</p>
+<p>Hash a stable copy, or detect concurrent modification and retry. Otherwise one manifest could describe pieces read across different saves. The lab uses explicit edits between operations, so it does not exercise an editor writing during a scan.</p>
+<h2>Separate agreement from byte transfer</h2>
+<p>The metadata service decides which revision is current. The block service prepares and retrieves immutable pieces. A client can learn about the folder without first downloading its contents.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 317.0" role="img" aria-label="Client state, metadata and file bytes">
+  <defs>
+    <marker id="filesyncsyst-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="filesyncsyst-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M89.3 51.8 L99.4 63.2 L112.9 78.4 L124.3 91.1 L131.7 99.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-1-solid)"/><path d="M204.3 51.8 L194.0 63.2 L180.3 78.4 L168.8 91.1 L161.2 99.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-1-solid)" marker-start="url(#filesyncsyst-m-1-solid)"/><path d="M133.8 134.4 L125.2 145.6 L113.7 160.8 L103.9 173.5 L97.1 182.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-1-solid)" marker-start="url(#filesyncsyst-m-1-solid)"/><path d="M159.1 134.4 L167.9 145.6 L179.6 160.8 L189.6 173.5 L196.4 182.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-1-solid)" marker-start="url(#filesyncsyst-m-1-solid)"/><path d="M84.0 218.2 L83.7 228.3 L83.4 241.4 L83.1 253.1 L82.8 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-1-solid)"/><path d="M209.8 218.2 L210.1 228.3 L210.4 241.4 L210.7 253.1 L211.0 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-1-solid)"/><rect x="16.0" y="16.0" width="116.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="74.4" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Watch / scan</text><rect x="100.4" y="99.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="146.4" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Planner</text><rect x="164.7" y="16.0" width="109.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="219.4" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Saved state</text><rect x="38.4" y="182.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="84.4" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Metadata</text><rect x="163.4" y="182.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="209.4" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Blocks</text><rect x="36.4" y="265.0" width="92.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="82.4" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Journal</text><rect x="160.4" y="265.0" width="102.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="211.4" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Blob store</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Client state, metadata and file bytes</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The planner schedules uploads and downloads and updates its durable observations after work succeeds. A notification can wake it when remote state changes; reconciliation still reads the authoritative metadata.</p>
+<p>Our executable combines metadata and block routes in one HTTP process. SQLite stores revisions, current path pointers, device permission and operation receipts. A private directory stores blobs named by SHA-256 digest. Even reads use a writer transaction, trading concurrency for a simple local consistency boundary.</p>
+<p>A larger deployment can separate transfer workers from metadata. That separation needs a protocol for keeping prepared bytes alive until publication; merely drawing another service box does not supply one.</p>
+<h2>Prepare the pieces of an edit</h2>
+<p>Ada&#x27;s initial file is <code>AAAABBBBCCCCAAAA</code>. With four-byte blocks, its ordered manifest is <code>AAAA</code>, <code>BBBB</code>, <code>CCCC</code>, <code>AAAA</code>. There are four positions but only three distinct blobs, so initial preparation transfers twelve payload bytes.</p>
+<p>The phone changes <code>CCCC</code> to <code>dddd</code>; the laptop independently changes it to <code>zzzz</code>. Each edit introduces one new four-byte block. The remaining positions can reuse stored content.</p>
+<p>A manifest must preserve order and repeated references. Use a set only to deduplicate transfer work, never to reconstruct the file. Keep the whole-file size and digest so a list of individually valid pieces cannot silently assemble the wrong file.</p>
+<p>The client asks which digest/length pairs are missing, then uploads those pieces. The receiver hashes the actual bytes. An existing address is checked against its contents rather than blindly accepted; a conflicting body must not replace a blob referenced by old revisions.</p>
+<p>This example uses fixed boundaries. Inserting one byte at the front instead makes seventeen bytes missing, as the <a href="fixed-block-chunking-and-content-addressing.html">chunking experiment</a> demonstrates. Its sixteen-byte file also needs a 454-byte JSON manifest. Payload reuse alone is a poor measure of total network cost.</p>
+<p>For small files, whole-file transfer may be simpler and cheaper. For larger workloads, compare representative overwrites and insertions, hashing cost, request overhead and metadata size before choosing fixed or content-defined boundaries. Our chosen four-byte pieces make the mechanism visible; they do not establish a useful production block size.</p>
+<h2>Publish a revision, then acknowledge it</h2>
+<p>After upload, the client submits the complete manifest, path, expected base revision and a stable operation ID. The base means “this is the version I edited.” It is the current revision of that path, not necessarily the latest position anywhere in the namespace.</p>
+<p>Suppose <code>notes.txt</code> is at revision 1 while an unrelated file advances the journal to 2. A new <code>notes.txt</code> proposal can still use base 1. Comparing its base with the namespace head would invent a conflict with another file.</p>
+<div class="table-wrap"><table><thead><tr><th>Record</th><th>Identity</th><th>Purpose</th></tr></thead><tbody><tr><td>Device</td><td>Device name</td><td>Current namespace permission</td></tr><tr><td>Revision</td><td>Namespace journal position</td><td>Immutable path, deletion state and ordered manifest</td></tr><tr><td>Current path</td><td>Namespace and name</td><td>Selected revision</td></tr><tr><td>Receipt</td><td>Device and operation</td><td>Exact accepted proposal and its result</td></tr><tr><td>Blob</td><td>Digest within permitted storage</td><td>Verified immutable bytes</td></tr></tbody></table></div>
+<p>For a new proposal, the authority checks permission and base, verifies all referenced blocks and the reconstructed file, then commits revision, pointer and receipt together. Missing blocks stop publication. Prepared blobs may exist without a visible file.</p>
+<p>The local blob writer flushes and synchronizes a temporary file, replaces its final name and synchronizes the directory. It repeats synchronization for identical existing bytes because a failed earlier sync can leave a readable file behind.</p>
+<p>SQLite&#x27;s transaction covers metadata; arbitrary file writes are not part of that atomic commit. The ordering permits prepared orphans after interruption, while refusing to publish before verification and synchronization finish. Reopening after a process exit tests recovery, not power-loss behavior or replicated durability.</p>
+<p>The fixture holds its writer transaction through verification and synchronization, serializing publication with cleanup. For remote object storage, our proposed alternative needs a durable upload reservation or pin that cleanup honors until the new reference is committed or abandoned.</p>
+<h2>Two edits and one lost reply</h2>
+<p>Both devices now propose different content from base 1. One commits revision 2. The other receives <code>409 base_conflict:2</code>, retaining its local bytes. Which device wins the concurrent experiment depends on scheduling.</p>
+<p>The product can retain a conflict copy, ask the user to reconcile, or merge a supported format. It must not quietly change the rejected proposal&#x27;s base to 2 and resubmit: that would turn a detected conflict into an overwrite.</p>
+<p>A retry after a lost response has a different meaning. The service checks for the same device/operation and exact payload before rejecting its now-old base. Current permission still comes first. The receipt answers what the earlier request already did.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 436.0" role="img" aria-label="Recovering a publication without another revision">
+  <defs>
+    <marker id="filesyncsyst-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="filesyncsyst-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="382.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Phone</text><rect x="42.0" y="382.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Phone</text><line x1="266.0" y1="54.0" x2="266.0" y2="382.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Authority</text><rect x="198.0" y="382.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Authority</text><line x1="422.0" y1="54.0" x2="422.0" y2="382.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><rect x="354.0" y="382.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><rect x="52.0" y="82.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="117.0" y="98.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Save request</text><text x="188.0" y="137.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit, base 2</text><line x1="113.0" y1="146.0" x2="262.0" y2="146.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-2-solid)"/><rect x="208.0" y="168.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="184.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Save revision 3</text><text x="273.0" y="198.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">and receipt</text><text x="188.0" y="237.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry saved request</text><line x1="113.0" y1="246.0" x2="262.0" y2="246.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-2-solid)"/><rect x="208.0" y="268.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="284.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Check permission</text><text x="273.0" y="298.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read receipt</text><text x="266.0" y="337.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">200, revision 3</text><line x1="419.0" y1="346.0" x2="114.0" y2="346.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#filesyncsyst-m-2-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Recovering a publication without another revision</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Persist the operation ID and payload before sending, and retain them across restart. A different payload under that identity is an error. If the user edits again while an operation is unresolved, keep the pending submission separate from the newer local content.</p>
+<p>The small replica refuses to reuse a pending operation when its current bytes have changed. It preserves the original proposal, but a full client would also retain the bytes needed to retry it and queue the later edit separately.</p>
+<p>An identical successful retry returns 200; a new accepted publication returns 201. This distinction is useful for recovery without pretending network delivery itself happens exactly once.</p>
+<p>These are the executable&#x27;s POST routes. Authentication selects the device; the request body cannot impersonate another caller.</p>
+<div class="table-wrap"><table><thead><tr><th>Route</th><th>Input</th><th>Result</th></tr></thead><tbody><tr><td><code>/blocks/has</code>, <code>/blocks/put</code></td><td>References, or digest and hex bytes</td><td>Missing addresses, or verified stored block</td></tr><tr><td><code>/commit</code></td><td>Operation, path, base and manifest</td><td>New or recovered revision</td></tr><tr><td><code>/rename</code>, <code>/delete</code></td><td>Operation, path and base; rename destination</td><td>New position or atomic pair</td></tr><tr><td><code>/list</code>, <code>/changes</code></td><td>Empty object, or <code>after</code> position</td><td>Current paths, or retained changes</td></tr><tr><td><code>/download</code></td><td>Path and revision</td><td>Verified reconstructed file as hex</td></tr></tbody></table></div>
+<p>The download route assembles a whole file at the server. Selective block downloading and a client block cache belong to the proposed architecture; this protocol does not implement them. Hexadecimal JSON also expands the binary payload, so the capture&#x27;s transferred-byte counts exclude that encoding overhead.</p>
+<h2>Learn changes without losing the obligation to apply them</h2>
+<p>A namespace journal lets a reconnecting device ask for changes after its cursor. That cursor covers every path, while a file&#x27;s base belongs to one proposal. Keep those responsibilities separate in storage and API names.</p>
+<p>The lab returns all later rows and a checked head. Its append-only mutation paths preserve positions 1 through that head. It detects a missing middle or final row using the retained SQLite sequence, then refuses replay and cleanup. SQLite AUTOINCREMENT alone does not promise gap-free IDs; this check relies on the fixture&#x27;s restricted writes and rollbacks.</p>
+<p>For a larger journal, return bounded pages with a continuation for what was actually supplied. A notification or long poll signals that it is worth reading; it is not a replacement for the change list. Dropbox&#x27;s public API uses this cursor-and-continuation pattern and explicitly handles expired cursors.</p>
+<p>Our proposed client can persist a fetched batch and its continuation together, then apply individual files asynchronously. Its UI must distinguish metadata received from file content applied. Advancing the only cursor before either saving work or applying it can skip a file permanently after a crash.</p>
+<p>For each download, reconstruct and verify a temporary file. Recheck whether local content has diverged before replacement, then durably record the applied revision. Coordinate replacement with local writes or preserve a conflict when that cannot be done safely; an earlier scan is not a lock on the editor. The filesystem and client database do not share a transaction, so interrupted replacement needs reconciliation on restart.</p>
+<p>The lab&#x27;s replica writes <code>notes.txt</code> before saving its known revision. A crash between them can leave new bytes with old knowledge. Its conservative pull check preserves that mismatch as a conflict rather than guessing it is safe to overwrite. It does not automatically apply arbitrary rename/delete journal entries to an operating-system tree.</p>
+<p>If the service expires history, reject obsolete cursors explicitly and offer a consistent snapshot with a new continuation. Preserve unsubmitted local edits and their old identities during reset; treating a fresh listing as permission to overwrite the local folder would lose work.</p>
+<h2>Rename and deletion need identity rules</h2>
+<p>The fixture represents a rename with two journal positions in one transaction: a tombstone at the old path and a live revision at a never-used destination. Deletion writes a tombstone too. A tombstone records intentional removal so an old device cannot treat absence as an unused name.</p>
+<p>In the replay, rename writes positions 4 and 5; deleting the destination writes 6. A client resuming after 2 receives 3 through 6, including both tombstones. Completed snapshots cannot expose just one half of the rename.</p>
+<p>The fixture never reuses a removed name. A general folder service should instead distinguish file identity from location, so a newly created <code>notes.txt</code> cannot be mistaken for the old file. Dropbox&#x27;s API documents a stable file ID across moves and renames, separate from its revision and path.</p>
+<p>Our proposed extension gives each file a stable ID and each location a parent/name relationship. A delayed edit names the file and expected version; renaming does not silently retarget it to a different file later occupying that path. Directory moves also need cycle and parent-existence checks.</p>
+<p>Cross-platform names add another constraint: two distinct server names may collide on a case-insensitive device. Surface a naming conflict rather than materializing one over the other. The local ASCII-only exercise deliberately avoids that filesystem policy.</p>
+<h2>Reclaim storage without breaking history</h2>
+<p>A blob unused by the current path can still belong to an older retained revision. Cleanup must consider all promised history, upload reservations and outstanding readers, not only the visible folder.</p>
+<p>The lab serializes a scan of every retained manifest against upload and publication, then deletes unreferenced blobs. Its replay removes the losing edit&#x27;s unused block and a separate orphan: two blobs, eight bytes. Four blobs remain, and all six retained revisions still reconstruct.</p>
+<p>An uploaded but uncommitted block can be collected in this fixture. A later commit discovers it missing and must upload again. At scale, reservations and a grace period can reduce that wasted transfer, but they need expiry and recovery rules so abandoned uploads do not remain pinned forever.</p>
+<p>Deletion removes current download access while historical bytes remain stored. Device revocation also blocks old receipt recovery. The server checks permission within the transaction selecting a response; it has no fence preventing revocation after that transaction but before network handoff, and cannot recall delivered copies.</p>
+<p>Physical erasure is a separate <a href="data-retention-and-deletion.html">retention policy</a> across revisions, shared blobs, replicas and backups. Our example retains history and receipts until its temporary directory is removed.</p>
+<h2>Size the two workloads separately</h2>
+<p>Consider an invented workload of 100,000 active devices, each accepting twenty file edits per day. That is two million publications per day, about 23 per second on average. If each edit uploads 1 MiB of missing content, daily payload is about 1.9 TiB before replication or downloads.</p>
+<p>These are planning assumptions, not measured capacity. Bursty reconnects and large files can dominate averages. Measure publication latency, pending transfer bytes, oldest unapplied change, conflict rate and cursor-reset rate separately.</p>
+<p>Metadata can be partitioned by namespace so its journal and current file state share an ownership boundary. A hot shared namespace may still exceed one partition&#x27;s capacity; splitting it requires an explicit ordering and move protocol. Keep bulk transfers out of the metadata request workers.</p>
+<p>Bound client parallelism and retry with backoff. Prefer waking a client to read a range of changes over sending a permanent task for every transient notification. A missed wakeup must be recoverable through reconnect or periodic reconciliation.</p>
+<h2>Run the complete history</h2>
+<p>Download <a href="https://fanout.sh/course-assets/system-design/m25-sync.py" target="_blank" rel="noopener noreferrer">the file-sync lab</a>. It uses Python 3.12.12&#x27;s standard library and owns its temporary folders, database, child process and loopback listeners. The following capture was verified on 18 September 2026.</p>
+<p>The child exits before a metadata commit. Later, the server closes a real TCP connection after committing another proposal. These exercise opposite sides of the publication boundary.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">uv venv --quiet --allow-existing --python 3.12.12 /tmp/fanout-m25
+/tmp/fanout-m25/bin/python m25-sync.py service</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">initial payload=12; commit=201
+same-base race statuses=[201, 409]; committed revision=2
+missing block=409
+duplicate upload=200
+publication child exit=23
+reopened head=2
+real TCP reply lost after commit
+recovered receipt=200; revision=3
+rename={&#x27;removed&#x27;: 4, &#x27;revision&#x27;: 5}
+offline old-path edit=409
+delete renamed={&#x27;revision&#x27;: 6}
+tombstone base retry=409
+offline replay revisions=[3, 4, 5, 6]; tombstones=2
+deleted path download=404; other namespace=403
+orphan GC blocks=2; bytes=8
+retained revisions=6; references=24; blob files=4; revision JSON bytes=3021
+revoked device=403
+source unavailable=503
+actual HTTP attempts=32; by route={&quot;/blocks/has&quot;:5,&quot;/blocks/put&quot;:7,&quot;/changes&quot;:1,&quot;/commit&quot;:8,&quot;/delete&quot;:1,&quot;/download&quot;:3,&quot;/list&quot;:6,&quot;/rename&quot;:1}</code></pre>
+</figure>
+<p>The 32 HTTP attempts include successful requests, retries and refusals; the child&#x27;s direct database proposal is outside that count. The final six revisions contain 24 ordered references and serialize to 3,021 JSON bytes, excluding SQLite pages, receipts, headers and local replicas.</p>
+<p>Try removing a retained journal row in a private copy of the experiment. Replay and garbage collection should refuse the incomplete history rather than treat missing references as permission to discard blobs. Then test two identical publication retries: they should recover one revision, while different edits from the same old base should conflict.</p>
+<p>For a client extension, interrupt after replacing a downloaded file but before saving its known revision. On restart, inspect the local digest, pending work and remote revision before choosing what to apply. Getting that recovery right is what turns successful transfers into a dependable synchronized folder.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="video-platform-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: a video platform</div></a>
+          <a class="nav-card" href="observability-slo-case-study.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: observability and SLOs</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

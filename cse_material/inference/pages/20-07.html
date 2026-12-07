@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab — Push Context Beyond GPU Memory — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~14 min read · 2965 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.07</span>
+          </div>
+          <h1>Lab — Push Context Beyond GPU Memory</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A cache can grow beyond the space left beside the model's weights even when the model supports that many positions. In this lab you compare a cache kept on the GPU with a cache whose inactive layers move to CPU memory. The result is an evidence bundle: matched inputs, memory counters, timing intervals, generated token IDs and a decision about whether the extra capacity is useful.</p><p class="ie-markdown-paragraph">The native prefix connector examined in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="20-04.html" data-discover="true">the KV offload lesson</a> restores reused data into GPU blocks. This experiment needs active layer-cache movement, so it uses Transformers 4.55.2 with PyTorch 2.8.0 in a separate environment. It does not change the course's vLLM source pin.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Requirements and stopping conditions</h2><p class="ie-markdown-paragraph">Use one exclusive BF16-capable CUDA GPU on a Linux host, a compatible driver, GNU coreutils <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">timeout</code>, and enough host RAM for weights, offloaded KV and temporary copies. A 24 GiB GPU with 96 GiB host RAM is a capacity-planning example, not a verified fit. The model's BF16 weights occupy about <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="16-06.html" data-discover="true">the learned drafters lesson</a> decimal GB; a 65,536-position cache adds 8 GiB before generation or temporary allocations.</p><p class="ie-markdown-paragraph">Reserve at least 40 GB of disk for the model download and environment, then check actual free space and host memory. Do not start a remote machine or incur paid compute on this page's behalf. Run on your own prepared hardware and stop if its memory or time budget is unsuitable.</p><p class="ie-markdown-paragraph">Use the immutable base-model mirror revision <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">1f47e50cdbe801ad8a5174156ec3a0655108fb9f</code>. The script checks its snapshot-directory name and model shapes; obtaining that directory from the pinned download establishes provenance, while a renamed arbitrary directory would not. Retain the download record and environment lock alongside the results.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>setup_context_lab.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># setup_context_lab.sh: learner host only; no model downloaded by this lesson
+python3 -m venv .venv-context
+. .venv-context/bin/activate
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install transformers==4.55.2 tokenizers==0.21.4
+hf download NousResearch/Meta-Llama-3.1-8B \
+      --revision 1f47e50cdbe801ad8a5174156ec3a0655108fb9f
+python -m pip freeze &gt; context-environment.txt
+nvidia-smi &gt; context-gpu.txt</code></pre></figure><p class="ie-markdown-paragraph">Set <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">MODEL_DIR</code> to the snapshot path printed by the download. Keep that path for every run. The download can take substantial time; the measured inference interval excludes loading weights and the short warmup. If the CUDA build or efficient attention kernels are unsupported, retain the refusal instead of silently changing the experiment.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Prepare capacity and quality inputs</h2><p class="ie-markdown-paragraph">Save this program as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">prepare_context.py</code>. A synthetic probe repeats one ordinary token after BOS to control shape exactly. It tests capacity, not comprehension. For quality, use <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--text</code> with a real document and an appended question, plus the pinned tokenizer JSON; the helper refuses excessive length and never truncates it to make a run pass.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>prepare_context.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># prepare_context.py: CPU input preparation; never truncates a real document</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+
+p = argparse.ArgumentParser()
+p.add_argument(<span class="ie-syntax-string">"--out"</span>, required=<span class="ie-syntax-constant">True</span>)
+g = p.add_mutually_exclusive_group(required=<span class="ie-syntax-constant">True</span>)
+g.add_argument(<span class="ie-syntax-string">"--probe-tokens"</span>, type=int)
+g.add_argument(<span class="ie-syntax-string">"--text"</span>)
+p.add_argument(<span class="ie-syntax-string">"--tokenizer-json"</span>)
+a = p.parse_args()
+<span class="ie-syntax-keyword">if</span> a.probe_tokens <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">2</span> &lt;= a.probe_tokens &lt;= <span class="ie-syntax-number">131008</span>:
+        p.error(<span class="ie-syntax-string">"probe length must be in [2, 131008]"</span>)
+    ids = [<span class="ie-syntax-number">128000</span>] + [<span class="ie-syntax-number">791</span>] * (a.probe_tokens - <span class="ie-syntax-number">1</span>)
+<span class="ie-syntax-keyword">else</span>:
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> a.tokenizer_json:
+        p.error(<span class="ie-syntax-string">"--text requires the pinned --tokenizer-json"</span>)
+    <span class="ie-syntax-keyword">from</span> tokenizers <span class="ie-syntax-keyword">import</span> Tokenizer
+    ids = Tokenizer.from_file(a.tokenizer_json).encode(Path(a.text).read_text()).ids
+<span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">2</span> &lt;= len(ids) &lt;= <span class="ie-syntax-number">131008</span> <span class="ie-syntax-keyword">or</span> ids[<span class="ie-syntax-number">0</span>] != <span class="ie-syntax-number">128000</span>:
+    p.error(<span class="ie-syntax-string">"Input must include BOS and contain 2..131008 tokens"</span>)
+<span class="ie-syntax-keyword">with</span> open(a.out, <span class="ie-syntax-string">"x"</span>) <span class="ie-syntax-keyword">as</span> f:
+    json.dump(ids, f)
+print(<span class="ie-syntax-string">"prepared input tokens:"</span>, len(ids))</code></pre></figure><p class="ie-markdown-paragraph">Prepare the first capacity probe with the command below. Its executed CPU output is shown after the command. For the literal text <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">The capital of France is</code>, the pinned tokenizer produces six IDs including BOS; that preparation path was also executed locally, without model inference.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>prepare_probe.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># prepare_probe.sh: CPU preparation
+python prepare_context.py --probe-tokens 4096 --out probe-4096.json
+# For your fixed document/question, use the same snapshot's tokenizer:
+python prepare_context.py --text document-question.txt \
+      --tokenizer-json "$MODEL_DIR/tokenizer.json" --out quality-01.json</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>CPU preparation output</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">prepared input tokens: 4096</code></pre></figure><p class="ie-markdown-paragraph">Before comparison, create at least six document/question files with written rubrics: early and late facts, a middle-position fact, a cross-section relationship, a late correction and an unanswerable question. Require every rubric to pass. Keep expected identifiers or evidence passages in a separate answer sheet. The base model uses text completion rather than an instruction chat template; first check that the resident baseline can answer your chosen prompts.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Run one cache mode per process</h2><p class="ie-markdown-paragraph">The program below processes the input in 128-token chunks and generates exactly 64 greedy tokens, deliberately ignoring EOS for matched shapes. It permits PyTorch's Flash or memory-efficient SDPA kernels and excludes the quadratic-memory math fallback. The selected kernel can vary with query shape; preserve that dispatch policy and verify actual kernels in a separate short profile if attributing performance.</p><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">cache_position</code> advances across input chunks and then across the generated continuation. The 64th output token has been selected but has not itself entered the cache, so the final logical KV length is input length plus 63. The earlier capacity reservation used plus 64 as a conservative allowance.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>active_cache.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># active_cache.py: learner GPU experiment; no model run supplied by Fanout</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> hashlib
+<span class="ie-syntax-keyword">import</span> importlib.metadata
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> time
+
+MODEL_REVISION = <span class="ie-syntax-string">"1f47e50cdbe801ad8a5174156ec3a0655108fb9f"</span>
+
+<span class="ie-syntax-keyword">def</span> load_tokens(path):
+    raw = Path(path).read_bytes()
+    tokens = json.loads(raw)
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> isinstance(tokens, list) <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">2</span> &lt;= len(tokens) &lt;= <span class="ie-syntax-number">131008</span>:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Expected 2..131008 token IDs, including BOS"</span>)
+    <span class="ie-syntax-keyword">if</span> any(type(t) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> int <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">0</span> &lt;= t &lt; <span class="ie-syntax-number">128256</span> <span class="ie-syntax-keyword">for</span> t <span class="ie-syntax-keyword">in</span> tokens):
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Token IDs must be integers in [0, 128256)"</span>)
+    <span class="ie-syntax-keyword">if</span> tokens[<span class="ie-syntax-number">0</span>] != <span class="ie-syntax-number">128000</span>:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"First token must be base-model BOS 128000"</span>)
+    <span class="ie-syntax-keyword">return</span> tokens, hashlib.sha256(raw).hexdigest()
+
+<span class="ie-syntax-keyword">def</span> main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(<span class="ie-syntax-string">"--model-dir"</span>, required=<span class="ie-syntax-constant">True</span>)
+    parser.add_argument(<span class="ie-syntax-string">"--tokens"</span>, required=<span class="ie-syntax-constant">True</span>)
+    parser.add_argument(<span class="ie-syntax-string">"--mode"</span>, choices=(<span class="ie-syntax-string">"resident"</span>, <span class="ie-syntax-string">"offloaded"</span>), required=<span class="ie-syntax-constant">True</span>)
+    parser.add_argument(<span class="ie-syntax-string">"--out"</span>, required=<span class="ie-syntax-constant">True</span>)
+    parser.add_argument(<span class="ie-syntax-string">"--chunk"</span>, type=int, default=<span class="ie-syntax-number">128</span>)
+    args = parser.parse_args()
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">1</span> &lt;= args.chunk &lt;= <span class="ie-syntax-number">1024</span>:
+        parser.error(<span class="ie-syntax-string">"chunk must be in [1, 1024]"</span>)
+    <span class="ie-syntax-keyword">if</span> Path(args.model_dir).resolve().name != MODEL_REVISION:
+        parser.error(<span class="ie-syntax-string">"Use the snapshot directory returned by the pinned hf download"</span>)
+    tokens, digest = load_tokens(args.tokens)
+    <span class="ie-syntax-comment"># Reserve before loading the model; never overwrite an existing result.</span>
+    <span class="ie-syntax-keyword">with</span> open(args.out, <span class="ie-syntax-string">"x"</span>) <span class="ie-syntax-keyword">as</span> result_file:
+        record = {<span class="ie-syntax-string">"status"</span>: <span class="ie-syntax-string">"started"</span>, <span class="ie-syntax-string">"mode"</span>: args.mode,
+                  <span class="ie-syntax-string">"model_revision"</span>: MODEL_REVISION, <span class="ie-syntax-string">"tokens_sha256"</span>: digest,
+                  <span class="ie-syntax-string">"input_tokens"</span>: len(tokens), <span class="ie-syntax-string">"requested_output_tokens"</span>: <span class="ie-syntax-number">64</span>,
+                  <span class="ie-syntax-string">"chunk"</span>: args.chunk, <span class="ie-syntax-string">"backend"</span>: <span class="ie-syntax-string">"sdpa_flash_or_efficient_no_math"</span>}
+        result_file.write(json.dumps(record) + <span class="ie-syntax-string">"\n"</span>)
+        result_file.flush()
+        <span class="ie-syntax-keyword">try</span>:
+            <span class="ie-syntax-keyword">import</span> torch
+            <span class="ie-syntax-keyword">from</span> torch.nn.attention <span class="ie-syntax-keyword">import</span> SDPBackend, sdpa_kernel
+            <span class="ie-syntax-keyword">from</span> transformers <span class="ie-syntax-keyword">import</span> AutoModelForCausalLM, DynamicCache, OffloadedCache
+            versions = {name: importlib.metadata.version(name)
+                        <span class="ie-syntax-keyword">for</span> name <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"torch"</span>, <span class="ie-syntax-string">"transformers"</span>)}
+            <span class="ie-syntax-keyword">if</span> versions[<span class="ie-syntax-string">"torch"</span>].split(<span class="ie-syntax-string">"+"</span>)[<span class="ie-syntax-number">0</span>] != <span class="ie-syntax-string">"2.8.0"</span> <span class="ie-syntax-keyword">or</span> versions[<span class="ie-syntax-string">"transformers"</span>] != <span class="ie-syntax-string">"4.55.2"</span>:
+                <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">"Use torch 2.8.0 and transformers 4.55.2"</span>)
+            <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> torch.cuda.is_available() <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> torch.cuda.is_bf16_supported():
+                <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">"This experiment requires a BF16-capable CUDA GPU"</span>)
+            torch.manual_seed(<span class="ie-syntax-number">0</span>)
+            props = torch.cuda.get_device_properties(<span class="ie-syntax-number">0</span>)
+            record.update(versions=versions, cuda=torch.version.cuda,
+                          gpu=props.name, gpu_total_bytes=props.total_memory,
+                          model_dir=str(Path(args.model_dir).resolve()))
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model_dir, local_files_only=<span class="ie-syntax-constant">True</span>, torch_dtype=torch.bfloat16,
+                attn_implementation=<span class="ie-syntax-string">"sdpa"</span>).eval().to(<span class="ie-syntax-string">"cuda"</span>)
+            cfg = model.config
+            expected = {<span class="ie-syntax-string">"num_hidden_layers"</span>: <span class="ie-syntax-number">32</span>, <span class="ie-syntax-string">"hidden_size"</span>: <span class="ie-syntax-number">4096</span>,
+                        <span class="ie-syntax-string">"num_attention_heads"</span>: <span class="ie-syntax-number">32</span>, <span class="ie-syntax-string">"num_key_value_heads"</span>: <span class="ie-syntax-number">8</span>,
+                        <span class="ie-syntax-string">"vocab_size"</span>: <span class="ie-syntax-number">128256</span>, <span class="ie-syntax-string">"max_position_embeddings"</span>: <span class="ie-syntax-number">131072</span>}
+            <span class="ie-syntax-keyword">if</span> any(getattr(cfg, k) != v <span class="ie-syntax-keyword">for</span> k, v <span class="ie-syntax-keyword">in</span> expected.items()):
+                <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">"Model config does not match the pinned base model"</span>)
+            record[<span class="ie-syntax-string">"weight_bytes"</span>] = sum(p.numel() * p.element_size() <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> model.parameters())
+            cache_type = DynamicCache <span class="ie-syntax-keyword">if</span> args.mode == <span class="ie-syntax-string">"resident"</span> <span class="ie-syntax-keyword">else</span> OffloadedCache
+
+            <span class="ie-syntax-keyword">def</span> forward(ids, start, cache):
+                positions = torch.arange(start, start + len(ids), device=<span class="ie-syntax-string">"cuda"</span>)
+                <span class="ie-syntax-comment"># The 2D all-valid mask lets the model build the causal chunk mask.</span>
+                mask = torch.ones((<span class="ie-syntax-number">1</span>, start + len(ids)), device=<span class="ie-syntax-string">"cuda"</span>, dtype=torch.long)
+                <span class="ie-syntax-keyword">return</span> model(input_ids=torch.tensor([ids], device=<span class="ie-syntax-string">"cuda"</span>),
+                             attention_mask=mask, cache_position=positions,
+                             past_key_values=cache, use_cache=<span class="ie-syntax-constant">True</span>, logits_to_keep=<span class="ie-syntax-number">1</span>)
+
+            <span class="ie-syntax-keyword">with</span> torch.inference_mode(), sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+                <span class="ie-syntax-comment"># Separate short warmup; its cache is discarded before measurement.</span>
+                warm_cache = cache_type()
+                warm = forward(tokens[:<span class="ie-syntax-number">2</span>], <span class="ie-syntax-number">0</span>, warm_cache)
+                torch.cuda.synchronize()
+                <span class="ie-syntax-keyword">del</span> warm, warm_cache
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+                record[<span class="ie-syntax-string">"baseline_allocated_bytes"</span>] = torch.cuda.memory_allocated()
+                cache = cache_type()
+                start_time = time.perf_counter()
+                <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, len(tokens), args.chunk):
+                    output = forward(tokens[start:start + args.chunk], start, cache)
+                next_id = int(output.logits[<span class="ie-syntax-number">0</span>, -<span class="ie-syntax-number">1</span>].argmax().item())
+                torch.cuda.synchronize()
+                first_time = time.perf_counter()
+                generated = [next_id]
+                <span class="ie-syntax-keyword">for</span> step <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">63</span>):
+                    output = forward([generated[-<span class="ie-syntax-number">1</span>]], len(tokens) + step, cache)
+                    generated.append(int(output.logits[<span class="ie-syntax-number">0</span>, -<span class="ie-syntax-number">1</span>].argmax().item()))
+                torch.cuda.synchronize()
+                end_time = time.perf_counter()
+                <span class="ie-syntax-comment"># Ignore EOS deliberately: this is a fixed-shape, greedy probe.</span>
+                record.update(status=<span class="ie-syntax-string">"ok"</span>, output_ids=generated,
+                              first_token_s=first_time - start_time,
+                              decode_s=end_time - first_time,
+                              total_s=end_time - start_time,
+                              peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                              peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+                              logical_kv_bytes=(len(tokens) + <span class="ie-syntax-number">63</span>) * <span class="ie-syntax-number">131072</span>)
+                <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> all(math.isfinite(record[k]) <span class="ie-syntax-keyword">and</span> record[k] &gt; <span class="ie-syntax-number">0</span>
+                           <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"first_token_s"</span>, <span class="ie-syntax-string">"decode_s"</span>, <span class="ie-syntax-string">"total_s"</span>)):
+                    <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">"Invalid timing result"</span>)
+        <span class="ie-syntax-keyword">except</span> Exception <span class="ie-syntax-keyword">as</span> error:
+            record.update(status=<span class="ie-syntax-string">"error"</span>, error_type=type(error).__name__, error=str(error))
+            <span class="ie-syntax-keyword">raise</span>
+        <span class="ie-syntax-keyword">finally</span>:
+            result_file.seek(<span class="ie-syntax-number">0</span>)
+            result_file.truncate()
+            result_file.write(json.dumps(record, indent=<span class="ie-syntax-number">2</span>) + <span class="ie-syntax-string">"\n"</span>)
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">"__main__"</span>:
+    main()</code></pre></figure><p class="ie-markdown-paragraph">Run the resident mode first at a short length, then the offloaded mode in a fresh process. Both result paths must be new. GNU <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">timeout</code> bounds the complete process, including weight loading; it sends TERM at 15 minutes and KILL after a further 30 seconds. Keep the shell exit code even if the JSON remains at <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">started</code> after termination.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>run_context_pair.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># run_context_pair.sh: source-checked learner GPU commands
+set -eu
+: "${MODEL_DIR:?Set the pinned snapshot path}"
+mkdir context-results
+for repeat in 1 2 3; do
+  for mode in resident offloaded; do
+    rc=0
+    timeout --signal=TERM --kill-after=30s 15m \
+      python active_cache.py --model-dir "$MODEL_DIR" \
+      --tokens probe-4096.json --mode "$mode" \
+      --out "context-results/4096-$mode-$repeat.json" \
+      &gt; "context-results/4096-$mode-$repeat.log" 2&gt;&amp;1 || rc=$?
+    echo "$rc" &gt; "context-results/4096-$mode-$repeat.exit"
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+  done
+ done</code></pre></figure><p class="ie-markdown-paragraph">Use the same pattern for each fixed quality input. After the short comparison passes, prepare 16,384 and 32,768-token probes, then 65,536 only if the budget still allows it. Change the input filename and result prefix together. Stop increasing at the first resident memory refusal; preserve it and run the corresponding offloaded mode separately within the same time bound.</p><p class="ie-markdown-paragraph">A resident failure followed by offloaded success is evidence of a changed feasible point only after checking the failure cause. A missing kernel, a timeout or malformed input is not a GPU-capacity limit. On a large GPU the whole supported context may fit in resident mode; report that outcome instead of forcing an out-of-memory event or extending beyond the model's 131,072 positions.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Interpret a matched result</h2><p class="ie-markdown-paragraph">The first-token interval starts just before chunked prefill and ends after selecting the first output token. Decode time covers the remaining 63 selections, including Python orchestration and cache movement. Divide by 63 for average spacing; these are synchronized local harness timings, not HTTP client latency or isolated GPU kernel times.</p><p class="ie-markdown-paragraph">Peak allocated and reserved bytes are PyTorch allocator counters. They exclude some driver/runtime allocations and do not measure peak host RAM or total device occupancy. Retain host-memory observations and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">nvidia-smi</code> evidence separately. A lower allocated peak alone does not prove that the complete system stayed within all budgets.</p><p class="ie-markdown-paragraph">Save the comparator as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">compare_cache.py</code> and pass one resident/offloaded pair. It rejects failed runs, mismatched metadata, inconsistent intervals and different greedy outputs. Exact token agreement is a conservative mechanical gate for this experiment; investigate numerical differences if it fails rather than assuming corruption or waiving the check.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>compare_cache.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># compare_cache.py: compare one matched pair; this is not a quality evaluator</span>
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">import</span> sys
+
+<span class="ie-syntax-keyword">def</span> read(path):
+    row = json.load(open(path))
+    <span class="ie-syntax-keyword">if</span> row.get(<span class="ie-syntax-string">"status"</span>) != <span class="ie-syntax-string">"ok"</span>:
+        <span class="ie-syntax-keyword">raise</span> ValueError(f<span class="ie-syntax-string">"{path}: incomplete or failed run"</span>)
+    <span class="ie-syntax-keyword">if</span> row.get(<span class="ie-syntax-string">"requested_output_tokens"</span>) != <span class="ie-syntax-number">64</span>:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Expected the fixed 64-token protocol"</span>)
+    ids = row.get(<span class="ie-syntax-string">"output_ids"</span>, [])
+    <span class="ie-syntax-keyword">if</span> len(ids) != <span class="ie-syntax-number">64</span> <span class="ie-syntax-keyword">or</span> any(type(t) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> int <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">0</span> &lt;= t &lt; <span class="ie-syntax-number">128256</span> <span class="ie-syntax-keyword">for</span> t <span class="ie-syntax-keyword">in</span> ids):
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Invalid generated token IDs"</span>)
+    <span class="ie-syntax-keyword">for</span> key <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"first_token_s"</span>, <span class="ie-syntax-string">"decode_s"</span>, <span class="ie-syntax-string">"total_s"</span>, <span class="ie-syntax-string">"peak_allocated_bytes"</span>,
+                <span class="ie-syntax-string">"peak_reserved_bytes"</span>, <span class="ie-syntax-string">"baseline_allocated_bytes"</span>, <span class="ie-syntax-string">"gpu_total_bytes"</span>):
+        value = row.get(key)
+        <span class="ie-syntax-keyword">if</span> type(value) <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> (int, float) <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> math.isfinite(value) <span class="ie-syntax-keyword">or</span> value &lt;= <span class="ie-syntax-number">0</span>:
+            <span class="ie-syntax-keyword">raise</span> ValueError(f<span class="ie-syntax-string">"Invalid {key}"</span>)
+    <span class="ie-syntax-keyword">if</span> abs(row[<span class="ie-syntax-string">"first_token_s"</span>] + row[<span class="ie-syntax-string">"decode_s"</span>] - row[<span class="ie-syntax-string">"total_s"</span>]) &gt; 1e-<span class="ie-syntax-number">6</span>:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Timing intervals do not add up"</span>)
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> row[<span class="ie-syntax-string">"baseline_allocated_bytes"</span>] &lt;= row[<span class="ie-syntax-string">"peak_allocated_bytes"</span>] &lt;= row[<span class="ie-syntax-string">"peak_reserved_bytes"</span>]:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Inconsistent memory counters"</span>)
+    <span class="ie-syntax-keyword">return</span> row
+
+a, b = map(read, sys.argv[<span class="ie-syntax-number">1</span>:])
+<span class="ie-syntax-keyword">if</span> (a[<span class="ie-syntax-string">"mode"</span>], b[<span class="ie-syntax-string">"mode"</span>]) != (<span class="ie-syntax-string">"resident"</span>, <span class="ie-syntax-string">"offloaded"</span>):
+    <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Pass resident then offloaded"</span>)
+<span class="ie-syntax-keyword">for</span> key <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"model_revision"</span>, <span class="ie-syntax-string">"model_dir"</span>, <span class="ie-syntax-string">"tokens_sha256"</span>, <span class="ie-syntax-string">"input_tokens"</span>, <span class="ie-syntax-string">"chunk"</span>,
+            <span class="ie-syntax-string">"backend"</span>, <span class="ie-syntax-string">"versions"</span>, <span class="ie-syntax-string">"cuda"</span>, <span class="ie-syntax-string">"gpu"</span>, <span class="ie-syntax-string">"gpu_total_bytes"</span>):
+    <span class="ie-syntax-keyword">if</span> a[key] != b[key]:
+        <span class="ie-syntax-keyword">raise</span> ValueError(f<span class="ie-syntax-string">"Mismatched {key}"</span>)
+<span class="ie-syntax-keyword">if</span> a[<span class="ie-syntax-string">"output_ids"</span>] != b[<span class="ie-syntax-string">"output_ids"</span>]:
+    <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"Greedy outputs differ: investigate before crediting an optimization"</span>)
+<span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> (a, b):
+    print(row[<span class="ie-syntax-string">"mode"</span>], <span class="ie-syntax-string">"first_s"</span>, f<span class="ie-syntax-string">"{row['first_token_s']:.3f}"</span>,
+          <span class="ie-syntax-string">"TPOT_ms"</span>, f<span class="ie-syntax-string">"{row['decode_s'] / 63 * 1000:.3f}"</span>,
+          <span class="ie-syntax-string">"peak_allocated_GiB"</span>, f<span class="ie-syntax-string">"{row['peak_allocated_bytes'] / 2**30:.3f}"</span>)
+print(<span class="ie-syntax-string">"matched greedy outputs; quality rubric remains a separate gate"</span>)</code></pre></figure><p class="ie-markdown-paragraph">For CPU-only practice, create the following constructed report records. They contain no model measurements. Running <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">python compare_cache.py fixture-resident.json fixture-offloaded.json</code> after this fixture builder produces the printed comparison below.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fixture_cache.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># fixture_cache.py: constructed report records, not model measurements</span>
+<span class="ie-syntax-keyword">import</span> json
+
+base = dict(status=<span class="ie-syntax-string">"ok"</span>, model_revision=<span class="ie-syntax-string">"constructed"</span>, model_dir=<span class="ie-syntax-string">"fixture"</span>,
+            tokens_sha256=<span class="ie-syntax-string">"same-constructed-input"</span>, input_tokens=<span class="ie-syntax-number">4096</span>, chunk=<span class="ie-syntax-number">128</span>,
+            backend=<span class="ie-syntax-string">"fixture"</span>, versions={<span class="ie-syntax-string">"torch"</span>: <span class="ie-syntax-string">"2.8.0"</span>, <span class="ie-syntax-string">"transformers"</span>: <span class="ie-syntax-string">"4.55.2"</span>},
+            cuda=<span class="ie-syntax-string">"fixture"</span>, gpu=<span class="ie-syntax-string">"fixture"</span>, gpu_total_bytes=<span class="ie-syntax-number">24</span> * <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>,
+            requested_output_tokens=<span class="ie-syntax-number">64</span>, output_ids=[<span class="ie-syntax-number">791</span>] * <span class="ie-syntax-number">64</span>,
+            baseline_allocated_bytes=<span class="ie-syntax-number">15</span> * <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>)
+<span class="ie-syntax-keyword">for</span> mode, first, decode, allocated, reserved <span class="ie-syntax-keyword">in</span> [
+        (<span class="ie-syntax-string">"resident"</span>, <span class="ie-syntax-number">1.0</span>, <span class="ie-syntax-number">0.63</span>, <span class="ie-syntax-number">18</span>, <span class="ie-syntax-number">19</span>),
+        (<span class="ie-syntax-string">"offloaded"</span>, <span class="ie-syntax-number">1.5</span>, <span class="ie-syntax-number">1.26</span>, <span class="ie-syntax-number">16</span>, <span class="ie-syntax-number">17</span>)]:
+    row = dict(base, mode=mode, first_token_s=first, decode_s=decode,
+               total_s=first + decode, peak_allocated_bytes=allocated * <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>,
+               peak_reserved_bytes=reserved * <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>)
+    <span class="ie-syntax-keyword">with</span> open(f<span class="ie-syntax-string">"fixture-{mode}.json"</span>, <span class="ie-syntax-string">"x"</span>) <span class="ie-syntax-keyword">as</span> f:
+        json.dump(row, f)
+print(<span class="ie-syntax-string">"wrote two constructed records"</span>)</code></pre><pre class="ie-code-output">wrote two constructed records</pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>Constructed comparison output</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">resident first_s 1.000 TPOT_ms 10.000 peak_allocated_GiB 18.000
+offloaded first_s 1.500 TPOT_ms 20.000 peak_allocated_GiB 16.000
+matched greedy outputs; quality rubric remains a separate gate</code></pre></figure><p class="ie-markdown-paragraph">The fixture shows a lower GPU allocation with slower first-token and decode intervals. Its matched IDs establish agreement between the two supplied rows, not correctness of an answer. Score the actual quality responses against the frozen rubrics and retain each prompt, generated output and verdict.</p><p class="ie-markdown-paragraph">At a longer point where only offloaded mode succeeds, there is no same-length resident output to compare on that GPU. Keep the shorter matched tests, apply the task-quality rubric at the long length, and label the missing same-length reference. Do not claim that the long result was numerically validated against a run that never completed.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Failure recovery and retained evidence</h2><p class="ie-markdown-paragraph">If a run reports out-of-memory, let the process exit and verify that its GPU allocation is released before the next run. Do not retry inside the contaminated process. If host memory approaches its limit, stop the experiment; CPU offload still needs physical storage for KV and transfer buffers.</p><p class="ie-markdown-paragraph">A kernel refusal is an unsupported configuration. A changed backend, chunk size or software version starts a new comparison with both modes rerun. A timeout is a budget failure, not a zero-throughput data point to average with successful runs. Keep error JSON, logs and exit codes rather than deleting the losing row.</p><p class="ie-markdown-paragraph">Write <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">context-decision.md</code> with the tested lengths, all three repeats, memory/capacity evidence, completion outcomes, matched-output results, rubric scores and the maximum useful context under your latency budget. Record whether the limit was GPU memory, host memory, kernel support, time or answer quality. The storage-lifetime explanation from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="20-05.html" data-discover="true">the tiered KV storage lesson</a> should explain why this path differs from a reusable-prefix hit.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Budget and provenance</strong><small>I recorded model/software provenance, host and GPU budgets, and a stopping limit.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Matched execution</strong><small>Both cache modes completed matched short inputs in fresh processes, with three repeats and retained errors.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Task quality</strong><small>The fixed real-document rubrics pass, and output agreement or any numerical discrepancy is documented.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Capacity conclusion</strong><small>My longer-context conclusion identifies the actual limiting resource and any missing same-length reference.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Evidence and cleanup</strong><small>I saved context-decision.md with all outcomes and verified the experiment processes released their resources.</small></button></div></div><figcaption>Record hardware gates only after your own runs; CPU analysis alone leaves those gates open.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: defend the result</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">The offloaded mode fits a longer input but doubles average decode spacing. Under a 50 ms spacing budget, the measured row is 80 ms. What should the decision report claim?</li><li class="ie-markdown-paragraph">The resident process exits after 15 minutes with JSON status <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">started</code>; offloaded mode finishes. Can this be reported as pushing beyond GPU memory, and which evidence is missing?</li><li class="ie-markdown-paragraph">Both modes emit identical IDs for the repeated-token probe, but one real document loses a required answer under the selected prompt format. Which gate remains open, and what must happen before calling the lab successful?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Latency answer.</strong> The longer input is feasible under that run's memory conditions but fails the stated latency budget. Record the capacity gain and the 80 ms result, then keep a shorter useful limit or reconsider the workload. Extra capacity does not waive the service contract.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failure answer.</strong> No. The evidence shows a timeout, which could include slow loading, prefill or transfers. A memory-boundary claim needs a diagnosed resident memory refusal or independent memory evidence, plus a successful offloaded run at the same input. Preserve the timeout as its own outcome.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Quality answer.</strong> The task-quality gate remains open. The shape probe verifies only a controlled execution pattern, and equal wrong answers remain wrong. Repair the prompt/evaluation setup or reject the configuration, then rerun the frozen comparison without removing the failed case.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="20-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Cache Admission, Eviction &amp; Locality</div></a>
+          <a class="nav-card" href="21-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Why Separate Prefill and Decode</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

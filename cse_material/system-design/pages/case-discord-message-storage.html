@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Case: how Discord stores trillions of messages — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="case-discord-message-storage" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>18 Engineering case studies</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">case</span>
+            <span class="meta-pill">Part 3 · Case studies</span>
+            <span class="meta-pill">~7 min read · 1427 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Case: how Discord stores trillions of messages</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">case-study</span><span class="tag-chip">discord</span><span class="tag-chip">partitioning</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A message store has to serve both a crowded channel and a quiet conversation whose latest messages are months old. Discord&#x27;s database history shows why those two reads can stress different parts of the same system. We&#x27;ll follow the history partition, the repeated work above it, and the evidence needed to replace its storage engine.</p>
+<h2>What they had</h2>
+<p>Stanislav Vishnevskiy&#x27;s January 2017 account described the move from MongoDB to Cassandra. Messages used a combined channel-and-time-bucket partition key, with chronologically sortable message IDs ordering records inside it. The reported bucket width was about ten days, selected from the channel sizes observed then.</p>
+<p>Think of the key in two parts:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · message address</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="message address" tabindex="0"><code class="language-text">partition: (channel_id, bucket)
+position:  message_id</code></pre>
+</figure>
+<p>The partition identifies a bounded piece of one conversation. The position lets a reader continue before or after a particular message. A channel&#x27;s entire lifetime need not fit in one partition, but fetching a page may require crossing several of them.</p>
+<p>For a small example of our own, ask for five older messages. Bucket C contains two, B contains none, and A contains three. The reader must visit C, B and A to fill the page. Stopping at the empty bucket would incorrectly report the end of history. Making buckets smaller can bound stored data more tightly while increasing traversal work for quiet channels.</p>
+<p>An old message may still be the newest message in a conversation. Its age alone therefore does not justify slow retrieval or an archival policy. Start with the product&#x27;s promise about opening that conversation. Global text search is another operation again; knowing only the search words does not supply this table&#x27;s channel-and-bucket address.</p>
+<h2>What broke, or would not scale</h2>
+<p>The 2017 post reported a channel with one remaining message after millions were deleted. Loading that apparently tiny history required scanning deletion markers, creating severe read and garbage-collection pressure. The visible result size was a poor estimate of the work needed to produce it.</p>
+<p>A <strong>tombstone</strong> is a stored deletion marker. In a replicated store, removing a value locally is insufficient if another replica still has the older value. The marker carries the deletion through reconciliation. Until it can be purged safely, a read can encounter it even though the deleted message is absent from the result.</p>
+<p>Cassandra&#x27;s cleanup depends on compaction as well as the grace period and the older data that a marker suppresses. Expiry is not a timer that immediately frees every deleted row. Shortening grace without accounting for unavailable replicas and repair can allow deleted data to reappear. The historical team&#x27;s tuning is consequently not a setting to copy into an unrelated cluster.</p>
+<p>By the later account, operational pressure also included hot partitions, delayed compaction and runtime pauses. A bounded partition can still receive unbounded demand: ten days of messages does not imply a maximum number of simultaneous readers. Requests to unrelated partitions may also compete for the same machine&#x27;s resources.</p>
+<p>These are different problems. A smaller storage unit addresses growth within a partition. Reducing duplicate reads addresses repeated execution. Keeping maintenance current addresses work accumulated in the engine. Adding machines only helps if the constrained work can actually spread across them.</p>
+<h2>The numbers they published</h2>
+<p>Bo Ingram&#x27;s March 2023 account reported these observations around the migration completed in May 2022:</p>
+<div class="table-wrap"><table><thead><tr><th>Measure</th><th>Cassandra</th><th>ScyllaDB</th></tr></thead><tbody><tr><td>Nodes</td><td>177</td><td>72</td></tr><tr><td>Disk per node</td><td>4 TB average</td><td>9 TB</td></tr><tr><td>Historical fetch p99</td><td>40–125 ms</td><td>15 ms</td></tr><tr><td>Insert p99</td><td>5–70 ms</td><td>5 ms</td></tr></tbody></table></div>
+<p>These are database-operation measurements from different deployed systems. They are not the latency of opening the whole application. The post does not provide a common raw sample set from which to recompute the percentiles.</p>
+<p>Nor does the node-count ratio establish a cost reduction of the same size. Hardware, disk capacity, configuration and upstream work changed. Multiplying advertised capacity by node count would give provisioned capacity, not occupied message bytes. Keep the measured operation and the comparison&#x27;s limits attached to the figures.</p>
+<h2>The decision</h2>
+<h3>Bring related reads together</h3>
+<p>Discord added Rust data services before replacing the message database. Channel-based consistent hashing routed related requests to one instance, where matching reads could share an in-flight database load. This reduced pressure on Cassandra before the ScyllaDB cutover.</p>
+<p>The final path can be read as three responsibilities:</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 242.0" role="img" aria-label="Where repeated message reads meet">
+  <defs>
+    <marker id="casediscordm-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="casediscordm-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M64.4 51.8 L62.4 62.1 L61.9 75.7 L62.9 87.7 L64.4 99.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casediscordm-m-1-solid)"/><rect x="4.9" y="67.2" width="114.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="61.9" y="79.2" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Channel affinity</text><path d="M64.5 135.2 L62.5 145.5 L61.9 158.9 L62.7 171.1 L63.9 182.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casediscordm-m-1-solid)"/><rect x="21.2" y="150.4" width="81.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="61.9" y="162.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Shared load</text><path d="M84.9 182.2 L86.5 171.4 L86.8 158.0 L85.8 146.2 L84.3 135.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casediscordm-m-1-solid)"/><rect x="68.8" y="149.5" width="36.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="86.8" y="161.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Rows</text><path d="M84.4 99.0 L86.4 88.6 L86.9 75.0 L85.9 63.0 L84.3 51.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#casediscordm-m-1-solid)"/><rect x="10.4" y="66.5" width="153.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="86.9" y="78.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Result for each caller</text><rect x="28.4" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="74.4" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">API</text><rect x="16.0" y="99.0" width="116.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="74.4" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Data service</text><path d="M28.4 188.0 L28.4 220.0 A46.0 6.0 0 0 0 120.4 220.0 L120.4 188.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="74.4" cy="188.0" rx="46.0" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="74.4" y="211.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">ScyllaDB</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Where repeated message reads meet</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Routing and sharing make separate decisions. Routing asks which instance should receive the work. Sharing asks whether a pending operation can supply the requested answer. Sending all of one channel&#x27;s requests to the same place does not make those requests identical.</p>
+<p>Consider three invented history requests. Two ask for the same five messages before position 90; the third asks for five before position 40. If they overlap in time, the first pair might share a load. Grouping all three merely because they name the same channel would return the wrong range to one reader.</p>
+<p>A real sharing key must capture the query&#x27;s relevant bounds and options. If the shared load returns raw database rows, the application still has to apply each caller&#x27;s authorization before returning data. If it shares an already filtered response, the visibility context must also match. These are requirements for our implementation, not a reconstruction of Discord&#x27;s private sharing key.</p>
+<p>Coalescing also differs from retaining a completed answer in a cache. Its immediate benefit comes from callers overlapping while a load is pending. A later request may need another load. Keep a limit on waiting callers and give them deadlines; one slow source operation can otherwise retain many requests at the service.</p>
+<p>Affinity concentrates those arrivals at an owner. Moving the channel to another point on a ring changes that owner, but does not split the channel&#x27;s demand. The design still needs enough capacity for the concentrated work, even after duplicate loads are removed.</p>
+<h3>Test the inconvenient query</h3>
+<p>Discord&#x27;s evaluation found reverse scans too slow for its needs; improvements to those scans removed a migration blocker. Replacing the engine therefore required more than a compatible query interface.</p>
+<p>For a history product, test both directions used by the UI: older messages during scrolling and newer messages after jumping to a past position. Include quiet conversations, deleted histories and popular channels. A steady stream of easy reads could hide precisely the operation that motivated the change.</p>
+<p>Maintenance must run during this evaluation too. If a test ends before compaction or repair falls behind, it can make an unsustainable serving rate look healthy. Record successful completion, timeouts and outstanding work together, then check whether the engine catches up without repeatedly taking capacity away from readers.</p>
+<p>This is how to assess a replacement for your own workload. The published latency table provides historical context, not a promise that changing database implementation language eliminates hot partitions.</p>
+<h3>Compare data before changing authority</h3>
+<p>Discord describes dual writes, copying historical data and sampled comparisons between the databases before selecting the new primary. Its migrator checkpointed token ranges in SQLite; the last ranges stalled on tombstones until compaction cleared the obstruction.</p>
+<p>A copy checkpoint and a successful comparison prove different things. The checkpoint tracks work completed by the copier. A comparison establishes that particular answers matched under its rule at that time. Neither alone establishes that all concurrent edits and deletions reached the destination in the correct order.</p>
+<p>For our migration, ask what happens when an old copied row arrives after a newer deletion. Ask whether an interrupted range can be repeated, whether failed writes to the second store are repaired, and which store readers trust during disagreement. The public account does not specify enough to fill in every one of those guarantees.</p>
+<p>The <a href="zero-downtime-database-migration-case-study.html">database migration design</a> develops those obligations using an explicit local model. The case here supplies the historical motivation for them: data transfer, validation and reader cutover are separate responsibilities.</p>
+<h2>What changed after</h2>
+<p>The later report described lower tail latency and less recurring operational intervention after the transition. The improvement belongs to the combined system and its workload, including the data-service changes made before cutover.</p>
+<p>The practical lesson is to keep the operation visible while evaluating each change. A smaller partition, a shared load and a different engine address different sources of work. All three can be useful, but none substitutes for checking the others.</p>
+<h2>Fundamentals used</h2>
+<ul><li><a href="columnar-vs-wide-column-stores.html">Wide-column stores</a> explain ordered rows within a known partition.</li><li><a href="sharding-and-partitioning.html">Partitioning</a> separates the data boundary from its physical placement.</li><li><a href="consistent-hashing-load-balancing.html">Consistent hashing</a> explains channel affinity and membership changes.</li><li><a href="hot-partitions.html">Hot partitions</a> distinguishes stored size from concentrated request work.</li><li><a href="nosql-decision-boundaries.html">NoSQL decisions</a> evaluate an engine against operations and correctness needs.</li><li><a href="hot-cold-storage-archival.html">Archival</a> separates old data from the promise made to its readers.</li></ul>
+<p>Return to the five-message example. Suppose bucket B is empty because its messages were deleted. What additional storage work might remain, and which observation would tell you that it has been reclaimed? Then give the same channel a thousand simultaneous readers and identify which part of the request path can reduce their repeated work.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="case-stripe-idempotency-keys.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Case: Stripe&#x27;s idempotency keys</div></a>
+          <a class="nav-card" href="case-amazon-dynamo.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Case: Amazon Dynamo, the paper</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

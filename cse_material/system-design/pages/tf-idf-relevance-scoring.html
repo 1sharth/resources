@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TF-IDF relevance scoring — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="tf-idf-relevance-scoring" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>09 Search and retrieval</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1123 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>TF-IDF relevance scoring</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">search</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Our candidate policy can admit several documents without deciding which one should appear first. For <code>cache index</code>, every matching document in the fixture contains just one of those words. Counting matches gives a tie, so we need to state what additional evidence a numerical score will use and what its numbers actually mean.</p>
+<p>We&#x27;ll turn term counts into weights, follow one normalized score, and check what repetition changes.</p>
+<h2>Weights from the corpus</h2>
+<p>The candidates still come from the rules in <a href="boolean-tiered-search.html">Boolean and tiered search</a>. A scoring rule orders those candidates; it cannot restore a document that retrieval excluded. For this exercise we score all either-term matches and use the same <a href="https://fanout.sh/course-assets/system-design/m16-corpus.json" target="_blank" rel="noopener noreferrer">eight-document corpus</a>, without a permission subset or fallback tiers.</p>
+<p>The number of occurrences of a term in a document is its term frequency, or TF. The number of documents containing it is its document frequency, or DF. TF describes one document; DF describes the corpus. Repeating a word within one document raises TF but does not count as another document for DF.</p>
+<p>Raw TF rewards every repetition equally. An alternative grows more slowly as a count rises: use one plus the natural logarithm of TF for a present term, and zero for an absent term. The natural logarithm is the logarithm with base e. The replay prints the weights for chosen counts of one, two and four so that the diminishing increment is visible without asking you to remember logarithm values.</p>
+<p>A term shared by fewer documents receives another multiplier, called inverse document frequency or IDF. We choose the natural logarithm of the document count divided by DF. This is one explicit TF-IDF variant, combining logarithmic TF with corpus-frequency weighting. Smoothing the counts or changing the TF function would define a different variant.</p>
+<p>A simple unnormalized version multiplies raw TF by <code>ln(N / df)</code> and sums the contributions of query terms. The intuition is local emphasis times corpus rarity:</p>
+<div class="table-wrap"><table><thead><tr><th>Observation</th><th>What it suggests</th><th>What it cannot establish</th></tr></thead><tbody><tr><td>A term repeats in one of a few matching documents</td><td>A focused topic signal</td><td>Repetition might be stuffing</td></tr><tr><td>A term appears throughout the collection</td><td>Little help distinguishing documents</td><td>The term may still be required in a title or phrase</td></tr><tr><td>A rare term appears only once</td><td>A potentially useful specific match</td><td>Rarity alone does not make the document useful</td></tr></tbody></table></div>
+<p>For a uniformly selected document, the fraction containing a term is <code>p = df / N</code>. Therefore <code>ln(N / df) = -ln(p)</code>: an uncommon occurrence carries more surprise. This is the probability of a term being present, not the probability that a result is relevant.</p>
+<p>Adding term weights does not require statistical independence. An independent-event model would multiply probabilities, turning them into a sum after taking logs; that is a separate modeling assumption. Words in real text often depend on each other. Mutually exclusive events, in contrast, cannot happen together. Neither assumption is needed for the vector calculation below.</p>
+<h2>A normalized comparison</h2>
+<p>A document containing many different words can accumulate weight on many coordinates. To compare the pattern of weights rather than their total size, represent each document as a vector: one coordinate per corpus term, holding that term&#x27;s weight. Construct the query vector with the same TF and IDF rules, including repeated query words.</p>
+<p>Multiply matching coordinates and add the products to get a dot product. A vector&#x27;s magnitude is the square root of the sum of its squared coordinates. Divide the dot product by both magnitudes to obtain cosine similarity. This gives a reproducible score from the selected weights.</p>
+<p>The formula below uses <code>count</code> for a term&#x27;s occurrences, <code>N</code> for the document population and <code>df</code> for its document frequency. The sum in each magnitude runs over the complete corpus vocabulary, including words absent from the query.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · The chosen scoring contract</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="The chosen scoring contract" tabindex="0"><code class="language-text">weight(count, term) = 0                              when count = 0
+weight(count, term) = (1 + ln(count)) * ln(N / df(term)) otherwise
+magnitude(v)       = sqrt(sum(v[term] ** 2 for every corpus term))
+score(query, doc)   = sum(q[term] * d[term]) / (magnitude(q) * magnitude(d))</code></pre>
+</figure>
+<p>An unknown query term has no coordinate and is ignored. If the query or document vector has zero magnitude, we return no positive score for that comparison. A term present in every corpus document would receive zero IDF under this variant; that is why the zero-vector rule matters even for nonempty text.</p>
+<h2>The computed example</h2>
+<p><code>cache</code> and <code>index</code> each occur in two of the eight documents. Every candidate contains one query term once, so its query-term dot product is the same. The differences come from the rest of each document&#x27;s vector. In the table, each count tells you how many document coordinates have the indicated DF; the IDF for that class follows from the formula.</p>
+<div class="table-wrap"><table><thead><tr><th>Candidate</th><th>Terms with DF one</th><th>Terms with DF two</th><th>Terms with DF three</th></tr></thead><tbody><tr><td>d1</td><td>2</td><td>3</td><td>1</td></tr><tr><td>d5</td><td>2</td><td>3</td><td>1</td></tr><tr><td>d8</td><td>4</td><td>1</td><td>0</td></tr><tr><td>d4</td><td>4</td><td>1</td><td>1</td></tr></tbody></table></div>
+<p>All term frequencies are one here, so these groups determine the document magnitude.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m16-search.py" target="_blank" rel="noopener noreferrer">replay</a> calculates the query magnitude, complete document magnitude, dot product and final cosine. It also repeats one query term, queries the unknown word <code>quartz</code>, and submits empty input. Displayed decimals are rounded after full-precision sorting, with identifier order breaking exact ties.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 public/course-assets/system-design/m16-search.py tfidf</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">N=8; query=cache index; logarithm=natural; normalization=cosine
+df(cache)=2 df(index)=2 idf= 1.386294
+d1: query_norm=1.960516 document_norm=3.921175 dot=1.921812 score=0.249991
+d5: query_norm=1.960516 document_norm=3.921175 dot=1.921812 score=0.249991
+d8: query_norm=1.960516 document_norm=4.383848 dot=1.921812 score=0.223607
+d4: query_norm=1.960516 document_norm=4.492232 dot=1.921812 score=0.218212
+cache cache index: d1:0.304411 d4:0.265714 d5:0.179790 d8:0.160815
+unknown quartz: (empty)
+empty query: (empty)
+log_tf for 1,2,4: 1.000000 1.693147 2.386294
+raw matching frequency: d1:1 d4:1 d5:1 d8:1</code></pre>
+</figure>
+<p>The equal magnitudes of <code>d1</code> and <code>d5</code> give a tie that the identifier resolves. Although <code>d8</code> is shorter in token count, its other words occur in fewer corpus documents, so they contribute more to its magnitude. Token length and weighted vector magnitude measure different things. A normalization choice should be explained through its actual denominator rather than through a vague promise that short documents win.</p>
+<h2>Choosing the baseline</h2>
+<p>Boolean matching can stop at membership when every result satisfies an exact request. Raw frequency is easy to debug, but repeated boilerplate can dominate a sum. Logarithmic TF reduces that incentive while preserving a difference between one occurrence and several. Choose the specified log weighting as an inspectable baseline; keep Boolean eligibility when a term expresses a hard requirement.</p>
+<p>An unnormalized sum may be useful when accumulated evidence is the intended signal and document shape is tightly controlled. Cosine instead compares directions in the weighted representation. We choose cosine here so the entire document vector affects the comparison. This choice can penalize a document containing useful additional discussion, as the <code>d4</code> denominator shows; normalization does not by itself establish relevance.</p>
+<p>Repeating <code>cache</code> in the query changes its coordinate and therefore changes the result order. That is a deliberate query-TF policy. If repeated typing should carry no additional intent, deduplicate query terms before vector construction and evaluate that different rule. <a href="bm25-production-ranking.html">The BM25 lesson</a> adopts deduplicated query terms and a different length adjustment, so its scores must not be mixed numerically with these cosines.</p>
+<p>Log weighting and normalization do not detect spam. A repeated keyword can still distort the representation; quality checks and evaluated behavioral signals belong alongside the lexical baseline.</p>
+<p>The result is a similarity under chosen coordinates, not a probability that the reader will find the document useful. <a href="search-evaluation-metrics.html">Search evaluation</a> will compare rankings against explicit judgments. For now, you can reproduce the weights, ties and empty results before judging the ranking.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="boolean-tiered-search.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Boolean and tiered search</div></a>
+          <a class="nav-card" href="bm25-production-ranking.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">BM25 production ranking</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

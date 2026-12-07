@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Postgres SKIP LOCKED work queue — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="postgres-skip-locked-work-queue" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>08 Async work and streams</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 944 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Postgres SKIP LOCKED work queue</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">postgres</span><span class="tag-chip">queues</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A table can hold jobs beside the product data that creates them. Several workers can then claim different rows, commit, and work independently. <code>FOR UPDATE SKIP LOCKED</code> helps them pass over a row another transaction already owns.</p>
+<p>We&#x27;ll write the claim, compare the locking choices, then recover a job after its worker&#x27;s lease expires. The queue coordinates ownership; completion and external effects still need explicit rules.</p>
+<h2>Claim and commit before doing the work</h2>
+<p>The <a href="database-locking-and-isolation.html">locking lesson</a> showed how a transaction protects a selected row from another writer. For a queue, waiting behind that row may waste a worker when other jobs are ready. Skipping it lets the worker look for another eligible row.</p>
+<p>Select and update ownership in one short transaction. If selection commits before ownership is recorded, two workers can choose the same ready row. Holding the transaction open throughout an external job avoids that particular gap but occupies a lock and connection while the job runs.</p>
+<p>Our replay uses jobs 1, 2 and 3. A row has <code>state</code>, <code>token</code> and <code>expires_tick</code>. Ready jobs are eligible immediately. A claimed job becomes eligible again at its expiry. Ticks are injected integers, so the example needs no waits or clock synchronization.</p>
+<p>This is the replay&#x27;s claim at tick zero, with a five-tick lease:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="sql snippet" tabindex="0"><code class="language-sql">BEGIN;
+WITH picked AS (
+    SELECT id
+    FROM jobs
+    WHERE state = &#x27;ready&#x27;
+       OR (state = &#x27;claimed&#x27; AND expires_tick &lt;= 0)
+    ORDER BY id
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs AS j
+SET state = &#x27;claimed&#x27;,
+    token = j.token + 1,
+    expires_tick = 0 + 5
+FROM picked AS p
+WHERE j.id = p.id
+RETURNING j.id, j.token;
+COMMIT;</code></pre>
+</figure>
+<p>The locking clause is inside <code>picked</code>, where the row is selected. The update saves ownership before commit releases the lock. <code>RETURNING</code> supplies the job identity and current token; no returned row means this statement found no claimable job. Another transaction may still hold eligible work, so that result does not establish an empty queue.</p>
+<p>A scheduled queue would also filter by due time and order by <code>(scheduled_at, id)</code>. Bound the claim batch to work the worker can start within its leases. Claiming a hundred jobs is unhelpful if most expire while waiting in that worker&#x27;s memory.</p>
+<h2>Why this locking choice?</h2>
+<div class="table-wrap"><table><thead><tr><th>Selection approach</th><th>Consequence for workers</th></tr></thead><tbody><tr><td>Plain read, then an unconditional update</td><td>Workers can choose the same row before either records ownership</td></tr><tr><td><code>FOR SHARE</code></td><td>Workers can share a read lock; both later trying to upgrade for an update can deadlock</td></tr><tr><td><code>FOR UPDATE</code></td><td>A worker can wait behind a locked candidate</td></tr><tr><td><code>FOR UPDATE SKIP LOCKED</code></td><td>The query skips conflicting row locks and looks for other eligible rows</td></tr><tr><td>Fixed partitions per worker</td><td>Reduces overlap, but a failed worker&#x27;s partition needs reassignment</td></tr></tbody></table></div>
+<p>A conditional update is another possible claim mechanism; an unlocked read is not inherently a duplicate if the write atomically checks eligibility and the worker checks its result. Here, locking selection and updating together makes the intended claim easy to inspect.</p>
+<p>Ordering gives a preferred selection order, not strict FIFO completion. A locked older job can be passed by newer ones, and slow jobs can finish later. Repeated contention can starve a row. Table-level locks can still make this query wait; <code>SKIP LOCKED</code> applies to row locks.</p>
+<h2>Expiry allows recovery, not permanent ownership</h2>
+<p>After commit, the worker can disappear. A lease makes the row recoverable, while an increasing token distinguishes a replacement from the old attempt. Follow job 1 after its first claim expires:</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 688.0 486.0" role="img" aria-label="A replacement claim changes ownership">
+  <defs>
+    <marker id="postgresskip-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="postgresskip-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="432.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker A</text><rect x="42.0" y="432.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="453.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker A</text><line x1="266.0" y1="54.0" x2="266.0" y2="432.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Job database</text><rect x="198.0" y="432.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="453.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Job database</text><line x1="422.0" y1="54.0" x2="422.0" y2="432.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker B</text><rect x="354.0" y="432.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="453.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker B</text><line x1="578.0" y1="54.0" x2="578.0" y2="432.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><rect x="510.0" y="432.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="453.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Claim at tick 0</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="344.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Job 1, token 1, expires 5</text><line x1="575.0" y1="144.0" x2="114.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="344.0" y="177.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Reclaim at tick 5</text><line x1="419.0" y1="186.0" x2="270.0" y2="186.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="500.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Job 1, token 2, expires 10</text><line x1="575.0" y1="228.0" x2="426.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="188.0" y="261.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Complete with token 1</text><line x1="113.0" y1="270.0" x2="262.0" y2="270.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="344.0" y="303.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Zero rows changed</text><line x1="575.0" y1="312.0" x2="114.0" y2="312.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="344.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Complete with token 2</text><line x1="419.0" y1="354.0" x2="270.0" y2="354.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/><text x="500.0" y="387.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">One row changed</text><line x1="575.0" y1="396.0" x2="426.0" y2="396.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#postgresskip-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A replacement claim changes ownership</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Completion checks ownership and expiry in the write itself. At tick five, the replacement&#x27;s update is:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="sql snippet" tabindex="0"><code class="language-sql">UPDATE jobs
+SET state = &#x27;done&#x27;
+WHERE id = 1
+  AND state = &#x27;claimed&#x27;
+  AND token = 2
+  AND expires_tick &gt; 5
+RETURNING id;</code></pre>
+</figure>
+<p>Token one cannot match the replacement&#x27;s row. Even without a replacement, a worker at its deadline fails the expiry predicate. A separate ownership check followed by an unconditional update would leave a pause in which another worker could take over.</p>
+<h2>Try it with real connections</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m14-postgres.py" target="_blank" rel="noopener noreferrer">Postgres replay</a> needs Python, <code>psql</code> and a test database where you can create a schema. It creates a randomly named private schema and drops it afterward. Set the usual <code>PGHOST</code>, <code>PGPORT</code>, <code>PGUSER</code> and <code>PGDATABASE</code> variables for your server; the file also documents its local defaults.</p>
+<p>One connection holds a lock on job 1. Two others start from a shared barrier and commit claims for jobs 2 and 3 while that lock remains held. The script sorts their results without assuming which worker wins which job. It then releases job 1 and runs the expiry sequence.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m14-postgres.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">row 1 lock held: true
+concurrent committed claims, sorted: [(2, 1), (3, 1)]
+row 1 still ready: ready
+after unlock: job=1, token=1, expires=5
+at expiry: job=1, token=2, expires=10
+stale completion rows: 0
+current completion rows: 1
+repeat completion rows: 0
+retained job 1: 1|done|2</code></pre>
+</figure>
+<p>The first results show disjoint committed claims despite the held row. The final zero-row result comes from repeating completion after the job is already done. These are actual PostgreSQL transactions with chosen logical time, not a throughput or power-loss test.</p>
+<h2>Keep the effect&#x27;s identity stable</h2>
+<p>A guarded completion record cannot prevent an old worker from calling an email provider. That provider is outside the database transaction. Use a stable business-operation key at a destination that supports deduplication, or a token-aware resource that atomically rejects obsolete writes.</p>
+<p>The operation key survives takeover; the claim token changes. Using each new token as a new provider idempotency key would permit another effect. Store uncertainty separately when the provider may have accepted a request whose response was lost.</p>
+<p>Recovery also needs attempt counts, backoff, a next eligible time and a terminal failure state. Reclaiming an invalid payload forever consumes capacity. Lease renewal must check the current token and unexpired deadline atomically; knowing the job id is insufficient. The replay exercises replacement, not renewal.</p>
+<h2>Leave room for the queue in the database</h2>
+<p>A table queue fits when transactional enqueue matters and the database has measured room for claiming, retries and cleanup. Inspect the eligibility query on realistic ready, claimed and historical rows. The three-row fixture makes no index-speed claim.</p>
+<p>Updates leave old row versions for vacuuming, and retained completed jobs consume space. Watch claim latency, unfinished age, dead tuples and database load. Keep retention bounded by your recovery and audit requirements.</p>
+<p>A broker becomes useful when queue churn competes with product traffic or delivery needs separate capacity. Independent replayable consumers may instead call for a retained stream. There is no universal jobs-per-second threshold: compare the required semantics and measured operating cost.</p>
+<p>The <a href="dag-workflow-orchestration.html">next lesson</a> adds dependencies. A job may be due and unclaimed yet still need another step&#x27;s output before it can run.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="distributed-task-scheduler.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Distributed task scheduler</div></a>
+          <a class="nav-card" href="dag-workflow-orchestration.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">DAG workflow orchestration</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

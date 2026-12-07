@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vector search and hybrid retrieval — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="vector-search-and-hybrid-retrieval" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>09 Search and retrieval</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~7 min read · 1520 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Vector search and hybrid retrieval</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">search</span><span class="tag-chip">ranking</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Two documents can describe related work while using different words. You can build another candidate path that compares a numerical representation of those documents, then combine its results with exact term matches. The representation must be explicit: closeness between numbers only means what the process that produced those numbers allows it to mean.</p>
+<p>We&#x27;ll compare lexical and vector candidates, combine their ranks, and keep the representation current as documents change.</p>
+<h2>Why use two retrieval paths?</h2>
+<p>An exact identifier such as <code>ERR_CACHE_17</code> needs a literal lookup path. A question such as “how can I stop old copies being served?” may need documents that use different words. An embedding model can help retrieve such paraphrases, but it can also place a plausible yet incorrect answer nearby. Keep exact-match cases in the evaluation when adding semantic retrieval.</p>
+<p>Hybrid retrieval lets both paths propose documents. It does not require every request to use both: an identifier lookup may be satisfied directly, while a natural-language question may benefit from a broader candidate set. The decision comes from the query&#x27;s requirements and labeled examples.</p>
+<p>A learned model encodes document passages ahead of time and encodes each query into a compatible space at request time. Choose a model for the language, domain and retrieval task. Comparing two similar questions differs from matching a short question to a long answer; some models use different query and document prompts or encoders. Matching vector dimensions alone does not establish compatibility.</p>
+<h2>An inspectable representation</h2>
+<p><a href="tf-idf-relevance-scoring.html">The TF-IDF lesson</a> already represented each document as a list of term weights and compared vector directions. This exercise chooses a much coarser list. Each coordinate counts occurrences from a named group of tokens in the unchanged eight-document corpus.</p>
+<p>The groups are authored teaching inputs. They were neither learned from documents nor produced by an embedding model. They intentionally merge distinctions: a database document and a cache document can have the same coordinate even when a literal query should distinguish them.</p>
+<p>Read each row as the rule for one coordinate. The group name is a label for the chosen tokens, rather than a claim that every occurrence proves that topic.</p>
+<div class="table-wrap"><table><thead><tr><th>Coordinate</th><th>Count these tokens</th><th>Example contribution</th></tr></thead><tbody><tr><td>Storage</td><td><code>cache</code>, <code>database</code>, <code>replication</code></td><td>Each occurrence adds one</td></tr><tr><td>Queue</td><td><code>queue</code>, <code>jobs</code>, <code>worker</code></td><td>Repeated members add separately</td></tr><tr><td>Retrieval</td><td><code>index</code>, <code>search</code>, <code>ranks</code></td><td>Nonmembers contribute zero</td></tr></tbody></table></div>
+<p>The query <code>cache index</code> becomes <code>[1, 0, 1]</code>. Document <code>d5</code> contains database and index, so it has that same vector. Document <code>d8</code> contains index, search and ranks, giving <code>[0, 0, 3]</code>. Their lexical and vector comparisons can therefore disagree for a reason you can inspect word by word.</p>
+<h2>The comparison rule</h2>
+<p>A dot product multiplies corresponding coordinates and adds the products. Its value grows with magnitude as well as directional agreement. Euclidean distance, called L2 here, takes the square root of the summed squared coordinate differences. Smaller distance means nearer under that representation.</p>
+<p>Cosine divides the dot product by both vector magnitudes, as in the earlier scoring lesson. It compares direction while removing magnitude from this particular score. The replay uses positive cosine to choose vector candidates, ordered by descending full-precision score and then ascending document identifier.</p>
+<p>A vector containing only zeros has no direction for this division. The chosen policy returns no vector candidates for a zero query and omits any zero document from cosine results. It does not substitute a perfect match or pretend that a missing representation supplies evidence of relevance.</p>
+<p>Choose cosine when direction under the selected features is the intended comparison. Choose dot product or distance only after explaining what magnitude and units should mean for the product. With a learned embedding model, follow that model&#x27;s actual representation and similarity contract. This small feature counter supplies no measured semantic embedding or claim about a trained model.</p>
+<h2>Two candidate lists</h2>
+<p><a href="bm25-production-ranking.html">BM25</a> supplies the lexical path without changing its tokenizer or formula. The vector path scans all chosen documents exactly. Before taking either path&#x27;s first three results, the fixture applies a chosen allowed-document set that excludes <code>d5</code>. This makes permission placement visible without implementing a real authorization service.</p>
+<p>Combining raw BM25 and cosine scores by addition would give their numerical scales an unexplained influence. Instead, the replay uses position in each list, with ranks starting at one. A document at rank r contributes one divided by the sum of c and r, where c is the chosen positive constant two. Contributions from lists that contain the document are added; absent documents contribute zero.</p>
+<p>That rule is reciprocal rank fusion, or RRF. The constant and candidate limit are exercise inputs, with no tuning result. A repeated document across different lists earns both contributions; a duplicate within one list is rejected as a malformed ranking.</p>
+<p>Both paths receive the same eligible document population. Each keeps its own score order; fusion uses those positions to produce one list.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 364.1 344.9" role="img" aria-label="Two retrieval paths over the same permitted documents">
+  <defs>
+    <marker id="vectorsearch-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="vectorsearch-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M150.3 65.5 L136.7 79.7 L119.3 97.8 L105.5 112.3 L97.8 120.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#vectorsearch-m-1-solid)"/><path d="M195.3 65.5 L206.8 77.4 L220.9 92.2 L233.4 105.2 L241.3 113.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#vectorsearch-m-1-solid)"/><path d="M98.9 155.5 L112.5 168.6 L131.6 187.1 L147.0 202.0 L155.2 209.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#vectorsearch-m-1-solid)"/><rect x="97.4" y="178.6" width="68.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="131.6" y="190.6" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Top three</text><path d="M239.9 162.1 L227.2 174.3 L211.6 189.5 L198.6 202.0 L190.5 209.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#vectorsearch-m-1-solid)"/><rect x="177.3" y="181.0" width="68.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="211.6" y="193.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Top three</text><path d="M172.8 246.1 L172.8 256.3 L172.8 269.3 L172.8 281.0 L172.8 292.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#vectorsearch-m-1-solid)"/><rect x="92.2" y="16.0" width="161.2" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="172.8" y="37.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Query and eligible</text><text x="172.8" y="52.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">document set</text><rect x="16.0" y="120.0" width="131.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="81.8" y="142.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">BM25 retrieval</text><rect x="179.5" y="113.0" width="168.6" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="263.8" y="134.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Feature vectors and</text><text x="263.8" y="149.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">cosine</text><rect x="77.4" y="209.9" width="190.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="172.8" y="231.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Reciprocal rank fusion</text><rect x="95.9" y="292.9" width="153.8" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="172.8" y="314.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">One combined list</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Two retrieval paths over the same permitted documents</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<h2>The derived scores</h2>
+<p>Save <a href="https://fanout.sh/course-assets/system-design/m17-search.py" target="_blank" rel="noopener noreferrer">the replay</a>, <a href="https://fanout.sh/course-assets/system-design/m16-search.py" target="_blank" rel="noopener noreferrer">the lexical scorer</a> and <a href="https://fanout.sh/course-assets/system-design/m16-corpus.json" target="_blank" rel="noopener noreferrer">the corpus</a> together. Dot products and L2 distances explain the representation; cosine determines the vector order. Scores below are rounded only for display.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m17-search.py hybrid</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">chosen dimensions: storage terms / queue terms / retrieval terms
+d1 vector=[1, 0, 0] dot=1 L2=1.000000 cosine=0.707107
+d2 vector=[1, 0, 0] dot=1 L2=1.000000 cosine=0.707107
+d3 vector=[0, 3, 0] dot=0 L2=3.316625 cosine=0.000000
+d4 vector=[1, 0, 0] dot=1 L2=1.000000 cosine=0.707107
+d5 vector=[1, 0, 1] dot=2 L2=0.000000 cosine=1.000000
+d6 vector=[0, 1, 0] dot=0 L2=1.732051 cosine=0.000000
+d7 vector=[1, 0, 0] dot=1 L2=1.000000 cosine=0.707107
+d8 vector=[0, 0, 3] dot=3 L2=2.236068 cosine=0.707107
+query vector=[1, 0, 1]; zero-vector query=[]
+allowed excludes d5; lexical top3: d8=1.395076, d1=1.302243, d4=1.302243
+allowed vector top3: d1=0.707107, d2=0.707107, d4=0.707107
+RRF constant=2: d1=0.583333, d4=0.400000, d8=0.333333, d2=0.250000
+top1 vector then filter: []
+filter then top1 vector: [&#x27;d1&#x27;]
+duplicate within ranking: rejected</code></pre>
+</figure>
+<p>Document <code>d1</code> is second in the lexical list and first in the vector list. Its fusion score is one quarter plus one third, approximately 0.583333. Document <code>d4</code> is third in both lists, so its two fifths total 0.4. Those arithmetic results explain the merged order without claiming that a learner would prefer it.</p>
+<p>The last comparison exposes a candidate loss. Taking the vector path&#x27;s first result before permission filtering selects excluded <code>d5</code>, leaving an empty answer. Filtering the permitted population before the limit instead returns <code>d1</code>. A later filter can enforce exposure safety while still leaving the candidate set unnecessarily incomplete.</p>
+<h2>Exact work and approximation</h2>
+<p>The replay examines every document vector, so its nearest-neighbor result is exact for the defined cosine order. As populations grow, an approximate nearest-neighbor index can examine a selected subset to reduce search work, at the risk of omitting exact neighbors. The candidate recall comparison must use an exact reference on the same vectors and query population.</p>
+<p>Faiss provides exact flat indexes as well as approximate choices. An IVF index partitions vectors into lists and probes selected lists; an unvisited list can contain the exact nearest neighbor. HNSW searches a graph and exposes a search-exploration setting. More exploration usually means more work, so measure latency and neighbor recall together on the same workload. This exercise runs neither implementation and claims no speedup.</p>
+<p>Check filtering with the actual index. Some methods restrict the searched population; others retrieve candidates and filter afterward. A narrow tenant filter can leave too few results if most retrieved neighbors belong elsewhere. Evaluate the permitted population, candidate limit and any refill policy together.</p>
+<p>Keep two evaluations separate. Neighbor recall asks whether the search procedure found the intended neighbors under a fixed representation. <a href="search-evaluation-metrics.html">Relevance evaluation</a> asks whether the returned documents satisfy the chosen judgments. An exact vector search can reproduce its mathematical target perfectly and still return unhelpful documents.</p>
+<h2>Fusion and a later ranking stage</h2>
+<p>RRF avoids adding incompatible score scales, but it still depends on candidate windows and the rank constant. A document outside both windows cannot be recovered by fusion. Increasing the constant reduces the relative difference between adjacent ranks; it does not establish a better relevance policy. A weighted score sum is another option, provided its normalization and weights are evaluated on the intended queries.</p>
+<p>A later reranker can read the query together with each candidate&#x27;s text. For example, a cross-encoder scores query-document pairs after retrieval, spending more work on a smaller set. It can reorder that set, but cannot select a missing candidate. The current replay stops at RRF.</p>
+<p>For diagnosis, retain which path supplied each result, its original rank and its fusion contribution. Those fields explain the merge. Explaining a learned model&#x27;s semantic score is a separate problem; a high score is not proof that the passage answers the question.</p>
+<h2>Publication and product scope</h2>
+<p>Both candidate paths must identify the document version and representation version they searched. A vector from an earlier text or model can disagree with the current lexical record. Use the generation and catch-up agreement from <a href="search-index-synchronization.html">index synchronization</a> to define whether mixed versions are permitted, and enforce current exposure permission at the final boundary.</p>
+<p>Store the source version, model revision and text-preparation version with generated vectors. Changing the model or passage boundaries can require rebuilding the whole vector index. Query encoding must use the representation expected by the selected index; a newly deployed encoder should not silently query old, incompatible vectors.</p>
+<p>Define degraded behavior before an embedding service times out. This design could return the available lexical results and record that vector retrieval was unavailable, using one overall request deadline. It should not label a failed vector request as a successful empty match. Stale vectors need their own freshness policy, while final permission checks still apply to every returned document.</p>
+<p>Start with lexical retrieval for this course corpus and keep the feature path as a controlled comparison. Add another candidate representation when labeled queries identify a missing capability and the new path improves that population under the chosen metric. Neither candidate overlap nor an attractive merged score supplies that evidence by itself.</p>
+<p>The next <a href="autocomplete-system-design.html">design</a> asks a narrower question: which approved phrases begin with the characters already typed? Its prefix agreement should remain understandable without borrowing a broader notion of similarity from this experiment.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="crawler-and-indexing-pipeline.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Crawler and indexing pipeline</div></a>
+          <a class="nav-card" href="autocomplete-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: autocomplete</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

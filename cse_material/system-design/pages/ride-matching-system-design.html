@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: ride matching — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="ride-matching-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>17 Media and operations designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~12 min read · 2425 words</span>
+            <span class="meta-pill">3 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: ride matching</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">geospatial</span><span class="tag-chip">matching</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A ride-matching service takes a pickup request, finds eligible drivers, and turns a driver&#x27;s acceptance into an assignment. The map helps choose whom to ask. A separate decision must establish which ride that driver has actually accepted.</p>
+<p>We&#x27;ll follow Ada and Bo as they request the same nearby driver, Cy:</p>
+<ul><li>Choose candidates using location, freshness and availability.</li><li>Reserve an offer without confusing it with a confirmed assignment.</li><li>Recover an acceptance whose reply never reaches the driver.</li><li>Extend the design to notifications, cancellation and regional dispatch.</li></ul>
+<p>The downloadable example runs concurrent HTTP requests against a private SQLite database. It makes the assignment boundary inspectable. The fleet, routing and notification design below goes beyond that small program; it is our proposed system, not a reconstruction of Uber&#x27;s internals.</p>
+<h2>What the service must promise</h2>
+<p>Start with one rider per trip and one active assignment per driver. A rider supplies a pickup, receives a waiting state, then sees a confirmed driver after acceptance. Drivers can decline or let an offer expire. Pooling and offers for a driver&#x27;s future trip would need different availability rules.</p>
+<p>Our initial policy permits one open offer per driver and ride. That avoids asking Cy to choose between competing live offers. It can also leave capacity reserved while Cy considers an offer, so the deadline affects both correctness and match quality.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Offer-in-flight state machine before driver lock-in">
+  <defs>
+    <marker id="ride-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="ride-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="ride-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Offer Dispatched</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">awaiting driver ACK (TTL)</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Trip Assigned</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">exclusive match committed</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ride-solid)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10.5">CAS on accept before TTL</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Separate transient dispatch offers from committed driver-rider assignments.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Pending driver offer vs confirmed trip assignment</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>An accepted assignment must survive an API restart and a missing reply. If the authority cannot establish ownership, the app should show an uncertain or unavailable state rather than confirm a second rider from a cache.</p>
+<p>Fares, payment authorization, navigation and completed-trip settlement are separate workflows. We&#x27;ll explain how cancellation affects matching, but the executable stops at acceptance and does not implement those additional product operations.</p>
+<h2>Candidate search and assignment have different jobs</h2>
+<p>The <a href="geospatial-nearby-search-case-study.html">nearby-search design</a> produces eligible results. Dispatch must choose among those results and reserve one. A candidate can cease to be available between a search and that write.</p>
+<p>In the larger design, driver pings update a location service and spatial view. The matcher retrieves nearby candidates, estimates pickup costs, and proposes an offer. The assignment authority rechecks the relevant driver and ride state before committing it.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 557.6 590.0" role="img" aria-label="Finding candidates and committing an offer">
+  <defs>
+    <marker id="ridematching-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="ridematching-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M111.4 52.2 L111.4 62.3 L111.4 75.4 L111.4 87.1 L111.4 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><path d="M301.4 135.2 L301.4 145.3 L301.4 158.4 L301.4 170.1 L301.4 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><path d="M148.9 134.0 L181.2 147.8 L227.7 167.6 L260.9 181.7 L271.1 186.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><path d="M436.2 133.6 L408.7 147.0 L369.0 166.2 L339.9 180.4 L329.6 185.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><path d="M301.4 218.2 L301.4 228.3 L301.4 241.4 L301.4 253.1 L301.4 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><rect x="254.1" y="232.9" width="94.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="301.4" y="244.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Propose offer</text><path d="M289.8 301.1 L282.6 311.8 L272.9 326.0 L263.9 339.3 L257.6 348.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><rect x="228.9" y="317.5" width="88.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="272.9" y="329.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Atomic write</text><path d="M237.1 408.4 L236.7 419.6 L236.1 432.3 L235.6 443.4 L235.2 454.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><path d="M248.4 491.2 L257.5 502.4 L269.6 517.2 L279.8 529.7 L286.9 538.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><path d="M309.5 537.8 L319.6 518.9 L334.4 491.0 L334.4 491.0 L334.4 491.0 L334.4 455.0 L334.4 455.0 L334.4 455.0 L331.4 348.0 L331.4 348.0 L331.4 348.0 L322.4 328.9 L314.3 311.5 L309.4 301.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-2-solid)"/><rect x="309.9" y="446.5" width="49.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="334.4" y="458.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Accept</text><rect x="38.2" y="16.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="111.4" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Driver locations</text><rect x="16.0" y="99.0" width="190.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="111.4" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Spatial candidate view</text><rect x="239.3" y="99.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="301.4" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Rider request</text><rect x="255.4" y="182.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="301.4" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Matcher</text><rect x="395.2" y="99.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="468.4" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Pickup estimates</text><rect x="213.4" y="265.0" width="176.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="301.4" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Assignment authority</text><path d="M161.5 354.0 L161.5 402.0 A76.9 6.0 0 0 0 315.3 402.0 L315.3 354.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="238.4" cy="354.0" rx="76.9" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="238.4" y="377.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Rides, offers and</text><text x="238.4" y="392.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">notification work</text><rect x="150.1" y="455.0" width="168.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="234.4" y="477.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Notification worker</text><rect x="249.4" y="538.0" width="102.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="300.4" y="560.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Driver app</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Finding candidates and committing an offer</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>These responsibilities can share a deployment. The local program combines candidate selection and assignment in one database transaction. Its exact scan contains one driver; it does not query an external map or ETA service.</p>
+<p>For a fleet, a location record needs an observation time, receive time and ordering identity. An older ping arriving late must not replace a newer accepted position. A device session plus increasing sequence can order updates; a new session needs an explicit handoff so its counter reset is not mistaken for an old packet.</p>
+<p>Freshness remains a separate check. Receiving a queued ping now does not make its observation recent. Device clocks and reported accuracy need a policy, and deleting old index entries later must not substitute for checking age when the candidate is read.</p>
+<p>Spatial cells reduce search work, but the cover must include the whole requested area. Validate current driver state after candidate retrieval. That removes obsolete candidates; it cannot discover an eligible driver absent from a lagging index. Choose a bounded source fallback, an explicit freshness allowance or an unavailable response.</p>
+<h2>Choosing the closest driver is a policy</h2>
+<p>Straight-line distance is a cheap candidate filter. Road direction, bridges and traffic can change who reaches the pickup first. The <a href="nearby-geospatial-search-system-design.html">distance lesson</a> supplies the geometry; routing supplies a different estimate with its own age and uncertainty.</p>
+<p>For a concrete illustration, suppose routing returns these invented pickup times:</p>
+<div class="table-wrap"><table><thead><tr><th>Pickup estimate</th><th>Cy</th><th>Dee</th></tr></thead><tbody><tr><td>Ada</td><td>2 min</td><td>3 min</td></tr><tr><td>Bo</td><td>3 min</td><td>12 min</td></tr></tbody></table></div>
+<p>Giving Ada her fastest estimated pickup leaves Bo with Dee: 14 minutes of combined estimated waiting. Assigning Dee to Ada and Cy to Bo gives 6. Both assignments still require willing, eligible drivers.</p>
+<p>A short batching window lets a matcher compare pending requests together. It also adds waiting before an offer is sent, and its estimates may change while drivers respond. Minimize a defined objective, then measure the effect on accepted rides, cancellations and long waits rather than assuming a better matrix score improves the whole product.</p>
+<p>Uber&#x27;s marketplace explanation describes this shift from immediate nearest-driver matching toward evaluating groups of requests, with market-specific qualifications. That supports the policy distinction; it does not establish our example&#x27;s numbers, a universal batching interval or Uber&#x27;s current optimization function.</p>
+<p>The download uses a simpler rule: among eligible candidates within 300 metres, choose minimum spherical distance, then driver ID. That makes races reproducible without pretending to optimize a city.</p>
+<h2>Recording an offer</h2>
+<p>Keep the records for selection and ownership distinct:</p>
+<div class="table-wrap"><table><thead><tr><th>Record</th><th>What it establishes</th></tr></thead><tbody><tr><td>Driver</td><td>Current point, observation time, version and availability</td></tr><tr><td>Ride</td><td>Stable request identity, owning rider and pickup</td></tr><tr><td>Offer</td><td>Proposed ride/driver pair, expected driver version, deadline and state</td></tr><tr><td>Assignment</td><td>The accepted ride/driver relationship and lifecycle state</td></tr><tr><td>Operation receipt</td><td>The authenticated actor&#x27;s accepted operation and saved result</td></tr></tbody></table></div>
+<p>In the local request transaction, first recover any identical successful operation. Otherwise, expire old open offers, check current driver eligibility, and insert the ride, offer and receipt together. No candidate means no accepted request or saved success receipt.</p>
+<p>SQLite unique partial indexes enforce one open offer per driver and one per ride. Separate indexes enforce the same two uniqueness rules for active assignments. For example, this is the actual driver-assignment constraint:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · One active assignment per driver</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="One active assignment per driver" tabindex="0"><code class="language-sql">CREATE UNIQUE INDEX one_assignment_driver
+ON assignments(driver) WHERE state = &#x27;active&#x27;;</code></pre>
+</figure>
+<p>The predicate describes stored state, not a clock that runs inside the index. An offer whose deadline has passed still occupies its open-offer index entry until a transaction changes its state. The acceptance path must check the deadline even if cleanup has not run.</p>
+<p>When Ada and Bo race, one request commits an open offer. The other then finds Cy reserved and receives 409. Removing Cy from a spatial cache afterward is useful housekeeping; it is not what decides who owns the offer.</p>
+<p>The fixture uses an in-process lock and <code>BEGIN IMMEDIATE</code>, so its source transactions serialize. A database constraint also rejects conflicting inserts from separate connections. Neither fact demonstrates a distributed failover protocol.</p>
+<h2>Accepting an offer once</h2>
+<p>Cy submits an offer ID and a new acceptance operation ID. Under the same transaction, the authority checks that the offer belongs to Cy, remains open and unexpired, and still refers to an eligible driver state.</p>
+<p>It then inserts the active assignment, marks the offer accepted, makes the driver unavailable, and saves the acceptance receipt. These writes commit together before success is exposed. A failure before commit must leave all four unchanged.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 436.0" role="img" aria-label="Recovering an accepted ride after reply loss">
+  <defs>
+    <marker id="ridematching-m-3-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="ridematching-m-3-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="382.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Driver Cy</text><rect x="42.0" y="382.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Driver Cy</text><line x1="266.0" y1="54.0" x2="266.0" y2="382.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="34.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Assignment</text><text x="266.0" y="48.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">authority</text><rect x="198.0" y="382.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="396.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Assignment</text><text x="266.0" y="410.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">authority</text><line x1="422.0" y1="54.0" x2="422.0" y2="382.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API-</text><rect x="354.0" y="382.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Accept offer 2, operation</text><text x="188.0" y="107.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">accept-2</text><line x1="113.0" y1="116.0" x2="262.0" y2="116.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-3-solid)"/><rect x="208.0" y="138.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="154.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit assignment 1 and</text><text x="273.0" y="168.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">receipt</text><rect x="52.0" y="196.0" width="272.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="188.0" y="212.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">The offer deadline passes</text><text x="188.0" y="251.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry operation accept-2</text><line x1="113.0" y1="260.0" x2="262.0" y2="260.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-3-solid)"/><rect x="208.0" y="282.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="298.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read retained receipt</text><text x="266.0" y="337.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">200, assignment 1</text><line x1="419.0" y1="346.0" x2="114.0" y2="346.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ridematching-m-3-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Recovering an accepted ride after reply loss</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>The <a href="retries-timeouts-idempotency.html">retry identity</a> survives each network attempt. Reusing it with different input must conflict. An identical retry recovers the committed result before rechecking the old offer&#x27;s deadline; otherwise the service would refuse to acknowledge work it already accepted.</p>
+<p>The rider&#x27;s request receipt behaves similarly. Retrying an old request can return an expired offer. That response answers what the earlier operation created, not whether the offer is usable now. A genuinely new matching attempt needs a new identity.</p>
+<p>Receipt retention therefore belongs in the API contract. Once a receipt is deleted, the service needs a defined way to refuse an old identity or recover it from another durable record. The small program keeps receipts throughout its temporary run and implements no expiration policy.</p>
+<h2>Deadlines, movement and cancellation</h2>
+<p>The replay uses a logical server tick. A driver observation is fresh for ages from zero up to, but not including, five ticks. An offer expires three ticks after creation. Those are chosen test values, not production recommendations.</p>
+<p>An offer created at tick 10 expires at 13; acceptance at exactly 13 fails. At tick 15, the original driver observation is stale. Refreshing it permits a new offer, which expires at 18.</p>
+<p>Every fixture refresh increments the driver version. Acceptance rejects an offer carrying an earlier version, even if the new point is still nearby. This conservative policy exposes the precondition clearly, but applying it to every fleet ping would cause unnecessary refusals.</p>
+<p>A larger design can separate location sequence from dispatch eligibility version. It may accept newer coordinates after recomputing a permitted pickup cost, while still rejecting an offline driver or changed reservation. State exactly which changes invalidate an offer; do not replace all these questions with one generic version counter.</p>
+<p>The client countdown is a display aid. The authority owns the deadline decision. A distributed implementation needs an explicit clock and ownership policy, including what happens when a failover node cannot safely interpret the outstanding deadlines.</p>
+<p>Cancellation adds a competing transition. In our proposed extension, cancellation and acceptance conditionally update the same authoritative ride state. If cancellation commits first, the offer closes and later acceptance fails. If acceptance commits first, a cancellation follows the assigned-trip policy rather than erasing evidence of the acceptance.</p>
+<p>Timers and delayed notifications carry the offer ID and generation they concern. An expiry worker for an old offer must not release a newer offer&#x27;s reservation. After confirmation, the old offer deadline does not cancel the assignment; assignment completion or cancellation has its own transition.</p>
+<p>The local executable has no cancellation endpoint or persisted production clock. These lifecycle rules describe the extension, while its executed checks cover offer deadlines, changed driver state and acceptance recovery.</p>
+<h2>Delivering the decision to the apps</h2>
+<p>Do not send a driver&#x27;s notification inside a database transaction and wait for the phone. That holds ownership locks across an unreliable network call. Sending only after commit without retained work creates the opposite gap: the offer exists, but a crash prevents any notification.</p>
+<p>For the proposed service, commit a notification-work row with the offer or assignment. A worker retries delivery, carrying a stable event identity and the relevant offer generation. The receiver tolerates duplicates and fetches current authorized state before treating an old event as actionable.</p>
+<p>Uber&#x27;s 2021 fulfillment account describes retaining post-commit work and timers with the transaction, then executing them at least once. Its broader rearchitecture also moved multi-entity consistency into a transactional store. Our design uses these published mechanisms without borrowing that deployment&#x27;s scale claims or asserting its historical technology limits still apply.</p>
+<p>The rider UI can show searching, waiting for a driver, confirmed, or unable to match. A notification is a prompt to reconcile state, not independent proof that an assignment remains active. On reconnect, obtain the current ride and version before applying later events.</p>
+<p>Keep a pending request&#x27;s operation ID when a timeout occurs. Enabling a fresh request immediately can create a second ride while the first response is merely delayed. The offer-generation and ride-state checks must also survive app restarts; disabling a button alone is insufficient.</p>
+<p>Once authorized tracking begins, coalesce obsolete position updates for rendering. Preserve lifecycle events separately: an animation can skip an intermediate map position, but the app cannot infer cancellation or acceptance from a car icon moving.</p>
+<h2>The executable API and its boundaries</h2>
+<p>The program has three authenticated loopback routes:</p>
+<div class="table-wrap"><table><thead><tr><th>Request</th><th>Caller</th><th>Result</th></tr></thead><tbody><tr><td><code>POST /rides</code> with operation and pickup</td><td>Ada or Bo</td><td>Ride, offer and expiry</td></tr><tr><td><code>POST /accept</code> with operation and offer</td><td>Cy</td><td>Committed assignment, ride and driver</td></tr><tr><td><code>POST /ride</code> with ride ID</td><td>Owning rider</td><td>Current assignment, or none yet</td></tr></tbody></table></div>
+<p>New accepted operations return 201; identical retained retries return 200. Changed input, stale eligibility or expired offers return 409. The owning rider can inspect a ride; another rider receives 404, and a rider attempting driver acceptance receives 403.</p>
+<p>The handler bounds JSON input, rejects ambiguous framing and binds identity from its fixture credential. Extra actor fields cannot select a different caller. Those checks make the local exercise explicit, not a production authentication system.</p>
+<p>A pickup contains longitude then latitude. The fixture restricts points to one degree around the origin and uses the established sphere with radius 6,378,137 metres. Cy begins about 111.319 metres from the pickup. It has no global road network, phone-location ingestion or driver-notification endpoint.</p>
+<p>Coordinates also exist in ride rows and saved request bodies. Expiring an offer does not erase them. A real retention policy must account for receipts, logs, backups and already delivered tracking data, alongside rules for when each participant may see a location.</p>
+<h2>Growing without creating two owners</h2>
+<p>Suppose a fleet has 100,000 online drivers reporting every five seconds. That is 20,000 location updates per second before retries. At an assumed 1,000 ride requests per second and 30 candidates per request, dispatch considers 30,000 candidate pairs per second before batching or routing work.</p>
+<p>These are planning inputs, not measured capacity. They separate high-volume position traffic from lower-volume ownership changes. Spatial cells can partition candidate reads; they do not define where a driver&#x27;s assignment is authoritative.</p>
+<p>A driver near a region boundary may appear in two candidate sets. Both matchers must reach the same assignment authority. Moving the driver between regional owners requires an ownership generation that the durable write path checks, so an old owner cannot continue assigning after handoff.</p>
+<p>Ride ownership matters too. Independently protecting each driver does not stop two drivers accepting the same ride. Keep both invariants in one transactional boundary where possible; across shards, use a defined coordination protocol that cannot expose competing final assignments during recovery.</p>
+<p>Do not stretch a cache lock into that protocol by assumption. If a regional authority is unavailable, return an explicit failure or queue the request under a stated timeout. Promoting another authority is safe only when its retained state and ownership rule exclude further writes from the old one.</p>
+<p>Watch the oldest pending request, offer acceptance and expiry rates, pickup-estimate error, candidate freshness, notification lag and assignment conflicts. Compare waiting-time distributions across regions. A fast matching endpoint with few accepted rides has not delivered the product.</p>
+<h2>Run the race and recovery</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m23-services.py" target="_blank" rel="noopener noreferrer">service program</a>, <a href="https://fanout.sh/course-assets/system-design/m23-geo.py" target="_blank" rel="noopener noreferrer">geometry program</a> and <a href="https://fanout.sh/course-assets/system-design/m23-requirements.txt" target="_blank" rel="noopener noreferrer">requirements</a> together. This replay sends actual concurrent loopback requests, reopens the private database after rollback, then loses a TCP reply after a committed acceptance.</p>
+<p>The following capture was rerun on 18 September 2026 with Python 3.12.12. Thread scheduling chooses the winning rider, so the output compares statuses without claiming Ada always wins.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">uv venv --quiet --allow-existing --python 3.12.12 /tmp/fanout-m23-geo
+uv pip install --quiet --python /tmp/fanout-m23-geo/bin/python -r m23-requirements.txt
+/tmp/fanout-m23-geo/bin/python m23-services.py rides</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">concurrent riders: statuses=[201, 409]; open offers=1
+winner retry=200; changed pickup=409
+accept at expiry=409
+stale location request=409
+fresh request=201; expires=18
+interrupted acceptance=503
+reopened active assignments=0
+acceptance reply lost after commit
+accepted retry after expiry=200
+rider cannot accept=403
+other rider cannot inspect=404
+retained counts={&quot;assignments&quot;:1,&quot;offers&quot;:2,&quot;receipts&quot;:3,&quot;rides&quot;:2}; assignment JSON bytes=50</code></pre>
+</figure>
+<p>The failed acceptance leaves no assignment. The later acceptance commits one, and the retry at tick 20 recovers it even though its offer expired at 18. The 50-byte measurement covers only the compact assignment array, excluding offers, receipts, coordinates and database storage.</p>
+<p>Try refreshing Cy&#x27;s point after creating an offer but before accepting it. The old offer should fail the version check even if Cy has not moved. Then compare two identical concurrent acceptance retries with two different acceptance identities: the former should recover one saved result, while the latter compete to consume the same offer.</p>
+<p>Finally, sketch cancellation immediately before and immediately after acceptance commits. Name the ride state each operation must check and the notification each committed outcome should retain. That is the extra behavior a cancellation endpoint needs before it can safely join this service.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="geospatial-nearby-search-case-study.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: nearby search</div></a>
+          <a class="nav-card" href="video-platform-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a video platform</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

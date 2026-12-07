@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a photo-sharing interview — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="interview-design-instagram" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>17 Media and operations designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~12 min read · 2424 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a photo-sharing interview</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">interview</span><span class="tag-chip">feed</span><span class="tag-chip">media</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A photo-sharing service has two connected jobs: publish an author&#x27;s image and help other people discover it. The image bytes, post metadata and follower feed have different storage and delivery needs. Connecting them without showing an unfinished or withdrawn post is the central design problem.</p>
+<p>We&#x27;ll use an interview prompt to build that connection. First agree on the product, estimate its work, then follow an upload into a follower&#x27;s feed. Finish by testing retries, interrupted work and a privacy change.</p>
+<p>This is our proposed service, not a description of Instagram&#x27;s current architecture. A small downloadable implementation makes selected failure cases observable with real HTTP requests and two private SQLite files. Scaling extensions are proposals; the local replay is not a fleet benchmark.</p>
+<h2>Agree on the product before drawing the services</h2>
+<p><strong>Prompt:</strong> “Design a service where people publish photos and read posts from accounts they follow.”</p>
+<p><strong>Response:</strong> “I&#x27;ll support one image and caption per post, a chronological following feed, and public, followers-only or private visibility. Authors can later restrict a post. Is anonymous public browsing part of the question, or can we start with signed-in readers?”</p>
+<p>For this version, choose signed-in readers. Public means any active account may request the post directly; the following feed still selects followed authors. A private post remains available to its author. Ranking, recommendations, comments, video and product analytics can be separate extensions.</p>
+<p>A successful publication means the post is accepted with a reference to an already-prepared image. Uploading bytes alone must not publish it. If the client loses the reply, retrying the same operation should recover the accepted post instead of creating another one.</p>
+<p>Ask for product targets as well: time to show the initial feed, delay before a new post reaches followers, upload limits and the promised effect of changing visibility. Those answers determine whether stale feed references, temporary processing states or expiring image links are acceptable. We will require current checks on the next server image request; already-received pixels cannot be recalled.</p>
+<p>Our runnable population has six accounts. Ada and Dee follow Bo and Cy; Eli and Fay follow Cy. The server gives Ada, Bo and Cy media identities. These are fixed test credentials and edges, not registration or production authentication.</p>
+<h2>Estimate bytes and work separately</h2>
+<p>Use declared assumptions while the interviewer supplies no workload. Suppose 50,000 daily readers each load five feed pages containing 20 images. That is five million image deliveries per day. At an assumed average 200 KB per delivered image, the payload is about 1 TB/day in decimal units, before protocol overhead and repeated downloads.</p>
+<p>Suppose authors add 2,000 photos per day, retaining a 3 MB source plus three variants of 250, 100 and 40 KB. Added payload storage is 6.78 GB/day. Replication, metadata, deleted-object retention and backup copies increase that amount. These are planning assumptions, not measured Instagram numbers or local compression results.</p>
+<p>The estimates answer different questions. New-photo storage helps plan retention and processing. Delivered bytes help plan the serving path. A CDN can reduce origin traffic, but five million responses do not tell us its cache-hit rate, the peak workload or how often it must check permissions.</p>
+<p>The local example deliberately uses much smaller images: two separately owned 320 × 180 PNGs totaling 1,116 bytes, two prepared JPEGs, and four posts. One served 160 × 90 JPEG is 3,576 bytes. A different format can be larger on a tiny synthetic image; this result is not a general compression comparison.</p>
+<p><strong>Follow-up:</strong> “Can we count successful image requests as views?”</p>
+<p><strong>Response:</strong> “We can count responses at that server boundary. A rendered impression or distinct viewer needs its own event and identity rules, as in the <a href="view-counting-at-scale.html">counting lesson</a>. Neither is implemented by this replay.”</p>
+<h2>Separate the owners, then connect them</h2>
+<p>The photo API accepts upload and post requests. Media storage owns source versions and prepared variants. The social source owns posts, visibility, follow edges and accepted changes. A feed worker turns those changes into follower references; the reader combines references with posts retrieved at read time.</p>
+<p>The following picture shows the runnable arrangement. The photo API and image gateway are loopback listeners in one process. Internal calls are ordinary Python calls; social and media data live in separate SQLite files.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 330.6 416.0" role="img" aria-label="Connect posts to prepared images">
+  <defs>
+    <marker id="interviewdes-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="interviewdes-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M167.3 51.4 L157.5 62.8 L144.1 78.2 L133.0 91.2 L125.7 99.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M136.1 132.8 L157.9 146.0 L190.3 165.5 L215.3 180.6 L224.9 186.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M115.0 135.2 L117.0 145.3 L119.6 158.5 L122.0 170.5 L124.2 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M195.9 51.4 L205.8 62.7 L219.1 77.8 L230.3 90.7 L237.7 99.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M252.5 135.2 L252.5 145.2 L252.5 158.2 L252.5 170.2 L252.5 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M229.2 134.0 L210.7 146.7 L184.6 164.6 L163.6 179.0 L154.3 185.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M238.8 225.1 L230.9 236.7 L220.9 251.3 L212.4 263.7 L206.0 273.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M174.0 308.0 L158.8 319.9 L137.7 336.3 L119.9 350.2 L110.9 357.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><path d="M82.8 355.7 L77.6 314.0 L66.5 226.0 L66.5 226.0 L66.5 226.0 L66.5 182.0 L66.5 182.0 L66.5 182.0 L80.9 161.5 L93.4 143.7 L99.7 134.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-1-solid)"/><rect x="135.5" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="181.5" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Client</text><rect x="64.2" y="99.0" width="94.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="111.5" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Photo API</text><path d="M206.5 188.0 L206.5 220.0 A46.0 6.0 0 0 0 298.5 220.0 L298.5 188.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="252.5" cy="188.0" rx="46.0" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="252.5" y="211.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Social</text><path d="M82.5 188.0 L82.5 220.0 A46.0 6.0 0 0 0 174.5 220.0 L174.5 188.0 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="128.5" cy="188.0" rx="46.0" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="128.5" y="211.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Media</text><rect x="190.4" y="99.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="252.5" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Image gateway</text><rect x="139.8" y="273.0" width="109.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="194.5" y="295.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Feed worker</text><path d="M16.0 362.0 L16.0 394.0 A69.5 6.0 0 0 0 155.0 394.0 L155.0 362.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="85.5" cy="362.0" rx="69.5" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="85.5" y="385.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Feed references</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Connect posts to prepared images</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The post-to-image association belongs beside the post metadata. Each association identifies an owner, source version and variant width. “Version 1” alone is insufficient: Bo and Cy each have their own version 1, even when the generated pixels are identical.</p>
+<div class="table-wrap"><table><thead><tr><th>Record</th><th>Responsibility</th></tr></thead><tbody><tr><td>Source image and variant</td><td>Retain owned bytes and the prepared representation</td></tr><tr><td>Post and image association</td><td>Connect caption/visibility to one immutable image version</td></tr><tr><td>Operation receipt</td><td>Retain the accepted input and result for a caller&#x27;s retry</td></tr><tr><td>Accepted change</td><td>Supply recoverable feed work after publication</td></tr><tr><td>Follower reference</td><td>Suggest a post for a feed; does not grant image access</td></tr><tr><td>Feed snapshot and cursor</td><td>Retain traversal order and bind continuation to its reader</td></tr></tbody></table></div>
+<p>At larger scale, keep bulk bytes in object storage and queryable metadata in an appropriate database. Start with indexes for posts by author and publication order, follower traversal, post identity and operation identity. Partitioning by author helps author-history reads; follower inbox placement serves a different lookup. A hot author or reader can still require work to be split within that choice.</p>
+<p>Facebook&#x27;s 2009 Haystack account is a useful historical example of why photo bytes deserve their own storage design: per-file metadata work had become expensive enough to motivate an object store. It is not evidence that this proposed service needs Facebook&#x27;s machinery or that Instagram uses that historical design today.</p>
+<h2>Follow an upload through publication</h2>
+<p>The client first sends source bytes. The media owner validates the image, assigns an owned version and retains it. A worker then prepares a display variant. In a larger design, a retained job would include the source version and transform recipe so an interrupted worker can retry the same work.</p>
+<p>The local worker allows a fixed resize, checks repeated preparation against retained bytes, and publishes an immutable object key. Already-published historical versions remain readable subject to current permissions. Work on an obsolete source cannot newly publish after the current version has advanced. The <a href="image-cdn-and-resizing.html">image delivery lesson</a> explains those version and transformation rules.</p>
+<p>Only then does the client publish a post referring to the prepared image. The wrapper checks that the variant exists, reserves the complete post/image intent, and delegates post acceptance to the social source. That source commits the post, accepted change and operation receipt together.</p>
+<p>These are separate commits. If execution stops after reserving the association, a row may name a post that does not yet exist. It must remain unreadable. Repeating the same intent can complete publication; changing its caption or image under the reserved identity conflicts.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 504.0" role="img" aria-label="Retry an interrupted photo publication">
+  <defs>
+    <marker id="interviewdes-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="interviewdes-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="450.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Author</text><rect x="42.0" y="450.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="471.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Author</text><line x1="266.0" y1="54.0" x2="266.0" y2="450.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Photo service</text><rect x="198.0" y="450.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="471.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Photo service</text><line x1="422.0" y1="54.0" x2="422.0" y2="450.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">P-</text><rect x="354.0" y="450.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="471.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">P-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Publish prepared image</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-2-solid)"/><rect x="208.0" y="124.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="140.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Reserve association</text><text x="266.0" y="179.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">503 before post commit</text><line x1="419.0" y1="188.0" x2="114.0" y2="188.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-2-solid)"/><text x="188.0" y="221.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry same intent</text><line x1="113.0" y1="230.0" x2="262.0" y2="230.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-2-solid)"/><rect x="208.0" y="252.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="268.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit post</text><text x="273.0" y="282.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">change + receipt</text><text x="266.0" y="321.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">201 accepted</text><line x1="419.0" y1="330.0" x2="114.0" y2="330.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-2-solid)"/><text x="188.0" y="363.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Repeat same request</text><line x1="113.0" y1="372.0" x2="262.0" y2="372.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-2-solid)"/><text x="266.0" y="405.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">200 retained result</text><line x1="419.0" y1="414.0" x2="114.0" y2="414.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#interviewdes-m-2-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Retry an interrupted photo publication</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Keep the operation identity across a lost reply. AWS&#x27;s idempotent API discussion emphasizes caller-provided intent and checking changed parameters under a reused identity. Our receipt is scoped to the author; another author using the same short operation name does not inherit it. Current account checks still precede replay.</p>
+<p>There is an earlier gap the lab deliberately leaves open: committing a source image precedes saving its upload receipt. If that receipt fails, retry can create another source version. Post acceptance is recoverable, but the entire upload-to-post flow is not one atomic operation.</p>
+<p>For a service that must recover unattended, retain an upload intent before creating bytes and propagate its stable identity to the media owner. Reconcile unfinished intents against owned objects. Garbage collection must distinguish abandoned uploads from slow preparation and accepted posts; an age threshold alone cannot decide that an object is unused. This recovery controller is proposed, not implemented here.</p>
+<h2>Make the API expose the right state</h2>
+<p>A general client needs uploading, processing, ready, publishing and failed states. It should not show a post as published merely because its source upload finished. The local API is intentionally smaller: JSON carries a tiny base64 image; image preparation is driven by the replay.</p>
+<div class="table-wrap"><table><thead><tr><th>Interface</th><th>Meaning in the replay</th></tr></thead><tbody><tr><td><code>POST /photos</code></td><td>Validate and retain owned source bytes; return the version</td></tr><tr><td><code>POST /posts</code></td><td>Publish the caption, visibility and prepared image association</td></tr><tr><td><code>PUT /posts/{post}</code></td><td>Change source metadata with an expected version</td></tr><tr><td><code>GET /feed/{actor}</code></td><td>Return items and an actor-bound continuation</td></tr><tr><td><code>GET /photo/{post}</code></td><td>Recheck current access, then return the associated bytes</td></tr></tbody></table></div>
+<p>For larger uploads, use a resumable transfer and explicit completion check instead of placing megabytes inside JSON. A client retry must preserve the operation and source identity. Represent a pending post separately from the server&#x27;s accepted feed item, then reconcile them using the returned post identity.</p>
+<p>Keep per-account client state isolated on account changes. Reserve image space from dimensions, provide useful alternative text, and request a display size suited to the rendered size. Load the first visible image promptly and defer offscreen images. These client choices are extensions to the HTTP lab, which does not implement a browser feed.</p>
+<h2>Assemble a feed without copying every photo</h2>
+<p>The <a href="social-feed-system-design-case-study.html">feed design</a> demonstrates two strategies. Bo&#x27;s publications create references for his followers. Cy&#x27;s posts are retrieved when a follower reads. References contain identities; image bytes stay in media storage.</p>
+<p>Push moves work toward publication. Pull moves it toward reading. Two Bo posts multiplied by two followers produce four new references in the replay. For a larger product, choose using posting rate, fanout, active-reader fraction and the cost of retrieving/merging author histories. A follower-count threshold without a workload does not establish the cheaper path.</p>
+<p>The worker retains its completed change position with the inserted references. The replay terminates its own child before that transaction commits: both references and progress remain zero. Reopening applies four references; repeating the pass adds none.</p>
+<p>Before the worker catches up, missing references do not mean no posts exist. Our reader falls back to source candidates from every followed author. After catch-up, it merges pushed references with Cy&#x27;s source posts and deduplicates post IDs. Exact fallback is affordable for six accounts; a large service needs a bounded catch-up path, a freshness policy, or an explicit unavailable response when it cannot establish completeness.</p>
+<p>Partitioned workers need progress for the input they actually cover. One global “caught up” light cannot certify independent partitions. Monitor oldest unfinished work and served-feed freshness, and test recovery without erasing the source changes still needed by delayed workers.</p>
+<h2>Continue the same order while rechecking visibility</h2>
+<p>New posts arriving above the first page can make recomputed offsets repeat or skip items. Our small reader saves its complete candidate order, sorted by descending publication sequence with post ID as a tie breaker. The cursor names a position in that saved order and belongs to the requesting actor.</p>
+<p>In the replay, publish p1 by Bo, p2 by Cy, p3 by Bo and p4 by Cy, in that order. Each author&#x27;s two posts use that author&#x27;s version-one image.</p>
+<p>Page one contains p4 and p3 at source boundary four. Bo then makes p1 private. The saved order still contains p1, but the next read checks current eligibility and returns only p2 to Ada. Stable traversal does not freeze access rights.</p>
+<p>Retaining every candidate per reader is expensive for large feeds. A proposed alternative is an opaque cursor containing a feed generation and complete ordering boundary, checked against the reader&#x27;s identity. Declare its expiry and restart behavior. If ranking later changes the ordering, a timestamp by itself does not reconstruct the old ranked result.</p>
+<p>Keep already-loaded pages when a later page fails and offer a retry. New items can wait behind an explicit refresh affordance instead of moving the reader&#x27;s current position. Virtualization may reduce a long list&#x27;s DOM cost, but must preserve focus and navigation; it does not solve unbounded retained application data.</p>
+<h2>Check the image request, even when its bytes are warm</h2>
+<p>The feed response returns an image path, not permanent permission. Between feed retrieval and image retrieval, the author can withdraw the post. The image gateway therefore checks the current caller and post, resolves the immutable association, checks the media owner&#x27;s account and visibility, and only then serves the chosen variant from memory or storage.</p>
+<p>Checking only post permission misses a withdrawn media account. Checking only the media account can expose a private post through its public source image. A missing association must also refuse instead of guessing an object key. The lab exposes no public object-key route that bypasses these decisions.</p>
+<p>The local gateway holds one process lock through these checks and the binary handoff; wrapper mutations use the same lock. Its chosen two-second blocking-write timeout limits a slow handoff. This also serializes unrelated wrapper work, so it is not a scalable distributed revocation protocol. JSON feed checks end at read time, before their response handoff.</p>
+<p>A CDN requires another explicit choice. CloudFront signed URLs validate a signed access policy at request time, including expiry; the documentation allows a transfer started before expiry to finish afterward. Our inference is that an already-issued URL alone cannot provide this lab&#x27;s current-database check on each later image request.</p>
+<p>Choose short-lived grants when a bounded access window is acceptable, or design a current authorization check before cached bytes are released. Keep the origin private so an alternate URL cannot bypass it. Image caching and permission caching have different correctness conditions. Neither can recall a copy the reader already received.</p>
+<p>Observe preparation failures, absent associations, privacy refusals and unavailable authorities separately. The first two call for repair or recovery; privacy withdrawal is expected behavior. Avoid recording image bytes or credentials in diagnostics. Request/post identity, refusal class and worker progress are enough to begin this exercise&#x27;s investigation.</p>
+<h2>Run the publication and privacy experiment</h2>
+<p>Download and unpack the <a href="https://fanout.sh/course-assets/system-design/m29-photo-replay.zip" target="_blank" rel="noopener noreferrer">complete replay bundle</a> into a private directory. It includes the <a href="https://fanout.sh/course-assets/system-design/m29-photo-practice.py" target="_blank" rel="noopener noreferrer">wrapper</a>, pinned feed/media dependencies, their <a href="https://fanout.sh/course-assets/system-design/m29-photo-dependencies.json" target="_blank" rel="noopener noreferrer">hash record</a>, and <a href="https://fanout.sh/course-assets/system-design/m29-requirements.txt" target="_blank" rel="noopener noreferrer">Pillow requirement</a>. Create a <code>.venv-m29</code> Python environment and install that requirement inside it.</p>
+<p>The retained September 12 capture uses Python 3.12.12, Pillow 11.3.0 and SQLite 3.50.4. The refreshed bundle reproduces it on September 18 in both normal and optimized Python. It generates its own images, temporary files and loopback listeners, then cleans them up.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">.venv-m29/bin/python m29-photo-practice.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">partial upload: 400
+valid upload: 201 version=1
+identical upload: 200
+changed upload identity: 409
+post before variant: 404
+image worker: (&#x27;prepared&#x27;, (160, 90))
+repeated image worker: (&#x27;duplicate&#x27;, (160, 90))
+interrupted publication: 503
+reserved but absent post image: 404
+publication retry: 201
+post retry: 200
+before feed worker: p4,p3 source fallback
+feed worker exit=23 references=0 through=0
+feed recovery writes: 4
+feed repeat writes: 0
+first page: p4,p3 boundary=4
+image before withdrawal: 200 bytes=3576
+same snapshot after p1 withdrawal: p2
+warm image after withdrawal: 404
+owner still reads private image: 200
+current media withdrawal: 404
+stored posts=4 bindings=4 binding_json_bytes=73
+source_images=2 source_bytes=1116 variants=2
+after reopen feed: p4,p3
+after reopen private image: 404
+after reopen public image: 200
+unavailable media authority: 503
+unavailable post authority: 503</code></pre>
+</figure>
+<p>The four posts have four associations. Their 73-byte compact JSON measurement includes only post ID, author, version and width; it excludes retained intent, database pages, indexes and receipts. The output&#x27;s image sizes are payload measurements, not allocated storage or a service capacity result.</p>
+<p>Two refusals matter for different reasons. After failed publication, a reserved association cannot expose a missing post. After withdrawal, a warm image cannot override current permission. Reopening preserves public availability and private refusal, while either unavailable authority produces 503. This verifies selected local recovery paths, not power-loss survival or production availability.</p>
+<p>To close the interview, choose the largest unresolved tradeoff and propose a test. For upload recovery, fail the receipt after committing the source image and inspect the retry&#x27;s new version. For delivery, replace current checks with a five-minute grant and describe exactly what a privacy change would mean during those five minutes. The answer should state which product promise changes, who owns recovery and what observation would disprove the design.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="zero-downtime-database-migration-case-study.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: a database migration</div></a>
+          <a class="nav-card" href="case-instagram-early-architecture.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Case: Instagram&#x27;s first architecture</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

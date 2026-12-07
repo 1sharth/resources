@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a URL shortener at scale — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="url-shortener-at-scale" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>15 Service and data designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~10 min read · 2076 words</span>
+            <span class="meta-pill">3 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a URL shortener at scale</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">design</span><span class="tag-chip">caching</span><span class="tag-chip">url-shortener</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A URL shortener can reuse the destination of a popular link instead of looking it up in the database for every request. A shared cache makes that copy available to several application instances. The database still owns the link and, in our product, records every accepted redirect before it is sent.</p>
+<p>That last requirement changes what a cache hit can save. It avoids a mapping lookup, but it does not remove the database from the response path.</p>
+<p>We&#x27;ll build on the <a href="url-shortener-system-design.html">one-machine shortener</a> to:</p>
+<ul><li>share mapping copies across replaceable applications;</li><li>compare actual source queries and event writes with and without the cache;</li><li>handle cold caches, failed writes and requests arriving during creation.</li></ul>
+<p>This is a proposed design, followed by a small local HTTP experiment. The experiment checks request behavior and operation counts. It is not a deployment of the proposed Postgres service or a capacity benchmark.</p>
+<h2>Preserve the product before adding components</h2>
+<p>Approved accounts create links; anyone can follow them. Generated codes are case-sensitive and never silently reassigned. Destinations are immutable, mappings live for at least five years, and there is no custom-alias, edit or early-expiry endpoint.</p>
+<p>A successful redirect returns <code>302</code>, <code>Location</code> and <code>Cache-Control: no-store</code>, after committing its request event. Those events count accepted requests reaching the application, including bots and retries. They do not count unique people or prove that a destination page loaded. Reporting may happen later.</p>
+<p>The <a href="rate-limiting-and-abuse-prevention-case-study.html">admission design</a> still decides which work may begin. Moving a request to another application must not reset a creator&#x27;s shared quota or change its retained creation receipt.</p>
+<p>The chosen workload remains 100 million redirects and one million creations per day. A tenfold peak gives about 11,574 redirects per second; five years of 365 days gives 1.825 billion mappings. These are planning inputs, not observed capacity. The five-year rule is for mappings; choose event retention separately before sizing the event history.</p>
+<p>The earlier SQL experiment fell behind at 46,296 offered transactions per second with four clients. It combined lookup, event insert and commit, excluding HTTP. It did not identify the bottleneck. Caching is a candidate for removing repeated reads, and we must measure the complete request again.</p>
+<h2>Share copies, keep one durable owner</h2>
+<p>A load balancer sends new work to an eligible application instance. Each instance runs the same handler and product rules. Both use Postgres for mappings, receipts, quota state and request events, so replacing an application does not erase those records.</p>
+<p>The shared Redis cache holds only copied mappings. A handler checks it first. On a miss, the handler queries Postgres and fills the copy. This is <a href="caching-layers.html">cache-aside</a>, with a cache that both instances can use.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 325.0" role="img" aria-label="Shared mapping copies across two applications">
+  <defs>
+    <marker id="urlshortener-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="urlshortener-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M156.1 52.2 L156.1 62.3 L156.1 75.4 L156.1 87.1 L156.1 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><path d="M139.9 134.8 L129.0 146.2 L114.2 161.5 L101.9 174.2 L94.2 182.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><path d="M172.3 134.8 L183.2 146.2 L197.9 161.5 L210.3 174.2 L218.0 182.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><path d="M78.9 218.2 L79.4 228.2 L80.0 241.2 L80.6 253.2 L81.1 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><path d="M206.6 216.4 L183.6 229.2 L150.4 247.8 L124.1 262.5 L114.4 267.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><path d="M105.6 216.4 L129.5 229.8 L164.4 249.2 L191.2 264.2 L201.0 269.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><path d="M233.3 218.2 L232.8 228.2 L232.2 241.2 L231.6 253.2 L231.1 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><rect x="110.1" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="156.1" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Visitor</text><rect x="94.0" y="99.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="156.1" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Load balancer</text><rect x="16.0" y="182.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="78.1" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Application A</text><rect x="172.0" y="182.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="234.1" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Application B</text><path d="M20.0 271.0 L20.0 303.0 A62.1 6.0 0 0 0 144.2 303.0 L144.2 271.0 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="82.1" cy="271.0" rx="62.1" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="82.1" y="294.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Mapping cache</text><path d="M184.1 271.0 L184.1 303.0 A46.0 6.0 0 0 0 276.1 303.0 L276.1 271.0 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="230.1" cy="271.0" rx="46.0" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="230.1" y="294.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Postgres</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Shared mapping copies across two applications</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The cache arrows carry mapping reads and fills. The Postgres arrows carry source lookups on misses and an event write for every accepted redirect. Creation also uses Postgres; it is not shown on this redirect-focused view.</p>
+<p>For example, A can load <code>T7qP2mA</code> and fill its mapping. A later request reaching B can reuse that copy. B still performs its own admission and records its own event before replying.</p>
+<p>Extra instances give the load balancer somewhere else to send new work when one application is replaced. In-flight requests can still fail, and the load balancer and database remain required dependencies. This diagram alone establishes no machine-failure or failover guarantee.</p>
+<h2>Cache the fields the handler needs</h2>
+<p>The cached value needs the destination <em>and</em> the stable link id used by the event table. Caching only the URL would force another lookup to find that id. Copying every column would unnecessarily tie the cache format to the full database row.</p>
+<p>Use a versioned key namespace while preserving code case. This is the actual value in the local experiment; link id <code>2</code> belongs to its private two-row fixture, not the earlier million-row database.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json · shortener:mapping:v1:T7qP2mA</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="shortener:mapping:v1:T7qP2mA" tabindex="0"><code class="language-json">{
+  &quot;schema&quot;: 1,
+  &quot;link_id&quot;: 2,
+  &quot;target_url&quot;: &quot;https://example.com/another-article&quot;
+}</code></pre>
+</figure>
+<p>Keep authoritative state outside the eviction pool:</p>
+<div class="table-wrap"><table><thead><tr><th>State</th><th>Owner</th><th>If it disappears</th></tr></thead><tbody><tr><td>Copied link id and destination</td><td>Redis</td><td>Reload through bounded source lookup</td></tr><tr><td>Link and creation receipt</td><td>Postgres</td><td>Creation identity or the destination may be lost</td></tr><tr><td>Quota history</td><td>Postgres</td><td>The account could gain unintended allowance</td></tr><tr><td>Accepted-request event</td><td>Postgres</td><td>The redirect&#x27;s recording promise is broken</td></tr></tbody></table></div>
+<p>Decode and validate a cache hit before using it. The fixture checks field types, schema version, a positive id, an HTTP(S) prefix and absence of header newlines. That is a narrow copied-record check, not a complete URL-safety policy or proof against a malicious cache writer.</p>
+<p>An unusable value follows the bounded source path, like a miss. An unavailable cache is a separate diagnostic outcome. Neither proves that the code is absent: only an authoritative missing mapping justifies <code>404</code>. Required-state failure returns <code>503</code> without <code>Location</code>.</p>
+<p>The <a href="distributed-cache-design.html">shared-cache lesson</a> gives these results distinct meanings. Keep the interface returning a mapping, rather than a ready-made HTTP response, so the handler still owns admission and event recording.</p>
+<h2>Choose the copy&#x27;s cost and lifetime</h2>
+<p>A local map avoids a network call, but every application warms its own copy. A shared cache lets B reuse A&#x27;s fill and survives either application&#x27;s restart. It adds a service call and a failure path of its own.</p>
+<p>Choose the shared cache for this candidate. If measured service-call cost outweighs sharing, or duplicating the working set is cheap, a local cache may fit better. Do not add both layers before measuring the benefit of the extra policy and warming behavior.</p>
+<p>Bound memory using measured value sizes and overhead, not only a count of links: URLs have different lengths. Redis&#x27;s <code>maxmemory</code> controls the dataset&#x27;s eviction budget, not every byte the process can consume. Leave headroom for other memory use, including replication or persistence buffers when enabled.</p>
+<p>Compare <a href="cache-eviction-policies.html">eviction policies</a> on the actual request distribution. The policy name does not predict the hit rate. Expiry and eviction both discard copies, but their jobs differ: one makes an old entry ineligible, while the other recovers space under pressure.</p>
+<p>A TTL can retire unused copies and old formats. There is no destination-edit freshness deadline in this product, because destinations cannot change. If we add unsafe-link disabling, we must separately define how a cached positive observes that decision. Immutability of the URL would not make a stale permission safe.</p>
+<h2>Compare the work, request by request</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/shortener-cache-demo.py" target="_blank" rel="noopener noreferrer">shortener cache experiment</a> and put <code>redis-server</code> on your executable path. It creates private SQLite mapping/event tables, two loopback HTTP servers in one Python process, and a private Redis process using a temporary Unix socket. It does not connect to an existing cache.</p>
+<p>Replay these six requests, alternating A and B:</p>
+<p><code>T7qP2mA, 00f4240, T7qP2mA, 00f4240, T7qP2mA, T7qP2mA</code></p>
+<p>Both modes begin with the same mappings and no events. Bypass skips Redis; cache mode starts empty and fills positive lookups. The client counts HTTP responses without following their destinations. <code>committed_events</code> is read back through a separate database connection.</p>
+<p>These results were verified on 18 September 2026 with Python 3.14.6, SQLite 3.53.4 and Redis 8.4.0. The last two modes inject failures, which we&#x27;ll follow next.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 shortener-cache-demo.py --summary</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">bypass
+  requests=6 mapping_selects=6 cache_hits=0
+  committed_events=6 responses_302=6 responses_503=0
+cache
+  requests=6 mapping_selects=2 cache_hits=4
+  committed_events=6 responses_302=6 responses_503=0
+warm hit, event failure
+  requests=1 mapping_selects=0 cache_hits=1
+  committed_events=0 responses_302=0 responses_503=1
+cache down, local fallback cap
+  requests=2 mapping_selects=1 cache_hits=0
+  committed_events=1 responses_302=1 responses_503=1</code></pre>
+</figure>
+<p>The first occurrence of each code needs a source query. The other four reuse its copy, including across applications. Four mapping SELECTs disappear; all six event commits remain. This says nothing about a production hit fraction or speedup.</p>
+<p>The fixture uses SQLite rollback journaling with <code>synchronous=EXTRA</code>. It observes commit acknowledgements and retained rows, without cutting power or testing storage recovery. Redis persistence is disabled because its data is disposable.</p>
+<p>The replay does not implement cache expiry/eviction, shared creation quotas, a load balancer or the proposed Postgres owner. It does not measure concurrent creation, remote latency or the full retained dataset. Keep those limits when using the result to choose the next experiment.</p>
+<h2>A warm hit can still fail</h2>
+<p>After a hit, the handler knows where to send the visitor. But sending <code>302</code> before saving the event would let a crash lose a record the product promised to retain. The database write therefore stays on the awaited path.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Cached URL lookup blocked or degraded by failed required event sink">
+  <defs>
+    <marker id="sh2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="sh2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="sh2-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">URL Cache Hit</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">target URL resolved</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Required Event Sink</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">write failed -&gt; fail closed?</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--status-warn)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#sh2-warn)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--status-warn)" font-family="var(--font-mono)" font-size="10.5">decouple or fail policy</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Define explicitly whether billing/audit logging fails open or blocks redirect emission.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Cache hit redirect vs mandatory audit/analytics sink</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>In the failure mode, Redis supplies a warm mapping, then the fixture deliberately violates an event column&#x27;s required-value constraint. The handler rolls back the failed insertion and returns <code>503</code> without <code>Location</code>. The client receives no redirect, despite the successful cache hit.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 1002.0 602.0" role="img" aria-label="A cache hit with two possible event outcomes">
+  <defs>
+    <marker id="urlshortener-m-3-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="urlshortener-m-3-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <rect x="16.0" y="250.0" width="970.0" height="272.0" rx="4" fill="var(--bg-canvas)" fill-opacity="0.45" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="4 3"/><text x="26.0" y="265.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11" font-weight="500">alt Commit acknowledged</text><line x1="16.0" y1="362.0" x2="986.0" y2="362.0" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="3 3"/><text x="26.0" y="377.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">else Injected insert failure</text><line x1="99.0" y1="54.0" x2="99.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="41.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="99.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Visitor</text><rect x="41.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="99.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Visitor</text><line x1="233.0" y1="54.0" x2="233.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="175.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Application</text><rect x="175.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Application</text><line x1="367.0" y1="54.0" x2="367.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="309.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="367.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache</text><rect x="309.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="367.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Cache</text><line x1="501.0" y1="54.0" x2="501.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="443.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="501.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Database</text><rect x="443.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="501.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Database</text><line x1="635.0" y1="54.0" x2="635.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="577.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="635.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C-</text><rect x="577.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="635.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C-</text><line x1="769.0" y1="54.0" x2="769.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="711.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="769.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><rect x="711.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="769.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><line x1="903.0" y1="54.0" x2="903.0" y2="548.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="845.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="903.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><rect x="845.0" y="548.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="903.0" y="569.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><text x="166.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">GET /T7qP2mA</text><line x1="102.0" y1="102.0" x2="229.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="300.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Get copied mapping</text><line x1="236.0" y1="144.0" x2="363.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="434.0" y="177.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Link id and destination</text><line x1="632.0" y1="186.0" x2="237.0" y2="186.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="367.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Insert event and commit</text><line x1="236.0" y1="228.0" x2="497.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="501.0" y="289.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Committed</text><line x1="766.0" y1="298.0" x2="237.0" y2="298.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="501.0" y="331.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">302, Location, no-store</text><line x1="900.0" y1="340.0" x2="103.0" y2="340.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="501.0" y="401.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Constraint error</text><line x1="766.0" y1="410.0" x2="237.0" y2="410.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="367.0" y="443.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Roll back</text><line x1="236.0" y1="452.0" x2="497.0" y2="452.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="501.0" y="485.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">503, no Location</text><line x1="900.0" y1="494.0" x2="103.0" y2="494.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A cache hit with two possible event outcomes</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>This diagram shows alternatives for one request, not two responses to the same request. The surrounding fixture runs exercise both outcomes. Connection setup, durations and the destination-page request are omitted.</p>
+<p>An acknowledgement can also disappear <em>after</em> the database commits. That uncertainty can leave an event even though the client receives an error; a retry may record another. The promise is that successful redirects have records, not exactly one event per human action.</p>
+<h2>Bound the work when the cache cannot help</h2>
+<p>On a cold cache, several handlers can miss the same code together. Within an application, <a href="cache-concurrency-control.html">share one pending source lookup</a> so they wait for the same mapping result. Each handler still records its own event. Sharing one event row would merge distinct accepted requests.</p>
+<p>Separate event rows may share a batched commit, provided every waiting handler receives confirmation before replying. Sharing the source result and batching distinct writes are different operations.</p>
+<p>Local coordination does not stop A and B from loading the same missing code independently. Accept that bounded duplication initially. A cross-machine lock needs an ownership and failure protocol; the sequential replay does not test one.</p>
+<p>A failed cache can send much more traffic to Postgres. Put a deadline on cache calls and enforce a <a href="cache-availability-and-database-fallback.html">fallback-work bound</a> before issuing source queries. A circuit breaker can stop repeated calls to Redis, but it cannot make unlimited database fallback safe.</p>
+<p>The final replay stops its private Redis process. A chosen one-request fallback cap on A admits the first request. An explicit event gate holds that request while another reaches A and is refused. Releasing the gate lets the first query the source, commit its event and return <code>302</code>.</p>
+<p>This tests real overlap without pretending a sleep duration measures performance. B has a separate cap, so adding applications can multiply fallback pressure. Budget the combined population and keep a downstream work bound; one semaphore per process is not a global database limit.</p>
+<p>The corrected fixture also returns <code>503</code> if its source lookup fails, releases the permit, and can serve a later request after recovery. It does not turn a source error into a missing-code <code>404</code> or leak a destination in a refused response.</p>
+<h2>Make creation and the first read agree</h2>
+<p>Commit a new mapping and its idempotency receipt before touching disposable cache state. Choose lazy filling: the first redirect queries the source and fills Redis. Prefilling after commit can save that read, but a failed prefill cannot undo creation or change its retained result.</p>
+<p>Do not cache missing codes initially. A reader can observe absence just before a creator commits. If that absence is cached, a later request can receive an outdated <code>404</code> even though the source has the link. Positive immutable copies avoid this extra invalidation protocol.</p>
+<p>Keep the earlier seven-character random candidates and Postgres unique constraint. Independent application counters would overlap unless some owner reserved disjoint ranges. A collision retries allocation; it never overwrites an existing destination.</p>
+<p>An asynchronous read replica can lag a committed creation. Moving misses there could therefore produce the same first-read problem as a stale cached absence. Keep misses on the authoritative database until the <a href="replication.html">replication design</a> supplies an explicit visibility and recovery policy.</p>
+<h2>Keep the edge within the same agreement</h2>
+<p>A CDN can serve versioned scripts, stylesheets and images for the creation interface. Those files can be reused independently of who follows a short link.</p>
+<p>A cached <em>redirect response</em> is different: serving it at the edge could bypass our event write. Keep <code>Cache-Control: no-store</code> on redirect responses and record the event in Postgres before replying. The application mapping cache does not cache the entire HTTP response.</p>
+<p>An edge that durably records every accepted redirect before sending it could move that responsibility. It would need an acknowledgement, retention and failure contract. Ordinary access logs or an unawaited analytics call do not establish it.</p>
+<h2>The next measurement</h2>
+<p>Run the complete HTTP service at the chosen peak, with creation and reporting active. Compare bypass and caching on the same request distribution and retained working set. Count useful completions and refusals alongside latency, source queries, cache outcomes and event-commit waits.</p>
+<p>If mapping reads fall but event waiting dominates, a bigger cache will not remove that write. Investigate the durable path. Repeat with a cold cache, an unavailable cache and an application restart; test machine and disk loss separately before promising recovery behavior.</p>
+<p>The six-request experiment gives us one firm result: sharing mapping copies removed four source reads while preserving all six event commits. The next test must establish whether that saved work matters at the intended workload.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="rate-limiting-and-abuse-prevention-case-study.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: rate limiting and abuse prevention</div></a>
+          <a class="nav-card" href="ecommerce-product-listing-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a product listing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Consistent-hashing load balancing — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="consistent-hashing-load-balancing" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>02 APIs, services and protocols</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 678 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/consistent-hashing-ring.html" style="text-decoration:none">Build: Consistent Hashing Ring ↗</a>
+          </div>
+          <h1>Consistent-hashing load balancing</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">load-balancing</span><span class="tag-chip">hashing</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A request reaches a healthy application, but the useful cached answer is in another application&#x27;s memory. Sending the next identical request somewhere else repeats work that a stable destination might share. The router can choose by a request key when that locality is worth preserving.</p>
+<p>This is <strong>affinity</strong>: requests sharing a key return to the same destination while the routing configuration stays unchanged. It can help with caches, tenant or session state, and services that divide in-memory work by key. For stateless work without useful locality, ordinary request balancing is usually simpler.</p>
+<h2>Keeping assignments stable</h2>
+<p>A simple rule such as <code>hash(key) % serverCount</code> changes many assignments when the count changes. Consistent hashing instead places server positions in a fixed hash space, often drawn as a ring.</p>
+<p>Hash the request key, find the first server position at or after it, and wrap to the beginning if necessary. Adding a position takes over only the preceding interval. Removing one passes that interval to the next surviving position. The later <a href="consistent-hashing.html">consistent hashing lesson</a> develops the algorithm; here we use it to route requests.</p>
+<p>A physical server normally receives several positions, called <strong>virtual nodes</strong>. This spreads its responsibility across several smaller intervals and can improve balance. Virtual nodes are positions, not extra machines or replicated copies of data.</p>
+<p>Nginx&#x27;s <code>hash ... consistent</code> and Envoy&#x27;s ring-hash policy provide versions of this idea. Their configuration and failure behavior matter; our small replay below is not an implementation of either proxy.</p>
+<h2>Choose the key from the work</h2>
+<p>Suppose concurrent requests for one product page can share a database fetch. Routing by a fresh request ID scatters them. Routing by product ID lets them meet at one application, where <a href="cache-concurrency-control.html">a shared in-progress loader</a> can combine the work.</p>
+<p>The routing key and cache key need not be identical. Two callers viewing the same product may have different permissions, filters or prices. They can reach the same app while still requiring separate cached answers. Stable routing is not permission to share private data.</p>
+<p>Use a bounded key whose meaning the service verifies. Letting callers choose arbitrary routing input can let them concentrate work deliberately. Account affinity can also concentrate legitimate traffic when one customer is much busier than the rest.</p>
+<h2>Removing a destination</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m08-ring-replay.ts" target="_blank" rel="noopener noreferrer">runnable ring replay</a> starts with A, B and C, adds D, then removes C. Each physical node has 20 positions. These five selected keys make the removal easy to inspect:</p>
+<div class="table-wrap"><table><thead><tr><th>Request key</th><th>Before C is removed</th><th>After C is removed</th><th>Consequence</th></tr></thead><tbody><tr><td><code>user:1</code></td><td>C</td><td>D</td><td>D may lack C&#x27;s cached copy</td></tr><tr><td><code>user:2</code></td><td>C</td><td>D</td><td>D may lack C&#x27;s pending loader</td></tr><tr><td><code>cart:1</code></td><td>D</td><td>D</td><td>Assignment unchanged</td></tr><tr><td><code>feed:9</code></td><td>A</td><td>A</td><td>Assignment unchanged</td></tr><tr><td><code>photo:77</code></td><td>D</td><td>D</td><td>Assignment unchanged</td></tr></tbody></table></div>
+<p><em>Reproduced with Node 24.11.0 and tsx on September 17, 2026. Two of these five keys move; this tiny chosen sample does not estimate fleet-wide balance.</em></p>
+<p>The replay computes assignments only. It sends no requests and copies no state. A missing cache entry on D can be refetched, subject to a limit on how much cold-cache work the source can handle. A loader already running on C does not automatically move or stop.</p>
+<p>If C owns authoritative records, a new assignment cannot make those records appear on D. That needs a migration or replication protocol, including who may accept writes during the transition. <a href="partition-manager-and-map-table.html">Partition ownership</a> handles that separate problem.</p>
+<h2>Fewer moved keys is not balanced work</h2>
+<p>If one key receives half the requests, all of those requests still select one owner. Adding virtual nodes cannot divide that single key&#x27;s traffic. Replicating reads, splitting the work or limiting a hot caller may help, depending on what state must remain together.</p>
+<p>Membership also has to converge. Two routers with different eligible-node lists can send the same key to different apps even with identical hash functions. Record the membership version when diagnosing unexpected moves. For authoritative writes, the storage protocol must reject stale ownership decisions rather than trusting the router alone.</p>
+<p>Finally, health policy affects locality. A node repeatedly leaving and rejoining can trigger repeated cache fills elsewhere. Watch request cost, cache misses and source load as well as key counts. A ring can preserve most assignments while the moved work overwhelms the surviving servers.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="load-balancers.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Load balancers</div></a>
+          <a class="nav-card" href="event-contracts.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Event contracts</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

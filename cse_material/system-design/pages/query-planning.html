@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Query planning — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="query-planning" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>03 Data modeling and SQL</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 750 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Query planning</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">relational-databases</span><span class="tag-chip">query-planning</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Query planning chooses how a database will produce a SQL result: where to read, when to filter, how to join, and whether to sort or reuse an existing order. An index adds an option. It does not make that option the cheapest for every request.</p>
+<p>We will read a small PostgreSQL plan, correct a bad row estimate, then look for repeated work and memory pressure. The goal is to explain why a query does its work before changing indexes or settings.</p>
+<h2>Read the plan from its inputs</h2>
+<p>A plan is a tree of operations. Scans feed rows into joins, sorts or aggregates, which pass their results upward. A filter that can run early may reduce later work; an index condition can also reduce which entries the scan visits. A late filter cannot recover work already spent assembling rejected rows.</p>
+<p><code>EXPLAIN</code> shows the chosen plan. <code>EXPLAIN ANALYZE</code> executes it and reports what happened. For a write, that means the write actually runs. Use a test database; rolling back table changes does not undo every possible function side effect or sequence allocation.</p>
+<p>Start with these questions:</p>
+<div class="table-wrap"><table><thead><tr><th>Evidence</th><th>Question to ask</th></tr></thead><tbody><tr><td>Estimated versus actual rows</td><td>Did the plan expect the right input size?</td></tr><tr><td>Rows removed by a filter</td><td>How much inspected data was discarded?</td></tr><tr><td><code>loops</code></td><td>How often did this operation repeat?</td></tr><tr><td>Sort method, hash batches and temporary I/O</td><td>Did intermediate work exceed available memory?</td></tr></tbody></table></div>
+<p>Planner costs are comparison units, not milliseconds. A node&#x27;s <code>rows</code> describes its output, not necessarily everything it inspected. Read its children and filter details before deciding that a small result was cheap.</p>
+<h2>Refresh a stale estimate</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m07-postgres.py" target="_blank" rel="noopener noreferrer">PostgreSQL replay</a> creates 1,000 rows with flag <code>old</code>, collects statistics, then changes 900 flags to <code>sale</code>. Automatic maintenance is disabled only on this disposable table so statistics stay stale until the explicit <code>ANALYZE</code>.</p>
+<p>With Python, <code>psql</code> and the standard <code>PGHOST</code>, <code>PGPORT</code>, <code>PGUSER</code> and <code>PGDATABASE</code> settings for a test database, run <code>python3 m07-postgres.py planning</code>. It creates and drops a private schema. PostgreSQL 16.10 reproduced the following counts on September 17.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · same request before and after ANALYZE</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="same request before and after ANALYZE" tabindex="0"><code class="language-sql">SELECT id FROM skew WHERE flag=&#x27;sale&#x27;;</code></pre>
+</figure>
+<div class="table-wrap"><table><thead><tr><th>Plan observation</th><th>Before statistics refresh</th><th>After statistics refresh</th></tr></thead><tbody><tr><td>Chosen scan</td><td>Sequential</td><td>Sequential</td></tr><tr><td>Estimated matching rows</td><td>1</td><td>900</td></tr><tr><td>Actual matching rows</td><td>900</td><td>900</td></tr><tr><td>Rows rejected</td><td>100</td><td>100</td></tr></tbody></table></div>
+<p>The estimate improved; the scan did not change. This experiment demonstrates a repaired assumption, not a latency improvement. If another operation runs once per matching row, however, estimating one input instead of 900 could lead to an expensive surrounding plan.</p>
+<p>Statistics summarize the distribution rather than recording every possible query answer. After a bulk change, check whether they are current. If two filtered columns are related, PostgreSQL&#x27;s extended statistics can describe selected relationships that ordinary per-column statistics miss. Collect those deliberately; more statistics have collection and planning costs.</p>
+<h2>Count repeated work</h2>
+<p>The replay also creates <code>wanted</code> with IDs 1, 2 and 3. It runs this query and extracts the plan fields shown below:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · one lookup per wanted ID</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="one lookup per wanted ID" tabindex="0"><code class="language-sql">SELECT id,
+       (SELECT flag FROM skew WHERE skew.id=wanted.id)
+FROM wanted;</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">Seq Scan | estimated=3 actual=3 loops=1
+  Index Scan skew_pkey | estimated=1 actual=1 loops=3</code></pre>
+</figure>
+<p>Its inner primary-key scan reports <code>actual=1 loops=3</code>: one returned row per execution, three executions. Looking only at <code>actual=1</code> would miss the repeated lookup. Reported averages can be rounded when iterations differ.</p>
+<p>Join selection follows a similar tradeoff. A nested loop can work well with a small outer input and cheap inner lookups. A hash join builds a lookup structure, then probes it. A merge join advances through compatible ordered inputs, possibly after sorting. Join order determines which intermediate results those algorithms receive.</p>
+<p>None of the names establishes a good or bad plan by itself. A sequential scan can be sensible when most rows are needed; a nested loop can be wasteful when its supposedly tiny outer input is huge.</p>
+<h2>Follow the memory and ordering costs</h2>
+<p>A compatible index can avoid a separate sort. Otherwise, sorting or hashing a large intermediate result may spill to temporary files. Inspect the actual sort method, hash batch count and buffer details; a spill is evidence of extra work, not proof that globally increasing memory is safe.</p>
+<p>PostgreSQL&#x27;s <code>work_mem</code> applies to individual operations, with a separate multiplier for hash operations. Multiple nodes, sessions and parallel workers can consume memory at once. The total is not one allocation per query.</p>
+<p>Aggregation can likewise use hashing or ordered groups. A parallel plan can divide work among workers and gather results, but coordination and the remaining serial work still cost time. Compare workers actually launched with those planned before attributing a result to the requested parallelism.</p>
+<p>Keep query parameters, data distribution, schema and relevant settings beside a captured plan. Find the first important estimate mismatch, or the first avoidable large intermediate result. Change that cause, then compare the same request again. A faster plan still needs <a href="database-locking-and-isolation.html">correct behavior when transactions overlap</a>.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="b-tree.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">B-tree</div></a>
+          <a class="nav-card" href="database-locking-and-isolation.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Database locking and isolation</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

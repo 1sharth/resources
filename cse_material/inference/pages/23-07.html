@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kubernetes, GPU Scheduling &amp; KServe — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~5 min read · 969 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.07</span>
+          </div>
+          <h1>Kubernetes, GPU Scheduling &amp; KServe</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The autoscaler asks for another replica, but the new Pod remains Pending. The cluster has GPUs, so the operator assumes the scheduler is broken. A usable placement also needs the requested CPU, memory, device type, labels, tolerations and topology constraints to fit together.</p><p class="ie-markdown-paragraph">Build a diagnosis that separates controller intent, schedulable resources, application readiness and traffic eligibility. Your artifact is a placement calculation plus a source-backed ownership map. This lesson does not install a cluster or apply a production manifest.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Desired and usable replicas</h2><p class="ie-markdown-paragraph">A deployment controller creates Pods to pursue its desired state. Scheduling determines where a Pod can fit. The container then needs to start, load assets and pass the application's readiness checks before it becomes useful serving capacity.</p><p class="ie-markdown-paragraph">For the device-plugin GPU path covered here, Kubernetes exposes GPUs as extended resources. GPU requests and limits have specific equality/defaulting rules; the resource count does not by itself choose an H100 or establish device-memory headroom. Inspect node labels and the actual device-sharing configuration.</p><p class="ie-markdown-paragraph">The following inventory is constructed. Each replica requests one full GPU device, and the policy requires separate eligible hosts. Predict whether the fleet can place two replicas despite four GPUs appearing in the total inventory.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>placement.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># placement.py: constructed inventory, one full device per replica</span>
+nodes = [dict(name=<span class="ie-syntax-string">'a'</span>, gpu=<span class="ie-syntax-number">1</span>, cpu=<span class="ie-syntax-number">8</span>, allowed=<span class="ie-syntax-constant">True</span>),
+         dict(name=<span class="ie-syntax-string">'b'</span>, gpu=<span class="ie-syntax-number">1</span>, cpu=<span class="ie-syntax-number">1</span>, allowed=<span class="ie-syntax-constant">True</span>),
+         dict(name=<span class="ie-syntax-string">'c'</span>, gpu=<span class="ie-syntax-number">2</span>, cpu=<span class="ie-syntax-number">8</span>, allowed=<span class="ie-syntax-constant">False</span>)]
+<span class="ie-syntax-keyword">for</span> cpu_need <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">1</span>):
+    eligible = [n[<span class="ie-syntax-string">'name'</span>] <span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> nodes <span class="ie-syntax-keyword">if</span> n[<span class="ie-syntax-string">'gpu'</span>] &gt;= <span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">and</span> n[<span class="ie-syntax-string">'cpu'</span>] &gt;= cpu_need <span class="ie-syntax-keyword">and</span> n[<span class="ie-syntax-string">'allowed'</span>]]
+    print(<span class="ie-syntax-string">'cpu_request'</span>, cpu_need, <span class="ie-syntax-string">'eligible'</span>, eligible, <span class="ie-syntax-string">'two_hosts_possible'</span>, len(eligible) &gt;= <span class="ie-syntax-number">2</span>)
+print(<span class="ie-syntax-string">'rollout_peak_devices'</span>, <span class="ie-syntax-number">2</span> + <span class="ie-syntax-number">1</span>)</code></pre><pre class="ie-code-output">cpu_request 2 eligible ['a'] two_hosts_possible False
+cpu_request 1 eligible ['a', 'b'] two_hosts_possible True
+rollout_peak_devices 3</pre></figure><p class="ie-markdown-paragraph">One node lacks enough allocatable CPU for the first request, and another is excluded by placement policy. Lowering the CPU request changes scheduling eligibility in the arithmetic. It is only a valid operational fix if measured host work can function within that smaller request.</p><p class="ie-markdown-paragraph">A scheduler success also does not prove GPU memory capacity. The earlier package budget still applies after placement. Device sharing and noisy-neighbor behavior require their own measured contract.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Diagnostic evidence</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Observation</th><th>Next boundary to inspect</th><th>Evidence to keep</th></tr></thead><tbody><tr><td>Desired count does not change</td><td>Autoscaler metric and bounds</td><td>Metric timestamp, target and reason</td></tr><tr><td>Desired rises, Pod Pending</td><td>Scheduler constraints and node capacity</td><td>Pod events and requested resources</td></tr><tr><td>Pod running, readiness false</td><td>Assets, engine startup and functional gate</td><td>Startup logs and readiness result</td></tr><tr><td>Ready replica gets no traffic</td><td>Service/gateway selection and router state</td><td>Endpoint eligibility and assignments</td></tr><tr><td>Traffic arrives but misses SLO</td><td>Queue, workload and engine capacity</td><td>Per-request timing and outcomes</td></tr></tbody></table></div><p class="ie-markdown-paragraph">For a learner-owned cluster, inspect the rendered Pod specification and scheduling events before editing the higher-level service object. A controller may inject resources, mounts or scheduling rules. Diagnose the object Kubernetes actually received.</p><p class="ie-markdown-paragraph">A rollout can temporarily need more devices than the steady replica count. Two old replicas plus one warming candidate require three device allocations in this constructed one-device setup. Draining old instances still occupy their resources until termination completes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">KServe controller ownership</h2><p class="ie-markdown-paragraph">KServe v0.16.0 is pinned here at commit <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">5b033a4024429302440b72180472ae2d26b44086</code>. Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">createHPA</code> in the HPA reconciler. Follow the minimum/maximum bounds and the scale target it constructs.</p><p class="ie-markdown-paragraph">The source targets an <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">apps/v1</code> Deployment, populates its metrics and reconciles creation, update or deletion of the HPA. The annotation checks distinguish HPA ownership from an external or disabled autoscaler. Avoid attaching competing controllers to the same replica target without an explicit ownership design.</p><p class="ie-markdown-paragraph">The metric path matters as much as the desired count. Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">getHPAMetrics</code> to see which fields are translated into resource metrics at this pin. Do not assume a GPU utilization metric or engine queue metric exists merely because the workload runs inference.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">LLM serving resources</h2><p class="ie-markdown-paragraph">The parked KServe architecture reference introduces <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">LLMInferenceService</code> as a higher-level LLM serving resource, with model workloads and routing infrastructure. Its controller documentation describes coordination with Gateway API and inference-routing resources. Read that architecture as a separate resource path from the ordinary InferenceService HPA source traced above.</p><p class="ie-markdown-paragraph">The documentation is live, while the code exercise is pinned. Record the installed CRD and controller versions before transferring a field or example into a cluster. Similar names do not establish that both resource paths have identical schema, routing or autoscaling behavior.</p><p class="ie-markdown-paragraph">Use the ownership map to answer which component decides replica count, which places workloads, which gates readiness and which selects a request target. The routing policy remains responsible for workload and cache locality after the scheduler has placed the Pods.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: diagnose capacity</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Keep the original two-CPU request, but make node c eligible. Can the constructed inventory now place two replicas on separate hosts?</li><li class="ie-markdown-paragraph">An HPA is configured by one controller while an external scaler writes the same Deployment's replica count. What information is needed before accepting that setup?</li><li class="ie-markdown-paragraph">A candidate Pod is Running but its model is still warming. Should its GPU be counted as allocated, ready, both or neither?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Yes, nodes a and c meet the stated CPU/device and policy requirements. This only proves the constructed placement predicate. Real scheduling must also account for memory, actual node labels, taints, sharing and any other constraints in the rendered Pod.</p><p class="ie-markdown-paragraph">Identify the single intended owner or an explicit coordination mechanism, then check the installed controller behavior. Otherwise competing writes can oscillate the target or undo a scaling decision. Inspect whether the KServe autoscaler ownership annotation suppresses the HPA as intended.</p><p class="ie-markdown-paragraph">Allocated, while ready remains false until the application's gate succeeds. Count its resources in the budget and exclude it from new-request eligibility. Running describes container execution rather than proven model service.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="23-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Ray Serve LLM</div></a>
+          <a class="nav-card" href="23-08.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Lab — Hold an SLO Under Changing Traffic</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

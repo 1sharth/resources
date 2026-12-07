@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Load Balance Across Replicas — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-01" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 891 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.01</span>
+          </div>
+          <h1>Load Balance Across Replicas</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A second replica is ready, but some users still wait behind long requests on the first. The fleet has spare capacity that the routing decision cannot recover after work has been assigned. Before adding another GPU, examine which requests went where and when.</p><p class="ie-markdown-paragraph">Build a routing comparison with the same arrival trace, resource count and release contract. Keep a row for every offered request, including rejection and incomplete work. The artifact should explain the queue imbalance behind the latency result.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Eligible targets</h2><p class="ie-markdown-paragraph">Start with the placement sheet from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-07.html" data-discover="true">the replica management lesson</a>. Filter instances by requested model/release, readiness and admission capacity before applying a balancing policy. A starting or draining instance is not a destination for new work.</p><p class="ie-markdown-paragraph">A connection-level balancer and a request-level router make different decisions. Reusing an HTTP connection can keep many requests on one backend, depending on the proxy and protocol. Count actual target assignments rather than assuming that equal connection counts mean equal requests.</p><p class="ie-markdown-paragraph">Once a stream has started, moving it generally requires state and protocol support. The conservative baseline keeps that request on its selected engine until completion or cancellation. New arrivals can use another ready replica without migrating existing generation.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A controlled comparison</h2><p class="ie-markdown-paragraph">Round robin rotates across eligible targets. It needs little load information, so it is a useful baseline for similar requests on similar replicas. Unequal service demand or unequal hardware can make the same request count represent very different work.</p><p class="ie-markdown-paragraph">The following executable example uses serial service and simultaneous arrivals. Each integer is a constructed service unit, not Llama latency. Predict both the last completion and the mean completion before running it: those measures can rank a policy differently.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>balance.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># balance.py: constructed serial-service units, simultaneous arrivals</span>
+costs = [<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">2</span>]
+<span class="ie-syntax-keyword">for</span> policy <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'rr'</span>, <span class="ie-syntax-string">'work'</span>):
+    loads, choices, finishes = [<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">0</span>], [], []
+    <span class="ie-syntax-keyword">for</span> i, cost <span class="ie-syntax-keyword">in</span> enumerate(costs):
+        replica = i % <span class="ie-syntax-number">2</span> <span class="ie-syntax-keyword">if</span> policy == <span class="ie-syntax-string">'rr'</span> <span class="ie-syntax-keyword">else</span> min(range(<span class="ie-syntax-number">2</span>), key=<span class="ie-syntax-keyword">lambda</span> r: (loads[r], r))
+        loads[replica] += cost
+        choices.append(replica)
+        finishes.append(loads[replica])
+    print(policy, <span class="ie-syntax-string">'targets'</span>, choices, <span class="ie-syntax-string">'loads'</span>, loads, <span class="ie-syntax-string">'max_finish'</span>, max(finishes), <span class="ie-syntax-string">'mean_finish'</span>, sum(finishes) / len(finishes))</code></pre><pre class="ie-code-output">rr targets [0, 1, 0, 1, 0, 1] loads [12, 12] max_finish 12 mean_finish 9.0
+work targets [0, 1, 1, 1, 0, 0] loads [12, 12] max_finish 12 mean_finish 8.0</pre></figure><p class="ie-markdown-paragraph">Both policies end with equal total loads in this trace. Mean completion falls from nine to eight constructed units. Their earlier completions differ because the work-aware rule changes the order in which short jobs wait behind long jobs. Equal final utilization does not establish equal user experience.</p><p class="ie-markdown-paragraph">The example knows each job's cost exactly. A real router estimates remaining work from request features and observations, and continuous batching changes service rates as the active set changes. Use this example to inspect assignment causality, then test the estimate against an actual workload.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Routing policies</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Policy</th><th>Information used</th><th>A condition that can make it lose</th></tr></thead><tbody><tr><td>Round robin</td><td>Eligible targets and rotating position</td><td>Alternating costs align with one target</td></tr><tr><td>Random selection</td><td>Eligible targets and random draw</td><td>Small bursts have unlucky concentration</td></tr><tr><td>Two random choices</td><td>Load estimates for two candidates</td><td>Estimates are stale or omit expensive work</td></tr><tr><td>Estimated work</td><td>Remaining demand and target capacity</td><td>Model is wrong for the current mix</td></tr></tbody></table></div><p class="ie-markdown-paragraph">In Ray 2.49.2, PowerOfTwoChoicesRequestRouter samples at most two candidates after locality or multiplexing preferences. Candidate selection is only part of routing: the shared router handles availability, queue information and retry/backoff. It does not inspect every replica and choose a global minimum.</p><p class="ie-markdown-paragraph">Use deterministic traces and retained random seeds when comparing stochastic policies. Repeat across seeds before treating an improvement as stable. A single favorable draw can hide a policy that has worse tails.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Measurement boundaries</h2><p class="ie-markdown-paragraph">Record client arrival, router admission, selected instance, backend acceptance, first token and terminal outcome where those boundaries are observable. Router waiting and engine waiting are separate intervals. Avoid subtracting clocks on different hosts without a synchronization strategy.</p><p class="ie-markdown-paragraph">For streaming inference, measure first-token delay and subsequent token delivery separately from total completion time. Preserve the frozen prompt/output contract from earlier benchmarking. Fast errors and truncated outputs must not enter the successful-latency population.</p><p class="ie-markdown-paragraph">Compare fixed replica counts before allowing autoscaling to change the budget. Otherwise a routing improvement might merely be another GPU. Keep per-cohort results alongside the aggregate so long prompts do not disappear behind many short successes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: inspect an assignment</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Replace the cost list with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[8, 2, 8, 2, 8, 2]</code>. Predict both final load vectors before rerunning.</li><li class="ie-markdown-paragraph">One of the two replicas starts draining just before this burst. Which count belongs in the routing denominator?</li><li class="ie-markdown-paragraph">A policy reduces mean completion but increases long-request p95. What additional decision is needed before accepting it?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Round robin ends at <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[24, 6]</code>; the work-aware rule ends at <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[18, 12]</code>. The repeating long/short pattern aligns with round robin's positions. This is a counterexample, not a general proof that cost estimation always wins.</p><p class="ie-markdown-paragraph">Only the ready, compatible, accepting replica is eligible for new arrivals. The draining instance still counts toward allocated resources and may finish older work. Report those populations separately.</p><p class="ie-markdown-paragraph">Compare the changed tail with the declared objective for that cohort, while retaining failures and quality checks. An average improvement is insufficient if the service promise includes the worsened long-request tail.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="22-08.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Project — Productionize Your Optimized Server</div></a>
+          <a class="nav-card" href="23-02.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Queue-Aware Routing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

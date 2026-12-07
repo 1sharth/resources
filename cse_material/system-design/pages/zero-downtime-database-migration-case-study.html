@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a database migration — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="zero-downtime-database-migration-case-study" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>17 Media and operations designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~12 min read · 2580 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a database migration</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">database</span><span class="tag-chip">migration</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A database migration changes the representation that an application depends on. While the copy runs, users may still read and update the same records. The design has to preserve those updates, make partial progress recoverable, and say exactly when returning to the old code stops being possible.</p>
+<p>We&#x27;ll migrate an order service from integer status codes to a named-state read model. Follow an accepted update through four parts of the work:</p>
+<ul><li>Keep old and new application versions compatible.</li><li>Join the initial copy to the changes arriving after it.</li><li>Validate the new answers before moving readers.</li><li>Retire the old path, with a clear recovery plan for what comes next.</li></ul>
+<p>The downloadable lab runs real HTTP requests against one private SQLite database. We&#x27;ll also discuss the additional protocol needed when the target is a separate database. The lab moves read responsibility; it never transfers write authority.</p>
+<h2>Define what must survive the move</h2>
+<p>Ada owns orders <code>o1</code> and <code>o3</code>; Bo owns <code>o2</code>. Their initial states are draft, shipped and paid respectively. These three records are a small fixture, with no payment or shipping side effects behind the names.</p>
+<p>The source stores status 0, 1 or 2. The target stores draft, paid or shipped. Order identity, ownership, deletion state and source version must survive translation unchanged. A new format must not turn a private order into another person&#x27;s readable data.</p>
+<p>Both application versions accept the same update agreement: operation ID, expected source version and desired integer status. Both return the same result shape. A write accepted through new code must still be readable and retryable through old code while that return path is supported.</p>
+<p>Before rollout, inventory every reader and writer: HTTP handlers, workers, imports, scheduled jobs, administrative tools and downstream data consumers. Our fixture has exactly two write adapters. That makes it inspectable; it does not prove that two deployed services cover another product&#x27;s whole writer population.</p>
+<p>The <a href="schema-evolution.html">schema evolution lesson</a> explains additive compatibility. Here the concrete bridge is <code>legacy_orders</code>, a view exposing the columns old code expects, while <code>orders_source</code> remains the canonical table.</p>
+<h2>Keep acceptance separate from copying</h2>
+<p>A successful source update and an updated target are different events. If the source commits and the target call fails, the accepted change must still be recoverable. Sending an unrecorded repair message after the source commit leaves a gap if the process stops before sending it.</p>
+<p>Our source transaction therefore retains the order update, its change record and its operation receipt together. The copy worker can fail independently without losing the information needed to repair the target.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 416.0" role="img" aria-label="Source acceptance and copied reads">
+  <defs>
+    <marker id="zerodowntime-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="zerodowntime-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M142.4 51.4 L131.8 62.8 L117.3 78.1 L105.2 91.0 L97.7 99.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><path d="M173.2 51.4 L183.9 62.8 L198.5 78.3 L210.6 91.3 L218.2 99.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><path d="M91.5 135.2 L97.6 146.0 L105.6 160.2 L112.8 172.8 L118.2 182.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><path d="M214.2 134.0 L199.3 146.2 L178.4 163.3 L161.2 177.4 L152.5 184.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><path d="M230.8 135.3 L222.7 182.3 L200.8 309.0 L200.8 309.0 L200.8 309.0 L195.7 327.3 L190.8 344.9 L187.7 355.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><path d="M129.8 226.4 L129.8 237.0 L129.8 249.9 L129.8 261.4 L129.8 272.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><path d="M140.1 308.8 L146.7 319.6 L155.5 334.0 L163.4 346.8 L169.3 356.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-1-solid)"/><rect x="111.8" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="157.8" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Caller</text><rect x="16.0" y="99.0" width="131.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="81.8" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Write adapters</text><rect x="179.1" y="99.0" width="109.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.8" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Read router</text><path d="M83.8 188.0 L83.8 220.0 A46.0 6.0 0 0 0 175.8 220.0 L175.8 188.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="129.8" cy="188.0" rx="46.0" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="129.8" y="211.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Source</text><path d="M135.8 362.0 L135.8 394.0 A46.0 6.0 0 0 0 227.8 394.0 L227.8 362.0 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="181.8" cy="362.0" rx="46.0" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="181.8" y="385.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Target</text><rect x="75.1" y="273.0" width="109.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="129.8" y="295.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Copy worker</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Source acceptance and copied reads</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The source also governs current access. The read router checks the caller&#x27;s active account, ownership and deletion state, then verifies that a copied record has the expected version and fingerprint.</p>
+<p>These checks use the read transaction&#x27;s snapshot; a later permission change cannot recall a returned body. This design still needs the source for every read. It does not make the target an independent replacement for a failed source.</p>
+<p>The lab&#x27;s old adapter, new adapter and read router are three loopback listeners in one process. Requests open separate database connections. Copying, validation and phase changes use the same SQLite file; the diagram does not imply a distributed transaction.</p>
+<div class="table-wrap"><table><thead><tr><th>Retained record</th><th>What it establishes</th></tr></thead><tbody><tr><td>Source order, keyed by order ID</td><td>Current owner, integer status, version, deletion flag and fingerprint</td></tr><tr><td>Receipt, keyed by actor and operation ID</td><td>Exact update input and its accepted result</td></tr><tr><td>Change, keyed by sequence</td><td>Complete canonical record after an accepted update</td></tr><tr><td>Captured row, keyed by order ID</td><td>Initial-copy input at the snapshot boundary</td></tr><tr><td>Target, keyed by order ID</td><td>Copied body and source version</td></tr><tr><td>Migration state</td><td>Snapshot boundary, copy cursor, tail position and retirement state</td></tr></tbody></table></div>
+<p>Keys are non-null, and foreign keys tie copied/change records to a source order. A separate accepted head records how far source history reached. Deleting the last change row cannot quietly redefine that head and make an incomplete tail look complete.</p>
+<h2>Follow an update that loses its reply</h2>
+<p>Suppose Ada updates <code>o1</code> from base version 2. After checking current permission, the source first looks for the actor/operation receipt. An identical retry recovers the original result; changed input under the same identity returns conflict.</p>
+<p>Only a new operation checks its expected base against the current version. It then advances the order, appends a change and stores the receipt in one transaction. Receipt lookup comes first because the original acceptance may already have advanced the base.</p>
+<p>In the full replay, the new adapter commits version 3 at source position 7, then closes the connection before replying. Ada retries through the old adapter and receives the retained result. Changing the code route has not reversed the accepted data change.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 392.0" role="img" aria-label="Recover an accepted update through old code">
+  <defs>
+    <marker id="zerodowntime-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="zerodowntime-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="338.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Ada</text><rect x="42.0" y="338.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="359.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Ada</text><line x1="266.0" y1="54.0" x2="266.0" y2="338.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Adapters</text><rect x="198.0" y="338.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="359.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Adapters</text><line x1="422.0" y1="54.0" x2="422.0" y2="338.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><rect x="354.0" y="338.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="359.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">New code: update, base 2</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-2-solid)"/><rect x="208.0" y="124.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="140.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit version 3</text><text x="273.0" y="154.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">change 7 + receipt</text><text x="188.0" y="193.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Old code: same request</text><line x1="113.0" y1="202.0" x2="262.0" y2="202.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-2-solid)"/><rect x="208.0" y="224.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="240.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Check permission</text><text x="273.0" y="254.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read receipt</text><text x="266.0" y="293.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">200, accepted at 7</text><line x1="419.0" y1="302.0" x2="114.0" y2="302.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#zerodowntime-m-2-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Recover an accepted update through old code</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>The adapter lane combines two compatible code versions to keep the request sequence readable. The shared source transaction, not either adapter&#x27;s memory, retains the result. This is the compatibility requirement in the <a href="deployment-and-migration-safety.html">deployment lesson</a>.</p>
+<p>The exposed API stays small:</p>
+<div class="table-wrap"><table><thead><tr><th>Interface</th><th>Meaning</th></tr></thead><tbody><tr><td>Adapter <code>POST /orders/o1</code></td><td>Operation, base and status; 201 for a new committed update, 200 for an identical retry, 409 for changed input or stale base</td></tr><tr><td>Adapter <code>GET /orders/o1</code></td><td>Compatible source-body read while that route is retained</td></tr><tr><td>Router <code>GET /orders/o1</code></td><td>Old body, verified target body or permitted fallback; refuses an unusable target when no fallback remains</td></tr><tr><td>Adapter <code>GET /ready</code></td><td>Admission is open; does not prove a representative order request works</td></tr></tbody></table></div>
+<p>The same order routes exist for <code>o2</code> and <code>o3</code>. Fake credentials bind the caller before parsing an update; an actor field cannot impersonate another owner. The read router rejects writes. The download also bounds request bodies and rejects ambiguous HTTP framing and duplicate JSON fields.</p>
+<h2>Join the snapshot and the continuing stream</h2>
+<p>The initial copy needs a stable input. Expansion captures all three canonical records and source position 3 in one transaction. The tail starts <em>after</em> position 3 because the snapshot already includes everything through that boundary.</p>
+<p>Two cursors describe different work. The backfill cursor is the last captured order ID processed. The tail checkpoint is the last contiguous change applied after the snapshot. A tail checkpoint of 3 at startup says nothing about how many captured rows have reached the target.</p>
+<p>Both paths apply source versions using the same rule:</p>
+<div class="table-wrap"><table><thead><tr><th>Incoming record</th><th>Target action</th></tr></thead><tbody><tr><td>Higher version</td><td>Replace the copied body</td></tr><tr><td>Lower version</td><td>Keep the newer body</td></tr><tr><td>Equal version, same body</td><td>Treat as repeated delivery</td></tr><tr><td>Equal version, different body</td><td>Refuse the conflicting meaning</td></tr></tbody></table></div>
+<p>If an old snapshot says draft at version 1 but a later change already installed paid at version 2, the snapshot cannot restore draft. The <a href="database-migration-safety.html">migration fundamentals</a> execute exactly that ordering. A worker timestamp cannot substitute for a source-assigned version.</p>
+<p>The full replay instead interrupts a tail transaction after two writes arrive. Neither its copied effects nor its checkpoint survive the failed transaction. Initial copying finishes, then a reopened worker applies the two retained changes. A second tail pass applies zero.</p>
+<p>For a separate target database, put target changes and their checkpoint in a target transaction, then acknowledge consumption. A failure before acknowledgement may repeat committed input, so repeat handling still matters. Do not advance a source-side cursor before the target has durably accepted its effects.</p>
+<p>Database change capture can supply the input instead of application-written change rows. PostgreSQL logical decoding documents a snapshot aligned with a change stream, possible repeated delivery after recovery, and retained-log resource costs. It still leaves the consumer responsible for correct translation, replay and progress handling.</p>
+<h2>Give the copy a resource budget</h2>
+<p>The three-row lab deliberately prioritizes inspectability. Expansion captures its entire source in one write transaction, backfill processes at most three rows per call, and tail processing consumes all retained changes in one transaction. Those choices are unsuitable defaults for a large live table.</p>
+<p>For our larger design, divide work into bounded key ranges and retain each range&#x27;s cursor, owner and outcome. Copy related records from a coherent source view. A failed range remains visible until repaired; it must not disappear inside an overall percentage.</p>
+<p>Budget initial-copy work separately from ongoing changes. As an invented sizing example, 12 million rows at a sustained 2,000 rows/s require 6,000 seconds, or 100 minutes, before validation and pauses. This rate must be measured under concurrent product traffic; it is not a benchmark of the lab.</p>
+<p>If changes arrive at 400/s and a paused tail accumulates ten minutes of work, it has 240,000 changes pending. At 1,000 applied changes/s, ongoing arrivals leave 600/s for catch-up: another 400 seconds. At or below 400/s, that backlog does not shrink.</p>
+<p>Watch product latency/errors, database lock waits, replication delay where applicable, and remaining log/storage capacity. Reduce copy work or pause it when the agreed service budget is exceeded. Retain enough input for the pause and recovery; a resume cursor is useless after its required changes have been deleted.</p>
+<p>GitHub&#x27;s gh-ost documentation provides a concrete operational comparison: throttling responds to load or replication lag, and pausing still depends on retaining the binary log needed to resume. Our proposed controller needs equivalent explicit limits; the Python fixture implements no rate controller.</p>
+<h2>Validate answers at a known boundary</h2>
+<p>Matching row counts can hide a wrong state or owner. The local validator compares all canonical records, checks their fingerprints and target metadata, requires the snapshot cursor to be complete, and requires the tail to reach the source head.</p>
+<p>Canonical means the fields have one agreed representation: ID, owner, named state, version and deletion flag, encoded as sorted compact JSON. SHA-256 is an integrity fingerprint under its collision assumption. It does not authorize access or decide whether the business translation is correct.</p>
+<p>The replay changes a target state without changing its row count. Switching reads refuses with <code>validation_mismatch</code>. Repair rebuilds the target from a fresh source snapshot and resets the copy boundaries together; it does not invent a higher version to make corrupt data win.</p>
+<p>At source position 5, the compared array occupies 213 UTF-8 bytes; at position 8 it occupies 211. These are exact payload counts, excluding indexes, database pages, receipts and retained snapshot copies. They are not storage-capacity estimates.</p>
+<p>At scale, compare declared key ranges at compatible boundaries, then inspect mismatches. Test translation against known business cases independently: if copy and comparison share the same incorrect mapping, agreement can certify the same mistake twice. Include ownership, deletion and records nobody has recently read.</p>
+<p>Also exercise the target queries and indexes. Correct values do not establish acceptable query latency, and an “online” DDL operation can still wait for locks. The <a href="online-indexing.html">online indexing lesson</a> covers database-specific build and validity checks; our SQLite capture establishes no PostgreSQL or MySQL DDL timing.</p>
+<h2>Move readers while keeping the return path usable</h2>
+<p>Shadow comparison serves the old answer while checking the new one privately. A cohort switch selects the target for a named group. Stripe&#x27;s 2017 migration account describes staged writes and reads with comparison before removing old dependencies; it does not establish our local transaction protocol.</p>
+<p>The fixture first compares through one SQLite snapshot, then selects Ada and Bo after full validation. Each selected request still verifies current source metadata. If the target becomes stale immediately after validation, that request can fall back; validation did not freeze future writes.</p>
+<p>With separate databases, two reads need not observe the same instant. Classify an identified lagging version separately from a wrong value at the same version. Do not discard every mismatch for “recent” rows: a recent row can also expose a real translation or missing-write defect.</p>
+<p>The <a href="parallel-monolith-read-drain.html">read-drain lesson</a> explains route selection and return capacity. Count target-served, old-served, fallback and refused responses separately. Successful fallback can otherwise hide that the new path is doing almost none of the work.</p>
+<p>Our lab&#x27;s cohort is an in-memory control. A restarted router needs its intended selection restored and checked before serving. A larger rollout should retain versioned configuration and establish which routers have applied it. Persisted data alone does not restore a traffic policy.</p>
+<h2>Distinguish a read switch from a write handoff</h2>
+<p>This design can stop at a new read model while keeping the original write owner. If the goal is to retire an entire database, an additional handoff is necessary. Simply reversing two best-effort writes is insufficient.</p>
+<p>For a proposed separate-store move, first fence every old writer so it cannot accept another operation. Drain admitted writes, record the final accepted source boundary, and bring the target through that boundary. Validate data and retry receipts before enabling the new writer population.</p>
+<p>This can require a brief admission pause. Whether requests wait, retry or fail must be part of the availability budget. A stronger uninterrupted-transfer protocol needs its own coordination and failure proof; the local replay does not supply one.</p>
+<p>After new writes begin, a routing flag cannot make the old database current. To preserve a return option, retain and apply the new owner&#x27;s changes, including retry semantics, back to an old-compatible representation. A return requires fencing new writes and checking the reverse stream through its final boundary first.</p>
+<p>If a new feature cannot be represented by old code, data parity alone is not enough. Delay that feature until the return window ends, keep an explicit compatible representation, or accept that recovery must move forward. None of these decisions follows automatically from “dual write.”</p>
+<h2>Retire the old path deliberately</h2>
+<p>Back in the local read migration, contraction stops old-adapter admission, records retirement, waits for its admitted request to finish, validates the target and removes <code>legacy_orders</code>. Reopening an old adapter sees retirement and remains unready.</p>
+<p>The gate covers that one old adapter, not an arbitrary fleet. In a deployment, retirement must also prevent an old worker image, cron or administrative client from returning. Evidence about current pods is insufficient if a scheduler can start an incompatible reader tomorrow.</p>
+<p>Removing the view ends the fixture&#x27;s old-read rollback and source-body HTTP routes. It does not delete <code>orders_source</code>: the new write adapter still updates it. The next write makes the copied target stale; without the old fallback, a read returns 503 until the tail catches up.</p>
+<p>That refusal is a deliberate availability tradeoff. Keeping compatibility longer or maintaining the target within the same source transaction would change it, with different code and write costs. Test the phase after cleanup as carefully as the successful switch before it.</p>
+<p>A physical table swap is another mechanism with its own boundary. gh-ost&#x27;s documented atomic cutover briefly blocks pending connections; it is not a promise that every client deadline will be met. Name the actual operation and its wait budget instead of treating “online” as the absence of blocking.</p>
+<p>Retain changes, receipts and snapshots for the recovery windows that need them. This temporary lab keeps them all. Production cleanup must account for unfinished workers, retries, return paths and independent restore needs before reclaiming any of those records.</p>
+<h2>Run the complete migration</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m27-lab.py" target="_blank" rel="noopener noreferrer">replay</a> and <a href="https://fanout.sh/course-assets/system-design/m27-core.py" target="_blank" rel="noopener noreferrer">implementation</a> together. They use private temporary files and loopback listeners. The original September 12 capture used Python 3.14.6 and SQLite 3.53.4; it was reproduced on 18 September with Python 3.12.12 and SQLite 3.50.4.</p>
+<p>The two early writers can obtain positions 4 and 5 in either order, so their response statuses are sorted. Later operations follow the harness&#x27;s chosen schedule. Worker and transition refusals are separate from application HTTP responses.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m27-lab.py migration</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">snapshot boundary/rows: (3, 3)
+old read during paused backfill: 200
+concurrent old/new writes: [201, 201]
+tail interruption: 503 tail_interrupted
+reopened tail boundary/target rows: 3 0
+backfill outcomes: [&quot;applied&quot;,&quot;applied&quot;,&quot;applied&quot;]
+reopened tail applied: 2
+duplicate tail applied: 0
+validated source/target: {&quot;canonical_bytes&quot;:213,&quot;rows&quot;:3,&quot;through&quot;:5}
+switch with equal counts and wrong value: 409 validation_mismatch
+read cohort after repair: Ada,Bo
+concurrent switched reads: [200, 200] ; write: 201
+new write reply lost after commit
+old adapter retry: 200 {&quot;accepted_sequence&quot;:7,&quot;id&quot;:&quot;o1&quot;,&quot;version&quot;:3}
+read rollback preserves new writes: 200 shipped 3
+contract while admitted request waits: 409 old_requests_remain
+drained old request: 200
+legacy view removed; source remains write authority
+old read rollback after contraction: 409 old_schema_removed
+new write after contraction: 201
+lag after old fallback removed: 503
+tail recovery changes: 1
+recovered new read: 200
+final exact reconciliation: {&quot;canonical_bytes&quot;:211,&quot;rows&quot;:3,&quot;through&quot;:8}
+retained source: {&quot;changes&quot;:8,&quot;orders_source&quot;:3,&quot;receipts&quot;:5}
+unavailable authority: 503
+malformed requests: [[&quot;transfer_encoding&quot;,400],[&quot;duplicate_length&quot;,400],[&quot;huge_length&quot;,400],[&quot;short_body&quot;,400],[&quot;invalid_unicode&quot;,400],[&quot;duplicate_json&quot;,400]]
+application HTTP outcomes: {&quot;200&quot;:7,&quot;201&quot;:4,&quot;503&quot;:2,&quot;lost_reply&quot;:1}</code></pre>
+</figure>
+<p>Five accepted updates produce five receipts and advance the initialized history from three to eight changes. Four initial replies are 201; one committed write loses its reply and is recovered by a 200 retry. Neither the lost reply nor a routing rollback erases that acceptance.</p>
+<p>The fourteen application attempts include two deliberate 503 responses and one lost reply. They demonstrate selected failure boundaries, not a measured availability percentage or a universal zero-downtime guarantee. The six malformed-wire probes are counted separately.</p>
+<p>Try two changes to the experiment. First, leave one accepted change unapplied and attempt contraction: which evidence should prevent removing the old path? Then restart the read router after contraction. Restore its cohort deliberately and explain why durable migration state alone did not restore the serving policy.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="observability-slo-case-study.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: observability and SLOs</div></a>
+          <a class="nav-card" href="interview-design-instagram.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a photo-sharing interview</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

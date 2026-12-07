@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Columnar vs wide-column stores — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="columnar-vs-wide-column-stores" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>04 NoSQL, partitioning and IDs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 690 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Columnar vs wide-column stores</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">databases</span><span class="tag-chip">analytics</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A report asks for total bytes across every channel. A history panel asks for recent events in channel 7. The first needs one field from many records; the second needs selected records from one group. The similar names “columnar” and “wide-column” describe different ways to organize that work.</p>
+<h2>Columnar: read the fields the report needs</h2>
+<p>A row-oriented layout keeps a record&#x27;s fields together. For our events, that means channel, time and byte count. A column-oriented layout keeps runs of values from the same field together.</p>
+<p>If a report only sums byte counts, reading the byte-count column can skip the channel and time columns. Selecting needed fields is called projection. A columnar layout lets this saving happen during reading, rather than only when constructing the returned result.</p>
+<p>Values of one type can also suit compression and efficient processing in batches. The gain depends on the data, encoding and engine. DuckDB&#x27;s Parquet reader, for example, can read required columns and push eligible filters into the scan; that does not mean every query reads only the bytes in its final answer.</p>
+<p>This organization suits aggregate dashboards, historical reports, event analysis and offline feature calculations. A request that changes one customer&#x27;s current record has a different workload. Check its update, transaction and freshness requirements against the actual engine rather than assuming a columnar layout answers those questions.</p>
+<h2>Wide-column: find the partition, then the records</h2>
+<p>For the channel history, the useful first step is locating channel 7&#x27;s data. Within that group, time ordering helps retrieve an interval without scanning other channels.</p>
+<p>Cassandra expresses this with a <strong>partition key</strong> and <strong>clustering columns</strong>. The partition key determines placement; clustering columns order records within that partition. CQL tables have defined, typed columns. A model might use channel as the partition key and time plus a unique event ID for ordering records, including events with equal timestamps.</p>
+<p>Bigtable is another wide-column system, but its model is different: rows have sorted keys and sparse cells organized into column families and qualifiers. Missing cells need not be filled with empty values. “Wide-column” does not mean these systems share one schema or implement analytical column scans in the same way.</p>
+<p>Per-device telemetry, entity histories and partitioned feeds are common reasons to investigate this organization. Cross-partition joins and global aggregates need additional work, such as scanning partitions or maintaining another representation.</p>
+<div class="table-wrap"><table><thead><tr><th>Question</th><th>Columnar analytical layout</th><th>Partitioned operational model</th></tr></thead><tbody><tr><td>Which request motivates it?</td><td>Sum byte counts across many channels</td><td>Retrieve recent events for channel 7</td></tr><tr><td>What work can it avoid?</td><td>Reading unused fields</td><td>Reading unrelated partitions</td></tr><tr><td>What must the design know?</td><td>Fields, filters and scan patterns</td><td>Partition key and within-partition queries</td></tr><tr><td>What can still be expensive?</td><td>Frequent small changes or broad scans</td><td>Hot partitions and queries without the key</td></tr></tbody></table></div>
+<h2>Watch the two savings separately</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m08-data-models.py" target="_blank" rel="noopener noreferrer">Python example</a> uses four chosen records: <code>(7,10,100)</code>, <code>(7,11,200)</code>, <code>(8,10,300)</code> and <code>(7,12,400)</code>. Each tuple contains channel, logical time and byte count.</p>
+<p>It writes each field as a four-byte unsigned integer. The row file contains all three fields; separate column files contain one field each. It sums byte counts from both layouts, then groups records by channel and requests channel 7 from time 11 onward.</p>
+<p>Download the file and run the command. Python 3.14.6 reproduced this output on September 17; temporary files are removed automatically.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m08-data-models.py columns</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">row scan payload=48 total=1000
+column scan payload=16 total=1000
+partition channel=7 time&gt;=11 rows=[(11, 200), (12, 400)]
+partition channel=8 visited=False</code></pre>
+</figure>
+<p>Both sums are 1,000. The column reader consumes sixteen payload bytes instead of forty-eight because it reads one of three fields. These files have no headers, indexes or compression. This is a layout illustration, not a disk-I/O or database benchmark.</p>
+<p>The partition lookup avoids channel 8, but still sorts and filters channel 7&#x27;s Python list. It demonstrates choosing a group, not an indexed range seek in Cassandra or Bigtable.</p>
+<h2>Bound the history before it grows</h2>
+<p>A channel&#x27;s lifetime history may be too large or busy for one partition. Adding a time bucket to the partition key can bound retained data per bucket. A request crossing a bucket boundary must then read multiple partitions. One very busy current bucket can still be hot.</p>
+<p>If the product later needs both per-channel serving and broad analytics, an operational store feeding an analytical store is one option. That pipeline needs delivery, freshness and rebuild rules. Use it when the two workloads justify the extra system; the two query shapes alone do not require two databases.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="document-vs-key-value-stores.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Document vs key-value stores</div></a>
+          <a class="nav-card" href="graph-database-decision-boundary.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Graph database decision boundary</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

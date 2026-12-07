@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Immutable versioned data files — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="immutable-versioned-data-files" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 679 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Immutable versioned data files</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>An index can point to the wrong value even when the file and offset are readable. If a dictionary update lengthens an earlier definition, later values move. Reading the new bytes through the old index is a mixed-version error, not simply a stale answer.</p>
+<p>Keep each published version unchanged. Build a new one, move readers to it, and reclaim the old one only when it is no longer needed. We&#x27;ll separate those three steps and run a local example with two readers.</p>
+<h2>Publish a matching set</h2>
+<p>Give the <a href="file-backed-dictionary-storage-engine.html">dictionary&#x27;s</a> data and index generation-specific names:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">dictionary/v1/index.dat
+dictionary/v1/data.dat
+dictionary/v2/index.dat
+dictionary/v2/data.dat</code></pre>
+</figure>
+<p>A small published selector identifies the preferred pair. For example:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="json snippet" tabindex="0"><code class="language-json">{
+  &quot;version&quot;: 2,
+  &quot;index_path&quot;: &quot;dictionary/v2/index.dat&quot;,
+  &quot;data_path&quot;: &quot;dictionary/v2/data.dat&quot;
+}</code></pre>
+</figure>
+<p>Build both files, validate their format and integrity, and make them durably available before publishing this selector. A reader loads the chosen index and retains the corresponding data identity together. Publishing the selector first would advertise files that might not be ready.</p>
+<p>The name “v2” is our generation identifier, not a timestamp. Do not reuse it for different contents. Do not select the newest-looking file from a directory listing either: it may be an abandoned candidate. RocksDB uses CURRENT and its manifest to identify the database&#x27;s published state separately from files that happen to exist.</p>
+<p>Remote object versioning can help retain identities, but it does not publish a multi-file set transactionally for the application. The selector and reader protocol still have that job.</p>
+<h2>Move readers without mixing generations</h2>
+<p>A new server can load the selector at boot. A running server can prepare v2 alongside v1, then switch the pair for new requests. Each in-flight request must keep using its selected generation until it finishes.</p>
+<p>Polling tells a server that a version is available. It does not make replacing data underneath the old index safe. Likewise, switching the index before switching its data identity creates a window for wrong reads. Treat them as one reader handle.</p>
+<p>For this weekly dictionary, old and new readers may overlap. A stock price or a revoked entitlement could require a stricter freshness policy. Immutability keeps bytes consistent with their index; it does not decide which version the product may serve.</p>
+<h2>A local publication and cleanup</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">storage-engine replay</a> uses a simpler single-file generation. CURRENT names <code>data-1.bin</code> or <code>data-2.bin</code>; a reader handle retains the name it acquired. Reads decode the complete small file rather than using an offset index.</p>
+<p>The writer synchronizes data-2 before replacing CURRENT through a synchronized temporary file and directory. Two named handles in one process hold pin counts, recording which generations they may still read. The schedule is sequential:</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 688.0 574.0" role="img" aria-label="Publishing and retiring a dictionary generation">
+  <defs>
+    <marker id="immutablever-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="immutablever-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="520.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Publisher</text><rect x="42.0" y="520.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="541.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Publisher</text><line x1="266.0" y1="54.0" x2="266.0" y2="520.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">CURRENT</text><rect x="198.0" y="520.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="541.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">CURRENT</text><line x1="422.0" y1="54.0" x2="422.0" y2="520.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Old reader</text><rect x="354.0" y="520.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="541.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Old reader</text><line x1="578.0" y1="54.0" x2="578.0" y2="520.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">New reader</text><rect x="510.0" y="520.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="541.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">New reader</text><text x="344.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Acquire and pin data-1</text><line x1="419.0" y1="102.0" x2="270.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="120.0" y="135.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Prepare and sync data-2</text><path d="M110.0 144.0 L144.0 144.0 L144.0 162.0 L113.0 162.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="188.0" y="199.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Publish data-2</text><line x1="113.0" y1="208.0" x2="262.0" y2="208.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="422.0" y="241.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Acquire and pin data-2</text><line x1="575.0" y1="250.0" x2="270.0" y2="250.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="432.0" y="283.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read fruit from data-1</text><path d="M422.0 292.0 L456.0 292.0 L456.0 310.0 L425.0 310.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="588.0" y="347.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read red fruit from data-2</text><path d="M578.0 356.0 L612.0 356.0 L612.0 374.0 L581.0 374.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="266.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Release data-1</text><line x1="419.0" y1="420.0" x2="114.0" y2="420.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/><text x="120.0" y="453.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Unlink unpinned data-1</text><path d="M110.0 462.0 L144.0 462.0 L144.0 480.0 L113.0 480.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#immutablever-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Publishing and retiring a dictionary generation</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Run the selected schedule:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py versions</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">old reader: data-1.bin fruit
+new reader: data-2.bin red fruit
+old file reclaimable: false
+old reader released; old file exists: false
+new reader after cleanup: red fruit</code></pre>
+</figure>
+<p>The old and new answers come from separate complete files. The script actually unlinks data-1 after release, then reads data-2 again. This checks local publication, retention and reopening, not power-loss survival or distributed reader tracking.</p>
+<h2>Close the acquisition gap</h2>
+<p>Concurrency adds a race absent from the example. A reader could read CURRENT, pause before registering its pin, and resume after cleanup has deleted that generation. Protect selection and pin acquisition against reclamation, for example with shared synchronization around those operations.</p>
+<p>RocksDB&#x27;s live operations retain references to versions containing SST files; replacing a version does not immediately make all its files deletable. The same lifetime distinction matters in our smaller design. A counter is useful only if acquiring and releasing its protection cannot race with deletion.</p>
+<p>Across servers, draining a deployment can establish that its old readers have finished. Active-generation heartbeats help observe progress, but a missing heartbeat alone cannot prove a paused server has stopped reading. A fixed safety window needs an enforced bound on reader lifetime before it can justify deletion.</p>
+<h2>Keep rollback separate from active use</h2>
+<p>A generation may have no readers and still be intentionally retained for rollback. Cleanup must respect both active handles and that retention policy. Conversely, retaining the last two versions does not protect a reader still using a third, older one.</p>
+<p>Rollback selects a retained, validated pair; pointing at deleted or partially available files is a broken publication. Budget disk space for overlapping generations and watch for readers that never release their pins.</p>
+<p>We can now replace a complete dictionary safely within the chosen reader contract. <a href="log-structured-storage.html">The next lesson</a> tackles the cost of rebuilding a whole file for each small update.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="byte-range-indexed-object-storage.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Byte-range indexed object storage</div></a>
+          <a class="nav-card" href="log-structured-storage.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Log-structured storage</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

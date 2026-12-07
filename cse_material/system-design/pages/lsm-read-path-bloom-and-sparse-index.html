@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LSM read path: Bloom filters and sparse index — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="lsm-read-path-bloom-and-sparse-index" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 711 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/bloom-filter-membership.html" style="text-decoration:none">Build: Bloom Filter Membership ↗</a>
+          </div>
+          <h1>LSM read path: Bloom filters and sparse index</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A missing key can make an LSM reader search several files before answering. Three pieces of metadata reduce that work: key bounds reject impossible files, a Bloom filter rejects many remaining misses, and a sparse index narrows the search inside a file.</p>
+<p>We will follow those decisions through a small sorted file, then see where a block cache helps repeated reads.</p>
+<h2>Preserve the read order</h2>
+<p><a href="memtable-wal-and-sstable.html">The previous lesson</a> put recent writes in mutable and frozen memory buffers, with older records in published tables. A read must resolve the versions visible to it across those sources. In our sequential fixture, checking memory and then newest runs first gives the latest state. Engines with snapshots or overlapping levels need their own sequence and visibility rules.</p>
+<p>A tombstone is a result: the key was deleted. Once the reader finds the newest applicable tombstone, it must stop. Continuing into an older file could bring back a deleted value.</p>
+<h2>Reject files before searching them</h2>
+<p>Suppose a sorted file contains <code>a, c, e, g, i</code>. Its bounds immediately reject <code>z</code>, but say nothing conclusive about <code>b</code>.</p>
+<p>A <strong>Bloom filter</strong> summarizes the keys using a compact bit array. Inserting a key sets the positions selected by its hashes. A query checks those positions: one unset bit proves absence; all set bits mean the key may exist. Other keys can have set the same bits, producing a false positive.</p>
+<p>That absence guarantee requires a complete, valid filter for this exact file and matching key encoding and hash rules. Include tombstone keys too. Otherwise a filter could skip a deletion and expose an older value. A filter built from key prefixes answers a different membership question from one built from whole keys.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 382.9 445.9" role="img" aria-label="Narrowing a search in one sorted file">
+  <defs>
+    <marker id="lsmreadpathb-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="lsmreadpathb-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M139.5 68.2 L128.6 88.9 L114.8 115.0 L114.8 115.0 L114.8 115.0 L99.6 168.5 L89.8 202.8 L86.7 213.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#lsmreadpathb-m-1-solid)"/><rect x="103.3" y="106.5" width="23.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="114.8" y="118.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">No</text><path d="M171.1 68.0 L179.5 79.5 L189.7 93.4 L198.8 105.9 L205.6 115.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#lsmreadpathb-m-1-solid)"/><rect x="174.9" y="84.9" width="29.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="189.7" y="96.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Yes</text><path d="M186.9 165.1 L165.3 178.6 L138.2 195.6 L117.0 208.9 L107.4 214.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#lsmreadpathb-m-1-solid)"/><rect x="126.7" y="187.1" width="23.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="138.2" y="199.1" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">No</text><path d="M236.1 166.8 L241.7 178.2 L248.4 191.8 L254.2 203.5 L259.2 213.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#lsmreadpathb-m-1-solid)"/><rect x="233.7" y="183.3" width="29.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="248.4" y="195.3" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Yes</text><path d="M267.8 250.2 L267.8 260.3 L267.8 273.4 L267.8 285.1 L267.8 296.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#lsmreadpathb-m-1-solid)"/><path d="M267.8 333.4 L267.8 343.4 L267.8 356.3 L267.8 368.4 L267.8 379.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#lsmreadpathb-m-1-solid)"/><polygon points="152.8,16.0 245.4,42.0 152.8,68.0 60.2,42.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="152.8" y="46.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Inside key bounds?</text><rect x="16.0" y="214.0" width="131.6" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="81.8" y="236.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Skip this file</text><polygon points="223.8,115.0 316.4,141.0 223.8,167.0 131.2,141.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="223.8" y="145.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Filter says maybe?</text><rect x="179.8" y="214.0" width="176.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="267.8" y="236.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Choose sparse offset</text><rect x="168.7" y="297.0" width="198.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="267.8" y="319.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Seek and decode records</text><rect x="183.5" y="380.0" width="168.6" height="50.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="267.8" y="401.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Value, tombstone or</text><text x="267.8" y="416.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">absence</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Narrowing a search in one sorted file</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The diagram uses a whole-file filter. Some table formats instead locate a block through the index before checking its filter. The membership guarantee stays the same; the placement changes which work can be skipped.</p>
+<h2>Seek near the key</h2>
+<p>Keeping an offset for every key would recreate much of the RAM cost we avoided with sorted runs. A <strong>sparse index</strong> stores selected keys and their positions instead.</p>
+<p>Our file samples every second record, giving anchors for <code>a</code>, <code>e</code>, and <code>i</code>. To find <code>g</code>, choose the last anchor no greater than <code>g</code>: seek to <code>e</code>, then read forward. Sorting, index selection and record comparison must agree on key order.</p>
+<p>More anchors consume memory but shorten the scan. A block-based table applies a similar idea to candidate blocks, with additional encoding and search structures inside them. Our exercise uses individual record offsets so every seek is visible.</p>
+<h2>Follow four actual probes</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">storage-engine replay</a> and run:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py reads</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">sparse offsets: [[&quot;a&quot;,4],[&quot;e&quot;,26],[&quot;i&quot;,48]]
+filter set bits: [1,3,6,7]
+z: range; records_read=0; value=null
+b: filter; records_read=0; value=null
+cc: false-positive; records_read=3; value=null
+g: found; records_read=2; value=&quot;7&quot;
+newest c: tombstone; records_read=1; older_run_opened=false</code></pre>
+</figure>
+<p>Each put occupies eleven bytes after the four-byte file header, explaining offsets 4, 26 and 48. The deliberately tiny filter uses eight bits and two salted SHA-256 reductions per key. These settings expose a false positive; they are not a sizing recommendation.</p>
+<div class="table-wrap"><table><thead><tr><th>Query</th><th>Work after metadata is ready</th></tr></thead><tbody><tr><td><code>z</code></td><td>Bounds reject it; no data-file open.</td></tr><tr><td><code>b</code></td><td>Filter rejects it; no data-file open.</td></tr><tr><td><code>cc</code></td><td>Filter allows it. Seek to <code>a</code>; read <code>a</code>, <code>c</code>, then <code>e</code> to establish absence.</td></tr><tr><td><code>g</code></td><td>Seek to <code>e</code>; read <code>e</code>, then <code>g=7</code>.</td></tr></tbody></table></div>
+<p>The counts measure decoded records, excluding the earlier scan that built the in-memory metadata. They do not measure device I/O or latency. The <code>cc</code> search intentionally reads the next larger record, even across the next sparse anchor.</p>
+<p>The final probe searches a separate pair of runs. The newer one contains <code>c</code>&#x27;s tombstone; the older contains <code>c=3</code>. The search stops at the tombstone without opening the older file. A short read or invalid format raises an error, not ordinary absence. This fixture has structural checks but no checksum to detect every same-length change.</p>
+<h2>Reuse blocks already read</h2>
+<p>A <strong>block cache</strong> keeps recently used table blocks in memory. After the index identifies a block, a cache hit can avoid fetching its bytes again. Cache identity must include the file version and block location, so a replacement table cannot inherit stale contents from its predecessor.</p>
+<p>Filters, indexes and cached data all compete for memory. A workload dominated by absent keys may benefit from better filters; repeated reads of a small hot set may benefit more from cached blocks. Measure the work each allocation avoids. This Python fixture does not implement a block cache.</p>
+<p>Metadata reduces the cost of searching each run. <a href="compaction-and-amplification.html">Compaction</a> reduces how many overlapping runs and obsolete versions remain to search.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="memtable-wal-and-sstable.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Memtable, WAL, and SSTable</div></a>
+          <a class="nav-card" href="compaction-and-amplification.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Compaction and amplification</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

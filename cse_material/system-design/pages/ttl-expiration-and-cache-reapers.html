@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TTL expiration and cache reapers — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="ttl-expiration-and-cache-reapers" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>05 Caching and fast reads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 726 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/ttl-cache-reaper.html" style="text-decoration:none">Build: TTL Cache Reaper ↗</a>
+          </div>
+          <h1>TTL expiration and cache reapers</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">caching</span><span class="tag-chip">expiration</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A time to live, or TTL, limits how long a cached entry may answer requests. Expiration enforces that deadline. Reclaiming the entry’s memory is a separate job: an expired value can still occupy space while reads correctly treat it as absent.</p>
+<p>We’ll follow that boundary in a small cache, compare ways to find expired entries, and spread expiration times without exceeding an allowed lifetime.</p>
+<h2>Store a deadline</h2>
+<p>When inserting an entry, record <code>expiresAt = now + ttl</code>. A read checks that deadline instead of decrementing a counter on every key as time passes.</p>
+<p>For a chosen TTL of 100 logical milliseconds and insertion at time zero:</p>
+<div class="table-wrap"><table><thead><tr><th>Read time</th><th>Result</th></tr></thead><tbody><tr><td>99</td><td>Hit</td></tr><tr><td>100</td><td>Miss</td></tr><tr><td>101</td><td>Miss</td></tr></tbody></table></div>
+<p>The equality is intentional: this cache expires when <code>expiresAt &lt;= now</code>. Reading an entry does not extend its lifetime; another write can replace its value and deadline.</p>
+<p>This page’s <strong>Code</strong> view contains <code>TtlCache</code>. Its default clock is <code>Date.now()</code>, so wall-clock adjustments affect expiration. The replay supplies a controlled clock to test the rule, not clock agreement across machines.</p>
+<h2>Expired does not mean removed yet</h2>
+<p><strong>Lazy expiration</strong> checks an entry when someone reads it. The cache deletes it if expired and returns a miss. That protects the read, but an expired key nobody requests can remain in memory.</p>
+<p>An active cleanup pass, often called a reaper, visits entries without waiting for readers. Our class exposes <code>sweepExpired()</code>: it scans its entire map and removes expired entries. It does not start a background timer itself.</p>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/cache-ttl-demo.mjs" target="_blank" rel="noopener noreferrer">TTL replay</a> and run its lifecycle example. It uses the exact Code class, inserts three entries at time zero, and advances the supplied clock. This capture used Node 24.11.0 on September 17, 2026.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">node cache-ttl-demo.mjs lifecycle</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">t=99 mapping=hit
+t=100 mapping=miss retained=2
+t=100 refreshed deadline=200
+t=100 sweep removed=unread retained=1
+t=199 refreshed=hit
+t=200 refreshed=miss retained=0</code></pre>
+</figure>
+<p>At time 100, reading <code>mapping</code> removes only that entry. Rewriting <code>refreshed</code> gives it a new deadline of 200. The sweep then removes <code>unread</code>, whose deadline is still 100, and leaves the replacement alone.</p>
+<p>The class’s <code>size</code> counts retained entries, including expired entries it has not visited. It is not a count of usable answers. Deletion makes storage reclaimable; this trace does not measure garbage collection or memory returned to the operating system.</p>
+<p>Keep the read-time check even with active cleanup. A delayed reaper should delay reclamation, not permit an expired answer.</p>
+<h2>Find expired entries cheaply</h2>
+<p>A full scan is easy to inspect, but its work grows with the whole map. The example has neither a capacity bound nor an incremental sweep. Larger caches need to budget both retained memory and cleanup work.</p>
+<div class="table-wrap"><table><thead><tr><th>Structure</th><th>How cleanup finds work</th><th>Cost to consider</th></tr></thead><tbody><tr><td>Min-heap</td><td>Earliest deadline at the root</td><td>Refresh/delete needs an index or stale-entry handling</td></tr><tr><td>Sorted set or skip list</td><td>Ordered range of expired deadlines</td><td>Maintain ordering on writes; typically logarithmic updates</td></tr><tr><td>Timer wheel</td><td>Visit the current time bucket</td><td>Tick granularity and handling timers across wheel rotations</td></tr><tr><td>Random sampling</td><td>Repeatedly inspect a bounded sample</td><td>Reclamation is gradual rather than deadline-ordered</td></tr></tbody></table></div>
+<p>Redis combines passive checks with active sampling of expiring keys. A timer wheel takes another approach: it groups scheduled work into time buckets. Netty’s implementation illustrates the tradeoff between tick duration and scheduling precision.</p>
+<p>If every entry has the same TTL and insertion times are ordered, expiry times are ordered too. A queue can append new entries and remove expired ones from its head. Refreshes must preserve that ordering; an old queue record must not delete a newer replacement.</p>
+<p>The same replacement problem applies to a heap or scheduled timer. Before deleting, check that the recorded deadline or generation still belongs to the current entry.</p>
+<h2>A fresh TTL can cover an old value</h2>
+<p>Setting a deadline does not fetch newer data. A reader can capture an old profile, pause while a writer changes it, then store that old value with a brand-new TTL. The <a href="cache-concurrency-control.html">concurrency lesson</a> reproduces this late refill.</p>
+<p>Caching “not found” also needs care: a negative entry can hide a record created just after the lookup. Define when creation must become visible before choosing its lifetime.</p>
+<h2>Spread batches of deadlines</h2>
+<p>Entries filled together with identical TTLs expire together. Jitter varies their lifetimes to spread the refill work. The replay uses base 100, variation of up to 20%, and three chosen random inputs:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">node cache-ttl-demo.mjs jitter</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">base TTL=100 jitter ratio=0.2
+random inputs=0,0.5,0.999
+deadlines=80,100,120 logical ms</code></pre>
+</figure>
+<p>Its rounded offset is <code>(2r − 1) × 20</code>, giving −20, 0 and 20 for these inputs. The resulting 120 lifetime would violate a maximum of 100. If 100 is a hard limit, vary deadlines earlier or leave room below it.</p>
+<p>Jitter spreads different entries’ expirations. All callers for one hot key still meet the same deadline; sharing their refill requires coordination.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="cache-eviction-policies.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Cache eviction policies</div></a>
+          <a class="nav-card" href="cache-concurrency-control.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Cache concurrency control</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

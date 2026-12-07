@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code, Write &amp; Publish AI Research Paper — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="write-research-paper-code-write-publish" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>Research</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 09</span>
+            <span class="meta-pill">~5 min read · 981 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Code, Write &amp; Publish AI Research Paper</h1>
+        </header>
+
+        <div class="prose">
+          <p>A research paper makes a claim and gives other people enough evidence to check it. Code, plots and polished writing help only when they support that claim.</p>
+<p>The video takes a public claim that Muon beats Adam, turns it into a fair comparison, audits the original headline, then writes up and publishes the result. We can practice the same workflow with a much smaller question: <strong>on one small regression task, after equal numbers of training steps, how do AdamW and a Muon-based optimizer compare?</strong></p>
+<p>That question names the task, comparison and budget. It does not promise a new best optimizer.</p>
+<h2>Decide what the result would mean</h2>
+<p>Our model receives two numbers and predicts their product. It has one hidden layer with eight units. The loss is mean squared error: average the squared differences between predictions and correct products. Lower is better.</p>
+<p>AdamW adjusts parameters using moving estimates of gradients and their squared values. Muon applies a matrix operation to a momentum update before changing the weights. Momentum carries information from earlier gradients into the current update. We use the library implementation here; the <a href="https://kellerjordan.github.io/posts/muon/" target="_blank" rel="noopener noreferrer">original Muon explanation</a> derives its matrix operation if you want to inspect it.</p>
+<p>Muon is intended for appropriate matrix weights, with other parameters handled separately. Here, “Muon hybrid” means Muon on the hidden weight matrix and AdamW on its bias and the output layer. That distinction must appear in a methods section; calling it simply “Muon on the model” hides part of the experiment.</p>
+<p>Before running, fix these choices:</p>
+<div class="table-wrap"><table><thead><tr><th>Choice</th><th>Our pilot</th></tr></thead><tbody><tr><td>Data</td><td>64 training, 32 validation and 32 test examples</td></tr><tr><td>Training budget</td><td>80 full-batch updates per run</td></tr><tr><td>Tuning budget</td><td>Two candidate learning rates per method, two seeds each</td></tr><tr><td>Final comparison</td><td>Three new seeds, using the selected rates</td></tr><tr><td>Other settings</td><td>Same model, data and zero weight decay; hybrid&#x27;s AdamW rate fixed at 0.01</td></tr></tbody></table></div>
+<p>Matching seeds makes the two methods start from the same weights within a pair. Validation data chooses learning rates. Test data is consulted only after those rates are locked. The candidate ranges below are a small demonstration, not an exhaustive or equally optimal search for each method.</p>
+<h2>Run an experiment small enough to audit</h2>
+<p>This CPU program was checked with PyTorch 2.14. It needs a PyTorch release containing <code>torch.optim.Muon</code>; it downloads no dataset or pretrained weights.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import torch
+from torch import nn
+
+torch.set_num_threads(1)
+g = torch.Generator().manual_seed(123)
+x = torch.randn(128, 2, generator=g)
+y = (x[:, :1] * x[:, 1:2])
+x_train, y_train = x[:64], y[:64]
+x_val, y_val = x[64:96], y[64:96]
+x_test, y_test = x[96:], y[96:]
+
+def run(kind, lr, seed, eval_x, eval_y):
+    torch.manual_seed(seed)
+    model = nn.Sequential(nn.Linear(2, 8), nn.Tanh(), nn.Linear(8, 1))
+    if kind == &#x27;adamw&#x27;:
+        optimizers = [torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.)]
+    else:
+        optimizers = [
+            torch.optim.Muon([model[0].weight], lr=lr, weight_decay=0.),
+            torch.optim.AdamW([model[0].bias, *model[2].parameters()],
+                              lr=0.01, weight_decay=0.),
+        ]
+    for _ in range(80):
+        for opt in optimizers:
+            opt.zero_grad()
+        loss = (model(x_train) - y_train).square().mean()
+        loss.backward()
+        for opt in optimizers:
+            opt.step()
+    with torch.no_grad():
+        return (model(eval_x) - eval_y).square().mean().item()
+
+candidates = {&#x27;adamw&#x27;: [0.003, 0.01], &#x27;muon_hybrid&#x27;: [0.005, 0.02]}
+selected = {}
+for kind, rates in candidates.items():
+    scores = {lr: sum(run(kind, lr, seed, x_val, y_val) for seed in [0, 1]) / 2
+              for lr in rates}
+    selected[kind] = min(scores, key=scores.get)
+    print(kind, &#x27;validation:&#x27;, {lr: round(v, 4) for lr, v in scores.items()})
+print(&#x27;locked rates:&#x27;, selected)
+for seed in [10, 11, 12]:
+    row = {kind: run(kind, lr, seed, x_test, y_test)
+           for kind, lr in selected.items()}
+    print(seed, {kind: round(loss, 4) for kind, loss in row.items()})</code></pre>
+</figure>
+<p>In the checked run, validation selected 0.01 for AdamW and 0.02 for the Muon hybrid. The held-out results were:</p>
+<div class="table-wrap"><table><thead><tr><th>Initialization seed</th><th>AdamW test loss</th><th>Muon hybrid test loss</th></tr></thead><tbody><tr><td>10</td><td>0.1810</td><td>0.2593</td></tr><tr><td>11</td><td>0.4916</td><td>0.4409</td></tr><tr><td>12</td><td>0.2902</td><td>0.3463</td></tr></tbody></table></div>
+<p>The mean losses are about 0.3209 and 0.3489. AdamW has the lower mean in this pilot, but the direction reverses for seed 11. Small numerical differences across library versions are possible; save the full values from your own run.</p>
+<p>Which statement can these results support?</p>
+<ul><li>“AdamW is better than Muon.”</li><li>“With these data, settings and three initializations, AdamW had lower mean test error after 80 updates.”</li></ul>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">The second statement fits the evidence. We varied initialization, but kept one small dataset split, one architecture and a limited tuning grid. We did not measure wall-clock speed, language-model quality or performance on other datasets. Three seeds do not remove those limits.</p></details>
+<p>If you change the learning-rate grid after looking at test scores, that set has started influencing your decisions. Treat the changed run as further development and reserve a new independent test for a final claim. Save unsuccessful runs too; keeping only the winning seed makes a method look more reliable than it was.</p>
+<h2>Turn the result into something another person can check</h2>
+<p>Start with a figure or table that answers the question. For this pilot, the three paired losses are more informative than a single bold average. A training-curve plot would need labeled axes, the comparison budget and a description of what its variation represents. Equal steps and equal wall time answer different questions.</p>
+<p>Draft a two-sentence results paragraph that gives the observed comparison and its limits. Then compare it with this worked example:</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">On the fixed product-regression split, AdamW obtained mean test MSE 0.3209 versus 0.3489 for the Muon hybrid after 80 updates, using three initialization seeds and one learning rate per method selected from two candidates. The result is limited to this pilot and does not establish an optimizer ranking for language models.</p></details>
+<p>Then write the method needed to reproduce it: data construction and split, model, parameter groups, optimizer settings, candidate rates, seeds, stopping rule and software version. Keep the executable script and complete run records alongside the figure. The introduction can now explain why the question mattered; related work explains how it fits existing experiments. An abstract should summarize th<strong>Audit a published comparison:</strong> open <a href="https://arxiv.org/abs/2509.02046" target="_blank" rel="noopener noreferrer">Fantastic Pretraining Optimizers and Where to Find Them</a>, the related work the video cites. Find how it gives each optimizer its own hyperparameter search, and at which point in training it compares them. Then compare its reported speedup at its smallest and largest model sizes with the scope of the pilot statement you wrote above. A paper and a public repository are useful materials to inspect; neither alone verifies a result.d document are useful materials to inspect; neither alone verifies a result.</p>
+<p>Your pilot is practice, not yet a novel research contribution. A next research question might test whether the observed difference survives different data splits or compute budgets. Read the closest prior work before claiming that experiment is new. For a paper submission, use the chosen venue&#x27;s current instructions, disclose limitations and obtain coauthor review. A public preprint shares a manuscript; it is not the same as peer-reviewed acceptance.</p>
+<h2>Key notes</h2>
+<ul><li>Start with a narrow question, a baseline, a metric and an explicit comparison budget.</li><li>Select settings on validation data; keep final test data out of development decisions.</li><li>Match initializations within comparisons and report variation, not only a winning seed.</li><li>State Muon&#x27;s parameter groups and the accompanying AdamW updates; equal steps do not establish equal wall time.</li><li>Save code, configurations, complete run records and software versions. Write claims no broader than that evidence.</li><li>A reproducible pilot is practice; a research contribution also needs context in prior work and appropriately reviewed claims.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="llm-from-scratch-self-study-llm.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Self-Study LLM</div></a>
+          <a class="nav-card" href="fine-tuning-why-finetune.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Why Fine-Tune?</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

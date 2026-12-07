@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calculate KV Memory, Context &amp; Concurrency Limits — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="03-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>03 Prefill, Decode, KV Cache &amp; Memory</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 2 · How LLM inference works</span>
+            <span class="meta-pill">~3 min read · 592 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">03.06</span>
+          </div>
+          <h1>Calculate KV Memory, Context &amp; Concurrency Limits</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The serving budget from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-05.html" data-discover="true">model and runtime memory</a> is spent almost entirely on one thing: the KV cache. This lesson derives what a token of cache costs from the config integers you have known since <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-02.html" data-discover="true">tensor shapes</a>, scales it to real contexts, and arrives at the number a capacity plan actually needs: how many requests fit on the GPU at once.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The price of one token</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-04.html" data-discover="true">The KV-cache implementation</a> showed the cache's real shape: per layer, a key tensor and a value tensor of <code class="ie-inline-data">[1, kv_heads, seq, head_dim]</code>. One token's slice of that, across the whole model, is one multiplication chain:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>per-token cache</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">2 tensors × 32 layers × 8 KV heads × 128 dims × 2 bytes  =  131,072 bytes per token</code></pre></figure><p class="ie-markdown-paragraph">The field says "128 KB per token", reading it in the binary units from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-01.html" data-discover="true">memory and throughput arithmetic</a> (<code class="ie-inline-data">131,072 = 128 × 1024</code>). Every factor after the leading 2, one key and one value tensor, is a config field you can point at: <code class="ie-inline-code">num_hidden_layers</code>, <code class="ie-inline-code">num_key_value_heads</code>, head dim from <code class="ie-inline-data">4096 ÷ 32</code>, and BF16's two bytes.</p><p class="ie-markdown-paragraph">The 8 in that chain is the promise from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">the transformer architecture refresher</a> paid. Grouped-query attention is why it reads 8 and not 32: with full multi-head K and V this model's cache would cost <code class="ie-inline-data">512 KB</code> per token, and the architecture's 4× saving lands here, in serving memory.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The cost of context</h2><p class="ie-markdown-paragraph">Multiply by real conversation lengths and the 128 KB adds up:</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Context</th><th>KV cache per request</th></tr></thead><tbody><tr><td>4,096 tokens</td><td>~0.5 GB</td></tr><tr><td>32,768 tokens</td><td>~4.3 GB</td></tr><tr><td>131,072 tokens (the model's maximum)</td><td>~17.2 GB</td></tr></tbody></table></div><p class="ie-markdown-paragraph">One request at full context carries more cache than the model carries weights (17.2 GB against 16.06 GB). The config's <code class="ie-inline-code">max_position_embeddings</code> is a memory price list: every token of context a product allows is a standing claim on the serving budget for the life of the request.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Concurrency</h2><p class="ie-markdown-paragraph">Now the division the module has been building toward. Take the roughly 60 GB serving budget from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-05.html" data-discover="true">model and runtime memory</a> and divide by the cache a request carries:</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The concurrency calculator</strong></div><div class="ie-plate-body"><div class="ie-calculator-grid"><label><span>GPU</span><select><option value="h100">H100 · 80 GB</option><option value="a100">A100 · 40 GB</option><option value="4090">RTX 4090 · 24 GB</option></select><small>80 GB capacity</small></label><div class="ie-calculator-operator" aria-hidden="true">−</div><label><span>Model</span><select><option value="8b">Llama 3.1 8B · BF16</option><option value="70b">Llama 3.1 70B · BF16</option></select><small>16.06 GB weights · 128 KB cache/token</small></label><div class="ie-calculator-operator" aria-hidden="true">÷</div><output class="ie-calculator-output" aria-live="polite"><span>concurrent requests</span><strong>111</strong><small>59.9 GB budget ÷ 0.54 GB per request</small></output></div><div class="ie-dist-controls" style="grid-template-columns: 1fr;"><label><span>Context length per request</span><strong>4,096 tokens · 537 MB of cache</strong><span class="ga-tactile-range"><span class="ga-tactile-range-rail" aria-hidden="true"><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span data-tactile-marker="" class="ga-tactile-range-marker" style="left: clamp(1.5px, 28.5714%, 100% - 1.5px);"></span></span><input aria-valuetext="4096 tokens" min="0" max="7" step="1" class="ga-tactile-range-input" type="range" value="2"></span></label></div></div><figcaption>Assumes 4 GB of runtime footprint and workspace on top of the weights; read the shape of the answer, not its third digit.</figcaption></figure><p class="ie-markdown-paragraph">Drag the context slider and the same GPU falls from around a hundred concurrent requests at chat lengths to three at the model's maximum: a swing of more than thirtyfold, decided entirely by context length. This is the fact <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="in-01.html" data-discover="true">inference engineering</a> could only gesture at when it said each request's growing state limits sharing: the state now has a name, a price per token, and a division that turns it into a capacity plan.</p><p class="ie-markdown-paragraph">Memory is not the only ceiling: every decode step must also re-read each live request's cache through the same bandwidth the weights use, so batches can stop paying off before memory runs out. Where that second ceiling bites, and how engines schedule around both, belongs to <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">inference engines</a>, <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">batching and scheduling</a>, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">PagedAttention and KV memory management</a>.</p><p class="ie-markdown-paragraph">The whole plan is arithmetic on a config file and a spec sheet. The <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-07.html" data-discover="true">lab</a> closes the module by making you measure every line of it.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="03-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Calculate Model &amp; Runtime Memory</div></a>
+          <a class="nav-card" href="03-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Lab — Cached vs Uncached Generation &amp; Model Fit</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

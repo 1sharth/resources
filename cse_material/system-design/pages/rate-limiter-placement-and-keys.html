@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rate limiter placement and keys — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="rate-limiter-placement-and-keys" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>14 Reliability and operations</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1059 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/sliding-window-rate-limiter.html" style="text-decoration:none">Build: Sliding Window Rate Limiter ↗</a>
+          </div>
+          <h1>Rate limiter placement and keys</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">rate-limiting</span><span class="tag-chip">admission</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A rate limiter decides how much work a caller may start within a period. Its usefulness depends on where it runs and which requests share an allowance. A correct counter attached to the wrong identity can block an entire office while letting one account multiply its quota across several API keys.</p>
+<p>Start with the resource being protected, choose the identity and enforcement point, then decide what happens when the limiter cannot answer. We&#x27;ll use link creation in the shortener as a concrete policy example.</p>
+<h2>Place the check before the cost</h2>
+<p>An early check can reject traffic cheaply; a later check usually knows more about the operation. Several layers can enforce different rules.</p>
+<div class="table-wrap"><table><thead><tr><th>Enforcement point</th><th>Useful protection and its boundary</th></tr></thead><tbody><tr><td>CDN or edge</td><td>Reject unwanted traffic before it reaches the origin. Application identity is available only if the edge can verify it.</td></tr><tr><td>Load balancer or reverse proxy</td><td>Apply cheap address/path rules. A shared public address can represent many legitimate users.</td></tr><tr><td>API gateway</td><td>Apply account, token, plan and route policies once the gateway has trusted identity.</td></tr><tr><td>Application service</td><td>Use permissions and domain-specific cost. The request has already consumed entry-path work.</td></tr><tr><td>Worker dispatch</td><td>Limit calls to a downstream service. This does not protect the earlier HTTP request or queue insertion.</td></tr></tbody></table></div>
+<p>For example, NGINX can enforce keyed request limits at the reverse proxy. Its request-limit module uses a leaky-bucket method and supports delayed or immediately forwarded bursts. Placement and counting algorithm are separate choices; installing a proxy does not choose the product&#x27;s fairness rule.</p>
+<p>A quota also differs from a <a href="load-shedding.html">concurrency cap</a>. Three permitted requests can all remain unfinished. Bound active work separately so many individually compliant callers cannot exhaust the service together.</p>
+<h2>Choose whose work shares an allowance</h2>
+<p>For link creation, suppose the product grants an allowance per approved creator account. Every valid credential belonging to that account must use the same counter. A per-token limit alone would give someone with two tokens two allowances.</p>
+<p>Other boundaries need other keys:</p>
+<ul><li>A user key limits one person&#x27;s activity; a tenant or workspace key limits the customer&#x27;s combined activity.</li><li>A token or trusted device identity can narrow a rule, but rotating credentials or resetting a device identifier must not bypass the parent allowance.</li><li>An IP address gives anonymous traffic a coarse boundary. NAT can put an office behind one address, while an attacker can use many addresses.</li><li>A route, operation or resource identifies the work being protected. A billing plan selects policy parameters; it is usually not a counter shared by every customer on that plan.</li></ul>
+<p>GitHub illustrates the distinction: its documented authenticated-user allowance combines requests made on the user&#x27;s behalf through several credential types. Its unauthenticated allowance uses the originating IP. Those are different accounting identities, not just different limits.</p>
+<p>Build keys from server-established identity. An arbitrary <code>account_id</code> in request JSON is not evidence that the caller belongs to that account. Likewise, trust a forwarded address only through the <a href="api-gateway-vs-load-balancer.html">configured proxy boundary</a>. A client can supply a convincing-looking header.</p>
+<p>This proposed key separates the creator&#x27;s identity, operation and policy version:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json · creation-limit-key.json</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="creation-limit-key.json" tabindex="0"><code class="language-json">{
+  &quot;account&quot;: &quot;creator-A&quot;,
+  &quot;operation&quot;: &quot;create-link&quot;,
+  &quot;policy&quot;: &quot;create-v1&quot;
+}</code></pre>
+</figure>
+<p>Use a consistent structured encoding and bounded fields. Raw URLs or arbitrary caller strings create unlimited distinct keys. A validated resource ID can add a useful scope, but its state still needs cleanup and a cardinality bound.</p>
+<p>Public redirects have different callers and costs from authenticated creation. Give them their own rule. A hot-code limit can protect one popular mapping, though popularity alone is not abuse.</p>
+<p>Changing the policy version also changes the key. Without carrying forward still-relevant admissions, that creates fresh allowance immediately. Decide how plan changes, policy updates and credential rotation affect existing state.</p>
+<h2>Charge the work you intend to limit</h2>
+<p>A count of requests treats a tiny read and a large export equally. For a chosen points policy, a metadata read might cost one point and an export twenty. With a hundred-point allowance, five exports consume it. These are example policy weights, not measured CPU costs.</p>
+<p>Charge a server-defined cost before admitting work, or give expensive operations separate quotas. For variable-size work, bound the input and define how reservations or later cost reconciliation work. A client&#x27;s claimed cost is not authoritative. GitHub&#x27;s secondary limits are a real example of requests consuming different point amounts.</p>
+<p>For the shortener, keep the simpler rule: count each admitted creation attempt once. Check cheap input bounds and identity first, then claim allowance before receipt lookup or a new mapping write.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 323.6 368.9" role="img" aria-label="Admission before creation work">
+  <defs>
+    <marker id="ratelimiterp-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="ratelimiterp-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M147.0 66.5 L147.0 77.0 L147.0 89.6 L147.0 101.3 L147.0 112.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ratelimiterp-m-1-solid)"/><path d="M126.8 164.2 L114.9 178.4 L99.9 196.4 L87.9 210.8 L80.9 219.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ratelimiterp-m-1-solid)"/><rect x="72.2" y="187.9" width="55.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="99.9" y="199.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">No room</text><path d="M167.2 164.2 L177.2 176.2 L189.4 190.8 L200.2 203.8 L207.4 212.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ratelimiterp-m-1-solid)"/><rect x="158.4" y="182.3" width="62.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="189.4" y="194.3" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Admitted</text><path d="M227.0 262.1 L227.0 272.8 L227.0 285.7 L227.0 297.2 L227.0 308.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#ratelimiterp-m-1-solid)"/><rect x="73.8" y="16.0" width="146.4" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="147.0" y="37.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Bounded input</text><text x="147.0" y="52.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Trusted identity</text><polygon points="147.0,113.0 213.7,139.0 147.0,165.0 80.3,139.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="147.0" y="143.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Claim quota</text><rect x="16.0" y="218.9" width="102.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="67.0" y="240.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Return 429</text><rect x="150.1" y="211.9" width="153.8" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="227.0" y="233.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Find receipt</text><text x="227.0" y="248.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">or create mapping</text><path d="M146.4 314.9 L146.4 346.9 A80.6 6.0 0 0 0 307.6 346.9 L307.6 314.9 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="227.0" cy="314.9" rx="80.6" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="227.0" y="337.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Links and receipts</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Admission before creation work</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Quota history and product data have different responsibilities; they can initially live in the same database. A repeated operation still consumes an admission before returning its saved result. <a href="retries-timeouts-idempotency.html">Idempotency</a> protects the effect, while answering retries consumes work.</p>
+<p>Our policy also counts admitted attempts whose later work fails. Refused attempts add no admission timestamp, so continued refusals do not postpone recovery. A policy that counts all arrivals behaves differently; name that choice explicitly.</p>
+<h2>Shared state and an unavailable limiter</h2>
+<p>With independent in-process counters, two unchanged app copies can each admit three requests for the same account: six total in the chosen window. Per-region counters have the same scope question. A strict shared allowance needs coordinated decisions over the relevant history, or an allocation of sub-budgets that preserves the total.</p>
+<p>Envoy distinguishes its local process-level limiter from a call to a rate-limit service. Local protection can reduce load on that service, but a local fallback does not automatically preserve its shared quota.</p>
+<p>If the quota store times out, there is no valid allow-or-deny answer. Choose the route&#x27;s behavior deliberately:</p>
+<div class="table-wrap"><table><thead><tr><th>Failure choice</th><th>Consequence</th></tr></thead><tbody><tr><td>Fail open</td><td>Keep serving a low-risk path; accept that the unavailable quota is not enforced. Retain other resource bounds.</td></tr><tr><td>Fail closed</td><td>Refuse work that cannot safely proceed without admission, such as a costly paid operation. Legitimate callers lose availability too.</td></tr><tr><td>Fall back locally</td><td>Retain a bounded amount of protection, with an explicit per-instance or allocated allowance.</td></tr><tr><td>Disable expensive routes</td><td>Preserve cheaper functionality while refusing the operations whose cost cannot be controlled.</td></tr></tbody></table></div>
+<p>Return 429 for a known policy refusal and explain how to retry where possible. A limiter failure is a service problem, not evidence that the caller exceeded quota. Keep those outcomes distinct in responses and diagnostics.</p>
+<p>Track admissions, denials, store latency/errors and fallback use. Watch key cardinality, a bounded sample of heavily limited subjects, mistaken-block reports and downstream saturation after policy changes. Avoid a permanent metrics label for every user or token.</p>
+<p>A dry run can reveal who would be blocked before enforcement; NGINX supports this distinction. The <a href="sliding-window-rate-limiter.html">next lesson</a> makes the time interval and atomic admission decision precise.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="security-and-abuse-prevention.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Security and abuse prevention</div></a>
+          <a class="nav-card" href="sliding-window-rate-limiter.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Sliding window rate limiter</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

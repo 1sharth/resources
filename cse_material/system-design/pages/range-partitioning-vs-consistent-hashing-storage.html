@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Range partitioning vs consistent hashing for storage — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="range-partitioning-vs-consistent-hashing-storage" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 647 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Range partitioning vs consistent hashing for storage</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">object-storage</span></div>
+        </header>
+
+        <div class="prose">
+          <p>An object read supplies one exact key. A listing asks which keys exist under a prefix. The placement rule should support both operations, while giving us a way to move work when a server gets busy.</p>
+<h2>What we are placing</h2>
+<p>A logical partition groups keys under a serving owner. <strong>Range partitioning</strong> groups neighboring keys in sorted order. <strong>Consistent hashing</strong> places each key at a hash coordinate and assigns it to the next owner on a ring, wrapping around at the end.</p>
+<p>Hashing can spread unrelated keys without maintaining a boundary for every named prefix. With existing ring positions preserved, adding an owner changes assignments for part of the ring. That limits remapping; it does not copy data or make the ownership change safe.</p>
+<p>Ranges retain locality. For the proposed object store, that is useful for listing names within a bucket. Physical bytes can use a different placement scheme: an ordered metadata index can list object names and point to byte copies elsewhere.</p>
+<h2>Compare the same six keys</h2>
+<p>Let A own keys below <code>b/</code>, B own <code>[b/, c/)</code>, and C own the remainder. The notation includes the lower boundary and excludes the upper one. All three <code>a/</code> keys belong to A.</p>
+<p>For the hash comparison, use a deliberately small ring: coordinates 0–255, with A at 64, B at 128 and C at 240. Each key&#x27;s coordinate is the first byte of SHA-256. This is an illustration, not a production ring size.</p>
+<p>Run the <a href="https://fanout.sh/course-assets/system-design/m13-object-store.py" target="_blank" rel="noopener noreferrer">object-storage example</a>:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m13-object-store.py placement</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">range owners: {&quot;a/one&quot;:&quot;A&quot;,&quot;a/three&quot;:&quot;A&quot;,&quot;a/two&quot;:&quot;A&quot;,&quot;b/one&quot;:&quot;B&quot;,&quot;b/two&quot;:&quot;B&quot;,&quot;c/one&quot;:&quot;C&quot;}
+hash coordinates: {&quot;a/one&quot;:66,&quot;a/three&quot;:190,&quot;a/two&quot;:171,&quot;b/one&quot;:155,&quot;b/two&quot;:163,&quot;c/one&quot;:71}
+ring owners: {&quot;a/one&quot;:&quot;B&quot;,&quot;a/three&quot;:&quot;C&quot;,&quot;a/two&quot;:&quot;C&quot;,&quot;b/one&quot;:&quot;C&quot;,&quot;b/two&quot;:&quot;C&quot;,&quot;c/one&quot;:&quot;B&quot;}
+a/ owners with this known population: range=[&quot;A&quot;] ring=[&quot;B&quot;,&quot;C&quot;]
+split at a/t; proposed A -&gt; D keys: [&quot;a/two&quot;,&quot;a/three&quot;] ; copied files: 0</code></pre>
+</figure>
+<p>Hashing puts the chosen <code>a/</code> keys on B and C. A receives no keys in this tiny population: a hash function does not promise exact balance. More importantly, equal key counts would still say little about object sizes or request rates.</p>
+<p>The example already knows every key before counting owners. A real listing has to discover them. If the only name index is distributed by hash, a prefix query may need every partition, including those with no matching names. A separate ordered index avoids that discovery scan even when the object bytes are scattered.</p>
+<h2>Which work becomes easier?</h2>
+<div class="table-wrap"><table><thead><tr><th>Range partitioning</th><th>Consistent hashing</th></tr></thead><tbody><tr><td>Ordered scans visit the ranges intersecting the prefix.</td><td>Exact-key routing is direct; prefix discovery needs fanout or another index.</td></tr><tr><td>Operators can split, merge or reassign explicit ranges.</td><td>Ring membership changes limit remapping when existing positions stay stable.</td></tr><tr><td>A tenant prefix is easy to move as a group, but can concentrate load.</td><td>Different keys from one tenant can be spread across owners.</td></tr><tr><td>Boundaries need adjustment as data and traffic change.</td><td>Token placement and capacity still need balancing.</td></tr></tbody></table></div>
+<p>Both schemes need request metrics carrying tenant and key identity. Hashing does not erase that information. Tenant throttling can happen at admission under either scheme; keeping a tenant together mainly makes its placement and resource isolation easier to reason about.</p>
+<h2>Split the busy range</h2>
+<p>Suppose A is overloaded by requests distributed across its <code>a/</code> keys. Split at <code>a/t</code>: A keeps keys below that boundary, while D takes <code>[a/t, b/)</code>. In this population, <code>a/three</code> and <code>a/two</code> move to D; <code>a/one</code> stays on A.</p>
+<p>The command calculates those assignments and reports <strong>zero copied files</strong>. A running service must also make the assigned state available to D and transfer write authority. Depending on the storage layout, that can involve copying bytes or opening already durable shared state. The next lesson demonstrates a file-copy handoff.</p>
+<p>Before splitting, inspect request rate, bytes served, CPU and backlog by range and key. Splitting on key count alone can leave almost all the work on one side. Cold adjacent ranges may later be merged to reduce management overhead.</p>
+<p>If nearly all traffic targets <code>a/one</code>, no boundary divides that key. Compatible reads might use caches or additional replicas; writes need a different data model or a single authority that can handle the load. This is the <a href="hot-partitions.html">hot-key limit</a> under either placement rule.</p>
+<p>For our object store, retain ordered metadata ranges for listing, with explicit pointers to the byte copies. <a href="partition-manager-and-map-table.html">The partition manager</a> will maintain those ranges and carry out ownership changes.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="s3-object-storage-architecture.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">S3 object storage architecture</div></a>
+          <a class="nav-card" href="partition-manager-and-map-table.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Partition manager and map table</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

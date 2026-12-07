@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MLP, RMSNorm &amp; Residual Connections — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="02-03" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>02 Understand One Token</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 2 · How LLM inference works</span>
+            <span class="meta-pill">~4 min read · 780 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <span class="meta-pill">02.03</span>
+          </div>
+          <h1>MLP, RMSNorm &amp; Residual Connections</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The previous lesson covered the only machinery that mixes positions; this one covers everything else in the block, and everything else is most of the block. The MLP holds four fifths of its parameters, and with them most of its bytes; the normalizations let 32 blocks of accumulation pile up without any sublayer caring how large the stream has grown; and the residual connections are the reason the whole stack can be read as one stream being gradually edited. None of the three mixes positions: from here to the end of the block, each of the six positions is processed entirely alone.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">RMSNorm, with numbers</h2><p class="ie-markdown-paragraph">Both sublayers are entered through a normalization, and Llama's is RMSNorm. The formula is small: divide the vector by its root-mean-square, then multiply elementwise by a learned <code class="ie-inline-data">[4096]</code> scale vector, one of the 65 counted in the inventory from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-02.html" data-discover="true">tensor shapes</a>.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>rmsnorm</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">rms(x) = sqrt(mean(x²) + ε)        x_normed = (x / rms(x)) · g</code></pre></figure><p class="ie-markdown-paragraph">The <code class="ie-inline-data">ε</code> is the config's <code class="ie-inline-code">rms_norm_eps</code> of <code class="ie-inline-data">1e-05</code>, there so a near-zero vector cannot divide by zero, and <code class="ie-inline-data">g</code> is the learned scale. One real measurement shows the mechanism, including a subtlety worth having seen once. Entering layer 0, the last position's raw embedding row has an RMS of <code class="ie-inline-data">0.0065</code>, so small that <code class="ie-inline-data">ε</code> amounts to a quarter of <code class="ie-inline-data">mean(x²)</code>: the division lands at <code class="ie-inline-data">0.898</code>, not 1, the safety term visibly dragging a tiny vector. The learned gain then sets the operating magnitude, landing the row at <code class="ie-inline-data">0.126</code>. One block later the stream has grown enough that <code class="ie-inline-data">ε</code> disappears into the arithmetic (the division lands at <code class="ie-inline-data">0.973</code>, and by block 8 at <code class="ie-inline-data">0.999</code>); everywhere except this very first entry, division standardizes the row to an RMS of 1 and the gain decides the rest, so no block depends on how much the stream has grown before it.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The gated MLP at work</h2><p class="ie-markdown-paragraph">The MLP is the structure from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">the transformer architecture refresher</a> executing, one position at a time: the position's 4,096-wide vector is widened twice in parallel, to <code class="ie-inline-data">[14336]</code> by the up projection and the gate projection, the gate side is passed through SiLU and multiplied elementwise against the up side, and the down projection returns the result to <code class="ie-inline-data">[4096]</code> for the residual add.</p><p class="ie-markdown-paragraph">Attention moved information BETWEEN positions through <code class="ie-inline-data">[6, 6]</code> tables of weights; the MLP spends the block's real capacity WITHIN each position, running it through the widest matrices in the block: attention routes, and the MLP computes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The residual stream</h2><p class="ie-markdown-paragraph">Neither sublayer replaces the stream; each adds to it. The block's output is the stream it received plus attention's contribution plus the MLP's contribution, and the photographs from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-01.html" data-discover="true">the forward-pass trace</a> let us watch what that accumulation does over the whole model. Measure the length of the last position's vector in every photograph:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>norms.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># measured after 02.01's trace</span>
+<span class="ie-syntax-keyword">for</span> i, h <span class="ie-syntax-keyword">in</span> enumerate(out.hidden_states):
+    print(i, round(h[<span class="ie-syntax-number">0</span>, -<span class="ie-syntax-number">1</span>].float().norm().item(), <span class="ie-syntax-number">1</span>))</code></pre></figure><figure class="ie-plate" data-kind="static"><div class="ie-plate-heading"><strong>The residual stream across 32 blocks</strong></div><div class="ie-plate-body"><div class="ie-normgraph"><svg viewBox="0 0 560 210" role="img" aria-label="Residual stream length growing from 0.41 at the embedding to 83.6 after block 32 on a log scale, then rescaled by the final norm to 139.4"><g><line class="axis" x1="44" x2="514" y1="170.48390436890475" y2="170.48390436890475" stroke-dasharray="2 4"></line><text x="38" y="173.48390436890475" text-anchor="end">0.5</text></g><g><line class="axis" x1="44" x2="514" y1="133.49753922762068" y2="133.49753922762068" stroke-dasharray="2 4"></line><text x="38" y="136.49753922762068" text-anchor="end">2</text></g><g><line class="axis" x1="44" x2="514" y1="96.51117408633664" y2="96.51117408633664" stroke-dasharray="2 4"></line><text x="38" y="99.51117408633664" text-anchor="end">8</text></g><g><line class="axis" x1="44" x2="514" y1="59.524808945052584" y2="59.524808945052584" stroke-dasharray="2 4"></line><text x="38" y="62.524808945052584" text-anchor="end">32</text></g><g><line class="axis" x1="44" x2="514" y1="22.53844380376853" y2="22.53844380376853" stroke-dasharray="2 4"></line><text x="38" y="25.53844380376853" text-anchor="end">128</text></g><text x="44" y="194" text-anchor="middle">emb</text><text x="161.5" y="194" text-anchor="middle">8</text><text x="279" y="194" text-anchor="middle">16</text><text x="396.5" y="194" text-anchor="middle">24</text><text x="514" y="194" text-anchor="middle">32</text><line class="axis" x1="44" x2="514" y1="180" y2="180"></line><path class="line" d="M44.0,175.8 L58.7,156.3 L73.4,141.5 L88.1,132.7 L102.8,119.6 L117.4,113.0 L132.1,110.4 L146.8,106.1 L161.5,104.5 L176.2,102.3 L190.9,99.1 L205.6,97.6 L220.3,97.2 L234.9,94.0 L249.6,91.9 L264.3,90.2 L279.0,87.1 L293.7,83.4 L308.4,80.3 L323.1,77.2 L337.8,73.5 L352.4,70.0 L367.1,66.7 L381.8,63.5 L396.5,60.7 L411.2,58.0 L425.9,55.6 L440.6,53.3 L455.3,50.6 L469.9,47.9 L484.6,45.4 L499.3,42.9 L514.0,33.9"></path><circle class="dot" cx="44" cy="175.7785799357454" r="2.4"></circle><circle class="dot" cx="161.5" cy="104.45468152373051" r="2.4"></circle><circle class="dot" cx="279" cy="87.13216515751573" r="2.4"></circle><circle class="dot" cx="396.5" cy="60.72708399871645" r="2.4"></circle><circle class="dot" cx="499.3125" cy="42.90960475910089" r="2.4"></circle><circle class="dot" cx="514" cy="33.897397817997046" r="2.4"></circle><line class="axis" x1="514" x2="540" y1="33.897397817997046" y2="20.266006157310045" stroke-dasharray="3 3"></line><circle class="dot" cx="540" cy="20.266006157310045" r="2.4"></circle><text x="540" y="194" text-anchor="middle">norm</text><text x="544" y="14.266006157310045" text-anchor="end">139.4</text><text x="510" y="46.897397817997046" text-anchor="end">83.6</text><text x="50" y="169.7785799357454">0.41</text></svg></div></div><figcaption>Real data, log scale. Deposits grow with depth, and block 32's is by far the largest. The step at the right is the final norm, measured separately because the model's own output tuple folds it into the last photograph.</figcaption></figure><p class="ie-markdown-paragraph">The curve is the residual idea made visible. The stream grows about two-hundredfold across the stack, and the deposits grow with it: under half a unit per block early on, three to five late, and <code class="ie-inline-data">24.0</code> from block 32 alone against <code class="ie-inline-data">5.3</code> for the runner-up. Blocks do not hand each other transformed replacements; they append edits to a shared draft, which is why <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-01.html" data-discover="true">the forward-pass trace</a> could photograph the "same" tensor 33 times, and why the model tolerates a depth of 32 without any single block needing to preserve everything that came before it.</p><aside class="ie-markdown-callout"><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Inspect this.</strong> That last photograph hides a wrinkle worth knowing before you measure anything yourself. <code class="ie-inline-code">hidden_states[32]</code> is not the stream leaving block 32; it is that stream with the final norm already applied, which is why <code class="ie-inline-code">model.lm_head(out.hidden_states[32])</code> reproduces the model's logits exactly. Reading the tuple naively credits the final norm's work to block 32. To photograph the true pre-norm stream, hook the last decoder layer: it reads <code class="ie-inline-data">83.6</code>, and the final norm then takes it to <code class="ie-inline-data">139.4</code>, multiplying the length by <code class="ie-inline-data">1.67</code> rather than shrinking it. Normalization standardizes the vector's shape for the layer that consumes it; it does not keep magnitudes small.</p></aside><p class="ie-markdown-paragraph">That last station is where the trace leaves the blocks behind. What happens to the normed vector, one projection and one decision, is the <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-04.html" data-discover="true">next lesson</a>.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="02-02.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Q, K, V &amp; Causal Attention During Inference</div></a>
+          <a class="nav-card" href="02-04.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Logits, Sampling &amp; the Next Token</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

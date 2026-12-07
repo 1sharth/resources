@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Autoscale From Requests, Tokens &amp; Queue Pressure — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 870 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.04</span>
+          </div>
+          <h1>Autoscale From Requests, Tokens &amp; Queue Pressure</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The request rate stays constant while users start sending longer prompts. Existing replicas develop queues even though a requests-per-second chart appears unchanged. A scaling signal must represent the work that consumes capacity.</p><p class="ie-markdown-paragraph">Write a controller specification with a metric, unit, target, observation interval, allocation bound and readiness delay. Use a workload change to show where the signal helps and where it fails. The output is a policy hypothesis that can be replayed, not an automatic SLO guarantee.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Demand signals</h2><p class="ie-markdown-paragraph">A request-rate target works best when the request mix is stable. Prompt and output tokens add useful information, but one input token and one decode token do not have the same cost. Long-context attention, batching and cache reuse also change the relationship.</p><p class="ie-markdown-paragraph">Under a constructed serial-service model, work demand is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">arrival rate × mean service seconds</code>. Compare that demand with a per-replica operating budget below saturation. The budget must eventually come from same-contract measurements, rather than a copied utilization threshold.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>scale_signals.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># scale_signals.py: constructed service demand and a simplified controller</span>
+<span class="ie-syntax-keyword">from</span> math <span class="ie-syntax-keyword">import</span> ceil
+rps, replicas, budget = <span class="ie-syntax-number">10</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">0.7</span>
+<span class="ie-syntax-keyword">for</span> service_seconds <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">0.08</span>, <span class="ie-syntax-number">0.32</span>):
+    demand = rps * service_seconds
+    print(<span class="ie-syntax-string">'rps'</span>, rps, <span class="ie-syntax-string">'service_s'</span>, service_seconds, <span class="ie-syntax-string">'work_s_per_s'</span>, f<span class="ie-syntax-string">'{demand:.1f}'</span>,
+          <span class="ie-syntax-string">'needed'</span>, ceil(demand / budget))
+ongoing, target, cap = <span class="ie-syntax-number">9</span>, <span class="ie-syntax-number">3</span>, <span class="ie-syntax-number">4</span>
+print(<span class="ie-syntax-string">'ongoing_target'</span>, min(cap, ceil(ongoing / target)))
+print(<span class="ie-syntax-string">'token_pressure'</span>, max(<span class="ie-syntax-number">24000</span> / <span class="ie-syntax-number">12000</span>, <span class="ie-syntax-number">1600</span> / <span class="ie-syntax-number">400</span>))</code></pre><pre class="ie-code-output">rps 10 service_s 0.08 work_s_per_s 0.8 needed 2
+rps 10 service_s 0.32 work_s_per_s 3.2 needed 5
+ongoing_target 3
+token_pressure 4.0</pre></figure><p class="ie-markdown-paragraph">The rate-only chart hides a fourfold increase in service demand. The second case asks for five replicas, exceeding the four-replica cap used in this module's lab. At the chosen 0.7 service-second budget, four replicas provide only 2.8 service seconds per second against 3.2 demanded. Expose that operating-budget shortfall instead of declaring the capped count sufficient.</p><p class="ie-markdown-paragraph">The final line keeps input and output pressure separate: twenty-four thousand input tokens per second against twelve thousand, and sixteen hundred output tokens per second against four hundred. Taking the larger ratio gives four, a rough screening signal. Coupled prefill/decode interference can invalidate even that estimate.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Ongoing work and queue growth</h2><p class="ie-markdown-paragraph">Ongoing requests can include active and queued work depending on the platform's metric definition. Name that population. A target of three ongoing requests per replica is not a promise that three generations run simultaneously inside the engine.</p><p class="ie-markdown-paragraph">The simplified count rule <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">ceil(total ongoing / target per replica)</code> asks for three replicas for nine ongoing requests. Real controllers add averaging, gain, bounds and delays. Queue growth or oldest-request age can reveal urgent overload that a smooth average conceals.</p><p class="ie-markdown-paragraph">Use multiple signals with a documented combination rule. For example, take the largest required replica count from input, output and queue-pressure estimates, then apply the allocation cap. Preserve each component so operators can explain which signal drove the decision.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Controller state</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>State</th><th>Question it answers</th></tr></thead><tbody><tr><td>Desired</td><td>How many replicas does the policy want?</td></tr><tr><td>Starting</td><td>How many are allocated but not usable yet?</td></tr><tr><td>Ready</td><td>How many can accept the requested release?</td></tr><tr><td>Draining</td><td>How many retain old work but reject new arrivals?</td></tr></tbody></table></div><p class="ie-markdown-paragraph">A controller that counts only ready replicas can repeatedly request the same missing capacity while earlier requests are still starting. Count in-flight allocations when deciding what to create, while using ready capacity to judge current service risk.</p><p class="ie-markdown-paragraph">Scale-down needs a separate rule. Short quiet intervals should not discard capacity that will be needed again before replacement becomes ready. Apply a low-demand hold period and drain selected instances before releasing their resources.</p><p class="ie-markdown-paragraph">Kubernetes HPA uses a ratio-based desired count with metric-specific handling, tolerance and stabilization behavior. Ray Serve also applies smoothing and delays around its request-based policy. The CPU lab intentionally implements a smaller controller whose exact behavior can be inspected.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Limits and recovery</h2><p class="ie-markdown-paragraph">At the replica cap, more arrivals need an explicit waiting, rejection or alternative-service policy. Increasing an unbounded queue hides overload while consuming the latency budget. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">The reliability and security module</a> develops those admission and retry choices.</p><p class="ie-markdown-paragraph">A broken metrics pipeline is another workload condition. Distinguish zero demand from missing or stale measurements. Retain the last valid timestamp and define a bounded fallback before enabling automatic scale-down.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: specify a control decision</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">If the heavy constructed workload needs five replicas but the cap is four, can a faster polling interval meet the same 0.7 operating budget?</li><li class="ie-markdown-paragraph">There are two ready and two starting replicas, while desired is four. How many additional allocations should this controller request?</li><li class="ie-markdown-paragraph">A zero-valued sample arrives with a timestamp older than the scale-down hold period. What must the controller check before removing capacity?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Faster polling reduces detection delay but cannot supply missing steady capacity. The service must change its resource limit, workload, operating point or admission promise. Report the cap-limited condition explicitly.</p><p class="ie-markdown-paragraph">None, assuming those starting allocations are still valid. Ready capacity remains two for current arrivals, but the desired four already has two pending replacements. Reconcile failed or expired allocations separately.</p><p class="ie-markdown-paragraph">It must check freshness and measurement health before treating the sample as current zero demand. An old zero is not evidence that the present queue is empty. The policy needs a declared missing-metric fallback.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="23-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Prefix- &amp; Cache-Aware Routing</div></a>
+          <a class="nav-card" href="23-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Warm Capacity &amp; GPU Startup Time</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

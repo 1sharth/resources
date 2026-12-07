@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bucketed time-window aggregation — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="bucketed-time-window-aggregation" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>10 Analytics and sketches</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~7 min read · 1409 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Bucketed time-window aggregation</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">analytics</span><span class="tag-chip">windows</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Time buckets make a continuing stream queryable: a report asks for a bounded interval and combines the groups that cover it. Bucket width controls both the detail available to the query and the amount of state to retain.</p>
+<p>We&#x27;ll choose a timestamp and bucket boundary, replay late arrivals, then preserve enough metadata to recover the report.</p>
+<h2>Two clocks on one record</h2>
+<p>The time attached to the observed occurrence is its event time. The time when the analytics worker handles it is its processing time. A delayed client report can have an old event time and a new processing time without either timestamp being internally inconsistent. The report must say which one its chart uses.</p>
+<p>This exercise supplies integer event ticks independently of arrival order. A real event contract must say who assigns the timestamp and how clocks are checked. A bad future timestamp can advance a maximum-based frontier too far; validate or quarantine it before allowing it to close older buckets.</p>
+<p>Use event time when the question concerns when the observation occurred according to its producer. Use processing time when the question concerns work arriving at the analytics stage. The former requires a late-data policy and trust in the producing clock; the latter can move an offline client&#x27;s old activity into today&#x27;s processing chart. Neither timestamp proves that a human saw an item.</p>
+<h2>The bucket boundary</h2>
+<p>A fixed bucket covers a range with its start included and its end excluded. With the chosen width of ten ticks, the first bucket is [0,10), followed by [10,20). An event at ten belongs to the second bucket. This half-open convention gives every nonnegative fixture timestamp exactly one bucket.</p>
+<p>Compute the start by dividing the timestamp by ten, rounding down to an integer and multiplying by ten. Timestamp seven gives start zero; timestamp fifteen gives start ten. The fixture uses a logical origin of zero and no time zones. A civil day with a local calendar boundary would need a separately tested contract, rather than a casual replacement of ten with a day-sized constant.</p>
+<p>These adjacent, nonoverlapping intervals are tumbling windows. Overlapping fixed intervals are hopping windows, and groups of activity separated by an inactivity gap are session windows. This script implements only the first kind. Choose tumbling windows for the exact bucket chart here; choose overlapping windows when a moving view justifies multiple contributions per event, or session windows when an activity episode is the unit of analysis.</p>
+<h2>The publication frontier</h2>
+<p>Waiting until local wall time passes ten does not establish that every event before ten has arrived. The collector may be idle, disconnected or working through earlier records. A pipeline therefore tracks an estimate of how far event-time progress has advanced: a watermark. Its meaning depends on the evidence used to move it.</p>
+<p>The chosen single-source fixture sets its watermark to the greatest accepted event tick seen so far minus two. Two ticks is a configured allowance for disorder, not a measured delay bound. This heuristic can be wrong about completeness. The replay deliberately receives an event older than the current watermark so the consequence remains visible.</p>
+<p>Our publication policy permits a bucket to change until the watermark reaches its end plus three ticks. Those three ticks are the chosen allowed-lateness interval. Before that equality, a late event can revise the bucket. At equality or later, a new event for that bucket is retained with a refused contribution, and the published bucket stays final under this rule.</p>
+<p>Choose an explicit revisable period for this report because correction during that period is useful. An alternative is to close promptly and publish later correction records. Another is to keep the report provisional until stronger source evidence arrives. Pick differently when exports require immutable results or when the source cannot supply a useful progress estimate; an unexplained local timer should not decide completeness.</p>
+<h2>The out-of-order replay</h2>
+<p>Save <a href="https://fanout.sh/course-assets/system-design/m19-analytics.py" target="_blank" rel="noopener noreferrer">the analytics replay</a> as <code>m19-analytics.py</code>. It uses a private temporary SQLite database. The script retains event identities, each acceptance decision and the maximum accepted event tick. It closes and reopens the connection partway through the sequence.</p>
+<p>Watch the event at seven arrive after ten, then compare the refused event at eight after the watermark reaches thirteen.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m19-analytics.py windows</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">e1 event=1: accepted
+e2 event=10: accepted
+e3 event=7: late accepted
+e4 event=15: accepted
+e5 event=8: late refused
+e6 event=20: accepted
+e7 event=25: accepted
+e1 event=1: duplicate
+reopened watermark=23
+[0,10): count=2 status=final
+[10,20): count=2 status=final
+[20,30): count=2 status=revisable
+accepted=6 refused=1 duplicate_delivery=1</code></pre>
+</figure>
+<p>After event ten, the watermark is eight. Event seven arrives behind that frontier but still contributes to [0,10), because eight is below that bucket&#x27;s finalization boundary of thirteen. Event fifteen then moves the watermark to thirteen. The new event at eight is refused at exactly the finalization boundary.</p>
+<p>Event twenty belongs to [20,30), and event twenty-five moves the watermark to twenty-three. The accepted identities now give two contributions in each of the three buckets. [10,20) becomes final at twenty-three; [20,30) remains revisable until thirty-three under the same arithmetic.</p>
+<p>The repeated e1 is recognized before the lateness check. It reports a duplicate without changing its retained acceptance decision. The fixture stores the refused identity too, so repeating that same refused event would preserve its refusal. A changed timestamp under an existing identity raises an error instead of silently relocating the observation.</p>
+<h2>Finality and missing sources</h2>
+<p>The output&#x27;s word <code>final</code> means the chosen rule will no longer add new identities to that bucket. It does not mean all real observations arrived. The refused event demonstrates why the distinction matters: the system knows it saw additional input but excludes its contribution from the frozen report.</p>
+<p>The maximum survives connection reopening, so restarting cannot reopen old buckets by forgetting progress. Idle input supplies no new event-time evidence and leaves this watermark unchanged. If a second source were added, using only the faster source&#x27;s maximum could close buckets while the other still held older events. A distributed policy needs comparable progress from every required source or an explicit rule for excluding an idle source and accepting the resulting completeness risk.</p>
+<p>Keep source completeness, publication finality and processing lag as separate fields when they answer different questions. A processed position can show that the worker consumed everything currently retained while saying nothing about an offline producer&#x27;s unsubmitted observations. Monitor stalled sources separately; this local experiment does not implement distributed watermark coordination.</p>
+<h2>Report granularity</h2>
+<div class="table-wrap"><table><thead><tr><th>Bucket width</th><th>A possible use</th><th>Tradeoff</th></tr></thead><tbody><tr><td>Second</td><td>Burst or rate charts</td><td>Many short-lived groups; fixed boundaries can hide a cross-boundary burst</td></tr><tr><td>Minute</td><td>Operational dashboards</td><td>Finer history and more groups to merge</td></tr><tr><td>Hour</td><td>Traffic or impression reports</td><td>Convenient day/week rollups; partial hours need finer data</td></tr><tr><td>Day</td><td>Long-term trends</td><td>Fewer groups; loses intraday detail</td></tr></tbody></table></div>
+<p>These are starting points, not required settings. Exact counters sum over disjoint buckets. HLL merges distinct-ID evidence rather than summing estimates. Quantiles need a compatible distribution summary, not an average of bucket percentiles.</p>
+<p>An aligned 24-hour report can merge 24 hourly sketches. A rolling 24 hours ending at 10:37 cuts through the first and last hours; merging whole hours includes data outside the requested interval. Keep finer buckets or eligible events, or label the rounded range explicitly.</p>
+<p>Likewise, our ten-tick counts cannot exactly answer [5,15) after their event times are discarded. Smaller buckets buy flexibility at the cost of more keys and merge work. The number of active entities and dimensions multiplies that cost.</p>
+<h2>Snapshot data and its coverage</h2>
+<p>Hot buckets can live in stream-processor state or a cache. Store recoverable copies in an object store or database suited to the query and restore path. This is a proposed persistence extension; the replay only reopens one local SQLite database.</p>
+<div class="table-wrap"><table><thead><tr><th>Snapshot field</th><th>What it establishes</th></tr></thead><tbody><tr><td>Metric, entity and bucket start/end</td><td>Which population and interval the bytes summarize</td></tr><tr><td>Algorithm, parameters and format version</td><td>How to read and merge them</td></tr><tr><td>Generation and creation time</td><td>Which saved artifact is being considered</td></tr><tr><td>Source positions and covered partitions</td><td>Which retained inputs have already contributed</td></tr><tr><td>Watermark, lateness rule and finality</td><td>Whether more events may change the published result</td></tr><tr><td>Length and checksum</td><td>Whether the saved bytes match the recorded artifact</td></tr></tbody></table></div>
+<p>A watermark is not a replay offset. Preserve both when they have different jobs. Publish bucket state and its source coverage together; advancing the cursor before the data is saved loses work, while retaining the data without its cursor can replay additive contributions twice.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 524.9" role="img" aria-label="Restore a bucket with its source coverage">
+  <defs>
+    <marker id="bucketedtime-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="bucketedtime-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M174.8 52.0 L165.7 62.8 L153.5 77.3 L142.6 90.3 L135.2 99.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#bucketedtime-m-1-solid)"/><path d="M115.1 149.4 L115.1 160.1 L115.1 172.7 L115.1 184.4 L115.1 195.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#bucketedtime-m-1-solid)"/><path d="M115.1 246.0 L115.1 256.9 L115.1 270.0 L115.1 281.4 L115.1 292.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#bucketedtime-m-1-solid)"/><path d="M200.1 52.1 L212.2 71.1 L230.1 99.0 L230.1 99.0 L230.1 99.0 L230.1 328.9 L230.1 328.9 L230.1 328.9 L219.3 347.7 L208.7 365.9 L203.0 375.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#bucketedtime-m-1-solid)"/><rect x="160.1" y="320.4" width="140.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="230.1" y="332.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Later retained range</text><path d="M129.4 328.9 L138.6 339.8 L150.9 354.5 L161.9 367.6 L169.3 376.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#bucketedtime-m-1-solid)"/><path d="M189.1 426.0 L189.1 436.9 L189.1 450.0 L189.1 461.4 L189.1 472.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#bucketedtime-m-1-solid)"/><rect x="97.4" y="16.0" width="183.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="189.1" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Retained event source</text><rect x="16.0" y="99.0" width="198.2" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="120.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Bucket state and source</text><text x="115.1" y="135.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">positions</text><rect x="41.9" y="195.9" width="146.4" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="217.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Publish snapshot</text><text x="115.1" y="232.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">generation</text><rect x="16.0" y="292.9" width="198.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="314.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Load state and coverage</text><rect x="112.2" y="375.9" width="153.8" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="189.1" y="397.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Replay from saved</text><text x="189.1" y="412.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">positions</text><rect x="86.3" y="472.9" width="205.6" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="189.1" y="494.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Publish recovered report</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Restore a bucket with its source coverage</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Late corrections can also invalidate a derived daily or weekly rollup. Replace its old generation, or send an explicit repeat-safe correction; treating a revised cumulative total as another increment doubles earlier work. The current fixture queries accepted rows directly and has no external rollup sink.</p>
+<p>Show publication finality, known source coverage and current lag separately when they differ. “Final under a three-tick lateness policy” is a useful promise. “Every real observation is present” requires stronger evidence. The <a href="raw-events-vs-derived-analytics.html">next lesson</a> rebuilds a projection from retained history and refuses gaps in that history.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="mergeable-sketches-for-analytics.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Mergeable sketches for analytics</div></a>
+          <a class="nav-card" href="raw-events-vs-derived-analytics.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Raw events vs derived analytics</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

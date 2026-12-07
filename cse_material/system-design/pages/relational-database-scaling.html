@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relational database scaling — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="relational-database-scaling" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>03 Data modeling and SQL</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 774 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/keyset-pagination-cursors.html" style="text-decoration:none">Build: Keyset Pagination Cursors ↗</a>
+          </div>
+          <h1>Relational database scaling</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">relational-databases</span><span class="tag-chip">scaling</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Adding application workers can make a busy database slower: more requests compete for the same CPU, storage or locks. Start by finding which operation is falling behind and which resource it waits for.</p>
+<p>For our catalog, browsing products, changing stock and running sales reports are different workloads. A replica might help browsing. It will not remove contention between purchases updating the same stock row.</p>
+<h2>Make the existing database do less work</h2>
+<p>Check query plans, indexes and transaction length before changing ownership of the data. Vertical scaling (more memory, CPU or storage capacity) can buy useful room without introducing a distributed transaction. It still needs evidence that the added resource addresses the bottleneck.</p>
+<div class="table-wrap"><table><thead><tr><th>Observation</th><th>Candidate change</th><th>What to verify</th></tr></thead><tbody><tr><td>Narrow lookup scans many rows</td><td>Change query or index</td><td>Fewer rows/pages visited under representative parameters</td></tr><tr><td>Writers wait on the same row</td><td>Shorten the transaction or reduce updates to that row</td><td>Less lock waiting without breaking the shared rule</td></tr><tr><td>Needed pages are repeatedly fetched from storage</td><td>Add memory or reduce the working set</td><td>Fewer reads from storage under real traffic</td></tr><tr><td>Commits wait on saturated storage</td><td>Test faster storage or appropriate batching</td><td>Durable completion rate and request latency</td></tr><tr><td>Reports crowd interactive requests</td><td>Bound, reschedule or move report work</td><td>Foreground latency while reports run</td></tr></tbody></table></div>
+<p>These are alternatives to investigate, not a mandatory sequence. A report may need isolation immediately; a wrong index may matter more than either a larger machine or a replica. Compare results at the same offered workload, including errors and queueing.</p>
+<h2>Bound connections and waiting</h2>
+<p>A connection is a database session, not necessarily an executing query. The <a href="https://fanout.sh/course-assets/system-design/m07-postgres.py" target="_blank" rel="noopener noreferrer">PostgreSQL replay</a> opens four real connections and observes them after their statements finish:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m07-postgres.py pools</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">four opened connections after their statements finish:
+idle|3
+idle in transaction|1
+configured example: 2 app pools x 4 slots = at most 8 app connections</code></pre>
+</figure>
+<p>Rechecked on PostgreSQL 16.10 on September 17, 2026. None of those four sessions is doing application work at that observation. The final line is separate configuration arithmetic, not a measured optimum.</p>
+<p>Pool limits multiply across processes. Ten application processes with twenty slots each can open two hundred connections, before jobs and administrators are counted. More connections do not create more storage bandwidth. Bound the wait for a slot and reject work that cannot finish within its deadline.</p>
+<p>A pooler can share fewer database connections among more clients. PgBouncer&#x27;s session mode keeps a connection for the client&#x27;s session; transaction mode can reuse it after each transaction. Code relying on session-level state across transactions needs compatibility checks. Return sessions only after ending transactions and restoring the state required by the pool&#x27;s contract.</p>
+<h2>Move reads with a freshness rule</h2>
+<p>A read replica keeps another copy of the data. Asynchronous replication can leave it behind the primary. Decide which reads tolerate that delay before routing them there.</p>
+<p>A catalog browsing page might accept a briefly stale product description. The read immediately after a merchant saves an edit may need the primary or a verified catch-up boundary. A stock decision must use the authoritative transaction, regardless of where the browsing page was served.</p>
+<p>Monitor lag and choose what happens when it exceeds the accepted limit. Falling every read back to an already saturated primary can create a second outage. Replication also consumes work: the replica must receive and apply changes while answering queries.</p>
+<p>A <strong>read model</strong> changes the representation rather than simply copying it. A precomputed sales total avoids aggregating all sales for every dashboard request. A materialized view or separate summary table can serve that purpose. Specify how it is updated, how stale it may be, and how to rebuild it when updates were missed. <a href="relational-database-design.html">Relational design</a> explains the cost of keeping duplicated facts consistent.</p>
+<h2>Split data when independent ownership helps</h2>
+<p>Table partitioning divides a table into smaller pieces. Monthly event partitions, for example, can let queries skip irrelevant months and make old-data removal easier. Partitions on one server still share that server&#x27;s resources.</p>
+<p><strong>Sharding</strong> distributes subsets across servers. A catalog sharded by merchant can keep one merchant&#x27;s product edits together. A marketplace-wide price comparison must reach several shards and combine results. A purchase spanning owners may require coordination that a single database previously handled internally.</p>
+<p>Choose a key around the frequent operations, then check skew: one large merchant can still overload its shard. Plan routing, movement between shards and recovery during a move. Adding empty servers does not redistribute existing load by itself. <a href="sharding-and-partitioning.html">Sharding and partitioning</a> develops those choices.</p>
+<p>Multiple writable copies introduce another question: what if two servers accept incompatible edits to the same record? Synchronous coordination adds waiting; asynchronous acceptance needs conflict handling. “Multi-writer” describes where writes can enter, not a guarantee of proportional write capacity.</p>
+<p><strong>The catalog is slow because every checkout updates one shared counter. Would adding two browsing replicas fix it?</strong> They might remove unrelated read pressure, but the counter remains a serialized write. The next experiment should target that contention and preserve what the counter means.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="database-ticket-servers.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Database ticket servers</div></a>
+          <a class="nav-card" href="online-indexing.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Online indexing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

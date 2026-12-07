@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Database migration safety — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="database-migration-safety" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>14 Reliability and operations</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1064 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Database migration safety</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">database</span><span class="tag-chip">migration</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A database migration changes data or schema while applications still depend on it. During a rolling deployment, old code, new code, workers and backfills may all be active. A change is safe only if those overlapping users can continue doing their work correctly.</p>
+<p>Start by separating the schema change from the application rollout. Then make the data copy resumable, check the new representation, and decide when to give up the old path.</p>
+<h2>Separate changes that have different risks</h2>
+<p>Renaming a column looks like one operation in a migration file. To an old worker, it removes the field that its next query needs. Deploying the new code afterward does not repair that interval.</p>
+<p>An additive change gives you room to move: introduce the new field, keep its value coordinated with the old one, move consumers, and remove the old field later. Coordination needs an explicit authority and failure rule; two unrelated best-effort writes can leave the representations disagreeing. The <a href="schema-evolution.html">schema evolution lesson</a> works through a database-enforced mirror.</p>
+<div class="table-wrap"><table><thead><tr><th>Change</th><th>What to check before running it</th></tr></thead><tbody><tr><td>Add a required field</td><td>Can old writers omit it? Does this database/version rewrite existing rows or scan them to enforce the constraint? A nullable field followed by a backfill and validation can separate these steps.</td></tr><tr><td>Rename a column</td><td>Which deployed readers and writers still use the old name? Keep both names available through a coordinated transition.</td></tr><tr><td>Drop a column</td><td>Have all consumers stopped using it, including workers and rollback versions? Retain it through the agreed rollback window.</td></tr><tr><td>Build an index</td><td>Will writes block? An online/concurrent build can preserve writes while still consuming I/O and waiting on transactions. Check its final validity.</td></tr><tr><td>Change a status meaning</td><td>Can an old worker interpret the new value correctly? Use a separate versioned field or a compatibility translation before changing consumers.</td></tr></tbody></table></div>
+<p>Do not assume every added default rewrites the table. PostgreSQL 18 can add a constant default without updating every existing row immediately. A volatile default is different. A fast operation may still need a conflicting lock, so test the actual DDL, inspect long transactions, and bound how long you will wait for the lock. The <a href="online-indexing.html">indexing lesson</a> covers concurrent-build failure and recovery separately.</p>
+<h2>Give each phase an exit condition</h2>
+<p>A deploy completing is evidence about running code. It does not tell you that a backfill caught up or that an old queue worker has disappeared.</p>
+<div class="table-wrap"><table><thead><tr><th>Phase</th><th>Evidence needed to move on</th></tr></thead><tbody><tr><td>Expand</td><td>Both deployed versions work against the additive schema. New writes keep the required representations recoverable.</td></tr><tr><td>Backfill</td><td>A durable cursor advances through existing records; interrupted batches can resume. Watch database load, lock waits and replication lag, and slow or pause the worker when needed.</td></tr><tr><td>Validate and switch reads</td><td>Compare meaningful fields, account for changes arriving during the copy, and test the new read path before increasing traffic. Count mismatches and fallbacks separately from successful responses.</td></tr><tr><td>Retire and contract</td><td>No old reader, writer or admitted request needs the old shape. The rollback window has ended; cleanup has an explicit recovery plan.</td></tr></tbody></table></div>
+<p>For each phase, record how to stop and what remains usable. Before contraction, returning reads to the old representation may be enough. After removing it, recovery can require restoring compatibility or fixing forward. Keep the old path until you deliberately accept that difference.</p>
+<h2>An old copy must not undo a new write</h2>
+<p>Consider a backfill that captures order <code>o1</code> as draft, pauses, then resumes after a customer pays. Blindly copying the captured record would turn the new read representation back into draft.</p>
+<p>Our local example keeps one authoritative source table. It stores status codes 0, 1 and 2; the target stores draft, paid and shipped. Both retain order ID, owner, source version and deletion state. This finite translation is exact. It does not infer missing business data.</p>
+<p>Expansion captures the existing rows and the source&#x27;s change position in one transaction. Two separate checkpoints then track progress:</p>
+<ul><li>The <strong>backfill cursor</strong> records the last snapshot ID processed.</li><li>The <strong>tail checkpoint</strong> records the last contiguous source change applied after the snapshot boundary.</li></ul>
+<p>The initial tail checkpoint is three because the snapshot includes source changes through position three. It does not mean that any snapshot rows have reached the target yet.</p>
+<p>Every accepted source write also retains its full change record in the same transaction. When either worker applies a record, its source version decides what happens:</p>
+<div class="table-wrap"><table><thead><tr><th>Incoming version</th><th>Target action</th></tr></thead><tbody><tr><td>Newer than the stored version</td><td>Replace the target record.</td></tr><tr><td>Older</td><td>Leave the newer record alone.</td></tr><tr><td>Equal, identical contents</td><td>Treat it as a repeated delivery.</td></tr><tr><td>Equal, different contents</td><td>Refuse it: one version cannot mean two accepted states.</td></tr></tbody></table></div>
+<p>In the race, the retained change installs paid at version two before the snapshot worker tries draft at version one. The older input is skipped. This depends on versions assigned by the source; a worker&#x27;s wall clock cannot substitute for that order.</p>
+<p>The batch&#x27;s target writes and cursor advance share one transaction. If the batch fails before commit, neither advances. In a larger deployment, also throttle batches against measured production load; the three-row example below implements resumption, not a load controller.</p>
+<h2>Run the interrupted copy</h2>
+<p>Save the <a href="https://fanout.sh/course-assets/system-design/m27-lab.py" target="_blank" rel="noopener noreferrer">migration replay</a> and <a href="https://fanout.sh/course-assets/system-design/m27-core.py" target="_blank" rel="noopener noreferrer">shared implementation</a> together. It uses temporary SQLite storage and real loopback HTTP writers. The original capture used Python 3.14.6 and SQLite 3.53.4 on 12 September 2026.</p>
+<p>The run delivers a newer change before the old snapshot, repeats a batch, interrupts the last batch, reopens the database and resumes. It then corrupts a target value without changing the row count. Validation compares the complete canonical records, so an equal count cannot hide that error. <code>canonical_bytes</code> measures the compact JSON record array, not database storage.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m27-lab.py schema</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">expanded snapshot: boundary=3 rows=3
+new write while old snapshot waits: 201 version=2
+tail applied before old copy: 1
+first backfill outcomes: [&quot;older&quot;,&quot;applied&quot;]
+same captured batch again: [&quot;older&quot;,&quot;duplicate&quot;]
+last batch interruption: 503 backfill_interrupted
+reopened target rows/cursor: 2 o2
+resumed final batch: [&quot;applied&quot;]
+validation: {&quot;canonical_bytes&quot;:210,&quot;rows&quot;:3,&quot;through&quot;:4}
+equal row counts but wrong value: 409 validation_mismatch
+current-source rebuild rows: 3
+contraction before retirement: 409 old_requests_remain
+retired old reader/writer; legacy view removed
+old direct write: 409 old_writer_retired
+new writer after contraction: 201
+final validation: {&quot;canonical_bytes&quot;:213,&quot;rows&quot;:3,&quot;through&quot;:5}</code></pre>
+</figure>
+<p>The old adapter reads through a compatibility view, <code>legacy_orders</code>. Contraction stops its admission, checks its in-flight count, persists retirement, validates the target and removes that view. The source table remains the write authority; the final new-writer request changes paid to shipped.</p>
+<p>This process has one old adapter. A real rollout must establish retirement across the whole fleet, workers and scheduled jobs. Its SQLite transaction also proves nothing about lock duration for your PostgreSQL DDL. Test those separately against representative data and concurrent work.</p>
+<h2>Check your migration plan</h2>
+<p>The copy says “100% complete,” but a tail worker is behind and yesterday&#x27;s worker image can still restart. Is it time to drop the old field?</p>
+<p>No. The copy percentage describes the initial population only. The tail must reach a verified boundary, and the old worker must be retired before cleanup. The next lesson, <a href="parallel-monolith-read-drain.html">parallel monolith read drain</a>, examines how to move selected reads while preserving a usable return path.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="deployment-and-migration-safety.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Deployment and migration safety</div></a>
+          <a class="nav-card" href="parallel-monolith-read-drain.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Parallel monolith read drain</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

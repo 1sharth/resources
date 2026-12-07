@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Search index synchronization — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="search-index-synchronization" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>09 Search and retrieval</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1353 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Search index synchronization</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">search</span><span class="tag-chip">consistency</span></div>
+        </header>
+
+        <div class="prose">
+          <p>You correct a document, save it, and search for the corrected word. The document page shows your edit while the results still reflect its earlier text. Both requests can have completed successfully because saving the source and making its derived representation searchable are separate operations.</p>
+<p>We&#x27;ll choose how changes reach the index, preserve deletes across retries, and rebuild without exposing an unfinished generation.</p>
+<h2>Source data and searchable data</h2>
+<p><a href="search-evaluation-metrics.html">The evaluation lesson</a> compared rankings against a fixed document population. An edit changes that population before the index necessarily changes with it. The primary database owns the accepted text and version. The search index is a derived representation, optimized for retrieval, with its own point of visibility.</p>
+<p>Choose an acknowledgement that tells the writer which fact has committed. The fixture acknowledges a source change after recording both its new document and the obligation to index it. A later search may still use the previous representation. A product promising immediate search visibility would need to wait for that additional boundary or provide an authoritative read path for the writer.</p>
+<p>This continues <a href="event-bus-for-product-events.html">the outbox agreement</a>: retaining work beside the source mutation closes the gap between saving a fact and remembering to publish it. Starting a background function after commit would leave that gap open if the process stopped first.</p>
+<h2>Choose the handoff</h2>
+<p>An indexing worker turns a source record into a search document: it selects fields, extracts text, applies the analyzer and writes the representation. There are several ways to give it that work.</p>
+<div class="table-wrap"><table><thead><tr><th>Approach</th><th>Useful when</th><th>Cost or failure to handle</th></tr></thead><tbody><tr><td>Synchronous source and index calls</td><td>A writer must wait for search visibility</td><td>Search availability and latency enter the write path; two calls are not one transaction</td></tr><tr><td>Transactional outbox and async worker</td><td>The application can retain work beside the source change</td><td>Results lag; delivery needs retries and replay</td></tr><tr><td>Change-data capture</td><td>Committed database changes should drive indexing</td><td>Snapshot, log retention and schema handling become part of the pipeline</td></tr><tr><td>Periodic batch rebuild</td><td>A bounded staleness window is acceptable, or the index needs repair</td><td>Work repeats across the source, and changes between runs remain invisible</td></tr></tbody></table></div>
+<p>A source commit followed by a failed index call leaves accepted work to recover. Reversing the calls risks indexing content the source never accepted. For this exercise, choose an outbox: save the document and its change record in one transaction, then apply the retained change separately. CDC can also deliver an outbox&#x27;s events; the two techniques are not mutually exclusive.</p>
+<p>An index-write acknowledgement may still precede search visibility. For example, Elasticsearch&#x27;s <code>refresh=wait_for</code> waits for the change to become searchable before returning from the index operation. It adds waiting to that operation; it does not join the source database and Elasticsearch into one transaction. The fixture below has its own explicit visibility boundary instead of emulating engine refreshes.</p>
+<h2>Versions and retained changes</h2>
+<p>Each document has a stable identifier and an increasing version. The change record carries its complete text, version, deletion state and owner. A sequence number separately identifies the change&#x27;s place in the retained source history. Document version answers whether an update is newer; sequence position answers how far a rebuild has caught up.</p>
+<p>The index compares document versions inside the transaction that replaces its representation. A newer version replaces the old document and its term entries. A repeated delivery records no further change. A previously unseen older version is refused as obsolete, even if it reaches the receiver after a newer deletion.</p>
+<p>Deletion needs a retained record of its version. Removing every trace of the document would leave a delayed creation looking new. The index therefore keeps the deletion marker, or tombstone, while removing the document&#x27;s searchable terms. The marker&#x27;s lifetime must cover the histories from which older messages can still return.</p>
+<p>The table separates the identities that the replay retains. Reading the same document through two deliveries does not give it two independent versions.</p>
+<div class="table-wrap"><table><thead><tr><th>Identity</th><th>Stored by</th><th>Question answered</th></tr></thead><tbody><tr><td>Document and version</td><td>Source and index</td><td>Is this representation current for this document?</td></tr><tr><td>Change sequence</td><td>Source history</td><td>Which accepted changes remain to apply?</td></tr><tr><td>Generation</td><td>Index selection</td><td>Which complete representation serves this read?</td></tr></tbody></table></div>
+<p><em>Document order, delivery progress and published generation are different boundaries.</em></p>
+<h2>A delayed deletion history</h2>
+<p>The eight chosen documents from the earlier retrieval lessons begin at version one. Initial source insertion produces change positions one through eight. The replay then updates <code>d1</code> twice, delivers the newer edit first, and deletes it at version four. Finally, it delivers the original version-one change again.</p>
+<p>Follow the document version at each delivery. The deletion must outlive any older message that can still arrive.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 686.0" role="img" aria-label="A delayed edit after a deletion">
+  <defs>
+    <marker id="searchindexs-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="searchindexs-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="632.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Writer</text><rect x="42.0" y="632.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="653.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Writer</text><line x1="266.0" y1="54.0" x2="266.0" y2="632.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="34.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Source and</text><text x="266.0" y="48.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">change log</text><rect x="198.0" y="632.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="646.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Source and</text><text x="266.0" y="660.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">change log</text><line x1="422.0" y1="54.0" x2="422.0" y2="632.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Index</text><rect x="354.0" y="632.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="653.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Index</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit d1 versions 2, then 3</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="344.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Deliver version 3</text><line x1="269.0" y1="144.0" x2="418.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="432.0" y="177.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Replace text and terms</text><path d="M422.0 186.0 L456.0 186.0 L456.0 204.0 L425.0 204.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="344.0" y="241.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Deliver version 2</text><line x1="269.0" y1="250.0" x2="418.0" y2="250.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="432.0" y="283.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Ignore older value, record</text><text x="432.0" y="297.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">receipt</text><path d="M422.0 306.0 L456.0 306.0 L456.0 324.0 L425.0 324.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="188.0" y="361.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Delete d1 at version 4</text><line x1="113.0" y1="370.0" x2="262.0" y2="370.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="344.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Deliver version 4 deletion</text><line x1="269.0" y1="412.0" x2="418.0" y2="412.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="432.0" y="445.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Remove terms, retain</text><text x="432.0" y="459.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">tombstone</text><path d="M422.0 468.0 L456.0 468.0 L456.0 486.0 L425.0 486.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="344.0" y="523.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Deliver version 1</text><line x1="269.0" y1="532.0" x2="418.0" y2="532.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/><text x="432.0" y="565.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Keep deletion</text><path d="M422.0 574.0 L456.0 574.0 L456.0 592.0 L425.0 592.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchindexs-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A delayed edit after a deletion</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Save <a href="https://fanout.sh/course-assets/system-design/m17-search.py" target="_blank" rel="noopener noreferrer">the replay</a>, <a href="https://fanout.sh/course-assets/system-design/m16-search.py" target="_blank" rel="noopener noreferrer">the shared scorer</a> and <a href="https://fanout.sh/course-assets/system-design/m16-corpus.json" target="_blank" rel="noopener noreferrer">the corpus</a> together. <code>boundary</code> is the last contiguous source position covered by that generation; <code>selected</code> identifies the generation used by readers. The <code>cache</code>, <code>repaired</code> and <code>fresh</code> labels name literal term queries; their values list matching document IDs.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m17-search.py sync</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">initial generation=1 boundary=8 cache=d1,d4
+two source commits; before apply repaired=[]
+newer apply=applied; duplicate=duplicate; older=older
+delete apply=applied; delayed version1=older
+after tombstone cache=d4
+rebuild snapshot=11; retained tail=12; selected before publish=1
+reopen before switch generation=1
+published generation=2 boundary=12 fresh=[&#x27;d8&#x27;]</code></pre>
+</figure>
+<p>The program creates a temporary database and removes it afterward. Reopening uses another connection to committed state. This executes neither independent storage services nor a host failure; the two responsibilities share a file but commit in separate transactions.</p>
+<p>A contiguous boundary must stop at a gap even when a later event has already applied. Here the newer edit occupies position ten while the earlier edit occupies nine. Applying ten first cannot advance the covered boundary past eight. When nine arrives, its obsolete document value is ignored, but its receipt closes the gap and allows progress through ten. Successful document replacement and complete stream coverage are different facts.</p>
+<h2>A complete replacement generation</h2>
+<p>A rebuild needs a source snapshot and the position that snapshot covers. Reading all documents and then asking for the current history position in unrelated transactions could miss a change between those operations. The fixture reads the documents and boundary together in one read transaction.</p>
+<p>It prepares generation two from boundary eleven, including the retained <code>d1</code> tombstone. A subsequent edit adds the word <code>fresh</code> to <code>d8</code> at position twelve. The prepared generation remains unselected while the replay closes and reopens its connection. Preparation alone therefore does not expose an incomplete replacement.</p>
+<p>Publication takes a write transaction, applies every retained change after the snapshot boundary, and checks the resulting document and term records against the source. It then changes the selected generation. SQLite&#x27;s single-writer transaction boundary pauses this fixture&#x27;s source writer during that final catch-up and switch. A distributed implementation needs an equivalent defined boundary across its actual owners.</p>
+<p><a href="immutable-versioned-data-files.html">The generation lesson</a> supplied the selection rule and old-reader lifetime problem. Here generations retain document versions as well as bytes. An older retained generation can still answer an older view, so restoring its pointer is a product visibility decision, not a complete rollback procedure.</p>
+<h2>Make lag and repair visible</h2>
+<p>Observe the age of the oldest unapplied change, the distance between source and contiguous indexing positions, worker failures and the time from source commit to searchable output. Queue depth alone misses a single stuck record or a refresh delay after the worker has finished. Set freshness targets by document class: a changing availability field and an archived guide need not have the same target.</p>
+<p>A failed record needs a retry or repair owner. After bounded retries, keep its payload, source version and error in a repair queue so it can be corrected and replayed. Moving it aside does not mean its content has been indexed. Report the gap separately from the consumer&#x27;s transport offset; never call a checkpoint complete just because later records succeeded.</p>
+<p>Keep a rebuild path even when delivery is reliable. A new field mapping, tokenizer or extraction rule may require reinterpreting every source record. Preserve the old generation while preparing the replacement, reserve enough storage for both, and verify coverage before switching. A periodic comparison against the source can also detect drift that successful delivery counters missed.</p>
+<p>Permissions require a stricter read boundary than ordinary text freshness. An old index cannot authorize exposing a document whose source has withdrawn access. <a href="search-engine-system-design.html">The final search design</a> will check current permission and version before returning text, accepting a temporary omission while propagation catches up.</p>
+<p>You can now identify the source version, delivery position and selected generation behind a search answer. <a href="search-index-sharding.html">The next lesson</a> divides the same answer across shards, where each contribution must agree on both the ranking rule and whether the response is complete.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="search-evaluation-metrics.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Search evaluation metrics</div></a>
+          <a class="nav-card" href="search-index-sharding.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Search index sharding</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

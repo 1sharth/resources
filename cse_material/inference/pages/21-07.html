@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project — Reproduce a Disaggregated Serving Architecture — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="21-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>21 Prefill/Decode Disaggregation</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~16 min read · 3396 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">21.07</span>
+          </div>
+          <h1>Project — Reproduce a Disaggregated Serving Architecture</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A split pair can return text successfully while its decoder recomputes the prompt or its baseline uses fewer resources. Reproduce the handoff mechanism and defend the comparison with records that distinguish those cases. A negative performance result is acceptable when the experiment is correct and the explanation follows the evidence.</p><p class="ie-markdown-paragraph">Your deliverable is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">disaggregation-decision.md</code> with software/hardware provenance, complete request records, transfer evidence, output and task-quality checks, and a placement decision. This is a scaled mechanism reproduction using vLLM, not a historically matched reproduction of DistServe's optimizer or published benchmark suite.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Entry and stopping rules</h2><p class="ie-markdown-paragraph">Complete the worker setup in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-03.html" data-discover="true">the disaggregated workers lesson</a>. It fixes two learner-owned H100 80 GB GPUs, Linux, vLLM 0.11.0, NIXL 0.5.1, the pinned Llama 3.1 8B snapshot, BF16 cache and TP=1. Retain the installed package list, model revision, topology, commands and startup capacity.</p><p class="ie-markdown-paragraph">Save the programs below beside <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">launch_workers.py</code> in your own experiment directory. Use its activated environment in both terminals. Every result path must be new, and all workers bind to loopback; the client orchestrates two local endpoints without deploying a public proxy.</p><p class="ie-markdown-paragraph">The launcher limits the whole session to thirty minutes, including up to ten minutes of startup. Each client job has a 120-second deadline measured from its scheduled arrival, including local queue wait. The client also caps the offered schedule at fifteen minutes. An interrupted client may leave a partial file; the comparator rejects missing records.</p><p class="ie-markdown-paragraph">HTTP timeouts, worker errors and memory failures are separate outcomes. Keep their original error records and logs. Stop the launcher after the experiment, verify its worker groups exited, and retain status even when the run cannot meet the acceptance gates.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Frozen inputs</h2><p class="ie-markdown-paragraph">The preparation program reads the pinned snapshot's tokenizer.json with the tokenizers library, without executing the model. Its capacity prompts contain exactly 2,048 and 4,096 IDs, including BOS once. Repeated text supports a shape experiment only, so the same file also includes six small answer rubrics.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>prepare_workload.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># prepare_workload.py: local tokenizer only, no model execution</span>
+<span class="ie-syntax-keyword">import</span> hashlib
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> os
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">from</span> tokenizers <span class="ie-syntax-keyword">import</span> Tokenizer
+
+model = Path(os.environ[<span class="ie-syntax-string">'MODEL_DIR'</span>])
+tokenizer = Tokenizer.from_file(str(model / <span class="ie-syntax-string">"tokenizer.json"</span>))
+<span class="ie-syntax-keyword">assert</span> tokenizer.encode(<span class="ie-syntax-string">"probe"</span>).ids[<span class="ie-syntax-number">0</span>] == <span class="ie-syntax-number">128000</span>
+rows = []
+<span class="ie-syntax-keyword">for</span> length <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">2048</span>, <span class="ie-syntax-number">4096</span>):
+    words = (<span class="ie-syntax-string">'A serving worker retains keys and values for previous positions. '</span> * <span class="ie-syntax-number">1000</span>)
+    ids = tokenizer.encode(words, add_special_tokens=<span class="ie-syntax-constant">False</span>).ids
+    <span class="ie-syntax-keyword">assert</span> len(ids) &gt;= length - <span class="ie-syntax-number">1</span>
+    rows.append({<span class="ie-syntax-string">'name'</span>: f<span class="ie-syntax-string">'capacity-{length}'</span>, <span class="ie-syntax-string">'kind'</span>: <span class="ie-syntax-string">'capacity'</span>,
+                 <span class="ie-syntax-string">'prompt'</span>: [<span class="ie-syntax-number">128000</span>] + ids[:length - <span class="ie-syntax-number">1</span>], <span class="ie-syntax-string">'rubric'</span>: <span class="ie-syntax-constant">None</span>})
+<span class="ie-syntax-keyword">for</span> number, (question, rubric) <span class="ie-syntax-keyword">in</span> enumerate([
+    (<span class="ie-syntax-string">'What is 7 plus 5?'</span>, <span class="ie-syntax-string">'The answer identifies 12.'</span>),
+    (<span class="ie-syntax-string">'Which is larger, 81 or 18?'</span>, <span class="ie-syntax-string">'The answer identifies 81.'</span>),
+    (<span class="ie-syntax-string">'A box has three red and two blue balls. How many balls?'</span>, <span class="ie-syntax-string">'The answer identifies five.'</span>),
+    (<span class="ie-syntax-string">'Copy the code exactly: ZK-42.'</span>, <span class="ie-syntax-string">'The answer preserves ZK-42.'</span>),
+    (<span class="ie-syntax-string">'Record: owner Mira; count 9. Who is the owner?'</span>, <span class="ie-syntax-string">'The answer identifies Mira.'</span>),
+    (<span class="ie-syntax-string">'Record: first Oslo; second Lima. What is second?'</span>, <span class="ie-syntax-string">'The answer identifies Lima.'</span>),
+]):
+    text = <span class="ie-syntax-string">'Question: '</span> + question + <span class="ie-syntax-string">'\nAnswer:'</span>
+    ids = [<span class="ie-syntax-number">128000</span>] + tokenizer.encode(text, add_special_tokens=<span class="ie-syntax-constant">False</span>).ids
+    rows.append({<span class="ie-syntax-string">'name'</span>: f<span class="ie-syntax-string">'quality-{number}'</span>, <span class="ie-syntax-string">'kind'</span>: <span class="ie-syntax-string">'quality'</span>,
+                 <span class="ie-syntax-string">'prompt'</span>: ids, <span class="ie-syntax-string">'rubric'</span>: rubric})
+raw = json.dumps({<span class="ie-syntax-string">'model_revision'</span>: <span class="ie-syntax-string">'1f47e50cdbe801ad8a5174156ec3a0655108fb9f'</span>,
+                  <span class="ie-syntax-string">'output_tokens'</span>: <span class="ie-syntax-number">64</span>, <span class="ie-syntax-string">'rows'</span>: rows}, sort_keys=<span class="ie-syntax-constant">True</span>)
+<span class="ie-syntax-keyword">with</span> open(<span class="ie-syntax-string">'workload.json'</span>, <span class="ie-syntax-string">'x'</span>) <span class="ie-syntax-keyword">as</span> file:
+    file.write(raw)
+print(<span class="ie-syntax-string">'rows'</span>, len(rows), <span class="ie-syntax-string">'sha256'</span>, hashlib.sha256(raw.encode()).hexdigest())
+print(<span class="ie-syntax-string">'prompt_lengths'</span>, [len(row[<span class="ie-syntax-string">'prompt'</span>]) <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> rows])</code></pre><pre class="ie-code-output">rows 8 sha256 136ab314e3edab9116dc699a8a121a37eff73f39b73f129de0b045f32af0239f
+prompt_lengths [2048, 4096, 13, 15, 19, 15, 20, 17]</pre></figure><p class="ie-markdown-paragraph">Run it once with the same MODEL_DIR used by the workers. Keep the resulting file and printed digest unchanged across both arrangements and all repeats. Changing questions, tokenizer, output length or prompt construction creates a new experiment identity.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>21-07 example 2</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python prepare_workload.py</code></pre></figure><p class="ie-markdown-paragraph">The quality questions are a minimal smoke set for a base model, not a general capability benchmark. Read each continuation against its rubric and record pass/fail for both arrangements. A model that cannot answer the smoke set needs a corrected input protocol or a different explicitly declared evaluation contract before acceptance.</p><p class="ie-markdown-paragraph">The client requests exactly 64 outputs using <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">ignore_eos=true</code> so timing rows share an output count. That can produce continuations beyond a natural answer ending. Score the answer content separately, retain the complete text, and do not treat this fixed-length workload as ordinary chat behavior.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Request orchestration</h2><p class="ie-markdown-paragraph">The split path first requests one token from P and requires its returned transfer metadata. It then sends the original token-ID prompt and metadata to D. P's generated token is retained for diagnosis, while the user's measured output sequence comes entirely from D. Wire request IDs include a fresh run UUID; stable row IDs pair corresponding jobs across repeats.</p><p class="ie-markdown-paragraph">The colocated path alternates requests between the same two GPUs, with connectors disabled by the launcher. Both arrangements use the same arrival schedule and four-client limit by default. The schedule continues to advance while the limit is occupied, so queued waiting remains part of the request's deadline and first-output time.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>phase_client.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># phase_client.py: bounded local NIXL handoff and matched replica client</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> asyncio
+<span class="ie-syntax-keyword">import</span> hashlib
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">import</span> uuid
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> time
+<span class="ie-syntax-keyword">import</span> httpx
+
+PORTS = (<span class="ie-syntax-string">'http://127.0.0.1:8100'</span>, <span class="ie-syntax-string">'http://127.0.0.1:8200'</span>)
+
+
+<span class="ie-syntax-keyword">def</span> validate_transfer(params):
+    <span class="ie-syntax-keyword">assert</span> isinstance(params, dict), <span class="ie-syntax-string">'Missing transfer metadata'</span>
+    <span class="ie-syntax-keyword">assert</span> params.get(<span class="ie-syntax-string">'do_remote_prefill'</span>) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">True</span>
+    <span class="ie-syntax-keyword">assert</span> params.get(<span class="ie-syntax-string">'do_remote_decode'</span>) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">False</span>
+    <span class="ie-syntax-keyword">assert</span> params.get(<span class="ie-syntax-string">'remote_engine_id'</span>), <span class="ie-syntax-string">'Missing engine identity'</span>
+    <span class="ie-syntax-keyword">assert</span> params.get(<span class="ie-syntax-string">'remote_block_ids'</span>), <span class="ie-syntax-string">'No producer blocks'</span>
+    <span class="ie-syntax-keyword">assert</span> all(isinstance(x, int) <span class="ie-syntax-keyword">and</span> x &gt;= <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> params[<span class="ie-syntax-string">'remote_block_ids'</span>])
+    <span class="ie-syntax-keyword">assert</span> params.get(<span class="ie-syntax-string">'remote_host'</span>) <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'127.0.0.1'</span>, <span class="ie-syntax-string">'localhost'</span>)
+    <span class="ie-syntax-keyword">assert</span> params.get(<span class="ie-syntax-string">'remote_port'</span>) == <span class="ie-syntax-number">5600</span> <span class="ie-syntax-keyword">and</span> params.get(<span class="ie-syntax-string">'tp_size'</span>) == <span class="ie-syntax-number">1</span>
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> exchange(client, mode, index, row, record, origin, outputs):
+    body = {<span class="ie-syntax-string">'model'</span>: <span class="ie-syntax-string">'phase-base'</span>, <span class="ie-syntax-string">'prompt'</span>: row[<span class="ie-syntax-string">'prompt'</span>], <span class="ie-syntax-string">'max_tokens'</span>: outputs,
+            <span class="ie-syntax-string">'temperature'</span>: <span class="ie-syntax-number">0</span>, <span class="ie-syntax-string">'seed'</span>: <span class="ie-syntax-number">0</span>, <span class="ie-syntax-string">'ignore_eos'</span>: <span class="ie-syntax-constant">True</span>,
+            <span class="ie-syntax-string">'return_token_ids'</span>: <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-string">'add_special_tokens'</span>: <span class="ie-syntax-constant">False</span>,
+            <span class="ie-syntax-string">'stream'</span>: <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-string">'stream_options'</span>: {<span class="ie-syntax-string">'include_usage'</span>: <span class="ie-syntax-constant">True</span>}}
+    headers = {<span class="ie-syntax-string">'X-Request-Id'</span>: record.get(<span class="ie-syntax-string">'wire_request_id'</span>, record[<span class="ie-syntax-string">'request_id'</span>])}
+    <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'split'</span>:
+        prefill = dict(body, stream=<span class="ie-syntax-constant">False</span>, max_tokens=<span class="ie-syntax-number">1</span>,
+                       kv_transfer_params={<span class="ie-syntax-string">'do_remote_decode'</span>: <span class="ie-syntax-constant">True</span>,
+                                           <span class="ie-syntax-string">'do_remote_prefill'</span>: <span class="ie-syntax-constant">False</span>})
+        prefill.pop(<span class="ie-syntax-string">'stream_options'</span>)
+        start = time.monotonic()
+        response = <span class="ie-syntax-keyword">await</span> client.post(PORTS[<span class="ie-syntax-number">0</span>] + <span class="ie-syntax-string">'/v1/completions'</span>,
+                                     json=prefill, headers=headers)
+        response.raise_for_status()
+        value = response.json()
+        <span class="ie-syntax-keyword">assert</span> value[<span class="ie-syntax-string">'usage'</span>][<span class="ie-syntax-string">'prompt_tokens'</span>] == len(row[<span class="ie-syntax-string">'prompt'</span>])
+        <span class="ie-syntax-keyword">assert</span> value[<span class="ie-syntax-string">'choices'</span>][<span class="ie-syntax-number">0</span>][<span class="ie-syntax-string">'prompt_token_ids'</span>] == row[<span class="ie-syntax-string">'prompt'</span>]
+        <span class="ie-syntax-keyword">assert</span> value[<span class="ie-syntax-string">'usage'</span>][<span class="ie-syntax-string">'completion_tokens'</span>] == <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">assert</span> value[<span class="ie-syntax-string">'choices'</span>][<span class="ie-syntax-number">0</span>][<span class="ie-syntax-string">'finish_reason'</span>] == <span class="ie-syntax-string">'length'</span>
+        params = value.get(<span class="ie-syntax-string">'kv_transfer_params'</span>)
+        validate_transfer(params)
+        record.update(prefill_s=time.monotonic() - start,
+                      producer_token_ids=value[<span class="ie-syntax-string">'choices'</span>][<span class="ie-syntax-number">0</span>][<span class="ie-syntax-string">'token_ids'</span>],
+                      transfer=params)
+        body[<span class="ie-syntax-string">'kv_transfer_params'</span>] = params
+        endpoint = PORTS[<span class="ie-syntax-number">1</span>]
+    <span class="ie-syntax-keyword">else</span>:
+        endpoint = PORTS[index % <span class="ie-syntax-number">2</span>]
+    record[<span class="ie-syntax-string">'endpoint'</span>] = endpoint
+    dstart = time.monotonic()
+    usage, finish, done, prompt_seen = <span class="ie-syntax-constant">None</span>, <span class="ie-syntax-constant">None</span>, <span class="ie-syntax-constant">False</span>, <span class="ie-syntax-constant">False</span>
+    ids, text = [], <span class="ie-syntax-string">''</span>
+    first, last = <span class="ie-syntax-constant">None</span>, <span class="ie-syntax-constant">None</span>
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> client.stream(<span class="ie-syntax-string">'POST'</span>, endpoint + <span class="ie-syntax-string">'/v1/completions'</span>,
+                             json=body, headers=headers) <span class="ie-syntax-keyword">as</span> response:
+        response.raise_for_status()
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> response.aiter_lines():
+            <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> line.startswith(<span class="ie-syntax-string">'data:'</span>):
+                <span class="ie-syntax-keyword">continue</span>
+            payload = line[<span class="ie-syntax-number">5</span>:].strip()
+            <span class="ie-syntax-keyword">if</span> payload == <span class="ie-syntax-string">'[DONE]'</span>:
+                done = <span class="ie-syntax-constant">True</span>
+                <span class="ie-syntax-keyword">break</span>
+            event = json.loads(payload)
+            <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-string">'error'</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> event, event
+            <span class="ie-syntax-keyword">if</span> event.get(<span class="ie-syntax-string">'usage'</span>):
+                usage = event[<span class="ie-syntax-string">'usage'</span>]
+            <span class="ie-syntax-keyword">for</span> choice <span class="ie-syntax-keyword">in</span> event.get(<span class="ie-syntax-string">'choices'</span>, []):
+                <span class="ie-syntax-keyword">assert</span> choice[<span class="ie-syntax-string">'index'</span>] == <span class="ie-syntax-number">0</span>
+                <span class="ie-syntax-keyword">if</span> choice.get(<span class="ie-syntax-string">'prompt_token_ids'</span>) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+                    <span class="ie-syntax-keyword">assert</span> choice[<span class="ie-syntax-string">'prompt_token_ids'</span>] == row[<span class="ie-syntax-string">'prompt'</span>]
+                    prompt_seen = <span class="ie-syntax-constant">True</span>
+                delta = choice.get(<span class="ie-syntax-string">'token_ids'</span>) <span class="ie-syntax-keyword">or</span> []
+                <span class="ie-syntax-keyword">if</span> delta:
+                    now = time.monotonic()
+                    <span class="ie-syntax-keyword">if</span> first <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+                        first = now
+                        record[<span class="ie-syntax-string">'decode_first_s'</span>] = now - dstart
+                    last = now
+                    ids.extend(delta)
+                    record.setdefault(<span class="ie-syntax-string">'token_events'</span>, []).append(
+                        {<span class="ie-syntax-string">'elapsed_s'</span>: now - origin, <span class="ie-syntax-string">'count'</span>: len(delta)})
+                text += choice.get(<span class="ie-syntax-string">'text'</span>, <span class="ie-syntax-string">''</span>)
+                <span class="ie-syntax-keyword">if</span> choice.get(<span class="ie-syntax-string">'finish_reason'</span>):
+                    finish = choice[<span class="ie-syntax-string">'finish_reason'</span>]
+    <span class="ie-syntax-keyword">assert</span> done <span class="ie-syntax-keyword">and</span> prompt_seen <span class="ie-syntax-keyword">and</span> finish == <span class="ie-syntax-string">'length'</span>, <span class="ie-syntax-string">'Incomplete stream/prompt/finish'</span>
+    <span class="ie-syntax-keyword">assert</span> usage <span class="ie-syntax-keyword">and</span> usage[<span class="ie-syntax-string">'prompt_tokens'</span>] == len(row[<span class="ie-syntax-string">'prompt'</span>])
+    <span class="ie-syntax-keyword">assert</span> usage[<span class="ie-syntax-string">'completion_tokens'</span>] == len(ids) == outputs, <span class="ie-syntax-string">'Output count mismatch'</span>
+    <span class="ie-syntax-keyword">assert</span> first <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">and</span> last <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>
+    record.update(status=<span class="ie-syntax-string">'ok'</span>, token_ids=ids, text=text, usage=usage,
+                  ttft_s=first - origin, tpot_s=(last - first) / (len(ids) - <span class="ie-syntax-number">1</span>))
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> run(args):
+    raw = args.workload.read_bytes()
+    workload = json.loads(raw)
+    <span class="ie-syntax-keyword">assert</span> workload[<span class="ie-syntax-string">'output_tokens'</span>] &gt; <span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">and</span> workload[<span class="ie-syntax-string">'rows'</span>]
+    <span class="ie-syntax-keyword">assert</span> args.count &gt; <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> args.limit &gt; <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> args.rate &gt; <span class="ie-syntax-number">0</span>
+    <span class="ie-syntax-keyword">assert</span> args.count &lt;= <span class="ie-syntax-number">1000</span>, <span class="ie-syntax-string">'Keep this local experiment bounded'</span>
+    <span class="ie-syntax-keyword">assert</span> math.isfinite(args.rate) <span class="ie-syntax-keyword">and</span> (args.count - <span class="ie-syntax-number">1</span>) / args.rate &lt;= <span class="ie-syntax-number">900</span>
+    run_id = uuid.uuid4().hex
+    <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> workload[<span class="ie-syntax-string">'rows'</span>]:
+        <span class="ie-syntax-keyword">assert</span> row[<span class="ie-syntax-string">'prompt'</span>] <span class="ie-syntax-keyword">and</span> len(row[<span class="ie-syntax-string">'prompt'</span>]) + workload[<span class="ie-syntax-string">'output_tokens'</span>] &lt;= <span class="ie-syntax-number">8192</span>
+        <span class="ie-syntax-keyword">assert</span> all(isinstance(x, int) <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-number">0</span> &lt;= x &lt; <span class="ie-syntax-number">128256</span> <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> row[<span class="ie-syntax-string">'prompt'</span>])
+    digest = hashlib.sha256(raw).hexdigest()
+    semaphore = asyncio.Semaphore(args.limit)
+    records = []
+    start = time.monotonic() + <span class="ie-syntax-number">0.2</span>
+    <span class="ie-syntax-keyword">with</span> args.output.open(<span class="ie-syntax-string">'x'</span>) <span class="ie-syntax-keyword">as</span> file:
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> httpx.AsyncClient(timeout=httpx.Timeout(<span class="ie-syntax-number">30</span>), trust_env=<span class="ie-syntax-constant">False</span>) <span class="ie-syntax-keyword">as</span> client:
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> one(index):
+                offered = start + index / args.rate
+                <span class="ie-syntax-keyword">await</span> asyncio.sleep(max(<span class="ie-syntax-number">0</span>, offered - time.monotonic()))
+                row = workload[<span class="ie-syntax-string">'rows'</span>][index % len(workload[<span class="ie-syntax-string">'rows'</span>])]
+                record = dict(request_id=f<span class="ie-syntax-string">'r{index:04d}'</span>, wire_request_id=f<span class="ie-syntax-string">'{run_id}-r{index:04d}'</span>,
+                              mode=args.mode,
+                              workload_sha256=digest, name=row[<span class="ie-syntax-string">'name'</span>], kind=row[<span class="ie-syntax-string">'kind'</span>],
+                              rate=args.rate, limit=args.limit, count=args.count,
+                              offered_s=index / args.rate, status=<span class="ie-syntax-string">'error'</span>)
+                <span class="ie-syntax-keyword">try</span>:
+                    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(max(<span class="ie-syntax-number">0.001</span>, offered + <span class="ie-syntax-number">120</span> - time.monotonic())):
+                        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> semaphore:
+                            record[<span class="ie-syntax-string">'client_queue_s'</span>] = time.monotonic() - offered
+                            <span class="ie-syntax-keyword">await</span> exchange(client, args.mode, index, row, record,
+                                           offered, workload[<span class="ie-syntax-string">'output_tokens'</span>])
+                <span class="ie-syntax-keyword">except</span> Exception <span class="ie-syntax-keyword">as</span> error:
+                    record[<span class="ie-syntax-string">'error'</span>] = repr(error)
+                record[<span class="ie-syntax-string">'finish_s'</span>] = time.monotonic() - start
+                file.write(json.dumps(record) + <span class="ie-syntax-string">'\n'</span>)
+                file.flush()
+                records.append(record)
+            <span class="ie-syntax-keyword">await</span> asyncio.gather(*(one(i) <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(args.count)))
+    bad = sum(r[<span class="ie-syntax-string">'status'</span>] != <span class="ie-syntax-string">'ok'</span> <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> records)
+    print(json.dumps({<span class="ie-syntax-string">'submitted'</span>: len(records), <span class="ie-syntax-string">'failed'</span>: bad,
+                      <span class="ie-syntax-string">'window_s'</span>: max(r[<span class="ie-syntax-string">'finish_s'</span>] <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> records)}))
+    <span class="ie-syntax-keyword">if</span> bad:
+        <span class="ie-syntax-keyword">raise</span> SystemExit(<span class="ie-syntax-number">1</span>)
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    ap = argparse.ArgumentParser()
+    ap.add_argument(<span class="ie-syntax-string">'mode'</span>, choices=[<span class="ie-syntax-string">'split'</span>, <span class="ie-syntax-string">'colocated'</span>])
+    ap.add_argument(<span class="ie-syntax-string">'workload'</span>, type=Path)
+    ap.add_argument(<span class="ie-syntax-string">'output'</span>, type=Path)
+    ap.add_argument(<span class="ie-syntax-string">'--count'</span>, type=int, default=<span class="ie-syntax-number">24</span>)
+    ap.add_argument(<span class="ie-syntax-string">'--limit'</span>, type=int, default=<span class="ie-syntax-number">4</span>)
+    ap.add_argument(<span class="ie-syntax-string">'--rate'</span>, type=float, default=<span class="ie-syntax-number">2</span>)
+    asyncio.run(run(ap.parse_args()))</code></pre></figure><p class="ie-markdown-paragraph">The program requires the terminal <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[DONE]</code> marker, a length finish reason, exact server prompt IDs, usage and 64 returned output IDs. It rejects malformed handoffs before sending D a request. A successful record therefore has more evidence than an HTTP 200 status, though it still needs connector evidence to establish actual transfer.</p><p class="ie-markdown-paragraph">TTFT is scheduled arrival to the first returned token-ID event. The recorded client queue is part of that interval. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">prefill_s</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">decode_first_s</code> cover the two HTTP stages; the latter contains transfer, queue and first-step work and must not be labeled pure network time.</p><p class="ie-markdown-paragraph">TPOT here is average client delivery spacing from the first to last output-token event, divided by 63. Several token IDs can arrive in one SSE event, so event gaps do not reveal individual device token times. Preserve <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">token_events</code> and use worker traces for finer attribution.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Matched runs</h2><p class="ie-markdown-paragraph">Start one arrangement in the worker terminal. In the client terminal, warm both workload shapes and the quality prompts once, then collect three repeats. Warmup records are kept separately and excluded from comparisons; prefix caching remains disabled throughout.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>21-07 example 4</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># Run while colocated workers are ready.
+set -e
+python phase_client.py colocated workload.json warm-colocated.jsonl --count 8
+for repeat in 1 2 3; do
+  python phase_client.py colocated workload.json "colocated-$repeat.jsonl"
+done
+# Stop that launcher, verify cleanup, then start split workers.
+python phase_client.py split workload.json warm-split.jsonl --count 8
+for repeat in 1 2 3; do
+  python phase_client.py split workload.json "split-$repeat.jsonl"
+done</code></pre></figure><p class="ie-markdown-paragraph">Run each loop with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">set -e</code> so a failed client stops that batch. These lines span two deliberately separate worker sessions; do not run the split commands against the colocated workers. The launcher's logs and status file identify which arrangement actually ran.</p><p class="ie-markdown-paragraph">After a complete baseline, repeat a new experiment at <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--rate 8</code> with the same count and limit on both arrangements. Use fresh filenames and keep the original rate-two results. If client queueing grows, distinguish the client limit from worker queueing before drawing a server-capacity conclusion.</p><p class="ie-markdown-paragraph">Twenty-four jobs per repeat provide inspectable raw records, not a stable production tail estimate. Show each repeat and workload class separately. Expand the fixed trace and sample count before making percentile or capacity claims, while respecting the client and launcher deadlines.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Comparison and quality</h2><p class="ie-markdown-paragraph">The comparator requires a complete matching ID set, workload hash and arrival controls. It counts every submitted request when reporting completion and the number meeting one-second TTFT and 30-ms average delivery spacing. Those goals are declared lab inputs; keep them fixed before inspecting performance.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>compare_phases.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># compare_phases.py: strict pairing plus all-submission latency goodput</span>
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> sys
+
+
+<span class="ie-syntax-keyword">def</span> read(path, mode):
+    rows = [json.loads(line) <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> Path(path).read_text().splitlines()]
+    <span class="ie-syntax-keyword">assert</span> rows, <span class="ie-syntax-string">'Empty run'</span>
+    count = rows[<span class="ie-syntax-number">0</span>][<span class="ie-syntax-string">'count'</span>]
+    <span class="ie-syntax-keyword">assert</span> len(rows) == count, <span class="ie-syntax-string">'Missing or additional request records'</span>
+    keyed = {r[<span class="ie-syntax-string">'request_id'</span>]: r <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> rows}
+    <span class="ie-syntax-keyword">assert</span> set(keyed) == {f<span class="ie-syntax-string">'r{i:04d}'</span> <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(count)}, <span class="ie-syntax-string">'Request ID mismatch'</span>
+    signature = tuple(rows[<span class="ie-syntax-number">0</span>][k] <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'workload_sha256'</span>, <span class="ie-syntax-string">'rate'</span>, <span class="ie-syntax-string">'limit'</span>, <span class="ie-syntax-string">'count'</span>))
+    <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> rows:
+        <span class="ie-syntax-keyword">assert</span> r[<span class="ie-syntax-string">'mode'</span>] == mode
+        <span class="ie-syntax-keyword">assert</span> tuple(r[k] <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'workload_sha256'</span>, <span class="ie-syntax-string">'rate'</span>, <span class="ie-syntax-string">'limit'</span>, <span class="ie-syntax-string">'count'</span>)) == signature
+        <span class="ie-syntax-keyword">assert</span> math.isfinite(r[<span class="ie-syntax-string">'finish_s'</span>]) <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'finish_s'</span>] &gt;= r[<span class="ie-syntax-string">'offered_s'</span>]
+        <span class="ie-syntax-keyword">if</span> r[<span class="ie-syntax-string">'status'</span>] == <span class="ie-syntax-string">'ok'</span>:
+            <span class="ie-syntax-keyword">assert</span> len(r[<span class="ie-syntax-string">'token_ids'</span>]) == r[<span class="ie-syntax-string">'usage'</span>][<span class="ie-syntax-string">'completion_tokens'</span>] &gt; <span class="ie-syntax-number">1</span>
+            <span class="ie-syntax-keyword">assert</span> all(math.isfinite(r[k]) <span class="ie-syntax-keyword">and</span> r[k] &gt;= <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'ttft_s'</span>, <span class="ie-syntax-string">'tpot_s'</span>))
+            <span class="ie-syntax-keyword">assert</span> r[<span class="ie-syntax-string">'ttft_s'</span>] &lt;= r[<span class="ie-syntax-string">'finish_s'</span>] - r[<span class="ie-syntax-string">'offered_s'</span>] + 1e-<span class="ie-syntax-number">6</span>
+        <span class="ie-syntax-keyword">else</span>:
+            <span class="ie-syntax-keyword">assert</span> r[<span class="ie-syntax-string">'status'</span>] == <span class="ie-syntax-string">'error'</span> <span class="ie-syntax-keyword">and</span> r.get(<span class="ie-syntax-string">'error'</span>)
+    <span class="ie-syntax-keyword">return</span> keyed, signature
+
+
+<span class="ie-syntax-keyword">def</span> compare(a_path, b_path):
+    a, asign = read(a_path, <span class="ie-syntax-string">'colocated'</span>)
+    b, bsign = read(b_path, <span class="ie-syntax-string">'split'</span>)
+    <span class="ie-syntax-keyword">assert</span> asign == bsign, <span class="ie-syntax-string">'Different workload or arrival controls'</span>
+    mismatches, errors = [], <span class="ie-syntax-number">0</span>
+    <span class="ie-syntax-keyword">for</span> key <span class="ie-syntax-keyword">in</span> sorted(a):
+        <span class="ie-syntax-keyword">assert</span> (a[key][<span class="ie-syntax-string">'name'</span>], a[key][<span class="ie-syntax-string">'kind'</span>], a[key][<span class="ie-syntax-string">'offered_s'</span>]) == (
+            b[key][<span class="ie-syntax-string">'name'</span>], b[key][<span class="ie-syntax-string">'kind'</span>], b[key][<span class="ie-syntax-string">'offered_s'</span>])
+        <span class="ie-syntax-keyword">if</span> a[key][<span class="ie-syntax-string">'status'</span>] == b[key][<span class="ie-syntax-string">'status'</span>] == <span class="ie-syntax-string">'ok'</span>:
+            <span class="ie-syntax-keyword">if</span> a[key][<span class="ie-syntax-string">'token_ids'</span>] != b[key][<span class="ie-syntax-string">'token_ids'</span>]:
+                mismatches.append(key)
+        <span class="ie-syntax-keyword">else</span>:
+            errors += <span class="ie-syntax-number">1</span>
+    print(<span class="ie-syntax-string">'mode submitted completed latency_good goodput_requests_s'</span>)
+    <span class="ie-syntax-keyword">for</span> mode, rows <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">'colocated'</span>, a), (<span class="ie-syntax-string">'split'</span>, b)):
+        values = list(rows.values())
+        completed = sum(r[<span class="ie-syntax-string">'status'</span>] == <span class="ie-syntax-string">'ok'</span> <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> values)
+        good = sum(r[<span class="ie-syntax-string">'status'</span>] == <span class="ie-syntax-string">'ok'</span> <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'ttft_s'</span>] &lt;= <span class="ie-syntax-number">1.0</span> <span class="ie-syntax-keyword">and</span> r[<span class="ie-syntax-string">'tpot_s'</span>] &lt;= <span class="ie-syntax-number">0.030</span>
+                   <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> values)
+        window = max(r[<span class="ie-syntax-string">'finish_s'</span>] <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> values)
+        <span class="ie-syntax-keyword">assert</span> window &gt; <span class="ie-syntax-number">0</span>
+        print(mode, len(values), completed, good, f<span class="ie-syntax-string">'{good / window:.3f}'</span>)
+    print(<span class="ie-syntax-string">'failed_pairs'</span>, errors, <span class="ie-syntax-string">'output_mismatches'</span>, len(mismatches))
+    print(<span class="ie-syntax-string">'quality_rubric unscored; latency_good is not quality-validated goodput'</span>)
+    <span class="ie-syntax-keyword">if</span> mismatches:
+        print(<span class="ie-syntax-string">'mismatch_ids'</span>, <span class="ie-syntax-string">','</span>.join(mismatches))
+    <span class="ie-syntax-keyword">return</span> errors == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> mismatches
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> compare(*sys.argv[<span class="ie-syntax-number">1</span>:]):
+        <span class="ie-syntax-keyword">raise</span> SystemExit(<span class="ie-syntax-number">1</span>)</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>21-07 example 6</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">for repeat in 1 2 3; do
+  python compare_phases.py "colocated-$repeat.jsonl" "split-$repeat.jsonl"
+done</code></pre></figure><p class="ie-markdown-paragraph">The comparator stops acceptance on errors or unequal output token sequences. Small floating-point differences can change greedy tokens, even with a shared seed, so preserve a mismatch and investigate its first differing position. Do not remove the equality gate just to obtain a favorable timing row.</p><p class="ie-markdown-paragraph">Token equality proves agreement between the two observed runs, while the rubric checks whether that answer is useful. The printed <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">latency_good</code> count has not yet incorporated rubric scores. Only label a final result quality-validated goodput after recording the required quality decisions.</p><p class="ie-markdown-paragraph">Use the worker/profile procedure in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-02.html" data-discover="true">the prefill and decode resource needs lesson</a> for a separate short diagnostic run. Retain evidence that D loaded remote blocks and P released them, or mark the mechanism gate incomplete. Timing an unverified path cannot distinguish transfer from recomputation.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">CPU analysis path</h2><p class="ie-markdown-paragraph">Without compatible GPUs, execute the following fixture and comparator. These records are constructed and contain no real text or transport evidence. They exercise the accounting path and leave hardware, transfer and task-quality gates open.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fixture_phases.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># fixture_phases.py: constructed records, no server or model</span>
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+
+<span class="ie-syntax-keyword">for</span> mode, first, gap <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">'colocated'</span>, <span class="ie-syntax-number">0.8</span>, <span class="ie-syntax-number">0.025</span>), (<span class="ie-syntax-string">'split'</span>, <span class="ie-syntax-number">0.5</span>, <span class="ie-syntax-number">0.018</span>)):
+    <span class="ie-syntax-keyword">with</span> Path(f<span class="ie-syntax-string">'fixture-{mode}.jsonl'</span>).open(<span class="ie-syntax-string">'x'</span>) <span class="ie-syntax-keyword">as</span> file:
+        <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">4</span>):
+            row = dict(request_id=f<span class="ie-syntax-string">'r{i:04d}'</span>, mode=mode, workload_sha256=<span class="ie-syntax-string">'constructed'</span>,
+                       name=f<span class="ie-syntax-string">'fixture-{i}'</span>, kind=<span class="ie-syntax-string">'capacity'</span>, rate=<span class="ie-syntax-number">2</span>, limit=<span class="ie-syntax-number">4</span>, count=<span class="ie-syntax-number">4</span>,
+                       offered_s=i / <span class="ie-syntax-number">2</span>, finish_s=i / <span class="ie-syntax-number">2</span> + first + <span class="ie-syntax-number">63</span> * gap,
+                       status=<span class="ie-syntax-string">'ok'</span>, token_ids=list(range(<span class="ie-syntax-number">64</span>)),
+                       usage={<span class="ie-syntax-string">'completion_tokens'</span>: <span class="ie-syntax-number">64</span>, <span class="ie-syntax-string">'prompt_tokens'</span>: <span class="ie-syntax-number">2048</span>},
+                       ttft_s=first, tpot_s=gap)
+            file.write(json.dumps(row) + <span class="ie-syntax-string">'\n'</span>)
+print(<span class="ie-syntax-string">'Constructed fixture files written; no GPU evidence.'</span>)</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>21-07 example 8</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python fixture_phases.py
+python compare_phases.py fixture-colocated.jsonl fixture-split.jsonl</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>CPU preparation output</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">Constructed fixture files written; no GPU evidence.
+mode submitted completed latency_good goodput_requests_s
+colocated 4 4 4 1.032
+split 4 4 4 1.276
+failed_pairs 0 output_mismatches 0
+quality_rubric unscored; latency_good is not quality-validated goodput</code></pre></figure><p class="ie-markdown-paragraph">Predict the outcome after deleting one record, changing a workload hash, changing one output ID, and marking one job failed. Make each edit in a separate fixture copy. The checks should reject incomplete/mismatched records and preserve failed work in the report rather than improving its denominator.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Decision record</h2><p class="ie-markdown-paragraph">Write the resource-matched result first, including failures and negative outcomes. Explain whether phase isolation saved enough work to pay for handoff and queueing at each tested load. Use the logical payload and measured boundaries from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-05.html" data-discover="true">the transfer crossover lesson</a> without inventing bandwidth when transport timing is unavailable.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Record section</th><th>Required content</th></tr></thead><tbody><tr><td>Provenance</td><td>Model/tokenizer revision, installed versions, GPU identities, topology, launch flags and capacity</td></tr><tr><td>Workload</td><td>Saved hash, input/output counts, rubrics, arrival rate, client limit and warmup policy</td></tr><tr><td>Mechanism</td><td>P metadata, D load evidence, source release evidence and measurement boundaries</td></tr><tr><td>Comparison</td><td>All request outcomes, three paired repeats, output agreement, rubric decisions and raw timings</td></tr><tr><td>Decision</td><td>Winning/losing workload, limiting resource, changed-condition result and remaining evidence gaps</td></tr><tr><td>Cleanup</td><td>Launcher status, worker exits and retained errors</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The report should identify what would reverse the choice. A longer output mix may require more D capacity; a shorter prompt mix may erase the transfer benefit. Choose one changed condition, predict its effect, then collect a new paired experiment or label a CPU-only prediction accordingly.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Compatible workers</strong><small>I saved pinned model/software provenance, both startup logs and a successful bounded pair launch.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Observed KV handoff</strong><small>My records establish valid P metadata, a completed D remote load and source release for the request.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Equal-resource comparison</strong><small>Three complete paired repeats retain all requests, matching workload hashes, output IDs and declared latency goals.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Useful output</strong><small>I scored all six fixed rubrics and recorded disagreements or failures before accepting the performance result.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Decision and cleanup</strong><small>The report explains a changed-condition result and evidence limits, and the owned worker groups have exited.</small></button></div></div><figcaption>Record hardware gates only after your own runs; CPU analysis alone leaves those gates open.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: defend the reproduction</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">In a fixture copy, change one split job to an error with a retained message. What should happen to completion, latency-good counts, output acceptance and the submission denominator?</li><li class="ie-markdown-paragraph">Both arrangements return identical correct answers, but only P's transfer metadata was saved. Which project conclusion remains unsupported, and what additional observation resolves it?</li><li class="ie-markdown-paragraph">The split pair wins at rate two but loses at rate eight because its decoder queue grows. What single intervention and resource-matched comparison would you propose next?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failure answer.</strong> Split completion and latency-good counts fall to three of four, while submitted remains four. The comparator reports a failed pair and exits unsuccessfully. Retain the failed record and full measurement window; successful-only output equality cannot rescue the row.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Mechanism answer.</strong> Actual KV movement remains unverified. Obtain a D connector read/completion trace and P release evidence tied to the request, or retain an explicit evidence gap. Correct answers alone cannot distinguish a loaded cache from recomputed prefill.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Intervention answer.</strong> Test a changed P/D allocation or an admission limit that targets D pressure, one change at a time. Keep the total GPU budget equal in the corresponding colocated baseline and replay the same trace. Report added resources separately if an allocation requires a larger host.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="21-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Scale and Route Prefill/Decode Independently</div></a>
+          <a class="nav-card" href="22-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Package the Inference Service</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

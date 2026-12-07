@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Online indexing — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="online-indexing" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>03 Data modeling and SQL</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 537 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/keyset-pagination-cursors.html" style="text-decoration:none">Build: Keyset Pagination Cursors ↗</a>
+          </div>
+          <h1>Online indexing</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">relational-databases</span><span class="tag-chip">migrations</span></div>
+        </header>
+
+        <div class="prose">
+          <p>An index can make the catalog query cheaper once it exists. Building it is another workload: PostgreSQL has to read the table while merchants keep changing products. Plan both the finished query and the operation that creates its index.</p>
+<h2>What does “online” allow?</h2>
+<p>PostgreSQL 16&#x27;s ordinary index build permits reads but blocks table writes during construction. If a maintenance window allows that pause, it can be a reasonable choice.</p>
+<p><code>CREATE INDEX CONCURRENTLY</code> lets ordinary inserts, updates and deletes continue. It does more work, including two scans and waits for relevant transactions. Concurrent does not mean lock-free or free of latency effects.</p>
+<p>For example, this creates a unique code index while allowing ordinary writes:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · concurrent build</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="concurrent build" tabindex="0"><code class="language-sql">CREATE UNIQUE INDEX CONCURRENTLY codes_unique ON codes(code);</code></pre>
+</figure>
+<p>Before starting, check free storage, CPU and I/O headroom, long transactions, and replication lag. Observe application latency while the build runs. A completed build that leaves the service unable to meet its deadline was still a costly rollout.</p>
+<h2>A failed build can leave an index behind</h2>
+<p>Our <a href="https://fanout.sh/course-assets/system-design/m07-postgres.py" target="_blank" rel="noopener noreferrer">PostgreSQL replay</a> creates two rows whose codes are both <code>A</code>. A unique index cannot accept that state. The script attempts a concurrent build, inspects the result, removes the failed index, changes the second code to <code>B</code>, and builds again.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m07-postgres.py online</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">concurrent unique build: ERROR:  23505
+index validity: f
+repair and rebuild: completed
+index validity: t
+duplicate after rebuild: ERROR:  23505
+retained rows: 2</code></pre>
+</figure>
+<p>Rechecked on PostgreSQL 16.10 on September 17, 2026. This tiny fixture verifies failure and repair; it does not measure behavior under application traffic.</p>
+<p><code>23505</code> means a uniqueness violation. The first build leaves an invalid index. After repair, the valid index rejects another <code>A</code>, so only the two repaired rows remain.</p>
+<p>The name alone is not a readiness check. The fixture inspects validity like this, with its private schema selected:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · inspect readiness</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="inspect readiness" tabindex="0"><code class="language-sql">SELECT indisvalid
+FROM pg_index
+WHERE indexrelid = &#x27;codes_unique&#x27;::regclass;</code></pre>
+</figure>
+<p>Also inspect the definition: the columns, order and predicate must match the intended change. <code>IF NOT EXISTS</code> does not establish that a same-named object is the index you wanted.</p>
+<h2>Follow the build&#x27;s state</h2>
+<p>The simplified lifecycle below separates query readiness from ongoing write maintenance. Transaction waits occur at several stages, not only at the end.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 397.6 457.9" role="img" aria-label="Concurrent index construction and failure">
+  <defs>
+    <marker id="onlineindexi-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="onlineindexi-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M187.2 52.4 L187.2 62.4 L187.2 75.4 L187.2 87.5 L187.2 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#onlineindexi-m-1-solid)"/><path d="M187.2 149.4 L187.2 160.0 L187.2 172.6 L187.2 184.3 L187.2 195.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#onlineindexi-m-1-solid)"/><path d="M162.2 247.4 L147.6 261.7 L129.2 279.7 L114.6 294.1 L106.4 302.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#onlineindexi-m-1-solid)"/><rect x="114.5" y="271.2" width="29.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="129.2" y="283.2" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Yes</text><path d="M212.4 247.4 L225.1 259.7 L240.5 274.6 L253.9 287.7 L262.0 295.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#onlineindexi-m-1-solid)"/><rect x="229.0" y="266.1" width="23.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="240.5" y="278.1" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">No</text><path d="M286.2 345.4 L286.2 356.0 L286.2 368.7 L286.2 380.3 L286.2 391.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#onlineindexi-m-1-solid)"/><rect x="91.8" y="16.0" width="190.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="187.2" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Register invalid index</text><rect x="95.5" y="99.0" width="183.4" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="187.2" y="120.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Scans and transaction</text><text x="187.2" y="135.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">waits</text><polygon points="187.2,196.0 287.2,222.0 187.2,248.0 87.2,222.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="187.2" y="226.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Validation succeeds?</text><rect x="16.0" y="301.9" width="146.4" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="89.2" y="323.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Mark index valid</text><rect x="194.5" y="294.9" width="183.4" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="286.2" y="316.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Inspect invalid index</text><text x="286.2" y="331.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">and cause</text><rect x="190.8" y="391.9" width="190.8" height="50.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="286.2" y="413.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Clean up, repair, then</text><text x="286.2" y="428.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">retry</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Concurrent index construction and failure</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p><code>pg_stat_progress_create_index</code> reports the current phase. A build waiting for an old transaction can use little CPU without being stuck. Inspect the blocking relationship before canceling either participant.</p>
+<p>An invalid index can still add write overhead. A failed <strong>unique</strong> build can even keep rejecting duplicates if it reached the phase where uniqueness enforcement began. Do not interpret a command error as “nothing changed.” The fixture explicitly drops its invalid index with <code>DROP INDEX CONCURRENTLY</code> before repairing the data.</p>
+<h2>Separate construction from adoption</h2>
+<p>Three rollout details are easy to miss:</p>
+<ul><li>The concurrent command cannot run inside a transaction block. Configure and test the migration runner that will execute it.</li><li>Only one concurrent build can run on a given table at a time. Schedule related schema work around it.</li><li>A uniqueness index changes allowed data, not just query performance. Resolve existing duplicates and make writers follow the intended rule.</li></ul>
+<p>Once the build succeeds, compare the actual application&#x27;s query plan and work. A valid index is eligible for use; the optimizer can still choose another path. Keep the previous query available until the new path is verified, and account for index maintenance on writes.</p>
+<p><strong>A deployment sees an index with the expected name, but <code>indisvalid</code> is false. Can it rely on that access path?</strong> No. It must inspect and recover the unfinished build. <a href="database-migration-safety.html">Database migration safety</a> extends this into a production rollout with explicit stop and recovery conditions.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="relational-database-scaling.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Relational database scaling</div></a>
+          <a class="nav-card" href="schema-evolution.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Schema evolution</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

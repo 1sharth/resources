@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPU, Scheduler, KV &amp; Cache Metrics — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="24-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>24 Observability, Reliability &amp; Security</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 877 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">24.02</span>
+          </div>
+          <h1>GPU, Scheduler, KV &amp; Cache Metrics</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A GPU memory chart stays high after requests complete, while the engine reports available cache blocks. Those observations can both be correct. Physical allocation, allocator reservations and logical cache occupancy describe different layers.</p><p class="ie-markdown-paragraph">Build a diagnosis sheet that maps each observation to its unit and owning layer. Use at least two signals to distinguish a plausible bottleneck from a misleading isolated counter. Keep the actual engine instance and collection time with the evidence.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Memory layers</h2><p class="ie-markdown-paragraph">Model weights, execution buffers and cache pools can remain allocated while some logical request blocks are free. A process retaining device memory is therefore not sufficient evidence of a leak. A leak diagnosis needs a repeatable growth pattern and an ownership explanation.</p><p class="ie-markdown-paragraph">At the vLLM pin, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">vllm:kv_cache_usage_perc</code> is a fraction: one means full usage. The metric's suffix can tempt a dashboard author to label 0.75 as 0.75 percent. Check the source help text and display unit before drawing conclusions.</p><p class="ie-markdown-paragraph">The following arithmetic uses the course's logical BF16 KV size of 131072 bytes per token with a constructed pool. It is not a physical GPU-memory reading. Predict the occupied logical size and the fleet prefix-hit ratio.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>cache_metrics.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># cache_metrics.py: constructed block occupancy and token counters</span>
+blocks_used, block_capacity, block_tokens, bytes_per_token = <span class="ie-syntax-number">300</span>, <span class="ie-syntax-number">400</span>, <span class="ie-syntax-number">16</span>, <span class="ie-syntax-number">131072</span>
+print(<span class="ie-syntax-string">'kv_fraction'</span>, blocks_used / block_capacity)
+print(<span class="ie-syntax-string">'occupied_logical_KV_MiB'</span>, blocks_used * block_tokens * bytes_per_token // <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">20</span>)
+queries, hits = [<span class="ie-syntax-number">100</span>, <span class="ie-syntax-number">900</span>], [<span class="ie-syntax-number">90</span>, <span class="ie-syntax-number">90</span>]
+print(<span class="ie-syntax-string">'weighted_token_hit_ratio'</span>, sum(hits) / sum(queries))
+print(<span class="ie-syntax-string">'incorrect_mean_of_ratios'</span>, sum(h / q <span class="ie-syntax-keyword">for</span> h, q <span class="ie-syntax-keyword">in</span> zip(hits, queries)) / len(queries))
+print(<span class="ie-syntax-string">'reset_window_valid'</span>, <span class="ie-syntax-string">'engine-1'</span> == <span class="ie-syntax-string">'engine-2'</span>)</code></pre><pre class="ie-code-output">kv_fraction 0.75
+occupied_logical_KV_MiB 600
+weighted_token_hit_ratio 0.18
+incorrect_mean_of_ratios 0.5
+reset_window_valid False</pre></figure><p class="ie-markdown-paragraph">Three hundred occupied sixteen-token blocks represent six hundred MiB of logical KV under this model. The engine can reserve a larger pool, and physical allocations include other objects. Do not subtract this logical estimate from a board-memory counter and label the difference wasted memory.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Scheduler pressure</h2><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">vllm:num_requests_running</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">vllm:num_requests_waiting</code> describe engine scheduler populations. They do not include every request still waiting at the router. Pair them with the routing boundaries established in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the routing and autoscaling module</a>.</p><p class="ie-markdown-paragraph">A growing waiting queue with high KV occupancy and preemption can suggest cache pressure. High waiting with lower occupancy may instead reflect compute demand, scheduling limits or an upstream admission pattern. Each hypothesis needs a controlled change or a source trace to discriminate it.</p><p class="ie-markdown-paragraph">At the pin, a failed KV slot allocation can cause the scheduler to free a selected request's blocks and requeue it for recomputation. The <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">num_preemptions</code> counter records that activity. This is a scheduler response, not automatically a CUDA out-of-memory exception.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Signal</th><th>Unit and layer</th><th>A diagnosis it cannot establish alone</th></tr></thead><tbody><tr><td>Running / waiting</td><td>Requests in engine scheduler state</td><td>All end-to-end queueing</td></tr><tr><td>KV usage</td><td>Fraction of logical cache pool</td><td>Total physical device memory</td></tr><tr><td>Prefix hit / query deltas</td><td>Tokens in the selected interval</td><td>Request hit rate or latency saved</td></tr><tr><td>Preemptions</td><td>Engine events over time</td><td>Device fault or process crash</td></tr><tr><td>Device utilization</td><td>Sampled hardware activity</td><td>Quality-qualified service capacity</td></tr></tbody></table></div></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Prefix counters</h2><p class="ie-markdown-paragraph">The pinned prefix query and hit counters count tokens. Aggregate hits and queries over the same interval before dividing. In the example, the larger low-hit population dominates the fleet result; an unweighted mean over replicas reports a different number.</p><p class="ie-markdown-paragraph">A process restart resets counters and invalidates local cache history. Preserve instance identity and reset handling rather than subtracting unrelated absolute values. A zero-query interval has an undefined hit ratio, not evidence of a perfect cache.</p><p class="ie-markdown-paragraph">The value of a hit depends on the work it saves and the waiting it induces. A higher token-hit ratio can accompany worse first-token delay under a hot-prefix routing queue. Use the crossover decision from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="23-03.html" data-discover="true">the cache-aware routing lesson</a> when interpreting the chart.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Physical GPU observations</h2><p class="ie-markdown-paragraph">NVIDIA DCGM exposes hardware health and performance observations with field-specific units and sampling behavior. Select the fields supported by the actual device and deployment. A GPU-activity percentage should not be read as an achieved fraction of theoretical model throughput.</p><p class="ie-markdown-paragraph">Correlate device counters with the same workload window and instance-to-device mapping. Changing placement can make a board-level graph include several processes or a different replica. Record sharing and profiling conditions when comparing runs.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: distinguish the layers</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Occupied blocks fall from three hundred to one hundred while the allocated device-memory counter remains flat. What logical size changes, and what conclusion remains unproven?</li><li class="ie-markdown-paragraph">One replica restarts between two prefix scrapes. Can its raw counter difference enter the same subtraction as a continuously running replica?</li><li class="ie-markdown-paragraph">Waiting requests and preemptions rise together. Which source path can test whether the engine is reclaiming KV blocks?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Logical occupied KV falls from six hundred to two hundred MiB under the supplied layout. The flat physical allocation can reflect a retained reusable pool. It does not by itself prove either a leak or successful release of all request-owned state.</p><p class="ie-markdown-paragraph">Use per-series reset handling and the new instance boundary; do not blindly subtract across the restart. Then aggregate compatible interval counts. Preserve missing data and zero-query intervals explicitly.</p><p class="ie-markdown-paragraph">Trace <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">allocate_slots</code> failure through the scheduler's preemption branch, including cache free, status change and waiting-queue insertion. Verify the corresponding events or counter movement in a learner-owned run before calling it the observed cause.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="24-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Inference Metrics, Prometheus &amp; Grafana</div></a>
+          <a class="nav-card" href="24-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Distributed Request Tracing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

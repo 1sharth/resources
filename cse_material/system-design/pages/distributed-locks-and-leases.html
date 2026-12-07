@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distributed locks and leases — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="distributed-locks-and-leases" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>06 Distributed coordination</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 950 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/lease-leader-election.html" style="text-decoration:none">Build: Lease Leader Election ↗</a>
+          </div>
+          <h1>Distributed locks and leases</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">coordination</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A distributed lock coordinates clients on different machines when a local mutex cannot protect their shared work. Clients ask a lock manager for ownership of a named resource, then release that ownership when finished. A lease adds expiry so a crashed holder need not retain its claim forever.</p>
+<p>We&#x27;ll separate three jobs: acquiring a claim, rejecting an old holder&#x27;s write, and recognizing a retried operation. The last two happen where the effect is accepted, even when a separate service manages the lock.</p>
+<h2>Start with the work being protected</h2>
+<p>Locks can organize a worker&#x27;s job claim, a scheduler&#x27;s cron run, a reservation for a scarce resource, a migration, or an orchestrator&#x27;s deployment step. They can also coordinate writers across shards. That last use does not make their writes atomic: the operation still needs a commit or recovery protocol if only some shards update.</p>
+<p>Ask what overlapping workers would break. Generating the same disposable thumbnail twice may waste compute. Overwriting an authoritative document snapshot can discard accepted changes. An efficiency lock may tolerate failures that a correctness requirement cannot.</p>
+<p>Prefer a database constraint, conditional update, queue claim or idempotent operation when it already expresses the requirement. A separate lock introduces another owner record to recover; it does not remove the resource&#x27;s existing acceptance rules.</p>
+<h2>Acquire in one operation</h2>
+<p>Checking whether a key exists and then creating it leaves a race: both contenders can observe absence. The minimum primitive combines the condition and the grant atomically.</p>
+<p>For a single Redis instance, the command shape is:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · atomic acquisition</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="atomic acquisition" tabindex="0"><code class="language-text">SET lock:snapshot:12 &lt;grant_nonce&gt; NX PX 5000</code></pre>
+</figure>
+<p><code>NX</code> requires an absent key; <code>PX</code> attaches expiry in milliseconds in the same command. Replace <code>&lt;grant_nonce&gt;</code> with a fresh unique random value for each acquisition attempt. Here 5000 is an example lifetime, not a recommended setting. A success reply confirms acquisition at the server; a timeout leaves its outcome uncertain.</p>
+<p>Release and renewal must also verify that this grant still owns the key, atomically with the change. An unconditional <code>DEL</code> is unsafe: delayed A could delete B&#x27;s replacement lock. Redis supports an atomic compare-and-delete operation; a Lua script comparing the stored nonce before deleting also provides that primitive. A random nonce identifies an acquisition, but does not order successive acquisitions.</p>
+<div class="table-wrap"><table><thead><tr><th>Term</th><th>What it provides</th></tr></thead><tbody><tr><td>Lock</td><td>A mutual-exclusion claim over a named resource.</td></tr><tr><td>Lease</td><td>A claim with limited validity unless renewed.</td></tr><tr><td>Fencing token</td><td>An ordered grant number that the protected resource checks.</td></tr></tbody></table></div>
+<p>Expiry allows another acquisition after a holder disappears, provided the authority remains usable. It does not guarantee recovery within the TTL under a network partition, nor cancel a former holder&#x27;s work. <a href="leader-election.html">Leader election</a> demonstrates that pause-and-resume problem.</p>
+<h2>Where the lock manager runs</h2>
+<p>A single remote manager is simple, but losing it can stop acquisitions or lose recorded ownership. Replicating the manager requires a protocol that preserves its promises during failover. Copying records asynchronously can leave a promoted replica unaware of an existing grant.</p>
+<p>Both arrangements coordinate remote clients; “remote” and “distributed” are not reliable names for different safety guarantees. Ask how the manager handles a partition, an uncertain reply and a lost record. More servers alone do not answer those questions.</p>
+<h2>Enforce the grant at storage</h2>
+<p>Suppose an authority issues successively larger fencing tokens for a resource. The resource remembers the largest valid token it has accepted and refuses smaller ones. The issuer must preserve that ordering across supported failures, and clients must not be able to invent grants.</p>
+<p>Take A&#x27;s token one and B&#x27;s newer token two. Once B&#x27;s write reaches storage, A&#x27;s delayed token-one write must fail. The token orders authority, not wall time or user edits, as in <a href="clock-skew-and-id-ordering.html">the earlier ordering distinction</a>.</p>
+<p>The following SQLite statement compares the token and updates the value together. The three placeholders receive the incoming token, replacement value and incoming token again.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · resource update</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="resource update" tabindex="0"><code class="language-sql">UPDATE resource
+SET token = ?, value = ?
+WHERE id = 1 AND token &lt;= ?;</code></pre>
+</figure>
+<p>SQLite serializes writers, protecting this whole statement. A separate read followed by an unguarded update would lose that protection. Accepting equality permits several writes under the same grant. Using a strictly greater check instead would reject every write after that grant&#x27;s first accepted write.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m11-coordination.py" target="_blank" rel="noopener noreferrer">coordination download</a> creates a private SQLite file and executes writes through separate connections. It chooses the grants and arrival order: B first, then delayed A. Both paths start with token zero and the initial value.</p>
+<p>Run beside the downloaded file. This capture used Python 3.14.6 and SQLite 3.53.4. It tests local transactions and a reopened file, not a distributed issuer, simultaneous network clients or recovery after power loss.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m11-coordination.py fenced</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">chosen order=B(token 2), delayed A(token 1)
+unguarded B accepted=1 A accepted=1
+unguarded final=[1, &quot;A&quot;]
+guarded B accepted=1 A accepted=0
+guarded reopened=[2, &quot;B&quot;]
+lease service=chosen inputs; SQLite resource updates=executed</code></pre>
+</figure>
+<p><code>accepted</code> is the statement&#x27;s changed-row count. The guarded path resets the fixture before repeating the same order. A changes zero rows there, leaving B&#x27;s value after reopen.</p>
+<p>This is a largest-seen rule. An old token could still pass before the resource observes a newer one. If B must exclude A before serving clients, it must first advance the resource&#x27;s generation through a protected takeover operation. Merely acquiring B&#x27;s lease elsewhere does not update this row.</p>
+<h2>Authority is not operation identity</h2>
+<p>A valid holder can repeat an operation after losing its reply. Its equal token passes again. For an increment, that can apply the effect twice. <a href="retries-timeouts-idempotency.html">A stable operation identity and retained result</a> address that separate uncertainty.</p>
+<p>For a document update, these checks may belong in one acceptance transaction:</p>
+<div class="table-wrap"><table><thead><tr><th>Check</th><th>Question answered</th></tr></thead><tbody><tr><td>Grant token</td><td>Has this resource accepted a newer grant?</td></tr><tr><td>Operation identity</td><td>Was this operation already accepted?</td></tr><tr><td>Expected document version</td><td>Was this edit prepared against the state being changed?</td></tr></tbody></table></div>
+<p>An external API&#x27;s idempotency key does not automatically order different operations from different holders. Use its actual conditional operations or design a reconciliation path; adding a token field the provider ignores protects nothing.</p>
+<p>Finally, both sides must retain their authority state. Restoring an old issuer counter can reuse a grant; restoring an old resource token can admit a stale holder. Include those states in <a href="database-backups-and-restore.html">restore planning</a>. Next, <a href="redis-redlock-and-fencing-tokens.html">Redlock and fencing tokens</a> examines a concrete acquisition protocol against these same boundaries.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="leader-election.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Leader election</div></a>
+          <a class="nav-card" href="redis-redlock-and-fencing-tokens.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Redis Redlock and fencing tokens</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

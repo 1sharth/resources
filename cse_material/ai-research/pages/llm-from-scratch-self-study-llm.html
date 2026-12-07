@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Self-Study LLM — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="llm-from-scratch-self-study-llm" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>LLMs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 08</span>
+            <span class="meta-pill">~4 min read · 780 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Self-Study LLM</h1>
+        </header>
+
+        <div class="prose">
+          <p>A model can own several small feed-forward networks and choose which ones process each token. Those networks are called <strong>experts</strong>. A <strong>router</strong> scores the experts for the current token, and a sparse mixture-of-experts block runs only the selected ones.</p>
+<p>The word “expert” does not mean we assigned one network to mathematics and another to grammar. Their behavior is learned from training. The first implementation question is simpler: did each token reach the intended networks, and did their outputs return to the correct row?</p>
+<h2>Build a block you can inspect</h2>
+<p>Take four token vectors, each with two features. Our block owns three experts and sends each token to its two highest-scoring experts: <strong>top-2 routing</strong>.</p>
+<div class="table-wrap"><table><thead><tr><th>For one token</th><th>Work performed</th></tr></thead><tbody><tr><td>Router</td><td>Score three experts and select two</td></tr><tr><td>Selected experts</td><td>Each transforms the same token&#x27;s features</td></tr><tr><td>Unselected expert</td><td>Does not process this token</td></tr><tr><td>Combine</td><td>Write the selected outputs&#x27; weighted sum into the token&#x27;s output row</td></tr></tbody></table></div>
+<p>Softmax converts router scores into nonnegative probabilities. We select the two largest, then rescale those selected weights to add to 1. That last step is an explicit choice in this implementation; MoE models do not all use the same gating rule.</p>
+<p>Each expert here is a two-layer neural network. It receives two features, briefly expands them to four, applies a nonlinear activation, then returns two features. Its output can therefore be added to another expert&#x27;s output for the same token.</p>
+<p>This is a sparse expert block, not a whole language model. A transformer can use a block like it in the feed-forward part of its layers, alongside attention and residual connections. We can debug routing without first building the entire model.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import torch
+from torch import nn
+
+torch.manual_seed(7)
+x = torch.tensor([[1., 0.], [1., 0.1], [2., 0.], [2., 0.1]])
+router = nn.Linear(2, 3, bias=False)
+with torch.no_grad():
+    router.weight.copy_(torch.tensor([[2., 0.], [0., 2.], [-1., -1.]]))
+experts = nn.ModuleList([
+    nn.Sequential(nn.Linear(2, 4), nn.SiLU(), nn.Linear(4, 2))
+    for _ in range(3)
+])
+k = 2
+
+def sparse_block(tokens):
+    probabilities = router(tokens).softmax(dim=-1)
+    weights, selected = probabilities.topk(k, dim=-1)
+    weights = weights / weights.sum(dim=-1, keepdim=True)
+    result = torch.zeros_like(tokens)
+    for expert_id, expert in enumerate(experts):
+        token_ids, slots = torch.where(selected == expert_id)
+        if token_ids.numel():
+            contribution = expert(tokens[token_ids])
+            contribution = contribution * weights[token_ids, slots, None]
+            result.index_add_(0, token_ids, contribution)
+    return result, selected, weights
+
+output, selected, weights = sparse_block(x)
+print(&quot;output shape:&quot;, tuple(output.shape))
+print(&quot;assignments:&quot;, torch.bincount(selected.flatten(), minlength=3).tolist())
+print(&quot;weights sum to one:&quot;, torch.allclose(weights.sum(-1), torch.ones(4)))
+loss = output.square().mean()  # arbitrary target zero for a gradient check
+loss.backward()
+print(&quot;router task gradient:&quot;, router.weight.grad.abs().sum().item() &gt; 1e-6)</code></pre>
+</figure>
+<p>The output shape is <code>(4, 2)</code>. There are eight assignments, with counts <code>[4, 4, 0]</code>. Each token uses two experts, and the third expert receives none of this batch. The final two checks print <code>True</code>.</p>
+<p><code>selected</code> has one row per token and one column per selected slot. <code>slots</code> identifies which selected weight belongs to the expert currently running. Follow <code>token_ids</code> in the loop: they select the input rows for an expert. <code>index_add_</code> returns each weighted result to its original row. We do not run every expert on every token and discard unused outputs afterward.</p>
+<h2>Change the routing, then inspect the consequence</h2>
+<p>Set <code>k = 1</code>. Predict the assignment counts and the selected weights, then rerun the whole program from the start.</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">Counts become [4, 0, 0]. Every token chooses expert 0. Each selected weight becomes 1 because we divide the sole selected probability by itself. The block still returns four two-feature rows, but it now uses only one expert per token.</p></details>
+<p>Look at the final printed gradient check too: it now becomes <code>False</code>. Why did our router stop receiving a useful gradient from this task loss?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">The chosen expert ID comes from a discrete top-k selection. With k = 1 and our renormalization, its weight is always 1, so changing the selected probability cannot change the output weight. This task loss has no differentiable route back into the router. This is a consequence of our gating rule, not a claim that all top-1 routers are untrainable.</p></details>
+<p>That small change exposes a real design decision. A top-1 method may retain the selected probability as a multiplier, use a different gating rule, or add a separate router objective. Simply changing a top-2 implementation&#x27;s integer to 1 can change how learning works.</p>
+<h2>Inspect load before calling a run successful</h2>
+<p>Our four inputs are deliberately similar, so unbalanced routing is unsurprising. On a representative dataset, however, a router that sends nearly everything to one expert may leave others poorly trained and overload the busiest device. Count assignments over many batches, alongside the task loss.</p>
+<p>Some systems give each expert a limited number of token slots, called its <strong>capacity</strong>. If an expert receives too many assignments, the implementation needs a defined overflow policy. Our small CPU program has no capacity limit and drops no assignments. Hardware placement, communication and overflow handling would matter in a distributed version.</p>
+<p><strong>Video checkpoint:</strong> the video runs both inspections on a larger toy layer. It starts the router with one expert favoured, so top-1 routing stays stuck on it, compares top-2, noisy top-k and the Switch balancing loss as fixes, then sets a capacity factor and counts how many tokens are dropped.</p>
+<p><strong>Paper experiment:</strong> open <a href="https://arxiv.org/pdf/2101.03961" target="_blank" rel="noopener noreferrer">Switch Transformers, §2</a>. Find its routing diagram, expert-capacity discussion and load-balancing loss. Compare its retained top-1 gate probability with the weight of 1 produced by our renormalization. Then write down which extra statistic you would log to detect an overloaded expert. For the earlier top-k formulation, <a href="https://arxiv.org/pdf/1701.06538" target="_blank" rel="noopener noreferrer">the sparsely gated MoE paper, §2</a> is a useful optional next read.</p>
+<h2>Key notes</h2>
+<ul><li>A router selects which feed-forward experts process each token. Expert roles are learned, not assigned subject labels.</li><li>Sparse dispatch runs only selected token/expert pairs and combines results at the original token rows.</li><li>Top-k selection and the selected-weight normalization rule are separate design choices.</li><li>Renormalizing a sole top-1 weight to 1 removes this task loss&#x27;s differentiable route into the router.</li><li>Log assignment counts and task loss. For capacity-limited systems, define how overflow is handled.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="llm-from-scratch-qwen-3.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Qwen 3 From Scratch</div></a>
+          <a class="nav-card" href="write-research-paper-code-write-publish.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Code, Write &amp; Publish AI Research Paper</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

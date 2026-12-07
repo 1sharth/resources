@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Batch Inference — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="26-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>26 Specialized Inference Workloads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~6 min read · 1156 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">26.06</span>
+          </div>
+          <h1>Batch Inference</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">An overnight extraction job writes an output file and exits successfully. Several input IDs are missing, one response failed and another appears twice. The file's existence proves that some output was retained, but the application still cannot tell which logical requests are complete.</p><p class="ie-markdown-paragraph">Build a reconciliation report before optimizing the job's throughput. Batch inference relaxes the interactive delivery boundary, allowing work to be queued and grouped under a completion deadline. It still needs explicit request identity, validity and terminal outcomes.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stable identity</h2><p class="ie-markdown-paragraph">Create a manifest with one unique logical ID per input, its content hash and the inference release. Keep model, tokenizer, template, schema and decoding settings with that release. A response is eligible for completion only when it matches a manifest ID and passes the task's output contract.</p><p class="ie-markdown-paragraph">Use IDs rather than row positions to reconcile results across shards or retries. The pinned vLLM OpenAI batch runner carries <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">custom_id</code> into both normal and error responses. In this revision it collects futures with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">asyncio.gather</code> and writes after collection, so its output collection follows input order.</p><p class="ie-markdown-paragraph">That source behavior matters: do not diagnose this particular runner as an out-of-order writer. Stable IDs remain necessary when the application reorders inputs, combines shard files or repeats failed work. Inspect the <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">write_file</code> boundary before assuming the runner provides an incremental per-response checkpoint.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reconciliation</h2><p class="ie-markdown-paragraph">The following constructed output set contains one explicit error, two complete IDs, one identical duplicate and one missing ID. Predict how many logical requests require attention. The program treats an identical duplicate as redundant evidence; a conflicting duplicate is rejected rather than silently selected.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>reconcile_batch.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># reconcile_batch.py: constructed outputs may be reordered or repeated</span>
+manifest = [<span class="ie-syntax-string">'a'</span>, <span class="ie-syntax-string">'b'</span>, <span class="ie-syntax-string">'c'</span>, <span class="ie-syntax-string">'d'</span>]
+outputs = [(<span class="ie-syntax-string">'c'</span>, <span class="ie-syntax-string">'ok'</span>, <span class="ie-syntax-string">'C'</span>), (<span class="ie-syntax-string">'a'</span>, <span class="ie-syntax-string">'error'</span>, <span class="ie-syntax-constant">None</span>),
+           (<span class="ie-syntax-string">'b'</span>, <span class="ie-syntax-string">'ok'</span>, <span class="ie-syntax-string">'B'</span>), (<span class="ie-syntax-string">'c'</span>, <span class="ie-syntax-string">'ok'</span>, <span class="ie-syntax-string">'C'</span>)]
+seen, duplicates = {}, <span class="ie-syntax-number">0</span>
+<span class="ie-syntax-keyword">for</span> request_id, status, value <span class="ie-syntax-keyword">in</span> outputs:
+    <span class="ie-syntax-keyword">if</span> request_id <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> manifest:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'unknown request ID'</span>)
+    record = (status, value)
+    <span class="ie-syntax-keyword">if</span> request_id <span class="ie-syntax-keyword">in</span> seen:
+        <span class="ie-syntax-keyword">if</span> seen[request_id] != record:
+            <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'conflicting duplicate'</span>)
+        duplicates += <span class="ie-syntax-number">1</span>
+    seen[request_id] = record
+complete = [i <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> manifest <span class="ie-syntax-keyword">if</span> seen.get(i, (<span class="ie-syntax-string">'missing'</span>,))[<span class="ie-syntax-number">0</span>] == <span class="ie-syntax-string">'ok'</span>]
+retry = [i <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> manifest <span class="ie-syntax-keyword">if</span> i <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> complete]
+print(<span class="ie-syntax-string">'complete'</span>, complete, <span class="ie-syntax-string">'retry_or_reconcile'</span>, retry, <span class="ie-syntax-string">'identical_duplicates'</span>, duplicates)
+lengths = [<span class="ie-syntax-number">20</span>, <span class="ie-syntax-number">40</span>, <span class="ie-syntax-number">80</span>, <span class="ie-syntax-number">160</span>]
+print(<span class="ie-syntax-string">'rectangular_slots'</span>, len(lengths) * max(lengths), <span class="ie-syntax-string">'actual_tokens'</span>, sum(lengths))</code></pre><pre class="ie-code-output">complete ['b', 'c'] retry_or_reconcile ['a', 'd'] identical_duplicates 1
+rectangular_slots 640 actual_tokens 300</pre></figure><p class="ie-markdown-paragraph">The fixture trusts its constructed <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">ok</code> labels; a real reconciler must validate outputs before assigning that state. Under this premise, only b and c have retained successful results. Request a has a reported error, while d has no output in this collection. Those states need different diagnosis: an error can carry a retry classification, whereas a missing result may represent unsubmitted, interrupted or ambiguously completed work.</p><p class="ie-markdown-paragraph">A repeated success for c does not increase the completed logical-request count. Preserve attempt IDs separately if retry cost matters. The example's equality rule is a fixture policy; real systems should compare canonical validated results and investigate conflicting versions or release identities.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Work grouping</h2><p class="ie-markdown-paragraph">The four constructed lengths sum to 300 tokens. A rectangular allocation at the longest length uses 640 slots, illustrating why grouping similar lengths can reduce padding in a workload that actually pads that way. This is storage arithmetic, not a claim about the pinned engine's continuous decode scheduler.</p><p class="ie-markdown-paragraph">Sort or bucket by an estimated cost while retaining original logical IDs. For multimodal work, uploaded byte count may be a poor cost proxy, as the processor lesson demonstrated. For reasoning workloads, output length can dominate and remain uncertain until the job finishes.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Record</th><th>Useful invariant</th><th>Failure response</th></tr></thead><tbody><tr><td>Input manifest</td><td>Unique IDs and immutable content/release hashes</td><td>Reject incompatible resume</td></tr><tr><td>Attempt ledger</td><td>Each attempt belongs to one logical request</td><td>Reconcile ambiguous completion</td></tr><tr><td>Validated output</td><td>One accepted result per logical ID</td><td>Quarantine invalid or conflicting results</td></tr><tr><td>Retry state</td><td>Bounded attempts with a classified cause</td><td>Stop terminal failures explicitly</td></tr><tr><td>Final report</td><td>Every offered ID has a declared state</td><td>Report incomplete work without hiding it</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Batch size and concurrency are different controls. Limit in-flight work so a large input file does not become an equally large collection of resident tasks and response buffers. Measure host memory, engine utilization and completion deadline together before increasing concurrency.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Retry policy</h2><p class="ie-markdown-paragraph">Classify transport failures, transient capacity errors, schema-invalid responses and task-quality failures separately. A retry can help a transient failure while repeatedly reproducing a deterministic schema mismatch. Bound attempts and retain the final reason for every terminal failure.</p><p class="ie-markdown-paragraph">A worker may finish just before its coordinator loses the result. Re-executing a pure extraction request can be acceptable under an at-least-once policy, but repeating a side effect needs action-level idempotency or reconciliation. A local checkpoint alone cannot make remote work exactly once.</p><p class="ie-markdown-paragraph">Record the attempt's admission before dispatch, then record its result durably before marking the logical request complete. This creates an explicit uncertain interval that recovery can inspect. The elective implements that interval using a local CPU fixture, a single coordinator and a transactional checkpoint.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Completion report</h2><p class="ie-markdown-paragraph">A completed batch report should partition every offered ID into complete, invalid, failed or still pending states under a declared policy. Keep task correctness separate from schema acceptance. A syntactically valid extraction can still be wrong, so evaluation needs retained expected results or an appropriate rubric.</p><p class="ie-markdown-paragraph">Report total elapsed job time, complete qualified work, attempts, retry reasons and the workload mix. Include startup and unfinished work when comparing cost. An empty pending set establishes that the workflow reached terminal states; it does not mean all inputs succeeded.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: repair a batch decision</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Split the four lengths into groups of twenty and forty, then eighty and 160. How many rectangular slots do the two groups use, and what must sorting preserve?</li><li class="ie-markdown-paragraph">A second output for c contains a different value. Why should reconciliation stop or quarantine it instead of keeping the last file row?</li><li class="ie-markdown-paragraph">The final report has seven valid successes and one terminal invalid output. The command exits zero. Which completion claim is justified?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The groups use twice forty plus twice 160, totaling 400 slots under this rectangular model. Preserve each input's logical ID and release identity so outputs can be restored to the manifest. The calculation does not predict actual engine padding or throughput.</p><p class="ie-markdown-paragraph">A conflicting duplicate may indicate nondeterministic retries, mismatched inputs, mixed releases or a bookkeeping error. Choosing the final row erases evidence and makes file order decide correctness. Retain the conflict and resolve it using the declared result policy.</p><p class="ie-markdown-paragraph">The workflow completed its report and all eight inputs reached terminal states, if the manifest and checkpoint agree. Only seven inputs succeeded under the validity contract. Exit status, terminal workflow completion and task success are separate facts that the report must expose.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="26-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Reasoning Model Inference</div></a>
+          <a class="nav-card" href="26-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">RL Rollout Inference</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a Kafka-style log — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="partitioned-log-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>15 Service and data designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~11 min read · 2396 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a Kafka-style log</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">streams</span><span class="tag-chip">storage</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A publishing service needs search and analytics to receive the same post changes. Search may be current while analytics is an hour behind. A retained log lets each service read at its own pace, restart from a saved position, and replay history when its code changes.</p>
+<p>We&#x27;ll follow a publication through partition selection, replicated acceptance and consumer recovery. Then we&#x27;ll work through retention, capacity and a small runnable example. Kafka 4.2 supplies the implementation references; the proposed service and the SQLite exercise have distinct boundaries.</p>
+<h2>What are we promising?</h2>
+<p>Our <code>post-events</code> topic stores publications and edits, keyed by post ID. Related changes must retain their publication order. Different posts need no global ordering. Search and analytics are separate subscribers, each responsible for its own output.</p>
+<p>The service must preserve acknowledged records through one broker&#x27;s failure and let consumers resume within the retained history. It can stop accepting writes when too few safe replicas remain. Losing every copy, unlimited retention and atomic transactions across arbitrary external services are outside this contract.</p>
+<p>An append acknowledgement means the log accepted the event. It says nothing about whether search has indexed it. The <a href="task-queue-vs-event-stream.html">queue and stream comparison</a> explains why one reader&#x27;s completion neither deletes the record nor advances another reader.</p>
+<p>The product database also needs the <a href="event-bus-for-product-events.html">outbox handoff</a>: commit a post change with its publication obligation, then let a relay submit it. A reliable broker cannot recover an event that the product never submitted or durably recorded as owed.</p>
+<h2>Partition the order we need</h2>
+<p>A <strong>partition</strong> is one ordered sequence. A <strong>broker</strong> is a machine serving partitions. Splitting a topic into partitions lets different leaders accept writes concurrently; putting two partitions on one machine does not create two failure domains.</p>
+<p>Our relay routes a post&#x27;s events to the same partition. It must also preserve source order: hashing by post ID cannot fix two relay workers that submit version five before version four. Events carry a stable event ID, post ID, post version and schema version so consumers can detect duplicates or unexpected versions.</p>
+<p>An offset identifies a record within its partition. <code>post-events/0/41</code> and <code>post-events/1/41</code> address different records. An offset is neither a wall-clock timestamp nor a byte position in a file.</p>
+<p>We begin with several logical partitions and place three replicas of each across independent zones. Each partition has one leader and two followers. Leaders are spread across brokers; the following view shows only partition zero.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 436.2 317.0" role="img" aria-label="One partition and two independent readers">
+  <defs>
+    <marker id="partitionedl-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="partitionedl-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M195.2 51.4 L204.4 62.6 L216.7 77.8 L227.2 90.5 L234.3 99.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-1-solid)"/><rect x="192.2" y="69.2" width="49.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="216.7" y="81.2" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Append</text><path d="M301.0 51.8 L291.8 63.0 L279.4 77.9 L269.0 90.5 L261.8 99.2" fill="none" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#partitionedl-m-1-dash)"/><rect x="245.2" y="69.4" width="68.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="279.4" y="81.4" text-anchor="middle" fill="var(--accent)" font-family="var(--font-mono)" font-size="10">Ownership</text><path d="M220.2 132.5 L196.0 145.1 L160.7 163.6 L133.3 177.9 L123.3 183.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-1-solid)"/><rect x="126.4" y="155.1" width="68.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="160.7" y="167.1" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Replicate</text><path d="M247.9 135.2 L247.9 145.3 L247.9 158.4 L247.9 170.1 L247.9 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-1-solid)"/><rect x="207.2" y="149.9" width="81.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="247.9" y="161.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Fetch reply</text><path d="M271.4 133.2 L290.9 145.9 L318.9 164.0 L340.5 178.0 L349.9 184.1" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-1-solid)"/><rect x="278.1" y="155.5" width="81.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="318.9" y="167.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Fetch reply</text><path d="M247.9 218.2 L247.9 228.3 L247.9 241.4 L247.9 253.1 L247.9 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-1-solid)"/><rect x="135.9" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="181.9" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Relay</text><rect x="196.9" y="99.0" width="102.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="247.9" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Leader · A</text><rect x="260.2" y="16.0" width="109.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="314.9" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Controllers</text><rect x="16.0" y="182.0" width="153.8" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="92.9" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Followers · B + C</text><rect x="201.9" y="182.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="247.9" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Search</text><rect x="325.6" y="182.0" width="94.6" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="372.9" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Analytics</text><rect x="178.4" y="265.0" width="139.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="247.9" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Output + offset</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>One partition and two independent readers</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Clients discover leaders through broker metadata and then contact the right broker directly. A stale route produces a retryable ownership error; the client refreshes metadata. Sending every event through a central application proxy would add another shared throughput and availability dependency.</p>
+<p>The control plane records which brokers own partitions and which replicas can take over. Kafka&#x27;s KRaft controllers replicate cluster metadata using a quorum. That metadata agreement is separate from replication of the topic&#x27;s payloads; choosing three controllers does not create three copies of every event.</p>
+<h2>Follow one accepted publication</h2>
+<p>Suppose <code>published</code> for post <code>b</code> receives offset zero in partition zero. The producer supplies its identity and per-partition sequence. The leader validates the request, assigns the offset, appends a checked record batch, and replicates it.</p>
+<p>Our chosen acceptance policy uses three assigned replicas, <code>acks=all</code>, and a minimum of two in-sync replicas. <strong>In sync</strong> means the replication protocol currently tracks that replica as keeping up with the leader. Answering a health check is insufficient.</p>
+<p>With all three replicas in sync, success waits for all three. If a lagging follower is removed through the membership protocol, the remaining two may accept writes. With only one in sync, this policy refuses successful writes. The minimum is an admission boundary, not permission to ignore a third replica that remains in sync.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 844.0 628.0" role="img" aria-label="Accepted publication with a lost reply">
+  <defs>
+    <marker id="partitionedl-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="partitionedl-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="574.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Producer</text><rect x="42.0" y="574.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="595.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Producer</text><line x1="266.0" y1="54.0" x2="266.0" y2="574.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Leader</text><rect x="198.0" y="574.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="595.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Leader</text><line x1="422.0" y1="54.0" x2="422.0" y2="574.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Both followers</text><rect x="354.0" y="574.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="595.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Both followers</text><line x1="578.0" y1="54.0" x2="578.0" y2="574.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Search</text><rect x="510.0" y="574.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="595.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Search</text><line x1="734.0" y1="54.0" x2="734.0" y2="574.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="666.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">L-</text><rect x="666.0" y="574.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="595.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">L-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Sequence 0 · b published</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="276.0" y="135.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Append at offset 0</text><path d="M266.0 144.0 L300.0 144.0 L300.0 162.0 L269.0 162.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="344.0" y="199.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Fetch replica tail</text><line x1="419.0" y1="208.0" x2="270.0" y2="208.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="578.0" y="241.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Record at offset 0</text><line x1="731.0" y1="250.0" x2="426.0" y2="250.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="344.0" y="283.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Report replicated position</text><line x1="419.0" y1="292.0" x2="270.0" y2="292.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="276.0" y="325.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Advance committed boundary</text><path d="M266.0 334.0 L300.0 334.0 L300.0 352.0 L269.0 352.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="188.0" y="389.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry same identity and</text><text x="188.0" y="403.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">sequence</text><line x1="113.0" y1="412.0" x2="262.0" y2="412.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="422.0" y="445.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Existing offset 0</text><line x1="731.0" y1="454.0" x2="114.0" y2="454.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="422.0" y="487.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Fetch from offset 0</text><line x1="575.0" y1="496.0" x2="270.0" y2="496.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/><text x="656.0" y="529.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Committed publication</text><line x1="731.0" y1="538.0" x2="582.0" y2="538.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionedl-m-2-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Accepted publication with a lost reply</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>The <strong>high watermark</strong> marks the end of the replicated, committed prefix. A leader&#x27;s local tail can extend beyond it; consumers must not treat every locally appended byte as committed input. Transactional reads can impose an additional visibility boundary, discussed below.</p>
+<p>Replication acknowledgement and disk flushing are separate settings. Kafka normally relies on replicated copies and operating-system flushing rather than forcing every record to stable media before replying. Our one-broker failure target assumes a surviving in-sync copy; it is not a promise against simultaneous loss of every machine&#x27;s unflushed data.</p>
+<h2>Replace a failed leader safely</h2>
+<p>Now let the leader disappear. The controller must select a replacement known to contain the committed history, publish the new ownership epoch, and prevent the former leader from accepting authoritative writes under its old epoch.</p>
+<p>An epoch is a monotonically changing ownership version. Brokers validate replication authority against current metadata; stale producers refresh their routes. The new leader reconciles replicas against the accepted history, including removal of divergent uncommitted tails. Merely changing a DNS record would leave these obligations unresolved.</p>
+<p>For this walkthrough, we use the conservative rule of promoting from the recorded in-sync membership. Kafka 4.2 also tracks <strong>eligible leader replicas</strong>: additional replicas known to contain the committed prefix even after leaving the in-sync set. This feature is enabled by default for new clusters from 4.1. A safe candidate is therefore a protocol decision, not simply “any live broker” or universally “only today&#x27;s ISR.”</p>
+<p>If no safe copy is available, this design waits. Promoting an arbitrary stale replica can restore service while discarding records producers were told had succeeded. That is an explicit data-loss decision, not routine recovery.</p>
+<p>The accepted producer sequence state must survive alongside the log. Otherwise a replacement could preserve the payload but append the producer&#x27;s retry again. During recovery, rebuild that state from the replicated records and appropriate checkpoints before accepting new sequences.</p>
+<h2>Handle producer uncertainty</h2>
+<p>A lost reply leaves the producer uncertain even when the event was accepted. Retrying the same operation identity lets the broker distinguish that retry from a second intentional publication with identical text.</p>
+<p>Kafka&#x27;s idempotent producer uses producer identity and per-partition sequence numbers. Its ordinary retry protection does not make a business event globally unique across independently created producer sessions. A restarted outbox relay still preserves the event ID, and consumers may need to deduplicate that business identity.</p>
+<p>Our local exercise uses a stronger, simpler teaching contract: caller-chosen producer names persist across process restarts, and receipts remain indefinitely. It rejects changed content under an existing sequence and refuses sequence gaps. Do not treat that receipt table as Kafka&#x27;s actual storage format or retention policy.</p>
+<p>For a service adopting this explicit receipt contract, record the payload fingerprint with the accepted offset. Retain receipts for the promised retry window, or fence expired producer epochs before reclaiming them. A delayed retry after retention must not silently become a new append.</p>
+<h2>Read, apply, then save progress</h2>
+<p>Each consumer fetch includes its partition and next position. Responses carry a bounded batch, its continuation position and the readable boundaries. Long polling lets an idle consumer wait for new records instead of sending a tight loop of empty requests.</p>
+<p>The service validates topic authorization and caps request, decompressed batch and response sizes. A single record must fit the configured limits. Apply quotas to producers and replaying readers so a bulk rebuild cannot consume all capacity needed by current traffic.</p>
+<p>Our key state has different owners:</p>
+<div class="table-wrap"><table><thead><tr><th>State</th><th>Authority and purpose</th></tr></thead><tbody><tr><td>Topic, partition, leader epoch, replica membership</td><td>Control plane: routing and safe ownership changes</td></tr><tr><td>Partition records, producer sequence state</td><td>Replicated log: accepted append history and retries</td></tr><tr><td>Retained floor, committed end</td><td>Partition: which positions can be read safely</td></tr><tr><td>Group assignment and generation</td><td>Group coordinator: current worker assignments</td></tr><tr><td>Derived output and saved next position</td><td>Consumer destination: what was applied and where to resume</td></tr></tbody></table></div>
+<p>Search and analytics use different consumer groups. Within each group, ordinary partition assignment gives a partition to one current worker. More workers than partitions do not increase this kind of parallelism. Another group can independently read the same complete stream.</p>
+<p>Search processes offset zero, then records that its next position is one. If it saves one first and crashes before indexing, it skips the publication. If it indexes first and crashes before saving one, it repeats the publication.</p>
+<p>When output and checkpoint share a transactional store, commit them together. On reassignment, the next worker loads that destination&#x27;s checkpoint and seeks to it. Do not let a separately auto-committed broker offset override the output&#x27;s actual recovery boundary.</p>
+<p>A coordinator can revoke an assignment without stopping a paused worker&#x27;s pending database request. Protect the destination with a checked ownership generation or serialize application using a locked checkpoint row and version checks. For our ordered projection, an already-applied position becomes a no-op; advancing past an unapplied position refuses.</p>
+<p>Parallel work within a partition adds another wrinkle. If record 42 finishes before 41, committing the position after 42 would skip 41 on restart. Advance only through the contiguous completed input prefix, or process that partition sequentially. Use returned offsets and continuation metadata: real Kafka offsets can have gaps.</p>
+<h3>What exactly-once processing covers</h3>
+<p>Kafka transactions can commit output records and consumed positions together when both are in Kafka. Downstream consumers need <code>read_committed</code> to hide aborted transaction output. An open transaction can hold back that reader&#x27;s visible end even when later bytes have replicated.</p>
+<p>That transaction does not include an email provider or an unrelated database. Such destinations need their own atomic effect/checkpoint arrangement, stable operation IDs, or reconciliation. “Exactly once” becomes useful only after naming the effect and the system that commits it.</p>
+<h2>Store batches, expire segments</h2>
+<p>For the broker design, store each partition as append-only segment files. Roll to a new segment by size or age, and use a sparse offset index to locate a nearby file position before scanning to the requested record. Offset-to-byte translation belongs here, not in the consumer&#x27;s checkpoint.</p>
+<p><a href="batching.html">Batching</a> shares network and storage overhead and can improve compression. It also adds collection delay, memory use and a larger retry unit. Bound producer buffers and flush batches by bytes and time; measure end-to-end latency rather than treating the collection timer as a delivery guarantee.</p>
+<p>Verify batch framing and checksums before exposing records. An interrupted uncommitted tail may be truncated during recovery, while corruption of committed history needs a valid replica or other recovery source. A checksum identifies damage; it cannot reconstruct the missing record.</p>
+<p>Retention removes old closed segments, so deletion is coarser than a per-record deadline. Consumer progress does not normally pin every segment forever. Our service publishes the oldest readable position and returns an explicit expired-position error when a reader falls behind it.</p>
+<p>Time-based deletion and <strong>compaction</strong> solve different problems. Deletion bounds historical storage. Compaction retains a later value for a key while removing superseded records; it cannot preserve every edit needed by this audit-style <code>post-events</code> stream. Keep that history policy explicit rather than enabling compaction just to save space.</p>
+<p>If search outlives the retention window, rebuild it from a source snapshot with a corresponding stream position, then replay changes after that boundary. A snapshot paired with an arbitrary current offset can miss changes made while the snapshot was being taken.</p>
+<h2>Size the recovery work</h2>
+<p>For an illustrative workload, assume 1,000 events per second averaging 1,000 encoded bytes, before compression. These are planning inputs, not measured broker capacity.</p>
+<p>One day contributes <code>1,000 × 1,000 × 86,400 = 86.4 GB</code> of payload. Three copies need 259.2 GB, before indexes, control records, segment slack and operating headroom. Two groups each reading the full stream add 2 MB/s of payload egress; copying to two followers adds another 2 MB/s.</p>
+<p>Those cluster totals do not reveal a hot partition. A single busy post still shares one ordering owner. More partitions help unrelated keys; splitting this post requires a different product ordering contract. <a href="sharding-and-partitioning.html">Changing placement</a> also needs a cutover: old and new producers must not send one post&#x27;s consecutive changes to unrelated owners.</p>
+<p>An hour-long consumer outage at the assumed rate creates 3.6 million pending events. If the recovering consumer sustains 2,000 events/s while 1,000/s continue arriving, catching up takes another hour. Processing at only the arrival rate never drains the backlog.</p>
+<p>Set retention and disk headroom for that recovery period, then test the real rate while replication, replay and cleanup run together. Watch oldest unread age, catch-up rate, under-replicated partitions, insufficient-ISR write refusals, disk space and leader changes. Offset lag alone hides varying record sizes and processing costs.</p>
+<h2>Run the smaller recovery experiment</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m14-log.py" target="_blank" rel="noopener noreferrer">partitioned-log example</a> implements two logical partitions in one private SQLite file and keeps search output in another. It tests append receipts, consumer progress and retention. It does not run Kafka, a network protocol, replica election or consumer-group membership.</p>
+<p>Its transparent placement rule sums a key&#x27;s UTF-8 bytes modulo two: <code>b</code> lands in partition zero and <code>a</code> in partition one. Each partition starts at offset zero; producer sequences also begin independently in each partition.</p>
+<p>A frame contains a four-byte length, payload bytes and a 32-byte SHA-256 digest. The nine-byte <code>published</code> payload therefore makes a 45-byte frame. This is our <a href="end-to-end-checksums.html">checksum exercise</a> format; it excludes SQL rows, indexes, receipts and journal space.</p>
+<p>The following output was reproduced with Python 3.14.6 and SQLite 3.53.4. Temporary files are removed when the example finishes.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m14-log.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">append b: (0, 0, &#x27;appended&#x27;)
+append a: (1, 0, &#x27;appended&#x27;)
+append b: (0, 1, &#x27;appended&#x27;)
+retry b: (0, 0, &#x27;duplicate&#x27;)
+changed retry: changed retry payload
+sequence gap: out-of-order producer sequence
+frame bytes for published: 45
+search applies offset 0: True
+search retries offset 0: False
+analytics reads partition 0: [(0, &#x27;b&#x27;, &#x27;published&#x27;), (1, &#x27;b&#x27;, &#x27;edited&#x27;)]
+new process: {&quot;effects&quot;: 1, &quot;nextOffset&quot;: 1, &quot;partition1&quot;: [[0, &quot;a&quot;, &quot;commented&quot;]], &quot;resume&quot;: [[1, &quot;b&quot;, &quot;edited&quot;]], &quot;retry&quot;: [0, 0, &quot;duplicate&quot;]}
+read old offset: offset expired
+retry after retention: (0, 0, &#x27;duplicate&#x27;)
+retained partition 0: [(1, &#x27;b&#x27;, &#x27;edited&#x27;)]
+changed stored frame: checksum mismatch</code></pre>
+</figure>
+<p>Partition zero keeps <code>published</code> before <code>edited</code>; partition one&#x27;s offset zero is unrelated. Search&#x27;s child process resumes at one because its effect and next position committed together. Analytics still has its own starting position.</p>
+<p>After trimming, a read at zero refuses. The retained receipt still returns zero for the old producer sequence: it confirms historical acceptance, not current readability. Reads at the end return an empty batch; reads beyond the end refuse. Bounds and decoding share a read transaction so trimming cannot change the checked interval midway through the read.</p>
+<p>The corruption probe changes an actual byte in a constructed frame and invokes the decoder; it does not damage a database file. The download reads all remaining records, so its interface deliberately omits the bounded pagination required by the proposed broker.</p>
+<h2>Check a failure, not just a happy path</h2>
+<p>Separate process-exit checks terminate a child after inserting an uncommitted record, and after commit but before replying. Reopening leaves no partial append in the first case and resolves the retry to the original offset in the second. The same two boundaries are checked for search&#x27;s effect and checkpoint. These are process-exit tests on local SQLite, not power-loss or replicated-failover tests.</p>
+<p>For the distributed design, start with all three replicas in sync. Disconnect one follower and observe the membership transition; then lose the leader immediately after a successful append. The replacement must return the acknowledged record and resolve its producer retry without adding another copy.</p>
+<p>Finally, resume the former leader with a delayed append. It must not regain authority merely because it can answer a connection. Check replica membership, ownership epochs, committed history and producer state together: preserving the bytes alone is not a complete failover test.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="object-store-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: an object store (S3)</div></a>
+          <a class="nav-card" href="notification-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a notification system</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

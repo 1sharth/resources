@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Training &amp; Hyperparameters — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="fine-tuning-training-loop" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>Fine-Tuning</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 10</span>
+            <span class="meta-pill">~4 min read · 738 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Training &amp; Hyperparameters</h1>
+        </header>
+
+        <div class="prose">
+          <p>An optimizer update uses gradients from training examples to change the model&#x27;s trainable parameters. The learning rate controls the size of that change. Before searching for a good learning rate, make sure the gradient represents the examples you intended to average.</p>
+<p>This becomes easy to get wrong when a batch does not fit in memory.</p>
+<h2>One update, several smaller pieces</h2>
+<p>Suppose four examples belong to one optimizer update. You can process all four together, or process a small <strong>microbatch</strong> of one example followed by a microbatch of three. In the second case, accumulate gradients and call <code>step()</code> only after both pieces. This is <strong>gradient accumulation</strong>.</p>
+<p>The desired loss is the mean over four examples:</p>
+<aside class="callout"><div class="callout-title">Equation</div><pre style="margin:0;font:13.5px/1.6 var(--font-mono);white-space:pre-wrap">L=\frac{\ell_1+\ell_2+\ell_3+\ell_4}{4}</pre></aside>
+<p>Here each ℓ is one example&#x27;s loss. If we average each microbatch and then average those two means, we get something else:</p>
+<aside class="callout"><div class="callout-title">Equation</div><pre style="margin:0;font:13.5px/1.6 var(--font-mono);white-space:pre-wrap">L_{\mathrm{wrong}}=\frac{1}{2}
+\left(\ell_1+\frac{\ell_2+\ell_3+\ell_4}{3}\right)</pre></aside>
+<p>The first example now has weight 1/2; each other example has weight 1/6. The intended weights were 1/4 each. The unequal microbatch sizes changed the training objective.</p>
+<h2>Compare the gradients directly</h2>
+<p>This tiny classifier maps two features to two class scores. It uses four independent examples so we can check accumulation without a large language model. Run it on CPU with PyTorch.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import copy
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(4)
+model = torch.nn.Linear(2, 2)
+x = torch.tensor([[1., 0.], [0., 1.], [1., 1.], [-1., 1.]])
+y = torch.tensor([0, 1, 0, 1])
+
+def gradient(mode):
+    net = copy.deepcopy(model)
+    net.zero_grad()
+    if mode == &quot;full&quot;:
+        F.cross_entropy(net(x), y).backward()
+    else:
+        for indices in [slice(0, 1), slice(1, 4)]:
+            if mode == &quot;accumulated&quot;:
+                loss = F.cross_entropy(net(x[indices]), y[indices], reduction=&quot;sum&quot;) / len(y)
+            else:
+                loss = F.cross_entropy(net(x[indices]), y[indices]) / 2
+            loss.backward()
+    return torch.cat([p.grad.flatten() for p in net.parameters()])
+
+full = gradient(&quot;full&quot;)
+accumulated = gradient(&quot;accumulated&quot;)
+wrong = gradient(&quot;mean_of_means&quot;)
+print(&quot;correct accumulation:&quot;, torch.allclose(full, accumulated, atol=1e-7))
+print(&quot;mean of means agrees:&quot;, torch.allclose(full, wrong, atol=1e-7))
+print(&quot;largest wrong-gradient difference:&quot;, (full - wrong).abs().max().item())</code></pre>
+</figure>
+<p>The checks print <code>True</code> and <code>False</code>; the largest incorrect-gradient difference is about 0.1551. Every backward call adds into the stored gradients. Clearing them inside the microbatch loop would discard the earlier contribution. Stepping inside that loop would make two parameter updates instead of one.</p>
+<p>For assistant-only language-model training, average over the intended <strong>non-ignored prediction targets</strong> in the accumulated batch. Counting padded sequence length or averaging unequal per-microbatch token means can introduce the same error. Some training systems deliberately optimize a per-sequence rather than per-token mean; choose the objective explicitly and check the trainer&#x27;s convention.</p>
+<p>If the four examples were split into two equally sized microbatches, would averaging their means be correct?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">Yes, for this mean-per-example objective. Each microbatch would contain two examples, so averaging the two means gives weight 1/4 to each example. Unequal numbers of scored tokens can still break that equivalence in language-model batches, even when the number of sequences matches.</p></details>
+<p>Our gradient equivalence uses independent examples and a simple linear model. Dropout, batch-dependent layers and floating-point summation order can cause differences in more complicated runs. Accumulation reduces the memory needed for simultaneously held activations; it does not remove the model weights or optimizer state.</p>
+<h2>Choose settings with a short comparison</h2>
+<p>A <strong>hyperparameter</strong> is a setting you choose for training rather than one learned by the model. Start from a documented configuration for the exact model and adaptation method, then run a small validation comparison. Full fine-tuning and adapter training expose different trainable parameters, so they need not prefer the same learning rate.</p>
+<div class="table-wrap"><table><thead><tr><th>Setting</th><th>What to inspect</th></tr></thead><tbody><tr><td>Learning rate</td><td>Whether loss falls stably and held-out performance improves</td></tr><tr><td>Effective batch</td><td>Examples or scored tokens contributing to one optimizer step</td></tr><tr><td>Number of updates</td><td>Training budget, validation behavior and task results</td></tr><tr><td>Warmup/schedule</td><td>Whether the rate starts small or changes during the run</td></tr><tr><td>Weight decay</td><td>Which parameters are regularized and by how much</td></tr></tbody></table></div>
+<p>An epoch is one pass through the training data. It is not a fixed amount of compute across datasets. Record optimizer steps and processed tokens as well. Warmup and cosine decay are useful options, not universal requirements.</p>
+<p>Change one setting in a small initial comparison, keep the data and evaluation fixed, and save both runs. If training loss falls while validation loss rises persistently, inspect overfitting and data mismatch. Do not choose a checkpoint from one noisy validation point alone. A few decoded responses can reveal a broken template or repeated output that the average loss hides.</p>
+<p><strong>Try an implementation check:</strong> add an optimizer to the program above, start both copies from the same weights, and take one step after the full or accumulated gradient. Their parameters should agree. Then inspect <a href="https://docs.pytorch.org/tutorials/recipes/recipes/amp_recipe.html" target="_blank" rel="noopener noreferrer">PyTorch&#x27;s AMP recipe</a>, especially its gradient-inspection section and linked advanced accumulation examples, before combining accumulation with mixed precision. Loss scaling and gradient clipping need to operate on the intended accumulated update.</p>
+<h2>Key notes</h2>
+<ul><li>Gradient accumulation combines microbatches before one optimizer step; clear gradients before the accumulated batch.</li><li>Sum individual losses and divide by the intended total count. Averaging unequal microbatch means changes example weights.</li><li>In language-model training, distinguish sequence counts from non-ignored prediction-token counts.</li><li>Compare learning rates and budgets on validation data; warmup, schedules and epoch counts are not universal recipes.</li><li>Track optimizer steps, tokens, validation behavior and decoded examples. Accumulation does not remove weight or optimizer-state memory.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="fine-tuning-data-preparation.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Data Preparation</div></a>
+          <a class="nav-card" href="fine-tuning-evaluation.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Evaluation &amp; Deployment</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

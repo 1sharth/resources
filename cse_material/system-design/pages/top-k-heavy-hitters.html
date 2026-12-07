@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Top-k and heavy hitters — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="top-k-heavy-hitters" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>10 Analytics and sketches</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1308 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Top-k and heavy hitters</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">probabilistic-structures</span></div>
+        </header>
+
+        <div class="prose">
+          <p>“How often did this query occur?” starts with an identity. “Which queries were most frequent?” must discover the identities too. The same problem appears in hot cache keys, error codes, products and high-volume IP addresses.</p>
+<p>First define the request: the top ten queries in the last hour, or every query above 1% of that hour&#x27;s traffic. Those are different promises. We&#x27;ll compare the approaches, trace a bounded candidate algorithm, then handle ranking and time windows.</p>
+<div class="table-wrap"><table><thead><tr><th>Approach</th><th>Useful when</th><th>Limitation</th></tr></thead><tbody><tr><td>Exact map and a ranked view</td><td>All distinct keys fit, or exact top-k matters</td><td>State grows with distinct keys</td></tr><tr><td>Count-min sketch plus candidate list or heap</td><td>Approximate frequency and ranking suffice</td><td>The sketch cannot discover IDs by itself</td></tr><tr><td>Misra-Gries plus recount</td><td>Every key above a frequency threshold must survive</td><td>Retained counters are lower bounds; recount needs input history</td></tr><tr><td>Space-Saving</td><td>A bounded set of likely frequent keys is useful</td><td>Replacement counters can overestimate; close ranks need error bounds</td></tr></tbody></table></div>
+<p>Time buckets can wrap these choices. They define which events participate, rather than replacing the counting algorithm.</p>
+<h2>A bounded candidate collection</h2>
+<p>The count-min sketch in <a href="count-min-sketch.html">the count-min lesson</a> answered queries about supplied IDs. It could not enumerate its contributors. Here we use the Misra-Gries algorithm, which retains a bounded collection of candidate identities with counters and deliberately discards some history.</p>
+<p>Our chosen capacity is two stored identities. When an incoming identity already has a counter, increment it. When the identity is absent and there is room, insert it with count one. When the identity is absent and both slots are occupied, decrement every stored counter, remove counters that reach zero, and discard the incoming occurrence in that round.</p>
+<p>That last step deserves a slow reading. We do not evict the smallest counter and immediately insert the incoming key. We cancel one occurrence of each stored identity together with the incoming, distinct identity. This is the decrement rule of the particular algorithm we are teaching; other heavy-hitter algorithms retain different counter meanings.</p>
+<p>The stored counters record uncancelled occurrences. A second pass over retained input can count the surviving candidates exactly. We will inspect both results.</p>
+<h2>A frequent late arrival</h2>
+<p>The chosen stream is <code>a, b, a, c, b, d, z, z, z, z, z, a</code>. It has twelve occurrences, with a run of <code>z</code> beginning after the earlier keys have caused cancellations. This arrangement lets us inspect whether a frequent key arriving late can enter the bounded collection.</p>
+<p>At the first <code>c</code>, both slots hold other identities, so the algorithm cancels a round and discards <code>c</code>. After <code>d</code>, another decrement empties the collection. The following <code>z</code> can then enter and accumulate evidence. A counter&#x27;s absence at an earlier step is not a permanent ban on that identity.</p>
+<p>The compact table highlights those turning points. Counts are the replay&#x27;s retained counters, not frequencies accumulated over the full history.</p>
+<div class="table-wrap"><table><thead><tr><th>Processed occurrence</th><th>Retained counters</th><th>Decrement rounds</th></tr></thead><tbody><tr><td>Third: <code>a</code></td><td><code>a:2, b:1</code></td><td>0</td></tr><tr><td>Fourth: <code>c</code></td><td><code>a:1</code></td><td>1</td></tr><tr><td>Sixth: <code>d</code></td><td>Empty</td><td>2</td></tr><tr><td>Eleventh: <code>z</code></td><td><code>z:5</code></td><td>2</td></tr><tr><td>Twelfth: <code>a</code></td><td><code>a:1, z:5</code></td><td>2</td></tr></tbody></table></div>
+<h2>The cancellation bound</h2>
+<p>Let N be the number of occurrences, c the number of candidate slots, and D the number of decrement rounds. Each full decrement round cancels c stored occurrences plus the distinct incoming occurrence. Therefore each such round accounts for c plus one original occurrences, and D cannot exceed <code>N / (c + 1)</code>, whose denominator is the number of occurrences cancelled in a full round.</p>
+<p>A particular identity can lose at most one occurrence per decrement round because the identities cancelled in a round are distinct. If its final retained counter is h, its actual frequency f satisfies <code>h &lt;= f &lt;= h + D</code>. Treat h as zero for an identity absent from the final collection.</p>
+<p>An absent identity therefore has frequency at most D. Any identity whose frequency is strictly greater than <code>N / (c + 1)</code> must survive as a candidate. This is the threshold guarantee; it follows from the cancellation accounting and does not depend on randomized hashing.</p>
+<p>For our chosen capacity and stream length, the threshold is twelve divided by three, or four. <code>z</code> occurs five times, so it must survive. <code>a</code> occurs three times and survives this particular run, but the threshold theorem makes no such promise for it.</p>
+<p>Save <a href="https://fanout.sh/course-assets/system-design/m18-sketches.py" target="_blank" rel="noopener noreferrer">the candidate example</a> as <code>m18-sketches.py</code>. It uses the Python standard library. This mode prints every step, recounts the candidates, then tries the reverse order and a tied-frequency stream.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m18-sketches.py heavy</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output"> 1 a: counters={&#x27;a&#x27;: 1} decrement_rounds=0
+ 2 b: counters={&#x27;a&#x27;: 1, &#x27;b&#x27;: 1} decrement_rounds=0
+ 3 a: counters={&#x27;a&#x27;: 2, &#x27;b&#x27;: 1} decrement_rounds=0
+ 4 c: counters={&#x27;a&#x27;: 1} decrement_rounds=1
+ 5 b: counters={&#x27;a&#x27;: 1, &#x27;b&#x27;: 1} decrement_rounds=1
+ 6 d: counters={} decrement_rounds=2
+ 7 z: counters={&#x27;z&#x27;: 1} decrement_rounds=2
+ 8 z: counters={&#x27;z&#x27;: 2} decrement_rounds=2
+ 9 z: counters={&#x27;z&#x27;: 3} decrement_rounds=2
+10 z: counters={&#x27;z&#x27;: 4} decrement_rounds=2
+11 z: counters={&#x27;z&#x27;: 5} decrement_rounds=2
+12 a: counters={&#x27;a&#x27;: 1, &#x27;z&#x27;: 5} decrement_rounds=2
+exact: {&#x27;a&#x27;: 3, &#x27;b&#x27;: 2, &#x27;c&#x27;: 1, &#x27;d&#x27;: 1, &#x27;z&#x27;: 5}
+candidates recounted: {&#x27;a&#x27;: 3, &#x27;z&#x27;: 5}
+strict guarantee threshold: 12/3=4
+reverse-order counters: {&#x27;a&#x27;: 1, &#x27;z&#x27;: 2}
+exact top2: [(&#x27;z&#x27;, 5), (&#x27;a&#x27;, 3)]
+tie stream exact: {&#x27;a&#x27;: 2, &#x27;b&#x27;: 2, &#x27;c&#x27;: 2} candidates: {}</code></pre>
+</figure>
+<p>The retained counter for <code>a</code> is one, while its actual frequency is three. The counter for <code>z</code> equals its actual frequency in the forward stream because no cancellation touched its later run. Reversing the input preserves exact frequencies but changes the retained counter for <code>z</code> to two.</p>
+<h2>The boundary of top-k</h2>
+<p>Top-k asks for the k most frequent identities, even when their frequencies are all small fractions of the population. A threshold guarantee asks for every identity above a specified fraction. Those requests coincide only under additional facts about the frequency distribution.</p>
+<p>The separate tie stream contains <code>a, b, c, a, b, c</code>. Each identity occurs twice, and the two-slot summary finishes empty after cancellation rounds. The exact top-two list could choose <code>a</code> and <code>b</code> under an ID tie-break, but neither is strictly above the threshold of two. The empty summary violates no threshold guarantee.</p>
+<p>Even when all requested candidates survive, their retained counters may not give exact ranking. Recount the retained identities against the original stream when exact candidate frequencies matter. That second pass needs replayable input or another exact source; it cannot be reconstructed from the bounded summary alone.</p>
+<aside class="callout callout-warn">
+  <div class="callout-title">Common misconception</div>
+  <p>A capacity-k heavy-hitter summary is not automatically the exact top-k list. The candidate guarantee, counter error, tie rule, and availability of an exact recount determine what the output can claim.</p>
+</aside>
+<h2>Choose the counter meaning deliberately</h2>
+<p>Space-Saving makes a different tradeoff. When a new key arrives and all slots are full, it replaces the smallest counter, of value m, and assigns the new key m + 1. It records m as the possible overestimate. It does not perform Misra-Gries&#x27; cancellation round.</p>
+<p>The replacement gives a new key the benefit of earlier occurrences that may have gone untracked. A stored estimate and its error bound form an interval; overlapping intervals may leave two ranks unresolved. Choosing a structure named “top-k” does not make its ordering exact. Redis Top-K is another implementation choice with its own probabilistic behavior, not this Misra-Gries replay.</p>
+<p>An exact histogram remains the straightforward choice when omissions or uncertain ordering are unacceptable. Misra-Gries plus recount fits a threshold covered by its capacity guarantee. A count-min sketch can estimate candidate frequencies without replay, but adds its collision error to the candidate-selection limit.</p>
+<h2>Define the window before merging</h2>
+<p>All-time popularity can hide a sudden error spike. For an hourly report, specify whether events belong by occurrence time or arrival time, how late events are handled and when the answer becomes final. <a href="bucketed-time-window-aggregation.html">Time-window buckets</a> establish those boundaries.</p>
+<p>Do not obtain a global top-k by concatenating each bucket&#x27;s top-k. With k = 1, suppose the first bucket contains <code>a:7, x:6</code> and the second <code>b:7, x:6</code>. Their local winners are a and b, yet x wins the combined window with twelve occurrences. It was absent from both exported lists.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 195.0" role="img" aria-label="Local winners can miss the window winner">
+  <defs>
+    <marker id="topkheavyhit-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="topkheavyhit-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M86.4 79.8 L94.5 92.3 L104.0 106.9 L112.4 119.7 L118.5 129.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#topkheavyhit-m-1-solid)"/><path d="M181.6 79.8 L173.5 92.3 L164.0 106.9 L155.7 119.7 L149.5 129.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#topkheavyhit-m-1-solid)"/><rect x="16.0" y="16.0" width="102.0" height="66.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="67.0" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Bucket 1</text><text x="67.0" y="53.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">a: 7, x: 6</text><text x="67.0" y="68.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Exports a</text><rect x="57.1" y="129.0" width="153.8" height="50.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="134.0" y="150.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Window winner: x</text><text x="134.0" y="165.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">x: 12, a: 7, b: 7</text><rect x="150.0" y="16.0" width="102.0" height="66.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="201.0" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Bucket 2</text><text x="201.0" y="53.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">b: 7, x: 6</text><text x="201.0" y="68.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Exports b</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Local winners can miss the window winner</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Merge full exact maps when affordable, or use summaries with a documented merge and candidate guarantee. Do not simply add Misra-Gries residual counters and treat them as exact frequencies. A sliding window also needs expiration: use defined buckets or a window-aware algorithm rather than deleting arbitrary counts from this insertion-only replay.</p>
+<p>Late corrections need versioned bucket results so a replacement is not counted as another contribution. Once the population is right, apply the ranking rule, including how ties are broken and whether uncertain positions should be shown as approximate.</p>
+<p>The next lesson retains actual sample arrivals instead of candidate counters. <a href="reservoir-sampling.html">The reservoir-sampling lesson</a> gives each arrival an equal inclusion probability, which answers a different question from preserving every identity above a frequency threshold. A frequent identity can occupy several sample slots, while a rare identity can disappear entirely.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="count-min-sketch.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Count-min sketch</div></a>
+          <a class="nav-card" href="reservoir-sampling.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Reservoir sampling</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

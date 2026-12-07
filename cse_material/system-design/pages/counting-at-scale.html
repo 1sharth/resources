@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Counting at scale — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="counting-at-scale" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>10 Analytics and sketches</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1099 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Counting at scale</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">analytics</span><span class="tag-chip">counters</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A like count is a projection of facts: which accounts currently like a post. A view count may instead count qualifying visits, including repeated visits by one account. Both appear as integers, but they need different rules for duplicates, removal and freshness.</p>
+<p>We&#x27;ll choose the count&#x27;s meaning, spread writes when an item becomes hot, and verify that a repeated event contributes only once.</p>
+<h2>Decide what the number promises</h2>
+<p>Followers, comments, unread notifications and views should not inherit one counter policy just because their interfaces look similar.</p>
+<div class="table-wrap"><table><thead><tr><th>Product use</th><th>A possible agreement</th><th>What must remain true</th></tr></thead><tbody><tr><td>Unread badge</td><td>Promptly updated account state</td><td>Reading an item eventually removes its unread contribution</td></tr><tr><td>Public like count</td><td>Exact contributions with a delayed display</td><td>Retries do not create extra likes</td></tr><tr><td>Hashtag popularity</td><td>Rounded or estimated discovery signal</td><td>The metric and its error remain suitable for ranking</td></tr><tr><td>Unique viewers</td><td>Exact set or cardinality estimate</td><td>The identifier and time window are defined</td></tr><tr><td>Financial or inventory decision</td><td>Authoritative transactional state</td><td>A stale display counter cannot authorize the decision</td></tr></tbody></table></div>
+<p>Accuracy, freshness and presentation are separate choices. Batching ten exact increments into one update delays visibility without changing their sum. Rendering <code>1.2M</code> rounds a display; it does not save ingestion work if every event is still stored and processed.</p>
+<p>Sampling changes which contributions are observed. It needs an estimator, uncertainty and a reconciliation plan when exact source events remain available. If events were discarded before retention, a later rebuild cannot recover them.</p>
+<h2>Start with one atomic counter</h2>
+<p>The direct operation is simple: <code>UPDATE posts SET like_count = like_count + 1 WHERE id = ?</code>. It avoids a client-side read-modify-write race, but it does not decide whether this request represents a new like. That decision belongs to the underlying account/post relationship.</p>
+<p>For likes, increment only when a relationship changes from absent to present. An unlike contributes a decrement only when it actually removes the relationship. Reordered like/unlike events need a relationship version or another ordering rule; event deduplication alone cannot establish the current state.</p>
+<p>Keep the simple counter while it meets the workload. A high update rate on one popular post can make its row a point of contention even when other posts are quiet.</p>
+<h2>Spread a hot item&#x27;s writes</h2>
+<p>A bucketed counter stores <code>(post_id, bucket_id, count)</code>. Route each accepted contribution to one bucket, then sum the buckets for a read. A stable hash of an event or account can choose a bucket; retain the routing version when changing the bucket count so retries still find their receipt owner.</p>
+<p>More buckets distribute writes but add read and recovery work. A slower rollup can cache their total, at the cost of display lag. Buckets inside one database may still share a write limit; separate names do not automatically create independent capacity.</p>
+<p>A small creator, a busy account and a suddenly viral post can use different settings. Choose from measured contention, display freshness and recovery cost, rather than assuming that a large follower count makes errors acceptable. Size is a routing or batching input, not permission to change a product promise silently.</p>
+<h2>Keep the fact and the increment together</h2>
+<p>The executable below counts accepted event identities, rather than current likes. Its events belong to two disjoint partitions, A and B. A new event adds one; another delivery of that event adds nothing. A new event from the same account would still be a new contribution.</p>
+<p>If a worker commits a receipt before its increment, a stop between commits loses the contribution. If it commits the increment first, a retry can add it twice. Store both in the same transaction.</p>
+<p>The receipt also retains the canonical event body. Repeating an identity with a different partition is a conflict, not a harmless duplicate. SQLite&#x27;s immediate write transaction gives this local receipt and counter one write owner.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 398.0" role="img" aria-label="Commit one contribution before acknowledging it">
+  <defs>
+    <marker id="countingatsc-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="countingatsc-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="344.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker</text><rect x="42.0" y="344.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="365.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker</text><line x1="266.0" y1="54.0" x2="266.0" y2="344.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Database</text><rect x="198.0" y="344.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="365.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Database</text><line x1="422.0" y1="54.0" x2="422.0" y2="344.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><rect x="354.0" y="344.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="365.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">D-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Deliver e1 for A</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#countingatsc-m-1-solid)"/><rect x="208.0" y="124.0" width="130.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="140.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Receipt and increment in one</text><text x="273.0" y="154.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">transaction</text><text x="276.0" y="193.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit both</text><path d="M266.0 202.0 L300.0 202.0 L300.0 220.0 L269.0 220.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#countingatsc-m-1-solid)"/><text x="188.0" y="257.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry e1 for A</text><line x1="113.0" y1="266.0" x2="262.0" y2="266.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#countingatsc-m-1-solid)"/><text x="266.0" y="299.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Existing receipt</text><line x1="419.0" y1="308.0" x2="114.0" y2="308.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#countingatsc-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Commit one contribution before acknowledging it</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>If the receipt and counter live in separate services, this local transaction cannot cover both. The receiver needs an idempotent contribution interface, or the aggregate must move into the receipt owner&#x27;s transaction. An outbox preserves publication work; it does not give arbitrary remote writes one shared commit.</p>
+<h2>Replay both interruption points</h2>
+<p>Save <a href="https://fanout.sh/course-assets/system-design/m19-analytics.py" target="_blank" rel="noopener noreferrer">the analytics replay</a>. It creates a private temporary SQLite database, raises an exception before one commit, then suppresses a result after a successful commit and reopens the connection. This tests transaction recovery, not power loss or throughput.</p>
+<p>Events e1 through e6 alternate between A and B. Then e7 reaches A and e8 reaches B. The labels six and eight name accepted-event boundaries.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m19-analytics.py counting</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">before commit: receipts=0 total=0
+after commit/reopen: retry=duplicate
+changed payload: refused
+boundary 6: A=3 B=3 total=6
+mixed reads: A@6=3 B@8=4 sum=7
+boundary 8: A=4 B=4 total=8
+missing B: observed=3 complete=false</code></pre>
+</figure>
+<p>The first interruption leaves no receipt or count. The second leaves both, so replay reports a duplicate. The changed-body attempt is refused before it can move a contribution to B.</p>
+<p>Six events require six logical increments in either layout. Two buckets receive three each, but this exercise keeps both in one SQLite file, where writers still serialize. It verifies the arithmetic and receipt behavior, not a doubling of write capacity.</p>
+<h2>A sum also needs a boundary</h2>
+<p>The mixed read takes A after six events and B after eight, yielding seven. That is neither the requested six-event snapshot nor the later eight-event snapshot. Fetching every bucket is necessary for completeness, but does not guarantee that their values describe the same time.</p>
+<p>A read transaction returns both SQLite rows from one snapshot. Independent owners could instead report which source boundary they have processed and wait until every partition covers the requested boundary. A live display can accept weaker freshness, but an exact export needs a comparable set of contributions.</p>
+<p>Missing B is not the same as B containing zero. Return an unavailable or explicitly partial result instead of presenting the remaining sum as complete.</p>
+<h2>Batch work without losing recovery</h2>
+<p>A larger pipeline can retain accepted events, aggregate them in workers, and publish counter buckets plus a cached display. Returning after durable acceptance lets the display lag while the worker catches up. Measure that lag against a freshness target.</p>
+<p>The batch needs its own repeat-safe boundary. If adding a delta of three succeeds but its acknowledgement is lost, sending the same delta again must not produce six. Commit a batch receipt with its delta, or publish a versioned cumulative total that refuses older updates. Keep source positions with the aggregate so replay starts at the right place.</p>
+<p>Reconciliation compares a projection with its retained facts under the same eligibility rule and boundary. It should detect missed events, duplicate contributions and removals; comparing two totals from different time windows only creates noise.</p>
+<h2>Estimate distinct IDs when that is the question</h2>
+<p>For approximate unique accounts, <a href="hyperloglog-cardinality-estimation.html">HyperLogLog</a> replaces a growing set with a compact summary. Redis exposes addition, estimation and union through <code>PFADD</code>, <code>PFCOUNT</code> and <code>PFMERGE</code>. It does not replace the relationship records needed to determine whether a particular like exists or was removed.</p>
+<p>Keep exact, delayed and estimated counts clearly separated in the design. <a href="view-counting-at-scale.html">View counting</a> next chooses which observation earns a contribution before discussing how to aggregate it.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="recent-searches-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: recent searches</div></a>
+          <a class="nav-card" href="view-counting-at-scale.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">View counting at scale</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

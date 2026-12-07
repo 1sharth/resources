@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Write Vector &amp; Reduction Kernels — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="13-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>13 Triton &amp; Kernel Engineering</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 6 · Runtime &amp; kernel engineering</span>
+            <span class="meta-pill">~9 min read · 1897 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">13.04</span>
+          </div>
+          <h1>Write Vector &amp; Reduction Kernels</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The pieces are on the table: the machine <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-01.html" data-discover="true">the GPU threads and warps lesson</a> described, the language <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> taught, the techniques <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-03.html" data-discover="true">the coalescing and tiling lesson</a> named. This lesson assembles them into the module's first complete kernels, three of them in one file, each a step up from the last: an elementwise scale and shift, the fused activation from the MLP, and a rowwise reduction.</p><p class="ie-markdown-paragraph">Complete means a specific thing here. Each kernel arrives with its launch wrapper and, at the end of the page, a harness that checks it against the eager operation it replaces. The harness is where the page's honesty lives: this lesson was written on a box with no NVIDIA GPU, so no kernel here has been run; every block compiles as printed and is checked against the pinned Triton source, and the proof is a file you run on your box rather than an output printed here.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A first complete kernel</h2><p class="ie-markdown-paragraph">The first kernel does the least interesting arithmetic on the page, on purpose. It computes <code class="ie-inline-data">a * x + b</code> over a vector, <code class="ie-inline-code">a</code> and <code class="ie-inline-code">b</code> scalars, and its value is that nothing is missing: the kernel, the launcher that sizes the grid, and every guard the skeleton from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> promised.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># kernels.py, part 1: elementwise scale and shift</span>
+<span class="ie-syntax-keyword">import</span> torch
+<span class="ie-syntax-keyword">import</span> triton
+<span class="ie-syntax-keyword">import</span> triton.language <span class="ie-syntax-keyword">as</span> tl
+
+BLOCK_SIZE = <span class="ie-syntax-number">1024</span>
+
+
+@triton.jit
+<span class="ie-syntax-keyword">def</span> scale_shift_kernel(x_ptr, out_ptr, a, b, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(<span class="ie-syntax-number">0</span>, BLOCK_SIZE)
+    mask = offsets &lt; n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, a * x + b, mask=mask)
+
+
+<span class="ie-syntax-keyword">def</span> scale_shift(x, a, b):
+    <span class="ie-syntax-keyword">assert</span> x.is_cuda <span class="ie-syntax-keyword">and</span> x.is_contiguous()
+    out = torch.empty_like(x)
+    n_elements = x.numel()
+    grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
+    scale_shift_kernel[grid](x, out, a, b, n_elements, BLOCK_SIZE=BLOCK_SIZE)
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">The launcher's one decision is the grid. <code class="ie-inline-code">triton.cdiv(n_elements, BLOCK_SIZE)</code> programs cover the vector, and the harness at the end of the page feeds this kernel <code class="ie-inline-data">1,000,003</code> elements precisely because 1,024 does not divide it: <code class="ie-inline-code">cdiv</code> rounds up to <code class="ie-inline-data">977</code> programs, the first <code class="ie-inline-data">976</code> of them full, the last starting at offset <code class="ie-inline-data">999,424</code> with only <code class="ie-inline-data">579</code> elements left to touch. Its other <code class="ie-inline-data">445</code> lanes run anyway, since warps execute together whatever the data looks like, as <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-01.html" data-discover="true">the GPU threads and warps lesson</a> described; <code class="ie-inline-code">mask</code> is what keeps those lanes away from memory.</p><p class="ie-markdown-paragraph">The load deserves one more look. A masked lane receives no value from memory, and the pinned source is blunt about what it holds instead: “If <code class="ie-inline-code">other</code> is <code class="ie-inline-code">None</code>, the masked-out value is undefined.” Undefined is acceptable in this kernel because the garbage stays private: those lanes compute <code class="ie-inline-data">a * garbage + b</code>, and the masked store throws the result away. The third kernel is where that stops being true.</p><aside class="ie-markdown-callout"><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Common misconception.</strong> An out-of-bounds kernel does not reliably crash. Delete both masks and the tail program still runs all 1,024 lanes: 445 loads read past the end of <code class="ie-inline-code">x</code>, and 445 stores write past the end of <code class="ie-inline-code">out</code>. Sometimes that faults. Usually, inside a PyTorch process, it does not, because the allocator hands out device memory in large slabs and the trespassing addresses tend to land inside one, often inside whatever tensor was allocated next. The bug then surfaces later, in a different tensor, as numbers that are merely wrong. This is also why the harness picks <code class="ie-inline-data">1,000,003</code>: on a size the block divides evenly, deleting the masks changes nothing, and a test that cannot fail is not a test.</p></aside></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Two loads, one store</h2><p class="ie-markdown-paragraph">The second kernel is an operation the course has already traced. In <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> the MLP widens each position to <code class="ie-inline-data">[14336]</code> twice, passes the gate side through SiLU, and multiplies it elementwise against the up side. Those two middle steps are this kernel, at serving precision: the tensors live in float16, and the arithmetic should not.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># kernels.py, part 2: the fused SiLU-times-up from 02.03's MLP</span>
+@triton.jit
+<span class="ie-syntax-keyword">def</span> silu_mul_kernel(gate_ptr, up_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(<span class="ie-syntax-number">0</span>, BLOCK_SIZE)
+    mask = offsets &lt; n_elements
+    gate = tl.load(gate_ptr + offsets, mask=mask).to(tl.float32)
+    up = tl.load(up_ptr + offsets, mask=mask).to(tl.float32)
+    result = gate * tl.sigmoid(gate) * up
+    tl.store(out_ptr + offsets, result.to(tl.float16), mask=mask)
+
+
+<span class="ie-syntax-keyword">def</span> silu_mul(gate, up):
+    <span class="ie-syntax-keyword">assert</span> gate.is_cuda <span class="ie-syntax-keyword">and</span> gate.is_contiguous() <span class="ie-syntax-keyword">and</span> up.is_contiguous()
+    <span class="ie-syntax-keyword">assert</span> gate.shape == up.shape <span class="ie-syntax-keyword">and</span> gate.dtype == up.dtype == torch.float16
+    out = torch.empty_like(gate)
+    n_elements = gate.numel()
+    grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
+    silu_mul_kernel[grid](gate, up, out, n_elements, BLOCK_SIZE=BLOCK_SIZE)
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">Two habits arrive with the dtype. Each load is upcast with <code class="ie-inline-code">.to(tl.float32)</code> before any arithmetic, so the sigmoid (the pinned <code class="ie-inline-code">standard.py</code> defines it as <code class="ie-inline-data">1 / (1 + exp(-x))</code>) runs in float32, and the one downcast happens inside the store: the kernel rounds its result to float16 exactly once. The harness's shapes make a quieter point. A batch of 8 rows of width <code class="ie-inline-data">14,336</code> is <code class="ie-inline-data">114,688</code> elements, which is <code class="ie-inline-data">112</code> blocks of <code class="ie-inline-data">1,024</code> with a remainder of zero, so not one lane is masked; the mask stays, because the kernel cannot know which callers it will meet.</p><p class="ie-markdown-paragraph">Fusing the pair into one kernel turns five trips through global memory into three: run eagerly, SiLU is one kernel (read <code class="ie-inline-code">gate</code>, write an intermediate) and the multiply is another (read the intermediate and <code class="ie-inline-code">up</code>, write <code class="ie-inline-code">out</code>), where this kernel reads <code class="ie-inline-code">gate</code> and <code class="ie-inline-code">up</code> and writes <code class="ie-inline-code">out</code>. That counting, and when it justifies a fusion, belongs to <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-06.html" data-discover="true">the RoPE and fused operators lesson</a>; whether three trips beat five on a clock is a measurement, and no lesson before <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-07.html" data-discover="true">the kernel benchmarking lesson</a> makes one.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One program per row</h2><p class="ie-markdown-paragraph">The third kernel changes what a program is responsible for. <code class="ie-inline-code">row_max</code> reduces a matrix of shape <code class="ie-inline-data">[n_rows, n_cols]</code> to one maximum per row, and the natural grid is no longer a division: one program per row, <code class="ie-inline-code">grid = (n_rows,)</code>, each program walking its whole row in <code class="ie-inline-code">BLOCK_SIZE</code> steps. The walk is the two-stage reduction from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-03.html" data-discover="true">the coalescing and tiling lesson</a> applied, and it is the idiom the pinned Triton's layer-norm tutorial uses for exactly this situation.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># kernels.py, part 3: rowwise max, one program per row</span>
+@triton.jit
+<span class="ie-syntax-keyword">def</span> row_max_kernel(x_ptr, out_ptr, n_cols, stride_row, BLOCK_SIZE: tl.constexpr):
+    row = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    row_ptr = x_ptr + row * stride_row
+    acc = tl.full([BLOCK_SIZE], value=float(<span class="ie-syntax-string">"-inf"</span>), dtype=tl.float32)
+    <span class="ie-syntax-keyword">for</span> block_start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, n_cols, BLOCK_SIZE):
+        offsets = block_start + tl.arange(<span class="ie-syntax-number">0</span>, BLOCK_SIZE)
+        mask = offsets &lt; n_cols
+        vals = tl.load(row_ptr + offsets, mask=mask, other=float(<span class="ie-syntax-string">"-inf"</span>)).to(tl.float32)
+        acc = tl.maximum(acc, vals)
+    tl.store(out_ptr + row, tl.max(acc, axis=<span class="ie-syntax-number">0</span>))
+
+
+<span class="ie-syntax-keyword">def</span> row_max(x):
+    <span class="ie-syntax-keyword">assert</span> x.ndim == <span class="ie-syntax-number">2</span> <span class="ie-syntax-keyword">and</span> x.is_cuda <span class="ie-syntax-keyword">and</span> x.is_contiguous()
+    n_rows, n_cols = x.shape
+    out = torch.empty(n_rows, device=x.device, dtype=x.dtype)
+    grid = (n_rows,)
+    row_max_kernel[grid](x, out, n_cols, x.stride(<span class="ie-syntax-number">0</span>), BLOCK_SIZE=BLOCK_SIZE)
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">Read the two stages off the code. Inside the loop the program never reduces: <code class="ie-inline-code">acc</code> holds a running elementwise maximum per lane, <code class="ie-inline-data">1,024</code> independent competitions advanced by <code class="ie-inline-code">tl.maximum</code> on every pass. Only after the loop does <code class="ie-inline-code">tl.max(acc, axis=0)</code> collapse the lanes into the row's answer. Against the harness's row width of <code class="ie-inline-data">128,256</code> (the vocabulary width from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-02.html" data-discover="true">the model inspection lesson</a>, because this matrix is a batch of logit rows) the loop runs <code class="ie-inline-data">126</code> times, the last iteration starting at <code class="ie-inline-data">128,000</code> with <code class="ie-inline-data">256</code> real values and <code class="ie-inline-data">768</code> masked lanes.</p><p class="ie-markdown-paragraph">Here the masked lanes flow into the arithmetic, which is why <code class="ie-inline-code">other</code> is no longer optional. A masked lane's stand-in enters <code class="ie-inline-code">tl.maximum</code> like any real value, so it must be the one value that cannot win: negative infinity, the identity of max. Filling with <code class="ie-inline-data">0.0</code> instead would pass this harness every time you are likely to run it and be silently wrong for any row whose values are all negative. Which value is right depends on the reduction: a row sum wants <code class="ie-inline-data">0.0</code> there, and so does the RMSNorm reduction from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a>, the mean of squares.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What counts as equal</h2><p class="ie-markdown-paragraph">One file checks all three kernels, and its three assertions cannot use the same standard, because what counts as equal depends on what the arithmetic did.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>verify_kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># verify_kernels.py: run on your GPU box, next to kernels.py</span>
+<span class="ie-syntax-keyword">import</span> torch
+<span class="ie-syntax-keyword">import</span> torch.nn.functional <span class="ie-syntax-keyword">as</span> F
+
+<span class="ie-syntax-keyword">from</span> kernels <span class="ie-syntax-keyword">import</span> row_max, scale_shift, silu_mul
+
+torch.manual_seed(<span class="ie-syntax-number">0</span>)
+
+<span class="ie-syntax-comment"># float32: allow a few ulps for a possible fused multiply-add</span>
+x = torch.randn(1_000_003, device=<span class="ie-syntax-string">"cuda"</span>)
+ref = <span class="ie-syntax-number">1.5</span> * x - <span class="ie-syntax-number">2.0</span>
+<span class="ie-syntax-keyword">assert</span> torch.allclose(scale_shift(x, <span class="ie-syntax-number">1.5</span>, -<span class="ie-syntax-number">2.0</span>), ref, rtol=1e-<span class="ie-syntax-number">6</span>, atol=1e-<span class="ie-syntax-number">6</span>)
+print(<span class="ie-syntax-string">"scale_shift: ok"</span>)
+
+<span class="ie-syntax-comment"># float16 storage: one float16 step of headroom</span>
+gate = torch.randn(<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">14336</span>, device=<span class="ie-syntax-string">"cuda"</span>, dtype=torch.float16)
+up = torch.randn(<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">14336</span>, device=<span class="ie-syntax-string">"cuda"</span>, dtype=torch.float16)
+<span class="ie-syntax-keyword">assert</span> torch.allclose(silu_mul(gate, up), F.silu(gate) * up, rtol=1e-<span class="ie-syntax-number">3</span>, atol=1e-<span class="ie-syntax-number">3</span>)
+print(<span class="ie-syntax-string">"silu_mul: ok"</span>)
+
+<span class="ie-syntax-comment"># max never rounds: exact equality</span>
+logits = torch.randn(<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">128256</span>, device=<span class="ie-syntax-string">"cuda"</span>)
+<span class="ie-syntax-keyword">assert</span> torch.equal(row_max(logits), torch.amax(logits, dim=<span class="ie-syntax-number">1</span>))
+print(<span class="ie-syntax-string">"row_max: ok"</span>)</code></pre></figure><p class="ie-markdown-paragraph">For the float32 kernel the two sides may legitimately disagree. Eager PyTorch rounds after each of its two operations; a compiler is free to fuse <code class="ie-inline-data">a * x + b</code> into a single fused multiply-add that rounds once. Each such difference is on the order of float32's spacing near 1, <code class="ie-inline-data">2^-23</code>, about <code class="ie-inline-data">1.2e-7</code> relative, so the harness allows <code class="ie-inline-data">1e-6</code>: a few units in the last place of headroom.</p><p class="ie-markdown-paragraph">The float16 kernel earns a looser bound for a stated reason. The eager reference rounds to float16 twice, once when <code class="ie-inline-code">F.silu</code> materializes its output and once after the multiply; the fused kernel computes in float32 and rounds once. Adjacent float16 values near <code class="ie-inline-data">1.0</code> sit <code class="ie-inline-data">2^-10</code> apart, just under <code class="ie-inline-data">1e-3</code>, so both tolerances sit at one float16 step.</p><p class="ie-markdown-paragraph">The reduction gets the strictest check on the page. A maximum compares and selects; it never creates a new number, so the kernel's answer is one of the row's own values, and the harness asks <code class="ie-inline-code">torch.equal</code> for exact equality, no tolerance at all.</p><p class="ie-markdown-paragraph">No output from these checks appears on this page, because none was produced here: a printed “ok” the page did not earn would be worth less than no output at all. Run the file; three lines should print. If an assertion trips, the interpreter<a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> introduced will step the failing kernel op by op without a GPU.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The same shapes inside a decode step</h2><p class="ie-markdown-paragraph">Both kernel shapes are already inside the decode step the course has been pricing since <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the prefill, decode and KV memory module</a>. The elementwise shape is the activation stage of the MLP, run in every layer for every token, and <code class="ie-inline-code">silu_mul</code> is that stage at the width<a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> traced. The reduction shape is wherever the step summarizes a vector: the mean of squares under RMSNorm's square root, the row max and row sum inside softmax, and the greedy argmax <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-04.html" data-discover="true">the sampling lesson</a> performed on a logit row, which is <code class="ie-inline-code">row_max</code> keeping the winner's index instead of its value. Serving engines ship these same shapes as dedicated kernels; the existence proof is the vLLM file <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> pointed into.</p><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-05.html" data-discover="true">The softmax and RMSNorm kernels lesson</a> is next, and it is these two shapes composed: an elementwise pass that cannot start until a reduction has answered. You now own both halves.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="13-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Coalescing, Tiling &amp; Reductions</div></a>
+          <a class="nav-card" href="13-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Write Softmax &amp; RMSNorm</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

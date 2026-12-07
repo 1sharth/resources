@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scale and Route Prefill/Decode Independently — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="21-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>21 Prefill/Decode Disaggregation</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~5 min read · 1135 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">21.06</span>
+          </div>
+          <h1>Scale and Route Prefill/Decode Independently</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The prefiller queue is short, but completed prompts accumulate while decoders wait for memory. Adding another prefiller can increase retained KV without increasing finished answers. Allocate and route against the limiting stage of the whole path.</p><p class="ie-markdown-paragraph">This lesson produces a pool allocation and an admission rule. Use the phase demand sheet from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-02.html" data-discover="true">the prefill and decode resource needs lesson</a>, then add decoder memory and transfer capacity. The rule must explain when a request waits, where it goes, and what happens if the chosen destination becomes unavailable.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Pool capacity</h2><p class="ie-markdown-paragraph">Measure each worker's sustainable rate under the same latency goals and workload distribution. A prefill rate obtained from short prompts cannot size a pool receiving long documents. A decoder's output rate depends on active context, output length and batch composition.</p><p class="ie-markdown-paragraph">For a first allocation estimate, multiply per-worker capacity by the number of workers in each pool. The path cannot exceed the smallest of prefill capacity, decode capacity and transport capacity. Linear scaling is an assumption to validate, especially when workers share links or host resources.</p><p class="ie-markdown-paragraph">The following rates are constructed SLO-constrained request rates. Four GPUs are available, and every worker uses one GPU with the same model. Enumerate allocations before choosing one; a balanced worker count need not balance capacity.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>pool_plan.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># pool_plan.py: constructed sustainable rates at the chosen SLO</span>
+prefill_per_worker, decode_per_worker = <span class="ie-syntax-number">7.0</span>, <span class="ie-syntax-number">3.0</span>
+fabric_requests_s = <span class="ie-syntax-number">8.0</span>
+print(<span class="ie-syntax-string">"P D path_capacity_requests_s"</span>)
+<span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">4</span>):
+    d = <span class="ie-syntax-number">4</span> - p
+    cap = min(p * prefill_per_worker, d * decode_per_worker, fabric_requests_s)
+    print(p, d, f<span class="ie-syntax-string">"{cap:.1f}"</span>)
+<span class="ie-syntax-comment"># Both candidates satisfy memory/compatibility; forecast first token only.</span>
+print(<span class="ie-syntax-string">"decode_target forecast_first_ms"</span>)
+<span class="ie-syntax-keyword">for</span> name, queue, transfer, first_compute <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">"near"</span>, <span class="ie-syntax-number">90</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">6</span>), (<span class="ie-syntax-string">"far"</span>, <span class="ie-syntax-number">10</span>, <span class="ie-syntax-number">30</span>, <span class="ie-syntax-number">6</span>)):
+    print(name, queue + transfer + first_compute)</code></pre><pre class="ie-code-output">P D path_capacity_requests_s
+1 3 7.0
+2 2 6.0
+3 1 3.0
+decode_target forecast_first_ms
+near 104
+far 46</pre></figure><p class="ie-markdown-paragraph">One P and three D workers give the highest estimated path rate in this table. The transfer limit is eight requests/s, but that allocation is still limited to seven by P. The two-and-two split leaves unused prompt capacity because D can complete only six.</p><p class="ie-markdown-paragraph">These are steady-state estimates. A burst can fill queues and cache even when its long-run average remains below seven. Keep maximum queue wait, waiting KV and rejection counts in the experiment; aggregate throughput alone cannot validate admission behavior.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Decode reservation</h2><p class="ie-markdown-paragraph">Before P starts expensive work, forecast whether a compatible D worker can accept the prompt and its allowed continuation. Charge block-rounded KV plus operational headroom. A policy can reserve conservatively or allocate incrementally, but it must define what happens when future growth cannot be admitted.</p><p class="ie-markdown-paragraph">For the module's 4,096-input, 64-output workload, conservative BF16 KV reservation is 520 MiB per request at block size 16. A constructed 8 GiB decoder cache budget therefore admits fifteen such reservations. That estimate excludes the additional engine overhead already discussed in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the long-context systems module</a>.</p><p class="ie-markdown-paragraph">If no destination can admit the request, bound its waiting time before starting P or explicitly budget the producer's retained cache. Prefilling without a downstream plan moves a queue into GPU memory. Source retention then competes with the next prompt's capacity.</p><p class="ie-markdown-paragraph">A reservation needs an expiry and a cancellation path. If the selected D worker restarts, invalidate its reservation and transfer identity together. Recomputing or rerouting must preserve the request's overall deadline and count additional work in the report.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Routing cost</h2><p class="ie-markdown-paragraph">First filter candidates by compatibility, health and memory. Among eligible workers, estimate queue delay, movement cost and the next useful output step. Add expected decode service when completion time is the objective; a first-token score alone can choose a slow generator.</p><p class="ie-markdown-paragraph">The second output table compares two eligible destinations after P has finished. The nearby worker has cheaper movement but a longer queue. The farther worker gives the smaller forecast first-token time under the constructed inputs.</p><p class="ie-markdown-paragraph">A locality preference is useful only when its saved movement exceeds the extra wait or service cost. Reuse-aware routing adds another possible saving, but prefix ownership and compatibility must be established. A stale hit estimate cannot justify reading the wrong cache.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Admission decision</th><th>Required evidence</th><th>Failure response</th></tr></thead><tbody><tr><td>Start P work</td><td>Bounded queue and plausible D capacity</td><td>Wait within deadline or reject explicitly</td></tr><tr><td>Select D</td><td>Compatible model/layout, memory and current queue estimate</td><td>Exclude unhealthy or incompatible candidates</td></tr><tr><td>Commit handoff</td><td>Live engine identity and valid transfer metadata</td><td>Fresh recompute/retry policy, recorded as extra work</td></tr><tr><td>Release reservation</td><td>Completion, cancellation or confirmed expiry</td><td>Reconcile with actual device/connector ownership</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Round-robin is a useful fixed baseline because it is simple to reproduce. It ignores prompt length, output demand and temporary congestion. The project keeps its baseline routing fixed so changes in placement can be interpreted; a smarter policy belongs in a separate intervention.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Scaling signals</h2><p class="ie-markdown-paragraph">A growing prefill queue with spare D capacity suggests increasing P service or reducing admitted input work. A growing D queue with held P cache suggests the reverse. Increasing both pools without checking the shared fabric can preserve the same bottleneck at higher cost.</p><p class="ie-markdown-paragraph">Use delayed and noisy signals carefully. Starting a worker includes model loading and cache initialization, so a short burst may finish before new capacity becomes ready. Forecast demand or keep a justified warm reserve when reactive scaling is too slow.</p><p class="ie-markdown-paragraph">Production orchestration also needs draining, rollout identity and failure-domain placement. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">The routing and autoscaling module</a> owns those mechanisms. Here, write the observable trigger and the condition that would reverse your allocation decision without pretending the small worksheet implements an autoscaler.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: revise the pool plan</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Keep four GPUs and the same worker rates, but reduce transport capacity to four requests/s. Which allocations tie for the highest estimated rate, and what should determine the choice between them?</li><li class="ie-markdown-paragraph">Keep the routing table's transfer and compute terms, but reduce the nearby worker's queue to 20 ms. Which destination now has the lower forecast first-token time?</li><li class="ie-markdown-paragraph">A decoder has exactly 4 GiB available for the module's conservative 520 MiB reservations. How many requests can be admitted, and why should admission not start with the unrounded prompt-only size?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Fabric answer.</strong> One P/three D and two P/two D both cap at four requests/s; three P/one D caps at three. Choose between the tie using burst tolerance, latency, memory and measured contention. More prompt capacity cannot lift a shared transport ceiling.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Routing answer.</strong> Nearby becomes 34 ms versus 46 ms farther away. It now wins the first-token forecast if both remain eligible. Recheck expected decode service when optimizing total completion rather than only the first output.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Memory answer.</strong> Seven reservations fit because eight require 4,160 MiB, exceeding 4,096 MiB. The prompt-only 512 MiB would wrongly admit eight without room for the continuation. Real admission must also respect engine reservations and growth policy.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="21-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Measure Transfer Cost &amp; the Crossover Point</div></a>
+          <a class="nav-card" href="21-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Project — Reproduce a Disaggregated Serving Architecture</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

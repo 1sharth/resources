@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Health Checks, Draining &amp; Graceful Shutdown — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="22-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>22 Production Serving &amp; Model Lifecycle</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~6 min read · 1165 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">22.04</span>
+          </div>
+          <h1>Health Checks, Draining &amp; Graceful Shutdown</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A worker is removed from routing, but a late request reaches its still-open connection while an earlier response is streaming. If admission remains open, shutdown can keep acquiring work it was supposed to finish. Draining needs an application boundary as well as a routing change.</p><p class="ie-markdown-paragraph">Your artifact is a lifecycle trace: readiness becomes false, new work is refused, accepted work retains ownership until completion or cancellation, and the process exits within a declared budget. Count a stream as active through its terminal event and cleanup, not merely until response headers are sent.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Probe responsibilities</h2><p class="ie-markdown-paragraph">Use liveness to decide whether a process needs replacement, startup allowance to protect legitimate initialization, and readiness to decide whether it should receive new work. A temporary full queue can justify refusing admission without proving that a restart will help. Repeated restarts under load can make the service lose still more capacity.</p><p class="ie-markdown-paragraph">Kubernetes implements separate startup, liveness and readiness probe behavior. A failed readiness probe changes endpoint eligibility; failed startup or liveness checks can trigger restart according to configuration. Their policies should reflect the service's own lifecycle evidence.</p><p class="ie-markdown-paragraph">The local facade in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-08.html" data-discover="true">the production serving project</a> exposes separate <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">/live</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">/ready</code> endpoints. Its live endpoint reports process responsiveness; ready additionally depends on validated warmup and a current backend health result. These are teaching contracts, not native extra vLLM routes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Admission and ownership</h2><p class="ie-markdown-paragraph">The decision to accept a request and the decision to begin draining must share one synchronization boundary. Otherwise a request can pass a ready check immediately before draining starts and increment the active count afterward. The operator could observe zero and terminate accepted work.</p><p class="ie-markdown-paragraph">The small sequential machine below makes the invariant visible. The actual asynchronous facade uses a lock for the corresponding transitions. Accepted request IDs remain owned until their stream closes, with release made idempotent across generator and response cleanup.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>drain_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># drain_budget.py: constructed single-process state machine</span>
+<span class="ie-syntax-keyword">class</span> Gate:
+    <span class="ie-syntax-keyword">def</span> __init__(self):
+        self.accepting, self.active = <span class="ie-syntax-constant">True</span>, set()
+    <span class="ie-syntax-keyword">def</span> admit(self, request_id):
+        <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> self.accepting <span class="ie-syntax-keyword">or</span> request_id <span class="ie-syntax-keyword">in</span> self.active:
+            <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">False</span>
+        self.active.add(request_id)
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">True</span>
+    <span class="ie-syntax-keyword">def</span> drain(self):
+        self.accepting = <span class="ie-syntax-constant">False</span>
+    <span class="ie-syntax-keyword">def</span> finish(self, request_id):
+        self.active.remove(request_id)
+g = Gate()
+print(<span class="ie-syntax-string">"first admitted"</span>, g.admit(<span class="ie-syntax-string">"r1"</span>))
+g.drain()
+print(<span class="ie-syntax-string">"new admitted"</span>, g.admit(<span class="ie-syntax-string">"r2"</span>))
+print(<span class="ie-syntax-string">"before stream closes"</span>, len(g.active))
+g.finish(<span class="ie-syntax-string">"r1"</span>)
+print(<span class="ie-syntax-string">"after stream closes"</span>, len(g.active))
+grace, prestop, cleanup = <span class="ie-syntax-number">60</span>, <span class="ie-syntax-number">12</span>, <span class="ie-syntax-number">8</span>
+print(<span class="ie-syntax-string">"remaining_finish_budget_s"</span>, grace - prestop - cleanup)</code></pre><pre class="ie-code-output">first admitted True
+new admitted False
+before stream closes 1
+after stream closes 0
+remaining_finish_budget_s 40</pre></figure><p class="ie-markdown-paragraph">A draining worker can remain live while refusing new requests. Its active count falls as old work finishes or is cancelled. The count is bookkeeping evidence; successful client delivery still requires a valid terminal response and output checks.</p><p class="ie-markdown-paragraph">If a client disconnects, close the upstream request and retain a cancellation outcome. A closed HTTP connection is not proof that a remote device has stopped executing. Confirm backend abort/resource behavior separately when evaluating GPU cleanup.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Grace budgets</h2><p class="ie-markdown-paragraph">Define a maximum request duration before promising a graceful drain. With unbounded generation, the service cannot guarantee that every accepted request finishes in a finite shutdown window. Choose an explicit deadline and record requests that reach it.</p><p class="ie-markdown-paragraph">The example budgets sixty seconds for termination, twelve for a pre-stop phase and eight for cleanup, leaving forty for accepted work. These are constructed allowances, not measured vLLM shutdown times. If the remaining request duration exceeds forty, either enlarge the budget or specify cancellation at the boundary.</p><p class="ie-markdown-paragraph">Kubernetes starts the termination grace countdown before its preStop hook runs. The hook therefore consumes the same overall budget. Endpoint updates and local termination proceed concurrently, so routing convergence must not be treated as an instantaneous admission barrier.</p><p class="ie-markdown-paragraph">A practical sequence is to make readiness false, stop local admission, allow routing to converge while draining existing work, then request process termination. Keep the backend alive until its accepted requests finish or are explicitly cancelled. Verify the outer runtime still has enough time to clean up.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The pinned engine boundary</h2><p class="ie-markdown-paragraph">Read <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">serve_http</code> in vLLM's pinned launcher and its signal handler. It cancels the HTTP serving task and arranges server shutdown. Then follow the API server's control flow around its engine context and returned shutdown task.</p><p class="ie-markdown-paragraph">At this pin, the code explicitly awaits HTTP shutdown after the backend context has exited. That ordering means a generic claim that TERM waits for all generation would be too strong. Establish successful draining before signalling the owned engine, and verify the exact runtime's behavior under active work.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Observation</th><th>What it establishes</th><th>What it leaves open</th></tr></thead><tbody><tr><td>Ready becomes false</td><td>Local readiness state changed</td><td>Every router has stopped sending</td></tr><tr><td>New request receives 503</td><td>Local admission is closed</td><td>Old requests have completed</td></tr><tr><td>Active count reaches zero</td><td>Facade ownership was released</td><td>GPU resources were reclaimed correctly</td></tr><tr><td>Client sees terminal success</td><td>That response finished under its protocol</td><td>Every other request succeeded</td></tr><tr><td>Worker process exits</td><td>That process ended</td><td>All descendants/devices were cleaned up</td></tr></tbody></table></div><p class="ie-markdown-paragraph">An SSE response may already have sent HTTP 200 when generation fails. The pinned launcher distinguishes stream-time failures from ordinary handler exceptions and uses engine health monitoring. Your client must inspect terminal/error events instead of counting all 200 responses as completed work.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A bounded local experiment</h2><p class="ie-markdown-paragraph">Start a long fixture stream through the project facade and wait until <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">/status</code> reports it active. Issue <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">/admin/drain</code>, then attempt another request. The new request must fail admission while the original stream is allowed to finish within its deadline.</p><p class="ie-markdown-paragraph">Repeat in a fresh facade process with a client disconnect, and verify that active ownership returns to zero. Repeat with draining during warmup to ensure a late warmup completion cannot reopen readiness. The supplied acceptance client checks these CPU control-flow cases.</p><p class="ie-markdown-paragraph">For a real engine, retain request IDs, client records, worker logs and resource observations. The fixture proves a lifecycle protocol, while actual engine cancellation and GPU reclamation remain separate tests. Never substitute a simulated sleep for a measured device cleanup interval.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: test the shutdown contract</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Increase pre-stop work to twenty seconds under the same sixty-second grace and eight-second cleanup allowance. Can an active request needing thirty-five more seconds be promised completion?</li><li class="ie-markdown-paragraph">A readiness check fails because the queue is full, while the process continues making progress. What is the danger of wiring that same condition directly to aggressive liveness restarts?</li><li class="ie-markdown-paragraph">A streaming request received HTTP 200 and then EOF without a terminal marker. Should it reduce the unfinished count as a success?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Budget answer.</strong> Only thirty-two seconds remain, so a thirty-five-second completion cannot be promised. Increase the grace period, shorten the earlier phases or apply a declared cancellation deadline. Keep the interrupted outcome in the report.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Probe answer.</strong> Restarting healthy busy workers removes serving capacity and can move more load onto the remaining replicas. Use admission/backpressure for ordinary saturation, while reserving liveness replacement for the defined unhealthy state.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Stream answer.</strong> No. Cleanup should release its owned slot, but the request outcome remains incomplete or failed. HTTP headers and resource release do not establish successful output delivery.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="22-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Warm-Up, Compilation &amp; Readiness</div></a>
+          <a class="nav-card" href="22-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Version Models &amp; Engine Configurations</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

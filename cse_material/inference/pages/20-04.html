@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CPU, SSD &amp; Remote KV Offload — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1258 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.04</span>
+          </div>
+          <h1>CPU, SSD &amp; Remote KV Offload</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Keeping every reusable document prefix on the GPU wastes scarce space when most documents are idle. Moving those bytes elsewhere can preserve useful work, but recovering them takes time. The engineering task is to compare the full recovery path with recomputing the prefix, then identify what the selected implementation can actually move.</p><p class="ie-markdown-paragraph">The word offload covers two different lifetimes. An idle prefix can wait in another tier between requests. An active full-attention request needs its history for every new token; supporting that history outside GPU memory requires a mechanism that brings the needed data into the computation at the right time.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The cost of recovery</h2><p class="ie-markdown-paragraph">Use a 32,768-token prefix from the course model. Its BF16 KV payload is exactly 4 GiB across 32 layers. The following rates and setup delays are explicitly assumed effective transfer values, chosen for arithmetic. They are neither interface peak specifications nor measured hardware results.</p><p class="ie-markdown-paragraph">For one transfer, use <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">setup time + payload / effective bandwidth</code>. A staged SSD load must first reach host memory and then reach the GPU. This example serializes those two transfers; a pipelined implementation may overlap chunks, but its first-byte latency, buffer capacity and slowest stage still matter.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>transfer_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># transfer_budget.py: assumed effective rates, not hardware measurements</span>
+size = <span class="ie-syntax-number">32768</span> * <span class="ie-syntax-number">131072</span>  <span class="ie-syntax-comment"># full BF16 KV for one prefix, bytes</span>
+recompute_ms = <span class="ie-syntax-number">220.0</span>  <span class="ie-syntax-comment"># chosen for arithmetic, not a named GPU result</span>
+paths = [(<span class="ie-syntax-string">"host"</span>, 25e9, <span class="ie-syntax-number">0.10</span>), (<span class="ie-syntax-string">"ssd_to_host"</span>, 7e9, <span class="ie-syntax-number">0.20</span>),
+         (<span class="ie-syntax-string">"remote_to_host"</span>, 10e9, <span class="ie-syntax-number">0.80</span>)]
+times = {}
+<span class="ie-syntax-keyword">for</span> name, rate, latency_ms <span class="ie-syntax-keyword">in</span> paths:
+    times[name] = latency_ms + size / rate * <span class="ie-syntax-number">1000</span>
+print(<span class="ie-syntax-string">"prefix_GiB"</span>, size / <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>)
+print(<span class="ie-syntax-string">"path load_ms faster_than_recompute"</span>)
+<span class="ie-syntax-keyword">for</span> name, ms <span class="ie-syntax-keyword">in</span> [(<span class="ie-syntax-string">"host"</span>, times[<span class="ie-syntax-string">"host"</span>]),
+                 (<span class="ie-syntax-string">"ssd_staged"</span>, times[<span class="ie-syntax-string">"ssd_to_host"</span>] + times[<span class="ie-syntax-string">"host"</span>]),
+                 (<span class="ie-syntax-string">"remote_staged"</span>, times[<span class="ie-syntax-string">"remote_to_host"</span>] + times[<span class="ie-syntax-string">"host"</span>])]:
+    print(name, f<span class="ie-syntax-string">"{ms:.3f}"</span>, ms &lt; recompute_ms)
+print(<span class="ie-syntax-string">"host_round_trip_ms"</span>, f<span class="ie-syntax-string">"{2 * times['host']:.3f}"</span>)</code></pre><pre class="ie-code-output">prefix_GiB 4.0
+path load_ms faster_than_recompute
+host 171.899 True
+ssd_staged 785.665 False
+remote_staged 602.195 False
+host_round_trip_ms 343.797</pre></figure><p class="ie-markdown-paragraph">At these inputs, a host load beats the assumed 220 ms recomputation. Staging from SSD or a remote store loses for this one reuse. Neither result follows from storage capacity alone. A large tier can hold more prefixes without making every hit worth loading.</p><p class="ie-markdown-paragraph">The comparison charges a load because it assumes a valid copy already exists in that tier. If the current request must first write a new copy, include that store in the admission decision. The host round trip costs 343.797 ms under the symmetric-rate assumption, so one future saved recomputation does not automatically repay both directions.</p><p class="ie-markdown-paragraph">Measure effective bandwidth for the actual block sizes and concurrent traffic. A transfer benchmark using a huge contiguous buffer can overstate performance for many small blocks. CPU NUMA placement, pinned buffers, storage queues and network contention can change the useful rate; record the path rather than substituting a connector's marketing bandwidth.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What the native connector restores</h2><p class="ie-markdown-paragraph">At vLLM v0.11.0, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">OffloadingConnector</code> delegates its storage policy to an offloading specification. The factory registers <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">CPUOffloadingSpec</code> as its default; that specification requires <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">num_cpu_blocks</code> and supplies CPU-to-GPU and GPU-to-CPU handlers on CUDA. This is a pinned experimental API, not evidence of a built-in SSD or remote implementation.</p><p class="ie-markdown-paragraph">Trace a reuse from <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">get_num_new_matched_tokens</code>: it looks up a contiguous sequence of ready offloaded block hashes after the locally matched prefix. Then <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">update_state_after_alloc</code> associates the load with destination GPU block IDs. The loaded prefix becomes GPU-resident state before the request uses it.</p><p class="ie-markdown-paragraph">Those destination allocations are the decisive boundary. Adding CPU blocks can retain reusable prefixes across a larger working set, but it does not make one full-attention request's active GPU cache arbitrarily large. A request still needs enough GPU blocks for the restored history and new work. Preserve this distinction when interpreting a high external-cache hit rate.</p><p class="ie-markdown-paragraph">The source tree also contains an LMCache connector. That establishes an integration point, not the installation, compatibility or configuration of every external storage backend. Treat an SSD or remote deployment as a separately pinned stack with its own transfer and correctness checks.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Active layer-cache movement</h2><p class="ie-markdown-paragraph">A different implementation is needed when one request's active cache exceeds its GPU budget. In Transformers v4.55.2, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">OffloadedCache</code> uses an <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">OffloadedCacheProcessor</code>. The processor moves a previous layer's KV to CPU, ensures the current layer is ready on the accelerator, and prefetches the next layer on another stream.</p><p class="ie-markdown-paragraph">Full attention still sees all retained positions for the current layer. This trades host memory and repeated transfers for a smaller accelerator-resident portion of the cache. It does not turn CPU memory into GPU-bandwidth memory, and it does not remove the model weights, activations or temporary buffers from the budget.</p><p class="ie-markdown-paragraph">For the 4 GiB history above, each layer's payload is 128 MiB. A simplified model that loads and later stores every layer once per decode step moves about 8 GiB in total, before overhead and cache growth. The processor's actual residency and stream schedule determine precise traffic; the host round-trip calculation gives an order-of-magnitude diagnostic, not a trace.</p><p class="ie-markdown-paragraph">Prefetch can hide transfer only when independent computation is long enough and the paths can overlap. Short decode work offers less hiding opportunity than a long query chunk. Verify both capacity and inter-token latency after enabling active offload.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Choosing a tier for a workload</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Workload need</th><th>Candidate mechanism</th><th>Evidence required</th></tr></thead><tbody><tr><td>Repeated prefixes exceed GPU cache working set</td><td>Retain idle prefixes in CPU or another verified tier</td><td>Reuse distance, load cost and GPU admission</td></tr><tr><td>One active context exceeds available GPU KV capacity</td><td>Supported layer-cache offload or another active-attention mechanism</td><td>Peak residency, transfer behavior and output agreement</td></tr><tr><td>Data is cheap to recompute and rarely reused</td><td>Bypass storage</td><td>Compute cost and reuse probability</td></tr><tr><td>Prefix shared across workers</td><td>A compatible external store and routing policy</td><td>Identity, isolation, contention and end-to-end load latency</td></tr></tbody></table></div><p class="ie-markdown-paragraph">A failed load should fall back to a cache miss or a visible request failure, according to the implementation's contract. It must never make incomplete bytes look like valid attention state. The next lesson follows the state transitions that enforce that condition.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: price the path</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Keep the 4 GiB payload and 0.10 ms host setup, but reduce effective host bandwidth to 10 GB/s. Does a load still beat the constructed 220 ms recomputation? Calculate the minimum effective bandwidth needed to break even.</li><li class="ie-markdown-paragraph">The GPU can reserve only 3 GiB for this request's KV, while a native offload store holds a matching 4 GiB prefix. Is a CPU hit sufficient for the vLLM path described here? Name the allocation the source trace requires.</li><li class="ie-markdown-paragraph">A remote store contains the prefix already and supports a verified direct-to-GPU transfer at an assumed 10 GB/s plus 0.80 ms setup. Calculate its load time without the staged host copy. Would it beat the same recomputation?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Bandwidth answer.</strong> Loading takes 429.597 ms and loses. Solving <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">0.10 + 4,294,967,296 / bandwidth × 1000 = 220</code> gives about 19.531 GB/s. This threshold assumes no overlap, no additional copies and the fixed recomputation time.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Allocation answer.</strong> No. The native connector loads into destination GPU blocks assigned by the cache manager. A stored prefix larger than the active budget still cannot reside there for full attention. Layer-cache offload is a different mechanism with a different execution path.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Direct answer.</strong> The direct path takes 430.297 ms. Removing the host-to-GPU stage saves time relative to the staged remote result, but the direct load still loses to 220 ms. A bypassed copy is a useful optimization without being enough to reverse this comparison.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="20-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">KV Quantization &amp; Context-Saving Techniques</div></a>
+          <a class="nav-card" href="20-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Tiered KV Storage &amp; Cache Movement</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

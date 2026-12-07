@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Queue-Aware Routing — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 909 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.02</span>
+          </div>
+          <h1>Queue-Aware Routing</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Both routers see an empty replica and send their next burst there. The queue sample was correct when collected, yet the decision becomes wrong as new assignments accumulate. Queue-aware routing needs a rule for what happens between measurements.</p><p class="ie-markdown-paragraph">Your task is to reproduce that concentration, repair it with local reservations, and state what remains unresolved with several routers. Keep the sample timestamp and the work assigned since that sample in the routing record.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Queue length and work</h2><p class="ie-markdown-paragraph">A count of waiting requests is useful when request costs are comparable. A replica with one long prefill can nevertheless have more remaining work than another with several short requests. Include active work as well as requests waiting to start.</p><p class="ie-markdown-paragraph">An estimated-work score might combine prompt length, output budget, remaining generation and observed service rate. Those inputs are imperfect: the output cap is an upper bound, and batched work does not add linearly. Calibrate separate workload classes before relying on a single number.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Observation</th><th>What it can miss</th></tr></thead><tbody><tr><td>Router pending count</td><td>Requests already accepted by engines</td></tr><tr><td>Engine waiting count</td><td>Active prefill and decode demand</td></tr><tr><td>Active request count</td><td>Large variation in remaining work</td></tr><tr><td>Estimated completion time</td><td>Estimation error and changing batch efficiency</td></tr></tbody></table></div><p class="ie-markdown-paragraph">A request should occupy one documented queue boundary at a time. Summing router and engine counts can double count work during asynchronous handoff unless ownership is explicit. Use request IDs and accepted/rejected acknowledgments to reconcile it.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stale samples</h2><p class="ie-markdown-paragraph">The CPU program below dispatches four jobs before the next sample. All costs are constructed units. First predict which targets receive them when a tie always selects the lowest replica ID.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>reservations.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># reservations.py: simultaneous dispatch before the next sample</span>
+sample = [<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">0</span>]
+<span class="ie-syntax-keyword">for</span> policy <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'stale'</span>, <span class="ie-syntax-string">'reserved'</span>, <span class="ie-syntax-string">'rr'</span>):
+    estimate, actual, choices = sample.copy(), [<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">0</span>], []
+    <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">4</span>):
+        r = i % <span class="ie-syntax-number">2</span> <span class="ie-syntax-keyword">if</span> policy == <span class="ie-syntax-string">'rr'</span> <span class="ie-syntax-keyword">else</span> min(range(<span class="ie-syntax-number">2</span>), key=<span class="ie-syntax-keyword">lambda</span> j: (estimate[j], j))
+        actual[r] += <span class="ie-syntax-number">3</span>
+        <span class="ie-syntax-keyword">if</span> policy == <span class="ie-syntax-string">'reserved'</span>:
+            estimate[r] += <span class="ie-syntax-number">3</span>
+        choices.append(r)
+    print(policy, <span class="ie-syntax-string">'targets'</span>, choices, <span class="ie-syntax-string">'actual_work'</span>, actual)
+counts, work = [<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">3</span>], [<span class="ie-syntax-number">20</span>, <span class="ie-syntax-number">6</span>]
+print(<span class="ie-syntax-string">'fewest_requests'</span>, counts.index(min(counts)), <span class="ie-syntax-string">'least_work'</span>, work.index(min(work)))</code></pre><pre class="ie-code-output">stale targets [0, 0, 0, 0] actual_work [12, 0]
+reserved targets [0, 1, 0, 1] actual_work [6, 6]
+rr targets [0, 1, 0, 1] actual_work [6, 6]
+fewest_requests 0 least_work 1</pre></figure><p class="ie-markdown-paragraph">The reserved policy updates its local estimate after every assignment. That prevents this single router from repeatedly believing it has found an untouched target. Round robin achieves the same balance here without collecting any telemetry.</p><p class="ie-markdown-paragraph">The final line compares one request with twenty units of work against three requests with six units. A smaller count need not mean an earlier completion. Preserve the metric's unit in both the dashboard label and the policy implementation.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reservation ownership</h2><p class="ie-markdown-paragraph">A reservation represents work dispatched since the sampled state. Increment it once when selecting a target, and reconcile it when the backend accepts, rejects or completes the request. A failed handoff cannot leave a permanent reservation behind.</p><p class="ie-markdown-paragraph">Do not blindly add a new engine sample to all old reservations. Some assignments may already appear in that sample. Use acknowledged sequence information or another explicit reconciliation boundary; a local counter alone cannot identify overlap.</p><p class="ie-markdown-paragraph">Separate routers can still herd onto the same stale target. Randomized candidate sampling reduces synchronized choices, while backend admission limits provide a final bound. Neither mechanism makes all routers share an exact global queue.</p><p class="ie-markdown-paragraph">A slow telemetry endpoint should not freeze request routing indefinitely. Bound observation waits, define a fallback among eligible targets, and retain the reason for that fallback. If there is no eligible capacity, use the declared waiting or rejection policy.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Source inspection</h2><p class="ie-markdown-paragraph">At the pinned Ray source, locate <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_select_from_candidate_replicas</code> and inspect its queue-length cache and probing branches. Then find the handling of failed probes and replica updates. Predict whether a missing sample means permanently unusable capacity before checking the implementation.</p><p class="ie-markdown-paragraph">Follow one candidate through selection to the replica acceptance path. A cached estimate can guide the choice, while the replica still needs to enforce its admission bound. Record which operation changes the cache after an observation.</p><p class="ie-markdown-paragraph">This trace prevents a common operational mistake: attributing all waiting time to the engine when requests are still held in the routing layer. The experiment should retain both queues or clearly state which one is invisible.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: repair stale information</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change all four job costs from three units to one. Does lower service demand remove the stale policy's concentration?</li><li class="ie-markdown-paragraph">Two independent routers each reserve three units against the same empty sample. Is either local estimate a complete fleet view?</li><li class="ie-markdown-paragraph">A timed-out dispatch later appears as accepted in an engine sample. What must a reservation reconciliation design distinguish?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The stale policy still sends all four jobs to target zero; the final loads become <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[4, 0]</code>. Lower demand reduces the consequence while preserving the concentration mechanism. The reserved and round-robin cases end at <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">[2, 2]</code>.</p><p class="ie-markdown-paragraph">Each router knows only its own new assignments. They can choose the same target concurrently, so local reservations are an improvement under a stated scope rather than a global admission guarantee. The backend remains responsible for its bound.</p><p class="ie-markdown-paragraph">It must distinguish a request that never arrived, one accepted despite the timeout, and one already represented by the new sample. Releasing and then re-adding work without an identity/acknowledgment boundary can undercount or double count demand.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="23-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Load Balance Across Replicas</div></a>
+          <a class="nav-card" href="23-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Prefix- &amp; Cache-Aware Routing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Add Prefix Caching &amp; Metrics — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="28-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>28 Build a Mini Inference Engine</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~4 min read · 880 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">28.07</span>
+          </div>
+          <h1>Add Prefix Caching &amp; Metrics</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A client wants to display the first generated symbol while the engine continues. Returning a list only after generation ends hides that event boundary. Expose incremental events while keeping the scheduler as the single owner of request and cache state.</p><p class="ie-markdown-paragraph">The <a class="ie-link" href="https://fanout.sh/downloads/inference/mini-engine.zip" target="_blank" rel="noopener noreferrer" target="_blank" rel="noreferrer">bundle</a> supplies <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">serve_fixture.py</code>, a bounded loopback exercise using Python's standard library. It binds only to <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">127.0.0.1</code>, accepts synthetic token IDs and uses newline-delimited JSON. It is a learner-run process, with no Fanout inference endpoint or hosted runtime.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Transport contract</h2><p class="ie-markdown-paragraph">POST <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">/generate</code> accepts exactly <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">prompt</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">max_new</code>. A successful stream contains token events followed by one terminal done event. The terminal event includes the output, state and stop reason, so the client can distinguish a complete answer from a partial failed one.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Boundary</th><th>Exercise rule</th><th>Client consequence</th></tr></thead><tbody><tr><td>Input body</td><td>At most 4096 bytes, fixed length, exact fields</td><td>Invalid bodies receive an error before admission</td></tr><tr><td>Concurrent handlers</td><td>At most eight</td><td>Excess connections can receive 503</td></tr><tr><td>Waiting work</td><td>At most 64; 256 accepted IDs per service lifetime</td><td>Admission rejection remains an offered failure</td></tr><tr><td>Stream representation</td><td>One JSON event per newline</td><td>Read complete lines before decoding events</td></tr><tr><td>Terminal state</td><td>One done event on normal engine completion</td><td>Socket close alone is not successful completion</td></tr></tbody></table></div><p class="ie-markdown-paragraph">This is not server-sent events or an OpenAI-compatible chat protocol. The server uses HTTP/1.0 connection-close framing for the stream. Each token event carries one fixture token, but a socket read can contain half an event or several events.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One engine owner</h2><p class="ie-markdown-paragraph">HTTP handlers validate and submit under a lock, then consume their request's output queue. A coordinator thread calls <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">Engine.tick</code> and routes emitted events by request ID. Handlers do not independently advance the engine or modify page ownership while another thread is scheduling.</p><p class="ie-markdown-paragraph">The coordinator deliberately pauses about one millisecond between iterations. API latency therefore includes exercise pacing, locking, network handling and attention work. It is not a measurement of pure model execution, and removing the pause changes the benchmark configuration.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Observe the stream</h2><p class="ie-markdown-paragraph">Run this program beside the extracted files. It starts a temporary loopback service on an available port, reads one request to its terminal event, and exits the service context. Predict which event proves completion before running it.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>stream_demo.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># stream_demo.py: actual temporary loopback API, deterministic CPU responses</span>
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> urllib.request <span class="ie-syntax-keyword">import</span> Request,urlopen
+<span class="ie-syntax-keyword">from</span> serve_fixture <span class="ie-syntax-keyword">import</span> FixtureService
+<span class="ie-syntax-keyword">with</span> FixtureService() <span class="ie-syntax-keyword">as</span> service:
+    body=json.dumps({<span class="ie-syntax-string">'prompt'</span>:[<span class="ie-syntax-number">1</span>,<span class="ie-syntax-number">2</span>,<span class="ie-syntax-number">3</span>],<span class="ie-syntax-string">'max_new'</span>:<span class="ie-syntax-number">3</span>}).encode()
+    <span class="ie-syntax-keyword">with</span> urlopen(Request(service.url,data=body,headers={<span class="ie-syntax-string">'Content-Type'</span>:<span class="ie-syntax-string">'application/json'</span>}),timeout=<span class="ie-syntax-number">5</span>) <span class="ie-syntax-keyword">as</span> response:
+        events=[json.loads(line) <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> response]
+    print(<span class="ie-syntax-string">'token_events'</span>,[e[<span class="ie-syntax-string">'token'</span>] <span class="ie-syntax-keyword">for</span> e <span class="ie-syntax-keyword">in</span> events <span class="ie-syntax-keyword">if</span> e[<span class="ie-syntax-string">'type'</span>]==<span class="ie-syntax-string">'token'</span>])
+    print(<span class="ie-syntax-string">'terminal'</span>,events[-<span class="ie-syntax-number">1</span>][<span class="ie-syntax-string">'state'</span>],events[-<span class="ie-syntax-number">1</span>][<span class="ie-syntax-string">'reason'</span>])
+    print(<span class="ie-syntax-string">'one_request_id'</span>,len({e[<span class="ie-syntax-string">'id'</span>] <span class="ie-syntax-keyword">for</span> e <span class="ie-syntax-keyword">in</span> events})==<span class="ie-syntax-number">1</span>)
+print(<span class="ie-syntax-string">'released_pages'</span>,all(n==<span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> service.pool.refs))</code></pre><pre class="ie-code-output">token_events [2, 2, 2]
+terminal complete length
+one_request_id True
+released_pages True</pre></figure><p class="ie-markdown-paragraph">Three token events carry the generated symbols. The terminal state is complete with the length stop reason, and all events share one request ID. The final ownership check runs after service shutdown; it verifies cleanup for this constructed request.</p><p class="ie-markdown-paragraph">The context manager closes the listener, joins the coordinator and cancels remaining engine work. Preserve that boundary when adding a client failure. Closing only the listening socket does not by itself establish that active runners released their pages.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Backpressure and cancellation</h2><p class="ie-markdown-paragraph">Each request has a bounded event queue large enough for the fixture's maximum 32 output tokens and terminal event. The handler has socket and event-wait timeouts. These choices bound this small exercise, but they do not constitute a production slow-client policy or hostile-input sandbox.</p><p class="ie-markdown-paragraph">On a detected disconnect, the handler cancels its engine request through the shared lock and removes the stream queue. The engine may finish before a disconnect becomes observable. Test eventual cleanup and one terminal transition instead of requiring every fast request to exhibit a cancelled state.</p><p class="ie-markdown-paragraph">For a real service, define queue admission, heartbeat/framing, authentication, deadlines and cancellation propagation under the chosen protocol. Reuse the request lifecycle already learned, then measure it at the client boundary. Python's <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">http.server</code> is explicitly an exercise tool here, not a deployment recommendation.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: change the client</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">A socket read contains two token-event lines and half of the done-event line. What can the client safely display, and when may it mark the request complete?</li><li class="ie-markdown-paragraph">The handler observes a disconnect after the engine has already completed. Should cancellation overwrite the retained complete result?</li><li class="ie-markdown-paragraph">A benchmark sees nine offered requests, eight admitted and seven complete. Which denominator should its completion rate use, and can engine records alone supply it?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Decode and display only the two complete token-event lines, retaining the partial line in a buffer. Completion requires a fully decoded terminal event whose state satisfies the success contract. A partial event or clean socket close cannot replace that evidence.</p><p class="ie-markdown-paragraph">No. Cancellation should be idempotent and preserve an already terminal result. The handler still releases its stream bookkeeping, while the runner must already have released engine ownership. A race in observation time does not authorize a second terminal transition.</p><p class="ie-markdown-paragraph">Use all nine offered requests, so seven of nine completed. The client ledger must retain the unadmitted request and any transport failure. Engine records cover accepted IDs and cannot reconstruct every rejected connection or request by themselves.</p></details></section></div></article><p class="py-8 text-sm text-muted-foreground" role="status">Loading lesson…</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="28-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Add Streaming &amp; an API</div></a>
+          <a class="nav-card" href="28-08.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Project — Benchmark Your Engine Against vLLM</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Build a Tiny Scheduler Simulator — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="07-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>07 Continuous Batching &amp; Scheduling</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 4 · Serving engine fundamentals</span>
+            <span class="meta-pill">~23 min read · 4764 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">07.06</span>
+          </div>
+          <h1>Build a Tiny Scheduler Simulator</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The rules this module has stated are short enough to write down as a program. This lesson does that: one file of standard-library Python holding a waiting queue, a running set, a token budget spent once per step, and enough per-request stamps to print the grid your harness from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-08.html" data-discover="true">the benchmark-harness project</a> already prints. Nothing is downloaded and no server is started.</p><p class="ie-markdown-paragraph">One sentence governs everything below it. A simulator reproduces the shape of a policy and predicts no magnitude, because it models no hardware: its step is a constant where a real step is a forward pass whose cost grows with the batch inside it. Every number this program prints is a real run of the code on this page, and none of those numbers is a measurement.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The state a request carries</h2><p class="ie-markdown-paragraph">The clock is a step. Nothing in the program knows about seconds; it counts iterations, and one constant turns a count into a duration when the printout needs one.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>schedsim.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># schedsim.py — a scheduler you can run: a waiting queue, a running set, a token</span>
+<span class="ie-syntax-comment"># budget per step, admission, completion. Pure Python, no model, no GPU.</span>
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">import</span> sys
+<span class="ie-syntax-keyword">from</span> dataclasses <span class="ie-syntax-keyword">import</span> dataclass, field
+
+STEP_SECONDS = <span class="ie-syntax-number">0.0783</span>        <span class="ie-syntax-comment"># 04.01's measured gap between tokens, borrowed as the clock</span>
+
+
+@dataclass
+<span class="ie-syntax-keyword">class</span> Request:
+    rid: str
+    arrival: int             <span class="ie-syntax-comment"># the step it is offered to the scheduler</span>
+    prompt: int              <span class="ie-syntax-comment"># tokens to compute before its first output token</span>
+    output: int              <span class="ie-syntax-comment"># tokens it will produce</span>
+    priority: int = <span class="ie-syntax-number">0</span>        <span class="ie-syntax-comment"># smaller goes first under the priority policy</span>
+    produced: int = <span class="ie-syntax-number">0</span>
+    stamps: list = field(default_factory=list)   <span class="ie-syntax-comment"># the step each output token landed</span>
+    aborted: bool = <span class="ie-syntax-constant">False</span>
+
+    @property
+    <span class="ie-syntax-keyword">def</span> held(self):          <span class="ie-syntax-comment"># the simulator's whole memory model: one number</span>
+        <span class="ie-syntax-keyword">return</span> self.prompt + self.produced</code></pre></figure><p class="ie-markdown-paragraph">That constant is borrowed, not derived. <code class="ie-inline-data">0.0783</code> is the gap between tokens the course measured in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">latency and throughput metrics</a>, the same constant the stand-in server in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-08.html" data-discover="true">the benchmark-harness project</a> was paced with, and using it as the step's duration means every second this program prints is a count of steps multiplied by a number that came from somewhere else. It is a scale for reading the output.</p><p class="ie-markdown-paragraph">A request carries four facts it is given and three the run fills in. The <code class="ie-inline-code">held</code> property is the memory model: one integer, the tokens a request is holding right now, and no structure of any kind behind it. That is the largest of this program's simplifications and it is deliberate, because the structure it is missing is covered in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">PagedAttention and KV memory management</a>.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The queue and the running set</h2><p class="ie-markdown-paragraph">The scheduler holds the same two collections the engine keeps, <code class="ie-inline-code">waiting</code> and <code class="ie-inline-code">running</code>, which <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="06-05.html" data-discover="true">the vLLM request trace</a> went into the source to find. It also holds three limits, and their defaults are numbers the engine printed about itself rather than numbers chosen here: <code class="ie-inline-data">2048</code> tokens of work per step and <code class="ie-inline-data">128</code> sequences at once, both quoted from the startup log in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-04.html" data-discover="true">token and sequence budgets</a>, over a cache of <code class="ie-inline-data">16384</code> tokens. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="06-02.html" data-discover="true">The vLLM startup guide</a> watched the engine reserve exactly that before it answered anything.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>schedsim.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">class</span> Scheduler:
+    <span class="ie-syntax-keyword">def</span> __init__(self, max_num_seqs=<span class="ie-syntax-number">128</span>, token_budget=<span class="ie-syntax-number">2048</span>, cache_tokens=<span class="ie-syntax-number">16384</span>,
+                 policy=<span class="ie-syntax-string">"fcfs"</span>, drain=<span class="ie-syntax-constant">False</span>):
+        self.max_num_seqs = max_num_seqs
+        self.token_budget = token_budget
+        self.cache_tokens = cache_tokens
+        self.policy = policy
+        self.drain = drain               <span class="ie-syntax-comment"># static batching: no admission until empty</span>
+        self.waiting, self.running, self.log = [], [], []
+        self.step = self.preemptions = <span class="ie-syntax-number">0</span>
+        self.peak_running = self.peak_tokens = self.peak_held = <span class="ie-syntax-number">0</span>
+
+    <span class="ie-syntax-keyword">def</span> held_total(self):
+        <span class="ie-syntax-keyword">return</span> sum(req.held <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> self.running)
+
+    <span class="ie-syntax-keyword">def</span> enqueue(self, req, front=<span class="ie-syntax-constant">False</span>):
+        <span class="ie-syntax-keyword">if</span> front:
+            self.waiting.insert(<span class="ie-syntax-number">0</span>, req)          <span class="ie-syntax-comment"># the head of the queue, not the back</span>
+        <span class="ie-syntax-keyword">elif</span> self.policy == <span class="ie-syntax-string">"priority"</span>:
+            self.waiting.append(req)
+            self.waiting.sort(key=<span class="ie-syntax-keyword">lambda</span> r: (r.priority, r.arrival))
+        <span class="ie-syntax-keyword">else</span>:
+            self.waiting.append(req)
+
+    <span class="ie-syntax-keyword">def</span> victim(self):
+        <span class="ie-syntax-keyword">if</span> self.policy == <span class="ie-syntax-string">"priority"</span>:
+            <span class="ie-syntax-keyword">return</span> max(self.running, key=<span class="ie-syntax-keyword">lambda</span> r: (r.priority, r.arrival))
+        <span class="ie-syntax-keyword">return</span> self.running[-<span class="ie-syntax-number">1</span>]                  <span class="ie-syntax-comment"># fcfs: the last of the running requests</span>
+
+    <span class="ie-syntax-keyword">def</span> abort(self, rid):
+        <span class="ie-syntax-string">"""The finish signal from outside the scheduler: the caller hung up."""</span>
+        <span class="ie-syntax-keyword">for</span> queue <span class="ie-syntax-keyword">in</span> (self.waiting, self.running):
+            <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> list(queue):
+                <span class="ie-syntax-keyword">if</span> req.rid == rid:
+                    queue.remove(req)
+                    req.aborted = <span class="ie-syntax-constant">True</span>
+                    self.log.append((self.step, <span class="ie-syntax-string">"abort"</span>, rid))
+                    <span class="ie-syntax-keyword">return</span> req
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">None</span></code></pre></figure><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-05.html" data-discover="true">Queueing and preemption</a> stated four rules that are one line each here. Arrivals join at the back under first-come-first-served and are ordered by priority then arrival time under the other policy. A preempted request goes back at the front. The victim is the last of the running requests, or the one furthest down the priority order. A cancellation removes a request from whichever collection is holding it, and the request can be in either.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One iteration's decision</h2><p class="ie-markdown-paragraph">The scheduler's job is one function called once per step, returning the dictionary described in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-02.html" data-discover="true">iteration-level scheduling</a>: request identifiers against the number of tokens each is granted this iteration.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>schedsim.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> schedule(self):
+        <span class="ie-syntax-string">"""One iteration's decision: {rid: tokens of work} for what advances now."""</span>
+        budget, plan, preempted = self.token_budget, {}, []
+        <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> list(self.running):           <span class="ie-syntax-comment"># running work is served first</span>
+            <span class="ie-syntax-keyword">if</span> budget &lt; <span class="ie-syntax-number">1</span>:
+                <span class="ie-syntax-keyword">break</span>
+            <span class="ie-syntax-keyword">while</span> self.held_total() + <span class="ie-syntax-number">1</span> &gt; self.cache_tokens:
+                victim = self.victim()
+                self.running.remove(victim)
+                self.enqueue(victim, front=<span class="ie-syntax-constant">True</span>)
+                self.preemptions += <span class="ie-syntax-number">1</span>
+                self.log.append((self.step, <span class="ie-syntax-string">"preempt"</span>, victim.rid))
+                preempted.append(victim)
+                <span class="ie-syntax-keyword">if</span> victim <span class="ie-syntax-keyword">is</span> req:
+                    <span class="ie-syntax-keyword">break</span>
+            <span class="ie-syntax-keyword">if</span> req <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> self.running:
+                <span class="ie-syntax-keyword">continue</span>
+            plan[req.rid] = <span class="ie-syntax-number">1</span>                    <span class="ie-syntax-comment"># one decode token</span>
+            budget -= <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">if</span> preempted:                 <span class="ie-syntax-comment"># a preemption blocks every admission this step</span>
+            <span class="ie-syntax-keyword">return</span> self.observe(plan)
+        <span class="ie-syntax-keyword">if</span> self.drain <span class="ie-syntax-keyword">and</span> self.running:          <span class="ie-syntax-comment"># the batch runs to completion</span>
+            <span class="ie-syntax-keyword">return</span> self.observe(plan)
+        <span class="ie-syntax-keyword">while</span> self.waiting <span class="ie-syntax-keyword">and</span> len(self.running) &lt; self.max_num_seqs:
+            req = self.waiting[<span class="ie-syntax-number">0</span>]
+            <span class="ie-syntax-keyword">if</span> req.prompt &gt; budget <span class="ie-syntax-keyword">or</span> self.held_total() + req.held &gt; self.cache_tokens:
+                <span class="ie-syntax-keyword">break</span>
+            self.waiting.pop(<span class="ie-syntax-number">0</span>)
+            self.running.append(req)
+            plan[req.rid] = req.prompt           <span class="ie-syntax-comment"># its whole prompt, computed in one go</span>
+            budget -= req.prompt
+            self.log.append((self.step, <span class="ie-syntax-string">"resume"</span> <span class="ie-syntax-keyword">if</span> req.produced <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">"admit"</span>, req.rid))
+        <span class="ie-syntax-keyword">return</span> self.observe(plan)
+
+    <span class="ie-syntax-keyword">def</span> observe(self, plan):
+        self.peak_running = max(self.peak_running, len(self.running))
+        self.peak_tokens = max(self.peak_tokens, sum(plan.values()))
+        self.peak_held = max(self.peak_held, self.held_total())
+        <span class="ie-syntax-keyword">return</span> plan</code></pre></figure><p class="ie-markdown-paragraph">Read the order first, because the order is the policy. Every running request is served before any waiting request is looked at, each taking one token from the budget, and admission then spends what is left. Three separate refusals can stop the admission loop: no budget for this prompt, no room in the cache, or no slot in the running set.</p><p class="ie-markdown-paragraph">The number in the dictionary is work, not output. A request being admitted is granted its whole prompt at once and a request already running is granted one token, and at the end of the step each of them has produced exactly one token. That asymmetry is why a step carrying a <code class="ie-inline-data">256</code>-token prompt and seven decodes is <code class="ie-inline-data">263</code> tokens of work in the printout below, and why the budget is spent almost entirely on admissions.</p><p class="ie-markdown-paragraph">Both early returns are policies rather than optimizations. A step that preempted something admits nothing else, which <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-05.html" data-discover="true">queueing and preemption</a> stated as policy. A scheduler built with <code class="ie-inline-code">drain=True</code> refuses to admit anyone while anything is running, which is static batching: the set is fixed when the batch forms and the next set cannot form until this one is empty.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The loop</h2><p class="ie-markdown-paragraph">The engine loop is short because the scheduler holds the state. Arrivals land, cancellations land, the schedule is computed, every scheduled request produces one token and records the step it landed on, and finished requests leave the running set.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>schedsim.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> run(trace, cancel=(), **kwargs):
+    <span class="ie-syntax-string">"""Run one arrival trace to completion. Returns the requests, steps, scheduler."""</span>
+    sched = Scheduler(**kwargs)
+    pending = sorted(trace, key=<span class="ie-syntax-keyword">lambda</span> r: (r.arrival, r.rid))
+    index = {req.rid: req <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> trace}
+    done, step = [], <span class="ie-syntax-number">0</span>
+    <span class="ie-syntax-keyword">while</span> pending <span class="ie-syntax-keyword">or</span> sched.waiting <span class="ie-syntax-keyword">or</span> sched.running:
+        sched.step = step
+        <span class="ie-syntax-keyword">while</span> pending <span class="ie-syntax-keyword">and</span> pending[<span class="ie-syntax-number">0</span>].arrival &lt;= step:
+            sched.enqueue(pending.pop(<span class="ie-syntax-number">0</span>))
+        <span class="ie-syntax-keyword">for</span> rid, at <span class="ie-syntax-keyword">in</span> cancel:
+            <span class="ie-syntax-keyword">if</span> at == step <span class="ie-syntax-keyword">and</span> sched.abort(rid):
+                done.append(index[rid])
+        plan = sched.schedule()
+        <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> plan <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> sched.running:
+            <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">"nothing can be scheduled; a request exceeds a constraint"</span>)
+        <span class="ie-syntax-keyword">for</span> rid <span class="ie-syntax-keyword">in</span> plan:
+            req = index[rid]
+            req.produced += <span class="ie-syntax-number">1</span>        <span class="ie-syntax-comment"># one token per scheduled request, prefill or decode</span>
+            req.stamps.append(step)
+        <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> list(sched.running):
+            <span class="ie-syntax-keyword">if</span> req.produced == req.output:
+                sched.running.remove(req)
+                sched.log.append((step, <span class="ie-syntax-string">"finish"</span>, req.rid))
+                done.append(req)
+        step += <span class="ie-syntax-number">1</span>
+    <span class="ie-syntax-keyword">return</span> done, step, sched</code></pre></figure><p class="ie-markdown-paragraph">The guard in the middle is worth the two lines. A request whose prompt is larger than the token budget can never be admitted, and without the guard the loop would spin forever with an empty plan and an empty running set; a real engine refuses such a request at the door instead, and the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-04.html" data-discover="true">token and sequence budgets</a> is where that refusal belongs.</p><p class="ie-markdown-paragraph">The stamps are the measurement apparatus, and they are the same apparatus the harness uses: a list of the steps at which this request's tokens landed. Everything below is a subtraction over that list.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>schedsim.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> pct(xs, p):
+    <span class="ie-syntax-string">"""Nearest-rank percentile, the convention 04.08's harness prints."""</span>
+    <span class="ie-syntax-keyword">return</span> sorted(xs)[math.ceil(p / <span class="ie-syntax-number">100</span> * len(xs)) - <span class="ie-syntax-number">1</span>]
+
+
+<span class="ie-syntax-keyword">def</span> metrics(done):
+    <span class="ie-syntax-string">"""04.01's three quantities, as subtractions over the stamps, in seconds."""</span>
+    ok = [req <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> done <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> req.aborted]
+    ttfts = [(r.stamps[<span class="ie-syntax-number">0</span>] + <span class="ie-syntax-number">1</span> - r.arrival) * STEP_SECONDS <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> ok]
+    gaps = [(b - a) * STEP_SECONDS <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> ok <span class="ie-syntax-keyword">for</span> a, b <span class="ie-syntax-keyword">in</span> zip(r.stamps, r.stamps[<span class="ie-syntax-number">1</span>:])]
+    e2es = [(r.stamps[-<span class="ie-syntax-number">1</span>] + <span class="ie-syntax-number">1</span> - r.arrival) * STEP_SECONDS <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> ok]
+    <span class="ie-syntax-keyword">return</span> ok, ttfts, gaps, e2es
+
+
+<span class="ie-syntax-keyword">def</span> report(label, done, steps, sched):
+    ok, ttfts, gaps, e2es = metrics(done)
+    wall = steps * STEP_SECONDS
+    print(label)
+    print(f<span class="ie-syntax-string">"{'metric':&lt;8}{'population':&lt;16}{'p50':&gt;9}{'p95':&gt;9}{'p99':&gt;9}{'max':&gt;9}"</span>)
+    <span class="ie-syntax-keyword">for</span> name, xs, pop <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">"TTFT"</span>, ttfts, f<span class="ie-syntax-string">"{len(ttfts)} requests"</span>),
+                          (<span class="ie-syntax-string">"ITL"</span>, gaps, f<span class="ie-syntax-string">"{len(gaps)} gaps"</span>),
+                          (<span class="ie-syntax-string">"E2E"</span>, e2es, f<span class="ie-syntax-string">"{len(e2es)} requests"</span>)):
+        cells = <span class="ie-syntax-string">""</span>.join(f<span class="ie-syntax-string">"{pct(xs, p):&gt;9.4f}"</span> <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">50</span>, <span class="ie-syntax-number">95</span>, <span class="ie-syntax-number">99</span>))
+        print(f<span class="ie-syntax-string">"{name:&lt;8}{pop:&lt;16}{cells}{max(xs):&gt;9.4f}"</span>)
+    print(f<span class="ie-syntax-string">"finished {len(ok)}/{len(done)} · aborted {len(done) - len(ok)}"</span>
+          f<span class="ie-syntax-string">" · preempted {sched.preemptions} · {steps} steps · {wall:.2f} s"</span>
+          f<span class="ie-syntax-string">" at {STEP_SECONDS} s per step"</span>)
+    print(f<span class="ie-syntax-string">"throughput {len(ok) / wall:.3f} req/s = {len(ok)} requests"</span>
+          f<span class="ie-syntax-string">" / {wall:.2f} s of simulated clock"</span>)
+    print(f<span class="ie-syntax-string">"limits   max_num_seqs {sched.max_num_seqs} · budget {sched.token_budget}"</span>
+          f<span class="ie-syntax-string">" tokens per step · cache {sched.cache_tokens} tokens"</span>)
+    print(f<span class="ie-syntax-string">"peaks    running {sched.peak_running} · {sched.peak_tokens} tokens"</span>
+          f<span class="ie-syntax-string">" of work in a step · {sched.peak_held} tokens held"</span>)
+
+
+HEAD = (f<span class="ie-syntax-string">"{'setting':&lt;12}{'ttft p50':&gt;10}{'ttft p95':&gt;10}{'e2e p50':&gt;10}"</span>
+        f<span class="ie-syntax-string">"{'req/s':&gt;9}{'steps':&gt;7}{'peak':&gt;6}"</span>)
+
+
+<span class="ie-syntax-keyword">def</span> brief(name, done, steps, sched, extra=<span class="ie-syntax-string">""</span>):
+    <span class="ie-syntax-string">"""One run as one row, for sweeping a knob."""</span>
+    ok, ttfts, _, e2es = metrics(done)
+    wall = steps * STEP_SECONDS
+    print(f<span class="ie-syntax-string">"{name:&lt;12}{pct(ttfts, 50):&gt;10.4f}{pct(ttfts, 95):&gt;10.4f}"</span>
+          f<span class="ie-syntax-string">"{pct(e2es, 50):&gt;10.4f}{len(ok) / wall:&gt;9.3f}{steps:&gt;7}"</span>
+          f<span class="ie-syntax-string">"{sched.peak_running:&gt;6}{extra}"</span>)
+
+
+<span class="ie-syntax-keyword">def</span> show(done):
+    <span class="ie-syntax-string">"""One line per request in arrival order, 04.08's --show-requests view."""</span>
+    <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> sorted(done, key=<span class="ie-syntax-keyword">lambda</span> r: r.arrival):
+        first = (req.stamps[<span class="ie-syntax-number">0</span>] + <span class="ie-syntax-number">1</span> - req.arrival) * STEP_SECONDS
+        last = (req.stamps[-<span class="ie-syntax-number">1</span>] + <span class="ie-syntax-number">1</span> - req.arrival) * STEP_SECONDS
+        print(f<span class="ie-syntax-string">"{req.rid}  offered step {req.arrival:&gt;3}  prompt {req.prompt:&gt;3}"</span>
+              f<span class="ie-syntax-string">"  output {req.output:&gt;2}  ttft {first:&gt;7.4f}  e2e {last:&gt;7.4f}"</span>)</code></pre></figure><p class="ie-markdown-paragraph">Beneath the grid, <code class="ie-inline-code">limits</code> states what the run was allowed to do and <code class="ie-inline-code">peaks</code> states how close it came, so a constraint that never bound is visible as such instead of being assumed to have done the work. Both peaks are read at the moment the schedule is made, before the step's tokens exist, which matters once in this lesson.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The trace, and the studies to run on it</h2><p class="ie-markdown-paragraph">Every run on this page uses the same arrival trace. Twelve requests are offered on a fixed clock, one every four steps, cycling prompt and output shapes borrowed from the sweep in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="05-04.html" data-discover="true">the prompt and output sweep</a>: prompts of <code class="ie-inline-data">6</code>, <code class="ie-inline-data">64</code>, and <code class="ie-inline-data">256</code> tokens, outputs of <code class="ie-inline-data">16</code> and <code class="ie-inline-data">64</code>. Arrivals deliberately outrun what one request at a time can finish.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>schedsim.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> trace():
+    <span class="ie-syntax-string">"""Twelve requests, one offered every four steps, cycling six prompt and output
+    shapes. Rebuilt for every run, so no run inherits another's used state."""</span>
+    shapes = [(<span class="ie-syntax-number">6</span>, <span class="ie-syntax-number">16</span>), (<span class="ie-syntax-number">64</span>, <span class="ie-syntax-number">64</span>), (<span class="ie-syntax-number">256</span>, <span class="ie-syntax-number">16</span>), (<span class="ie-syntax-number">64</span>, <span class="ie-syntax-number">16</span>), (<span class="ie-syntax-number">6</span>, <span class="ie-syntax-number">64</span>), (<span class="ie-syntax-number">256</span>, <span class="ie-syntax-number">64</span>)]
+    <span class="ie-syntax-keyword">return</span> [Request(f<span class="ie-syntax-string">"r{k + 1:02d}"</span>, arrival=<span class="ie-syntax-number">4</span> * k, prompt=shapes[k % <span class="ie-syntax-number">6</span>][<span class="ie-syntax-number">0</span>],
+                    output=shapes[k % <span class="ie-syntax-number">6</span>][<span class="ie-syntax-number">1</span>]) <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">12</span>)]
+
+
+<span class="ie-syntax-keyword">def</span> ladder():
+    done, steps, sched = run(trace(), max_num_seqs=<span class="ie-syntax-number">1</span>)
+    show(done)
+    report(<span class="ie-syntax-string">"one at a time"</span>, done, steps, sched)
+
+
+<span class="ie-syntax-keyword">def</span> policies():
+    <span class="ie-syntax-keyword">for</span> label, kwargs <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">"one at a time"</span>, dict(max_num_seqs=<span class="ie-syntax-number">1</span>)),
+                          (<span class="ie-syntax-string">"static batching"</span>, dict(max_num_seqs=<span class="ie-syntax-number">8</span>, drain=<span class="ie-syntax-constant">True</span>)),
+                          (<span class="ie-syntax-string">"continuous batching"</span>, dict(max_num_seqs=<span class="ie-syntax-number">8</span>))):
+        done, steps, sched = run(trace(), **kwargs)
+        report(label, done, steps, sched)
+        print()
+
+
+<span class="ie-syntax-keyword">def</span> seqs():
+    print(HEAD)
+    <span class="ie-syntax-keyword">for</span> cap <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">4</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">12</span>):
+        done, steps, sched = run(trace(), max_num_seqs=cap)
+        brief(f<span class="ie-syntax-string">"seqs {cap}"</span>, done, steps, sched)
+
+
+<span class="ie-syntax-keyword">def</span> priority():
+    print(HEAD + f<span class="ie-syntax-string">"{'hot ttft':&gt;10}"</span>)
+    <span class="ie-syntax-keyword">for</span> policy <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"fcfs"</span>, <span class="ie-syntax-string">"priority"</span>):
+        late = trace() + [Request(<span class="ie-syntax-string">"hot"</span>, arrival=<span class="ie-syntax-number">20</span>, prompt=<span class="ie-syntax-number">64</span>, output=<span class="ie-syntax-number">16</span>, priority=-<span class="ie-syntax-number">1</span>)]
+        done, steps, sched = run(late, max_num_seqs=<span class="ie-syntax-number">2</span>, policy=policy)
+        hot = [req <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> done <span class="ie-syntax-keyword">if</span> req.rid == <span class="ie-syntax-string">"hot"</span>][<span class="ie-syntax-number">0</span>]
+        ttft = (hot.stamps[<span class="ie-syntax-number">0</span>] + <span class="ie-syntax-number">1</span> - hot.arrival) * STEP_SECONDS
+        brief(policy, done, steps, sched, extra=f<span class="ie-syntax-string">"{ttft:&gt;10.4f}"</span>)
+
+
+<span class="ie-syntax-keyword">def</span> events():
+    done, steps, sched = run(trace(), max_num_seqs=<span class="ie-syntax-number">8</span>, cache_tokens=<span class="ie-syntax-number">512</span>,
+                             cancel=[(<span class="ie-syntax-string">"r05"</span>, <span class="ie-syntax-number">30</span>)])
+    index = {req.rid: req <span class="ie-syntax-keyword">for</span> req <span class="ie-syntax-keyword">in</span> done}
+    <span class="ie-syntax-keyword">for</span> step, kind, rid <span class="ie-syntax-keyword">in</span> sched.log:
+        <span class="ie-syntax-keyword">if</span> kind <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"abort"</span>, <span class="ie-syntax-string">"preempt"</span>, <span class="ie-syntax-string">"resume"</span>):
+            <span class="ie-syntax-comment"># an aborted request never runs again, so its count is final here</span>
+            progress = f<span class="ie-syntax-string">"  {index[rid].produced} of {index[rid].output} tokens"</span>
+            print(f<span class="ie-syntax-string">"step {step:&gt;3}  {kind:&lt;8}{rid}{progress if kind == 'abort' else ''}"</span>)
+    report(<span class="ie-syntax-string">"cache 512 tokens, one caller hangs up"</span>, done, steps, sched)
+
+
+PARTS = {<span class="ie-syntax-string">"ladder"</span>: ladder, <span class="ie-syntax-string">"policies"</span>: policies, <span class="ie-syntax-string">"seqs"</span>: seqs,
+         <span class="ie-syntax-string">"priority"</span>: priority, <span class="ie-syntax-string">"events"</span>: events}
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">"__main__"</span>:
+    PARTS[sys.argv[<span class="ie-syntax-number">1</span>] <span class="ie-syntax-keyword">if</span> len(sys.argv) &gt; <span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">"policies"</span>]()</code></pre></figure><p class="ie-markdown-paragraph">In order, the six listings above are the whole of <code class="ie-inline-code">schedsim.py</code>. Only one policy is implemented, and the other two are settings of it: one request at a time is a running set that holds one, and static batching is the same scheduler forbidden to admit until it is empty.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The staircase, rebuilt</h2><p class="ie-markdown-paragraph">Start with the discipline that came first, and look at requests rather than percentiles.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>ladder.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 schedsim.py ladder</code></pre><pre class="ie-code-output">r01  offered step   0  prompt   6  output 16  ttft  0.0783  e2e  1.2528
+r02  offered step   4  prompt  64  output 64  ttft  1.0179  e2e  5.9508
+r03  offered step   8  prompt 256  output 16  ttft  5.7159  e2e  6.8904
+r04  offered step  12  prompt  64  output 16  ttft  6.6555  e2e  7.8300
+r05  offered step  16  prompt   6  output 64  ttft  7.5951  e2e 12.5280
+r06  offered step  20  prompt 256  output 64  ttft 12.2931  e2e 17.2260
+r07  offered step  24  prompt   6  output 16  ttft 16.9911  e2e 18.1656
+r08  offered step  28  prompt  64  output 64  ttft 17.9307  e2e 22.8636
+r09  offered step  32  prompt 256  output 16  ttft 22.6287  e2e 23.8032
+r10  offered step  36  prompt  64  output 16  ttft 23.5683  e2e 24.7428
+r11  offered step  40  prompt   6  output 64  ttft 24.5079  e2e 29.4408
+r12  offered step  44  prompt 256  output 64  ttft 29.2059  e2e 34.1388
+one at a time
+metric  population            p50      p95      p99      max
+TTFT    12 requests       12.2931  29.2059  29.2059  29.2059
+ITL     468 gaps           0.0783   0.0783   0.0783   0.0783
+E2E     12 requests       17.2260  34.1388  34.1388  34.1388
+finished 12/12 · aborted 0 · preempted 0 · 480 steps · 37.58 s at 0.0783 s per step
+throughput 0.319 req/s = 12 requests / 37.58 s of simulated clock
+limits   max_num_seqs 1 · budget 2048 tokens per step · cache 16384 tokens
+peaks    running 1 · 256 tokens of work in a step · 319 tokens held</pre></figure><p class="ie-markdown-paragraph">The first token of the twelfth request lands <code class="ie-inline-data">29.2059</code> seconds after it was offered, and the first token of the first lands after a single step. Waiting is landing in the first-token measurement, which is the diagnostic the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-02.html" data-discover="true">concurrency and arrival patterns</a> taught and the third stage from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-08.html" data-discover="true">the benchmark-harness project</a> demonstrated with the harness against its paced stand-in. A program with no server in it reproduces the shape, because the shape was never a property of the server.</p><p class="ie-markdown-paragraph">Each rise is arithmetic you can do from two printed rows. Between <code class="ie-inline-data">r03</code> and <code class="ie-inline-data">r04</code> the first-token time grows by <code class="ie-inline-data">0.9396</code> seconds, twelve steps, which is <code class="ie-inline-data">r03</code>'s sixteen output steps less the four steps of arrival spacing that elapsed while it ran. Between <code class="ie-inline-data">r05</code> and <code class="ie-inline-data">r06</code> it grows by <code class="ie-inline-data">4.6980</code> seconds, sixty steps, on a request producing sixty-four tokens. The staircase measured in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="05-02.html" data-discover="true">the concurrency sweep</a> rose by one full service per position instead, because that sweep held a fixed number of requests in flight and nothing arrived while the queue drained. Same mechanism, two load models.</p><p class="ie-markdown-paragraph">The magnitudes are wrong, and wrong by exactly one number. Sixteen output tokens here take sixteen steps, <code class="ie-inline-data">1.2528</code> seconds, while the stand-in server paced at the course's steady rhythm took <code class="ie-inline-data">0.277 + 15 × 0.0783 = 1.4515</code> seconds for the same sixteen. The difference, <code class="ie-inline-data">0.1987</code> seconds, is <code class="ie-inline-data">0.277</code> minus <code class="ie-inline-data">0.0783</code>: this program charges the first token exactly what it charges every other token, and on the real rhythm the first one cost more. One constant separates the simulated service from the measured one, and it is the constant the simulator declined to model.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Three policies, one trace</h2><p class="ie-markdown-paragraph">The three policies now run back to back on that trace.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>policies.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 schedsim.py policies</code></pre><pre class="ie-code-output">one at a time
+metric  population            p50      p95      p99      max
+TTFT    12 requests       12.2931  29.2059  29.2059  29.2059
+ITL     468 gaps           0.0783   0.0783   0.0783   0.0783
+E2E     12 requests       17.2260  34.1388  34.1388  34.1388
+finished 12/12 · aborted 0 · preempted 0 · 480 steps · 37.58 s at 0.0783 s per step
+throughput 0.319 req/s = 12 requests / 37.58 s of simulated clock
+limits   max_num_seqs 1 · budget 2048 tokens per step · cache 16384 tokens
+peaks    running 1 · 256 tokens of work in a step · 319 tokens held
+
+static batching
+metric  population            p50      p95      p99      max
+TTFT    12 requests        2.8971   4.7763   4.7763   4.7763
+ITL     468 gaps           0.0783   0.0783   0.0783   0.0783
+E2E     12 requests        5.0112   9.7092   9.7092   9.7092
+finished 12/12 · aborted 0 · preempted 0 · 144 steps · 11.28 s at 0.0783 s per step
+throughput 1.064 req/s = 12 requests / 11.28 s of simulated clock
+limits   max_num_seqs 8 · budget 2048 tokens per step · cache 16384 tokens
+peaks    running 7 · 908 tokens of work in a step · 1013 tokens held
+
+continuous batching
+metric  population            p50      p95      p99      max
+TTFT    12 requests        0.0783   0.0783   0.0783   0.0783
+ITL     468 gaps           0.0783   0.0783   0.0783   0.0783
+E2E     12 requests        1.2528   5.0112   5.0112   5.0112
+finished 12/12 · aborted 0 · preempted 0 · 108 steps · 8.46 s at 0.0783 s per step
+throughput 1.419 req/s = 12 requests / 8.46 s of simulated clock
+limits   max_num_seqs 8 · budget 2048 tokens per step · cache 16384 tokens
+peaks    running 8 · 263 tokens of work in a step · 1128 tokens held</pre></figure><p class="ie-markdown-paragraph">One policy finishes the same twelve requests four and a half times faster than another, and the printout says so twice over: <code class="ie-inline-data">480</code> steps against <code class="ie-inline-data">108</code>, and <code class="ie-inline-data">0.319</code> against <code class="ie-inline-data">1.419</code> requests per second. Those are one ratio, <code class="ie-inline-data">480 ÷ 108 = 4.44</code>, because throughput's denominator is the same clock. Static batching sits between them, at <code class="ie-inline-data">144</code> steps and <code class="ie-inline-data">1.064</code> requests per second.</p><p class="ie-markdown-paragraph">Under the third policy every request's first token lands on the step it was offered, so the TTFT row reads <code class="ie-inline-data">0.0783</code> from top to bottom and the staircase is gone. This is the claim from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-03.html" data-discover="true">continuous batching</a> as a printout: a request joins at a step boundary rather than at a batch boundary, and there is no batch boundary to wait for. The median end-to-end time, <code class="ie-inline-data">1.2528</code> seconds, is the service of a sixteen-token request that never queued at all.</p><p class="ie-markdown-paragraph">Static batching pays two different costs. Its median first-token time, <code class="ie-inline-data">2.8971</code> seconds, is under a quarter of one at a time's <code class="ie-inline-data">12.2931</code>, because a batch starts together instead of one request at a time. Its median end-to-end time is four times continuous batching's, <code class="ie-inline-data">5.0112</code> against <code class="ie-inline-data">1.2528</code>, on a step count only <code class="ie-inline-data">144 ÷ 108</code> larger, because a finished request keeps its slot until the set it belongs to drains. The <code class="ie-inline-code">peaks</code> line shows the other half of that: the busiest step carried <code class="ie-inline-data">908</code> tokens of work, seven admissions landing at once, against <code class="ie-inline-data">263</code> for continuous batching, which spread the same admissions over the steps they arrived on.</p><p class="ie-markdown-paragraph">One row never moves. <code class="ie-inline-code">ITL</code> reads <code class="ie-inline-data">0.0783</code> in all three runs, and it will read <code class="ie-inline-data">0.0783</code> in almost every run below, because the step is a constant and the gap between one request's tokens is one step by construction. That row is the borrowed constant reflected back, not a finding, and the one event that can move it appears two sections down.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>Where each request spends its steps</strong></div><div class="ie-plate-body"><div class="ie-scope-tabs ga-tabs" role="group" aria-label="Scheduling policy"><button type="button" class="ga-tab" data-active="true" aria-pressed="true">one at a time · 480 steps</button><button type="button" class="ga-tab" data-active="false" aria-pressed="false">static batching · 144 steps</button><button type="button" class="ga-tab" data-active="false" aria-pressed="false">continuous batching · 108 steps</button></div><div class="ie-sim-timeline"><div class="ie-sim-row" data-phase="done"><span class="ie-sim-rid">r01</span><span class="ie-sim-shape">6/16</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 0%; width: 3.33333%;"></span><span class="ie-sim-bar" style="left: 0%; width: 3.33333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="done"><span class="ie-sim-rid">r02</span><span class="ie-sim-shape">64/64</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 0.833333%; width: 15.8333%;"></span><span class="ie-sim-bar" style="left: 3.33333%; width: 13.3333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="done"><span class="ie-sim-rid">r03</span><span class="ie-sim-shape">256/16</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 1.66667%; width: 18.3333%;"></span><span class="ie-sim-bar" style="left: 16.6667%; width: 3.33333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="running"><span class="ie-sim-rid">r04</span><span class="ie-sim-shape">64/16</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 2.5%; width: 20.8333%;"></span><span class="ie-sim-bar" style="left: 20%; width: 3.33333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r05</span><span class="ie-sim-shape">6/64</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 3.33333%; width: 33.3333%;"></span><span class="ie-sim-bar" style="left: 23.3333%; width: 13.3333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r06</span><span class="ie-sim-shape">256/64</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 4.16667%; width: 45.8333%;"></span><span class="ie-sim-bar" style="left: 36.6667%; width: 13.3333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r07</span><span class="ie-sim-shape">6/16</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 5%; width: 48.3333%;"></span><span class="ie-sim-bar" style="left: 50%; width: 3.33333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r08</span><span class="ie-sim-shape">64/64</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 5.83333%; width: 60.8333%;"></span><span class="ie-sim-bar" style="left: 53.3333%; width: 13.3333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r09</span><span class="ie-sim-shape">256/16</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 6.66667%; width: 63.3333%;"></span><span class="ie-sim-bar" style="left: 66.6667%; width: 3.33333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r10</span><span class="ie-sim-shape">64/16</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 7.5%; width: 65.8333%;"></span><span class="ie-sim-bar" style="left: 70%; width: 3.33333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r11</span><span class="ie-sim-shape">6/64</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 8.33333%; width: 78.3333%;"></span><span class="ie-sim-bar" style="left: 73.3333%; width: 13.3333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-row" data-phase="waiting"><span class="ie-sim-rid">r12</span><span class="ie-sim-shape">256/64</span><span class="ie-sim-track"><span class="ie-sim-life" style="left: 9.16667%; width: 90.8333%;"></span><span class="ie-sim-bar" style="left: 86.6667%; width: 13.3333%;"></span><span class="ie-sim-marker" style="left: 20%;"></span></span></div><div class="ie-sim-axis"><span>step 0</span><span>480</span></div></div><label class="ie-sim-scrub"><span>step</span><strong>96</strong><span class="ga-tactile-range"><span class="ga-tactile-range-rail" aria-hidden="true"><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.42;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span class="ga-tactile-range-tick" style="opacity: 0.1;"></span><span data-tactile-marker="" class="ga-tactile-range-marker" style="left: clamp(1.5px, 20.0418%, 100% - 1.5px);"></span></span><input aria-label="step to read the running and waiting sets at" min="0" max="479" step="1" class="ga-tactile-range-input" type="range" value="96"></span></label><div class="ie-sim-counts" aria-live="polite"><span>clock <b>7.60 s</b></span><span>running <b>1</b></span><span>waiting <b>8</b></span><span>finished <b>3</b></span></div><pre class="ie-sim-report">one at a time
+metric  population            p50      p95      p99      max
+TTFT    12 requests       12.2931  29.2059  29.2059  29.2059
+ITL     468 gaps           0.0783   0.0783   0.0783   0.0783
+E2E     12 requests       17.2260  34.1388  34.1388  34.1388
+finished 12/12 · aborted 0 · preempted 0 · 480 steps · 37.58 s at 0.0783 s per step
+throughput 0.319 req/s = 12 requests / 37.58 s of simulated clock
+limits   max_num_seqs 1 · budget 2048 tokens per step · cache 16384 tokens
+peaks    running 1 · 256 tokens of work in a step · 319 tokens held</pre></div><figcaption>All three runs are drawn on one axis of 480 steps, so the policy that finishes at step 108 and the one that finishes at 480 are the same picture at the same scale. The thin rule is a request waiting; the bar is the request inside the running set. Static batching repays scrubbing: move past step 31 and the running count falls from four to two, with nothing admitted until step 80.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What the knobs do</h2><p class="ie-markdown-paragraph">The running set's cap is the first knob, swept over one trace.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>seqs.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 schedsim.py seqs</code></pre><pre class="ie-code-output">setting       ttft p50  ttft p95   e2e p50    req/s  steps  peak
+seqs 1         12.2931   29.2059   17.2260    0.319    480     1
+seqs 2          3.8367   11.6667    8.1432    0.599    256     2
+seqs 4          0.3915    3.5235    4.6980    1.008    152     4
+seqs 8          0.0783    0.0783    1.2528    1.419    108     8
+seqs 12         0.0783    0.0783    1.2528    1.419    108     8</pre></figure><p class="ie-markdown-paragraph">The first four rows buy less each time: doubling the cap from one to two nearly doubles throughput, and doubling it from four to eight adds forty percent. The fifth row buys nothing at all, and the <code class="ie-inline-code">peak</code> column says why in one digit. Raising a cap to twelve cannot help when the traffic never offered more than eight requests at once, so the constraint that stopped binding stopped mattering.</p><p class="ie-markdown-paragraph">Do not read that flattening as the curve <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-04.html" data-discover="true">token and sequence budgets</a> draws. There the throughput curve bends because each additional request in a step makes the step itself more expensive, and this program has no such cost: its curve flattens only because the trace ran out of work to give it. Two different causes with the same silhouette. Choosing a cap for real traffic, against a real service objective, is covered in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">single-GPU tuning</a>.</p><p class="ie-markdown-paragraph">The second knob is the queue's order. The same trace runs with one extra request offered at step <code class="ie-inline-data">20</code> and marked to go first.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>priority.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 schedsim.py priority</code></pre><pre class="ie-code-output">setting       ttft p50  ttft p95   e2e p50    req/s  steps  peak  hot ttft
+fcfs            5.0895   11.6667    8.1432    0.649    256     2    3.8367
+priority        3.8367   11.9799    8.7696    0.639    260     2    1.0179</pre></figure><p class="ie-markdown-paragraph">The late request's first token comes forty-nine steps after it was offered under first-come-first-served, and thirteen steps after under the priority order. Nothing was created to pay for that: the run's own ninety-fifth percentile moved out from <code class="ie-inline-data">11.6667</code> to <code class="ie-inline-data">11.9799</code> seconds, and the trace took four more steps to finish. The requests it jumped are the ones that paid, and one table carries both halves.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Two ways out of the running set</h2><p class="ie-markdown-paragraph">Requests can leave the running set without finishing, and the last run makes both happen. The cache is set to <code class="ie-inline-data">512</code> tokens rather than <code class="ie-inline-data">16384</code>, which is small enough that the twelve requests cannot all be held, and one caller hangs up at step <code class="ie-inline-data">30</code>.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>events.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 schedsim.py events</code></pre><pre class="ie-code-output">step  30  abort   r05  14 of 64 tokens
+step  62  preempt r08
+step  68  resume  r08
+cache 512 tokens, one caller hangs up
+metric  population            p50      p95      p99      max
+TTFT    11 requests        0.0783   4.7763   4.7763   4.7763
+ITL     405 gaps           0.0783   0.0783   0.0783   0.5481
+E2E     11 requests        5.3244   9.7092   9.7092   9.7092
+finished 11/12 · aborted 1 · preempted 1 · 168 steps · 13.15 s at 0.0783 s per step
+throughput 0.836 req/s = 11 requests / 13.15 s of simulated clock
+limits   max_num_seqs 8 · budget 2048 tokens per step · cache 512 tokens
+peaks    running 5 · 327 tokens of work in a step · 511 tokens held</pre></figure><p class="ie-markdown-paragraph">The log line says what the cancellation threw away: <code class="ie-inline-data">14 of 64 tokens</code>, computed and now unwanted. The request leaves the population rather than the record, <code class="ie-inline-data">finished 11/12</code> with <code class="ie-inline-data">aborted 1</code> beside it, the accounting <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-06.html" data-discover="true">goodput and SLOs</a> asked for. Its held tokens go back to the cache in the same step, which is the reason a cancellation is worth something to everyone else.</p><p class="ie-markdown-paragraph">The preemption is the interesting one, because nothing injected it. The run genuinely ran out of cache, and the <code class="ie-inline-code">peaks</code> line reads <code class="ie-inline-data">511 tokens held</code> against a <code class="ie-inline-data">512</code>-token cache rather than something larger because that reading is taken when the schedule is made, before the step's tokens exist: this program can end a step holding more than its cache allows and notice only on the next schedule, which is what happened here. At step <code class="ie-inline-data">62</code> it took the last of the running requests out, put it at the head of the queue, and admitted nobody that step. That request could not come back until something finished, which happened at step <code class="ie-inline-data">67</code>, so it was readmitted at <code class="ie-inline-data">68</code>: a seven-step gap between two of its tokens, six of them spent at the head of the queue, printed as the <code class="ie-inline-data">0.5481</code> in the <code class="ie-inline-code">ITL</code> maximum, the only value on this page that is not the step constant.</p><p class="ie-markdown-paragraph">The simulator charges that round trip nothing on the clock but the wait, though the readmission spends its prompt against that step's budget a second time. The request keeps every token it had produced and resumes where it stopped. A real engine puts it back with its progress reset instead, and what regaining that progress costs belongs to the module that owns the cached state.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What this program does not model</h2><p class="ie-markdown-paragraph">Five places where this program and an engine part company.</p><p class="ie-markdown-paragraph">The step is a constant, which is why the <code class="ie-inline-code">ITL</code> row never moves here while a real engine's inter-token gaps stretch as the running set grows. Memory is one integer per request, with no structure and no accounting for where those tokens are placed, which is the omission <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">PagedAttention and KV memory management</a> repairs. A prompt is computed in one step whatever its size, so a <code class="ie-inline-data">256</code>-token admission costs the budget <code class="ie-inline-data">256</code> tokens and the clock one step. A resumed request pays its time in the queue and its prompt a second time, and keeps the tokens it had produced. And the cache is checked when the schedule is made rather than when the tokens land, so this program can overshoot its own limit by a step, where an engine asks for the room before it computes.</p><p class="ie-markdown-paragraph">What survives all five is the order of decisions: which requests advance in this iteration, which one is admitted next, which one yields its place. That order is what this module has taught, and it was enough to turn <code class="ie-inline-data">480</code> steps into <code class="ie-inline-data">108</code> on one trace without a single line about hardware.</p><p class="ie-markdown-paragraph">Which is also the boundary of what the program can be used for. The <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-07.html" data-discover="true">lab</a> runs the same two knobs against a real engine on your own box, where a step stops being a constant and the second half of every trade becomes visible.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="07-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Queueing, Fairness, Cancellation &amp; Preemption</div></a>
+          <a class="nav-card" href="07-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Lab — Tune TTFT vs Throughput</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

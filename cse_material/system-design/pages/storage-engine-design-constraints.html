@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Storage engine design constraints — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="storage-engine-design-constraints" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 765 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Storage engine design constraints</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A storage engine turns reads, writes and deletes into operations on stored bytes. Its layout determines how much data each operation touches, what must fit in memory, and what can be recovered after a failure.</p>
+<p>We&#x27;ll start with those constraints, then define the small key-value store used in this module. Its later file layouts must preserve the same interface and acknowledged state.</p>
+<h2>Questions to answer before choosing a layout</h2>
+<div class="table-wrap"><table><thead><tr><th>Constraint</th><th>What it changes</th></tr></thead><tbody><tr><td>Key and value limits</td><td>Encoding memory, comparison work and maximum operation size</td></tr><tr><td>Fixed or variable records</td><td>Offset calculation, length metadata and unused space</td></tr><tr><td>Page or block size</td><td>Read granularity, cache use and bytes rewritten</td></tr><tr><td>Index residency</td><td>Memory budget and additional reads on a miss</td></tr><tr><td>Append or overwrite</td><td>Recovery protocol and work to reclaim obsolete data</td></tr><tr><td>Checksums</td><td>Detectable damage and the response to corruption</td></tr><tr><td>Compression</td><td>Stored bytes and I/O versus CPU and access granularity</td></tr></tbody></table></div>
+<p>A record, an engine page and a device I/O are different units. SQLite, for example, organizes its main file into equal-sized pages and normally reads whole pages. Asking for one field can therefore require more bytes than that field contains. A cached page can avoid a device read entirely.</p>
+<p>Larger pages may help nearby accesses but waste bandwidth for sparse ones. Likewise, an index pointing to a value&#x27;s offset can avoid loading the value during an index search. It does not guarantee that fetching the value takes exactly one physical read.</p>
+<p>For fixed-size records, zero-based record number <code>i</code> gives:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">offset = header_size + i * record_size</code></pre>
+</figure>
+<p>Variable-size records need lengths or offsets. A simple shape is <code>key_length | value_length | key | value</code>; the <a href="custom-binary-file-format.html">binary-format lesson</a> adds operation and sequence fields to make our records interpretable.</p>
+<h2>Budget the index separately</h2>
+<p>A large data file can be served through a much smaller memory index. But “smaller than the data” does not mean “small enough for RAM.” A full directory with 100 million entries at an assumed 32 bytes each needs 3.2 GB before any uncounted key bytes, allocator overhead or spare hash-table capacity. This is a sizing example, not a measured implementation.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Values fitting on SSD while primary index exceeds available RAM">
+  <defs>
+    <marker id="idxcap-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="idxcap-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="idxcap-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Disk Value Log</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">fits capacity easily</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">In-Memory Index</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">OOM if key count grows</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--status-warn)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#idxcap-warn)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--status-warn)" font-family="var(--font-mono)" font-size="10.5">size index bytes/key</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Hash/in-memory indexes constrain key cardinality independently of value storage on disk.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Disk value storage vs RAM index footprint</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Bitcask&#x27;s original design requires its full key directory in RAM. Other designs can cache parts of an on-disk index, at the cost of additional reads when needed pages are absent. RocksDB&#x27;s memory budget also includes write buffers, filters and pinned blocks. Budget those alongside the data cache rather than treating the cache limit as a process-memory limit.</p>
+<h2>The store we will build</h2>
+<p>Keep the <code>put</code>, <code>get</code> and <code>delete</code> interface from the <a href="sql-backed-key-value-store.html">SQL-backed key-value lesson</a>. This time, we will own the files and recovery rules.</p>
+<p>One program changes string keys and values sequentially. <code>put</code> replaces the complete value; deleting an absent key does nothing. A missing read returns Python <code>None</code>, printed as JSON <code>null</code>. An empty string is a stored value, not absence. There are no multi-key transactions or conditional updates.</p>
+<p>The exercise chooses nonempty keys of at most 64 UTF-8 bytes and values of at most 256 bytes. Those small limits keep files inspectable. Encoded bytes, not displayed characters, count toward the limit. Validate before changing memory or appending a record, so rejection leaves the accepted state unchanged.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">storage-engine download</a> uses Python&#x27;s standard library. Its <code>api</code> mode stays in memory; later modes create private temporary directories. The script does not enforce a cross-process writer lock, so do not share those directories between writers.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py api</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">1: put a -&gt; {&quot;a&quot;:&quot;1&quot;}
+2: put b -&gt; {&quot;a&quot;:&quot;1&quot;,&quot;b&quot;:&quot;2&quot;}
+3: put c -&gt; {&quot;a&quot;:&quot;1&quot;,&quot;b&quot;:&quot;2&quot;,&quot;c&quot;:&quot;3&quot;}
+4: put b -&gt; {&quot;a&quot;:&quot;1&quot;,&quot;b&quot;:&quot;4&quot;,&quot;c&quot;:&quot;3&quot;}
+5: delete a -&gt; {&quot;b&quot;:&quot;4&quot;,&quot;c&quot;:&quot;3&quot;}
+get missing -&gt; null
+65-byte key rejected; state unchanged: true</code></pre>
+</figure>
+<p>Replacing b and deleting a immediately change subsequent reads in this sequential model. Adding persistence must preserve those results after restart, including the deletion. The printed numbers are operation order, not timestamps.</p>
+<h2>Decide when success is durable</h2>
+<p>As in <a href="database-wal-and-recovery.html">WAL and recovery</a>, a buffered write returning successfully does not by itself establish durable storage. Name the failures an acknowledgement must survive and the synchronization required before sending it.</p>
+<p>Our file helpers flush Python&#x27;s buffer, call <code>os.fsync</code>, and synchronize the containing directory when replacing a published filename. Errors propagate. These calls and controlled reopens can be inspected locally; they do not prove power-loss safety on every filesystem and device.</p>
+<p>Keep three outcomes distinct: invalid input leaves accepted state unchanged; a missing key is valid absence; unreadable or corrupt stored bytes are a storage error. Checksums can detect covered damage, not recreate lost data. A rebuildable cache may tolerate losing recent writes; an authoritative store must honor its stronger acknowledgement contract.</p>
+<p>Later experiments terminate a child process between writes, file publication and log retirement, then reopen the actual files. Separate cases truncate a candidate or flip a byte. These test specific recovery paths, not every possible crash. The <a href="storage-engine-tradeoffs.html">next lesson</a> compares where different layouts spend their work under this contract.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="distributed-hash-tables.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Distributed hash tables</div></a>
+          <a class="nav-card" href="storage-engine-tradeoffs.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Storage engine tradeoffs</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

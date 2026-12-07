@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trace the Transformer Forward Pass — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="02-01" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>02 Understand One Token</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 2 · How LLM inference works</span>
+            <span class="meta-pill">~4 min read · 856 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">02.01</span>
+          </div>
+          <h1>Trace the Transformer Forward Pass</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">One token is the machine, run once. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">Running your first LLM</a> ended with a server producing tokens and a promise to go inside; this module keeps it, taking the single step that produces one token and walking through it station by station until nothing about it is mysterious. This lesson is the walk at tensor level, the map of stations; the three that follow go inside each station, <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-05.html" data-discover="true">the generation-loop lesson</a> rebuilds the loop around them by hand, and the <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-06.html" data-discover="true">visual lab</a> runs the trip on one screen.</p><p class="ie-markdown-paragraph">The method is the course's usual one: run it and look. What <code class="ie-inline-code">model.generate()</code> hid in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">running your first LLM</a> is mostly a keyword argument away from visible, and as everywhere in this module, every number on this page comes from the canonical prompt run through the real model.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Opening the black box</h2><p class="ie-markdown-paragraph">The entire interaction with the model from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">running your first LLM</a> went through one opaque call:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>generate.py · first model run</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py · first model run">out = model.generate(**inputs, max_new_tokens=32, do_sample=False)</code></pre></figure><p class="ie-markdown-paragraph"><code class="ie-inline-code">generate</code> is a convenience wrapper. The machine underneath is the model's forward pass: tensors in, tensors out, once per token. Call the model directly, and ask it to keep its intermediate results, and the black box opens:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>trace.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># model and tokenizer from 01.02</span>
+enc = tokenizer(<span class="ie-syntax-string">"The capital of France is"</span>, return_tensors=<span class="ie-syntax-string">"pt"</span>).to(model.device)
+
+<span class="ie-syntax-keyword">with</span> torch.inference_mode():
+    out = model(**enc, output_hidden_states=<span class="ie-syntax-constant">True</span>)
+
+print(enc.input_ids)
+print(out.logits.shape)
+print(len(out.hidden_states), out.hidden_states[<span class="ie-syntax-number">0</span>].shape)</code></pre><pre class="ie-code-output">tensor([[128000,    791,   6864,    315,   9822,    374]])
+torch.Size([1, 6, 128256])
+33 torch.Size([1, 6, 4096])</pre></figure><p class="ie-markdown-paragraph">Three lines of output, and the whole trace is in them. The rest of the lesson reads them slowly.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">From text to tensors</h2><p class="ie-markdown-paragraph">The input line is the tokenizer from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-02.html" data-discover="true">model loading and tokenization</a> at work: five words and the begin-of-text marker, six IDs, <code class="ie-inline-data">[128000, 791, 6864, 315, 9822, 374]</code>. The tokenizer is the last non-neural step in the whole pipeline: a lookup table plus merge rules, running on the CPU in microseconds, and its output is the final moment the request is anything but tensors.</p><p class="ie-markdown-paragraph">Inside the model, each ID does exactly one thing: it selects its row of the embedding matrix, the <code class="ie-inline-data">[128256, 4096]</code> table from the skeleton from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">the transformer architecture refresher</a>. Six IDs, six rows, stacked: a tensor of shape <code class="ie-inline-data">[1, 6, 4096]</code>, one batch, six positions, 4,096 numbers per position. That tensor is the residual stream, and from here to the far end of the model, its shape never changes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Through the stack</h2><p class="ie-markdown-paragraph">The <code class="ie-inline-data">33</code> in the output is the residual stream photographed at every station: <code class="ie-inline-code">hidden_states</code> holds the embedding output plus the stream after each of the 32 blocks, every one of them <code class="ie-inline-data">[1, 6, 4096]</code>. One wrinkle rides along, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">MLP, normalization, and residuals</a> measures it: the library hands you that last photograph after the final norm has already been applied to it. Otherwise this is the map from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">the transformer architecture refresher</a> confirmed by the machine itself: each block read the stream, computed its adjustment, added it back, and handed the same shape onward.</p><figure class="ie-plate" data-kind="static"><div class="ie-plate-heading"><strong>The trace, station by station</strong></div><div class="ie-plate-body"><div class="ie-trace-flow"><div class="ie-trace-chip"><strong>"The capital of France is"</strong><code>text</code></div><span class="ie-trace-arrow" aria-hidden="true">→</span><div class="ie-trace-chip"><strong>tokenizer</strong><code>[128000, 791, 6864, 315, 9822, 374]</code></div><span class="ie-trace-arrow" aria-hidden="true">→</span><div class="ie-trace-chip"><strong>residual stream</strong><code>[1, 6, 4096]</code></div><span class="ie-trace-arrow" aria-hidden="true">→</span><div class="ie-trace-chip" data-kind="stack"><strong>block ×32</strong><code>attention (02.02) · MLP (02.03)</code></div><span class="ie-trace-arrow" aria-hidden="true">→</span><div class="ie-trace-chip"><strong>final norm</strong><code>[1, 6, 4096]</code></div><span class="ie-trace-arrow" aria-hidden="true">→</span><div class="ie-trace-chip" data-kind="stream"><strong>logits</strong><code>[1, 6, 128256]</code></div></div></div><figcaption>One projection at the end turns the last of those 4,096-wide vectors into a score for every entry in the vocabulary.</figcaption></figure><p class="ie-markdown-paragraph">What each block actually does to those numbers is deliberately not this lesson's job. The attention sublayer, where the six positions inform one another under a mask that points strictly backward, is <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-02.html" data-discover="true">causal attention</a>. The MLP and the normalization wrapped around everything, where most of the parameters live, is <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">MLP, normalization, and residuals</a>. Here they are stations the stream passes through, 32 times.</p><aside class="ie-markdown-callout"><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Inspect this.</strong> <code class="ie-inline-code">len(out.hidden_states)</code> is 33 because index 0 is the embedding output and indexes 1 through 32 are the blocks. Print <code class="ie-inline-code">out.hidden_states[0][0, -1, :5]</code> and then the same slice at index 32: the first is the raw embedding row of <code class="ie-inline-data">&nbsp;is</code>, the second is what 32 blocks and the final norm made of it. Same position, same shape, different numbers; the difference IS the model's reading of the prompt.</p></aside></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Out the other end</h2><p class="ie-markdown-paragraph">After the last block and the final norm, the output matrix (the second <code class="ie-inline-data">[128256, 4096]</code> giant) projects each position's vector back over the vocabulary: <code class="ie-inline-data">[1, 6, 128256]</code>, one score per vocabulary entry, per position. The field calls these scores logits; the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-04.html" data-discover="true">logits and sampling</a> is where they get read.</p><p class="ie-markdown-paragraph">Notice what the shape says: the model scored a next token for all six positions, not just the last one. Why it computes all six, why generation uses exactly one of them, and how a distribution and a choice come out of that row, is where the trace goes next after the two block lessons.</p><p class="ie-markdown-paragraph">Text to IDs to one stream, 32 read-and-add stops, one projection at the end: that is the map. The <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-02.html" data-discover="true">next lesson</a> steps inside the first station of every block, attention, and the three letters it is built from.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="01-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Lab — Build a Reproducible GPU Inference Server</div></a>
+          <a class="nav-card" href="02-02.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Q, K, V &amp; Causal Attention During Inference</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

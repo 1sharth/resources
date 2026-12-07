@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project — Build Your Inference Benchmark Harness — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="04-08" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>04 Benchmark Inference Correctly</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 3 · Measurement &amp; capacity</span>
+            <span class="meta-pill">~15 min read · 3092 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">04.08</span>
+          </div>
+          <h1>Project — Build Your Inference Benchmark Harness</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A definition becomes an instrument the moment you implement it. The <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-07.html" data-discover="true">last lesson</a> read the field's benchmark clients from the outside; this project has you build a small one of your own: <code class="ie-inline-code">bench.py</code>, a client that offers load the way the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-02.html" data-discover="true">concurrency and arrival patterns</a> taught, stamps what the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">latency and throughput metrics</a> named, and prints the grid <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-05.html" data-discover="true">percentiles and variance</a> defined, with the success and goodput lines from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-06.html" data-discover="true">goodput and SLOs</a> beneath it. By the end, the module's six lessons of vocabulary are a tool in your repository, ready to be pointed at every server this course meets from here on.</p><p class="ie-markdown-paragraph">This is the course's first project, and the difference from a lab is what survives it. A lab's deliverable is evidence of one session: gates passed, a record filed. A project's deliverable is a reusable tool plus its record; the gates below exist to validate the instrument, and the instrument outlives them. The grammar is otherwise unchanged from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-09.html" data-discover="true">the setup lab</a>: stages, machine-printed gates, a repeat at the end.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The deliverable</h2><p class="ie-markdown-paragraph">One small repository, the fourth entry in the course's record chain after <code class="ie-inline-code">setup.md</code>, <code class="ie-inline-code">server.md</code>, and <code class="ie-inline-code">memory.md</code>:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>llm-bench/</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">bench.py           # the harness: load loops, stamps, the grid
+stub_server.py     # a paced stand-in server whose true numbers are known
+requirements.txt   # pinned: httpx, fastapi, uvicorn
+bench.md           # the record, one instance per benchmark
+bench.json         # raw per-chunk stamps of the latest run</code></pre></figure><p class="ie-markdown-paragraph">The stand-in server is part of the deliverable on purpose. An instrument is validated against a system whose true numbers are known before the instrument reports them, and your real server's numbers are exactly what you do not know yet. Shipping the known physics next to the tool means the validation can be re-run by anyone, which the last gate will demand.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The harness</h2><p class="ie-markdown-paragraph">The core of <code class="ie-inline-code">bench.py</code> is one function, and everything <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">latency and throughput metrics</a> defined is a subtraction over the stamps it collects: the first is TTFT, the differences between neighbors are the ITLs, the last is E2E. The client library is <a class="ie-link" href="https://www.python-httpx.org/async/" target="_blank" rel="noreferrer">httpx</a>, whose async API can hold many streams open at once from a single Python process, which is what a load generator needs.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>bench.py · the timed request</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py · the timed request"># bench.py — drive a streaming endpoint, stamp every chunk, print the grid
+import argparse
+import asyncio
+import datetime
+import json
+import math
+import time
+
+import httpx
+
+async def timed_request(client, url, payload, timeout):
+    """One streamed request: the arrival stamp of every chunk, or the error."""
+    sent = time.perf_counter()
+    stamps, error = [], None
+    try:
+        async with client.stream("POST", url, json=payload, timeout=timeout) as r:
+            r.raise_for_status()
+            async for chunk in r.aiter_text():
+                if chunk:
+                    stamps.append(time.perf_counter() - sent)
+    except Exception as exc:
+        error = repr(exc)
+    return {"sent": sent, "stamps": stamps, "error": error}</code></pre></figure><p class="ie-markdown-paragraph">Two honesty notes are already in these lines. The stamps mark chunk arrivals, so gaps equal per-token latencies only when the server streams one token per chunk, the same fine print <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">latency and throughput metrics</a> found in vLLM's client. And a failed or timed-out request is returned with its error rather than dropped: it will count on the failure line, never silently leave the population, per <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-06.html" data-discover="true">goodput and SLOs</a>. The harness does not retry, because a benchmark records what happened; retries and backoff are a production client's concerns, covered in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">observability and reliability</a>.</p><p class="ie-markdown-paragraph">Above that function sit the two load loops, the chapter from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-02.html" data-discover="true">concurrency and arrival patterns</a> compressed into two short functions:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>bench.py · the two loops</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py · the two loops">async def closed_loop(client, args, payload):
+    """N requests in flight at all times; a completion triggers the next send."""
+    results, remaining = [], iter(range(args.requests))
+
+    async def worker():
+        for _ in remaining:
+            results.append(await timed_request(client, args.url, payload, args.timeout))
+
+    await asyncio.gather(*(worker() for _ in range(args.concurrency)))
+    return results
+
+async def open_loop(client, args, payload):
+    """Requests go out on a fixed schedule; an arrival never waits for a completion."""
+    async def scheduled(k):
+        await asyncio.sleep(k / args.rate)
+        return await timed_request(client, args.url, payload, args.timeout)
+
+    return list(await asyncio.gather(*(scheduled(k) for k in range(args.requests))))</code></pre></figure><p class="ie-markdown-paragraph">The closed loop is N workers drawing from one shared counter; the open loop computes every send time from the rate alone, so a stalled server cannot slow the arrivals: the schedule-keeping defense against coordinated omission, built in.</p><p class="ie-markdown-paragraph">The rest is summarizing and writing down, the second half of the module implemented in one pass:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>bench.py · the grid and the record</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py · the grid and the record">def pct(xs, p):
+    """Nearest-rank percentile, the 00.04 convention."""
+    return sorted(xs)[math.ceil(p / 100 * len(xs)) - 1]
+
+def report(kept, warmup, wall, args):
+    ok = [r for r in kept if not r["error"] and len(r["stamps"]) &gt;= 2]
+    ttfts = [r["stamps"][0] for r in ok]
+    gaps = [b - a for r in ok for a, b in zip(r["stamps"], r["stamps"][1:])]
+    e2es = [r["stamps"][-1] for r in ok]
+    if not ok:
+        print(f"no successful requests in the window ({len(kept)} kept, all failed)")
+        return
+    rows = [("TTFT", ttfts, f"{len(ttfts)} requests"),
+            ("ITL", gaps, f"{len(gaps)} gaps"),
+            ("E2E", e2es, f"{len(e2es)} requests")]
+    print(f"{'metric':&lt;8}{'population':&lt;16}{'p50':&gt;9}{'p95':&gt;9}{'p99':&gt;9}{'max':&gt;9}")
+    for name, xs, pop in rows:
+        cells = "".join(f"{pct(xs, p):&gt;9.4f}" for p in (50, 95, 99))
+        print(f"{name:&lt;8}{pop:&lt;16}{cells}{max(xs):&gt;9.4f}")
+    load = (f"closed c={args.concurrency}" if args.mode == "closed"
+            else f"open r={args.rate}/s")
+    print(f"success {len(ok)}/{len(kept)} · warm-up discarded: {warmup}"
+          f" · {load} · wall {wall:.1f} s")
+    if args.slo_ttft or args.slo_itl:
+        good = [r for r in ok
+                if (not args.slo_ttft or r["stamps"][0] &lt;= args.slo_ttft)
+                and (not args.slo_itl or (r["stamps"][-1] - r["stamps"][0])
+                     / (len(r["stamps"]) - 1) &lt;= args.slo_itl)]
+        window = max(r["sent"] + r["stamps"][-1] for r in ok) - min(r["sent"] for r in ok)
+        print(f"goodput {len(good)}/{len(kept)} within SLO"
+              f" · {len(good) / window:.2f} req/s over the reported window")
+
+async def main(args):
+    payload = {"prompt": args.prompt, "max_new_tokens": args.max_tokens}
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient() as client:
+        loop = closed_loop if args.mode == "closed" else open_loop
+        results = await loop(client, args, payload)
+    wall = time.perf_counter() - t0
+    results.sort(key=lambda r: r["sent"])
+    base = results[0]["sent"]
+    for r in results:
+        r["sent"] = round(r["sent"] - base, 4)
+        r["stamps"] = [round(s, 4) for s in r["stamps"]]
+    if args.show_requests:
+        for i, r in enumerate(results):
+            line = (f"{i:&gt;3}  sent +{r['sent']:&gt;6.2f} s  ttft {r['stamps'][0]:.4f}"
+                    f"  e2e {r['stamps'][-1]:.4f}" if r["stamps"] else
+                    f"{i:&gt;3}  sent +{r['sent']:&gt;6.2f} s  {r['error']}")
+            print(line)
+    report(results[args.warmup:], args.warmup, wall, args)
+    record = {"config": {**vars(args), "ran": datetime.datetime.now().isoformat(timespec="seconds")},
+              "requests": results}
+    with open(args.json, "w") as f:
+        json.dump(record, f)
+
+p = argparse.ArgumentParser(description="benchmark a streaming LLM endpoint")
+p.add_argument("--url", required=True)
+p.add_argument("--prompt", default="The capital of France is")
+p.add_argument("--max-tokens", type=int, default=16)
+p.add_argument("--mode", choices=["closed", "open"], default="closed")
+p.add_argument("--concurrency", type=int, default=1)
+p.add_argument("--rate", type=float, default=1.0)
+p.add_argument("--requests", type=int, default=32)
+p.add_argument("--warmup", type=int, default=2)
+p.add_argument("--timeout", type=float, default=30.0)
+p.add_argument("--slo-ttft", type=float)
+p.add_argument("--slo-itl", type=float)
+p.add_argument("--show-requests", action="store_true")
+p.add_argument("--json", default="bench.json")
+asyncio.run(main(p.parse_args()))</code></pre></figure><p class="ie-markdown-paragraph">The grid states its populations because the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-05.html" data-discover="true">percentiles and variance</a> showed the population is a choice: this harness pools raw gaps, the vLLM dictionary rather than the GuideLLM one. The first <code class="ie-inline-code">--warmup</code> requests in send order are discarded from every summary but kept in the raw file, the window discipline from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-04.html" data-discover="true">warm-up and steady-state measurement</a> with the discard size always printed. The optional SLO flags restate the sheet from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-06.html" data-discover="true">goodput and SLOs</a> per request, first token inside <code class="ie-inline-code">--slo-ttft</code> and average gap within <code class="ie-inline-code">--slo-itl</code>, and count what passed. And <code class="ie-inline-code">bench.json</code> gets the full configuration plus every stamp of every request: per <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-04.html" data-discover="true">warm-up and steady-state measurement</a>, summaries come last, and the record keeps what has made no choices yet. The three listings concatenate to the whole of <code class="ie-inline-code">bench.py</code>.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The reference server</h2><p class="ie-markdown-paragraph">Validating the instrument against your real server would be circular: its true numbers are what the instrument exists to discover. So the repository carries a stand-in whose numbers are set by construction: the server skeleton from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-05.html" data-discover="true">HTTP serving</a> with the model swapped for a paced generator that emits 16 chunks, the first after <code class="ie-inline-data">0.277 s</code> and the rest at <code class="ie-inline-data">0.0783 s</code> intervals, the course capture's steady medians from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">latency and throughput metrics</a>. Every true value the gates below check against comes from those two constants.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>stub_server.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-comment"># stub_server.py — 01.05's skeleton with the model swapped for a paced generator</span>
+<span class="ie-syntax-keyword">import</span> asyncio
+<span class="ie-syntax-keyword">import</span> time
+<span class="ie-syntax-keyword">from</span> fastapi <span class="ie-syntax-keyword">import</span> FastAPI
+<span class="ie-syntax-keyword">from</span> fastapi.responses <span class="ie-syntax-keyword">import</span> StreamingResponse
+<span class="ie-syntax-keyword">from</span> pydantic <span class="ie-syntax-keyword">import</span> BaseModel
+
+FIRST, GAP = <span class="ie-syntax-number">0.277</span>, <span class="ie-syntax-number">0.0783</span>    <span class="ie-syntax-comment"># the course capture's steady medians, seconds</span>
+
+app = FastAPI()
+serial = asyncio.Lock()       <span class="ie-syntax-comment"># one request at a time, the service 01.05 enforces</span>
+
+<span class="ie-syntax-keyword">class</span> Req(BaseModel):
+    prompt: str
+    max_new_tokens: int = <span class="ie-syntax-number">16</span>
+
+@app.post(<span class="ie-syntax-string">"/stream"</span>)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> stream(req: Req):
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> paced():
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> serial:
+            start = time.perf_counter()
+            <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> range(req.max_new_tokens):
+                due = FIRST + k * GAP
+                <span class="ie-syntax-keyword">await</span> asyncio.sleep(max(<span class="ie-syntax-number">0.0</span>, due - (time.perf_counter() - start)))
+                <span class="ie-syntax-keyword">yield</span> f<span class="ie-syntax-string">"t{k} "</span>
+    <span class="ie-syntax-keyword">return</span> StreamingResponse(paced(), media_type=<span class="ie-syntax-string">"text/plain"</span>)</code></pre></figure><p class="ie-markdown-paragraph">The lock is deliberate. FastAPI runs a plain <code class="ie-inline-code">def</code> endpoint in a thread pool, so a naive stub pacing itself with <code class="ie-inline-code">time.sleep</code> would happily serve four requests at once and show no queueing at all, falsifying the one-at-a-time service <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-05.html" data-discover="true">HTTP serving</a> enforces with a lock of its own. The <code class="ie-inline-code">async</code> endpoint holds one global <code class="ie-inline-code">asyncio.Lock</code> for the whole stream instead: the serial service is enforced, so the queueing dynamics the gates measure are real and only the token production is simulated. The pacing also aims at deadlines rather than sleeping fixed amounts, so per-sleep overshoot cannot accumulate across a stream. Absolute numbers below are the paced stub on the course box; your real server's will differ, the relationships must not.</p><p class="ie-markdown-paragraph">Start it the way you started the server from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-05.html" data-discover="true">HTTP serving</a>, in its own terminal: <code class="ie-inline-code">uvicorn stub_server:app --port 8013</code>.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 1: the steady rhythm</h2><p class="ie-markdown-paragraph">One client, one request at a time, the gentlest interrogation from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-01.html" data-discover="true">latency and throughput metrics</a>. The programmed truth: first chunk at <code class="ie-inline-data">0.277 s</code>, gaps of <code class="ie-inline-data">0.0783 s</code>, last chunk at <code class="ie-inline-data">0.277 + 15 × 0.0783 = 1.4515 s</code>.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>stage 1 · c=1</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python bench.py --url http://localhost:8013/stream \
+  --mode closed --concurrency 1 --requests 32 --warmup 2 --json bench-c1.json</code></pre><pre class="ie-code-output">metric  population            p50      p95      p99      max
+TTFT    30 requests        0.2830   0.2835   0.2841   0.2841
+ITL     450 gaps           0.0783   0.0799   0.0803   0.0807
+E2E     30 requests        1.4572   1.4579   1.4579   1.4579
+success 30/30 · warm-up discarded: 2 · closed c=1 · wall 46.7 s</pre></figure><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> The medians reproduce the programmed rhythm: ITL to the fourth decimal, TTFT and E2E about six milliseconds high, the price of connection handling and chunk delivery that a client-side stamp honestly includes. This is the gate that proves the stamps sit in the right places. An instrument that stamped before the request went out, or after a chunk was processed rather than received, would miss these numbers, and with a paced server there is nowhere for such an error to hide.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 2: the queue in TTFT</h2><p class="ie-markdown-paragraph">The lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-02.html" data-discover="true">concurrency and arrival patterns</a> promised you would demonstrate its diagnostic with your own instrument: queue wait lands in TTFT, not in ITL. The expected shape is computable before the run. The stub holds each request for about 1.45 seconds of streaming. Four closed-loop workers all send at once, so the opening wave starts 0, 1, 2, and 3 services deep: TTFT near 0.28, 1.73, 3.19, and 4.64 seconds. From then on every replacement request joins behind three others, waits about <code class="ie-inline-data">3 × 1.45 ≈ 4.35</code> seconds, and sees its first chunk near 4.64. The opening wave is ramp-up in the sense from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-04.html" data-discover="true">warm-up and steady-state measurement</a>, so the run discards it: <code class="ie-inline-code">--warmup 4</code>.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>stage 2 · c=4</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python bench.py --url http://localhost:8013/stream \
+  --mode closed --concurrency 4 --requests 24 --warmup 4 \
+  --slo-ttft 1.0 --slo-itl 0.1 --json bench-c4.json</code></pre><pre class="ie-code-output">metric  population            p50      p95      p99      max
+TTFT    20 requests        4.6390   4.6425   4.6446   4.6446
+ITL     300 gaps           0.0783   0.0799   0.0802   0.0805
+E2E     20 requests        5.8131   5.8186   5.8187   5.8187
+success 20/20 · warm-up discarded: 4 · closed c=4 · wall 34.9 s
+goodput 0/20 within SLO · 0.00 req/s over the reported window</pre></figure><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> The promise is paid in the two rows. Against stage 1, TTFT's P95 moved from <code class="ie-inline-data">0.2835 s</code> to <code class="ie-inline-data">4.6425 s</code>, out by more than four seconds, while ITL's P95 stayed at <code class="ie-inline-data">0.0799 s</code> to the fourth decimal: requests wait to start, and once started the rhythm is untouched. The measured values sit within five milliseconds of the arithmetic above, and the discarded wave's staircase is in <code class="ie-inline-code">bench-c4.json</code>: four TTFTs one full service apart, <code class="ie-inline-data">0.2833</code>, <code class="ie-inline-data">1.7381</code>, <code class="ie-inline-data">3.1913</code>, <code class="ie-inline-data">4.6433</code> once sorted. The four sends land within microseconds of each other, so which worker the lock admits first is the server's choice, and the sorted values are the guarantee, not their order. The last two lines carry the verdict from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-06.html" data-discover="true">goodput and SLOs</a>: the server completed one request every 1.45 seconds throughout, the same 0.69 per second that concurrency one achieved, and every request missed the SLO sheet. Throughput unchanged, goodput zero, the two curves of the sketch from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-06.html" data-discover="true">goodput and SLOs</a> pulled apart by your own tool.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 3: the rate past capacity</h2><p class="ie-markdown-paragraph">The closed loop can never overwhelm the server, so the last physics check needs the open loop. Capacity is one request per 1.45 seconds, about 0.69 per second; offer 1.0 per second and the multiplication from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-02.html" data-discover="true">concurrency and arrival patterns</a> says utilization is <code class="ie-inline-data">1.0 × 1.45 ≈ 1.45</code>, a demand for 1.45 seconds of work per second of clock. The backlog should deepen by about 0.45 seconds per arrival, which means TTFT climbing by that amount request over request, without limit. A short horizon is enough to watch it: twelve requests, then stop, because running longer only deepens a staircase whose shape is already proven.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>stage 3 · open loop, above capacity</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python bench.py --url http://localhost:8013/stream \
+  --mode open --rate 1.0 --requests 12 --warmup 0 \
+  --show-requests --json bench-open.json</code></pre><pre class="ie-code-output">0  sent +  0.00 s  ttft 0.2847  e2e 1.4575
+  1  sent +  1.00 s  ttft 0.7356  e2e 1.9100
+  2  sent +  2.00 s  ttft 1.1898  e2e 2.3622
+  3  sent +  3.00 s  ttft 1.6416  e2e 2.8160
+  4  sent +  4.00 s  ttft 2.0951  e2e 3.2704
+  5  sent +  5.00 s  ttft 2.5501  e2e 3.7244
+  6  sent +  6.00 s  ttft 3.0030  e2e 4.1775
+  7  sent +  7.00 s  ttft 3.4575  e2e 4.6317
+  8  sent +  8.00 s  ttft 3.9111  e2e 5.0858
+  9  sent +  9.00 s  ttft 4.3651  e2e 5.5401
+ 10  sent + 10.00 s  ttft 4.8198  e2e 5.9941
+ 11  sent + 11.00 s  ttft 5.2721  e2e 6.4484
+metric  population            p50      p95      p99      max
+TTFT    12 requests        2.5501   5.2721   5.2721   5.2721
+ITL     180 gaps           0.0783   0.0796   0.0802   0.0802
+E2E     12 requests        3.7244   6.4484   6.4484   6.4484
+success 12/12 · warm-up discarded: 0 · open r=1.0/s · wall 17.5 s</pre></figure><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> TTFT climbs by a near-constant 0.45 seconds per request, the twelfth already waiting five seconds for work the server has not reached, while the ITL row still reads <code class="ie-inline-data">0.0783</code>. Arrivals kept their schedule while the queue grew, exactly the behavior the closed loop of stage 2 could not produce. The instrument now distinguishes the two load models it claims to implement.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 4: the record</h2><p class="ie-markdown-paragraph">Three grids prove the instrument; the record makes the run citable. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-04.html" data-discover="true">Warm-up and steady-state measurement</a> filled <code class="ie-inline-code">bench.md</code> for the course capture as the module's exemplar; this stage files your own instance of that record, same fields, new subject, from stage 1's run:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>bench.md</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text"># bench.md — instrument validation, recorded 2026-08-26
+server:    stub_server.py · paced at the course capture's steady rhythm · serial
+config:    POST /stream · streamed · 16 chunks per request · timeout 30 s
+workload:  one 6-token prompt × 32, all identical
+load:      closed loop · 1 request in flight
+window:    32 requests · 46.7 s wall · discarded: first 2 (warm-up) · reported: 30
+grid:      TTFT p50 0.2830 s · ITL p50 0.0783 s (450 gaps) · E2E p50 1.4572 s · success 30/30
+env:       Python 3.14.6 · httpx 0.28.1 · fastapi 0.141.1 · uvicorn 0.52.4 · CPU reference box
+raw data:  per-chunk stamps for all 32 requests -&gt; bench-c1.json</code></pre></figure><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> Every value in the record was printed by the harness or pinned in <code class="ie-inline-code">requirements.txt</code>; nothing is remembered. The first line names a server rather than a model because the model here is simulated. When you point the harness through the tunnel from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-07.html" data-discover="true">remote GPU setup</a> at your own <code class="ie-inline-code">llm-server</code> from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-06.html" data-discover="true">the reproducible server lab</a>, that line becomes the model and revision copied from <code class="ie-inline-code">server.md</code>, and the record you file for that run is your first real benchmark. The validation itself ran locally, so there is no economics gate; if you validated against a rented box instead, stop the instance per the habit from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-07.html" data-discover="true">remote GPU setup</a>.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Stage 5: the repeat</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="01-06.html" data-discover="true">The reproducible server lab</a> closed by reproducing a service from its record; the project closes by reproducing the instrument. Fresh clone of the repository into a new directory, fresh venv from <code class="ie-inline-code">requirements.txt</code>, start the stub, re-run stage 1's line:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>stage 5 · fresh clone</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">git clone llm-bench llm-bench-repeat &amp;&amp; cd llm-bench-repeat
+python3 -m venv .venv &amp;&amp; ./.venv/bin/pip install -r requirements.txt
+./.venv/bin/uvicorn stub_server:app --port 8014 &amp;
+sleep 2    # let uvicorn bind before the first request
+./.venv/bin/python bench.py --url http://localhost:8014/stream \
+  --mode closed --concurrency 1 --requests 32 --warmup 2 --json bench-repeat.json</code></pre><pre class="ie-code-output">metric  population            p50      p95      p99      max
+TTFT    30 requests        0.2829   0.2834   0.2842   0.2842
+ITL     450 gaps           0.0783   0.0799   0.0803   0.0804
+E2E     30 requests        1.4571   1.4577   1.4583   1.4583
+success 30/30 · warm-up discarded: 2 · closed c=1 · wall 46.7 s</pre></figure><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Gate.</strong> The clone's medians match <code class="ie-inline-code">bench.md</code>'s grid line within a millisecond: <code class="ie-inline-data">0.2829</code> against the recorded <code class="ie-inline-data">0.2830</code>, <code class="ie-inline-data">0.0783</code> exactly, <code class="ie-inline-data">1.4571</code> against <code class="ie-inline-data">1.4572</code>, the payoff of shipping the known physics with the tool.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Steady rhythm</strong><small>c=1 medians reproduce the pacing · TTFT 0.283 · ITL 0.0783 · E2E 1.457</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Queue in TTFT</strong><small>c=4: TTFT P95 out by whole seconds · ITL flat · goodput 0/20</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Past capacity</strong><small>open loop at 1.0 req/s · TTFT climbs ~0.45 s per request</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Record filed</strong><small>bench.md: workload, load, window, grid, env, raw data</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Repeat passed</strong><small>fresh clone + fresh venv reproduce the c=1 medians from bench.md</small></button></div></div><figcaption>One box per gate, saved in this browser so the project can span sessions. Checking the last box completes inference benchmarking.</figcaption></figure><p class="ie-markdown-paragraph">The instrument is validated, and validated is the precise word: trusted because it reproduced known physics on demand, three times, from its own printout. What it has not yet met is a machine worth measuring. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">GPU capacity testing</a> supplies one: real GPUs under swept load, the envelope in <code class="ie-inline-code">memory.md</code> tested rather than computed, and in its lab, <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="05-06.html" data-discover="true">the operating-envelope lab</a>, this harness gets used in anger. When the module on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">inference engines</a> starts a real engine, the industrial instruments from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-07.html" data-discover="true">benchmarking tools</a> take over the heavy benchmarking, and you will know line by line what they are doing.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="04-07.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Benchmarking With vLLM, SGLang &amp; GuideLLM</div></a>
+          <a class="nav-card" href="05-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Establish the Single-Request Baseline</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

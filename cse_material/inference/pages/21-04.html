@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Transfer KV Between Workers — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="21-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>21 Prefill/Decode Disaggregation</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1258 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">21.04</span>
+          </div>
+          <h1>Transfer KV Between Workers</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The prefiller finishes, the decoder starts, and a request returns plausible text. That sequence alone does not establish that the decoder used the transferred cache. A missing handoff can trigger recomputation, and a premature buffer release can corrupt data while leaving the control path apparently successful.</p><p class="ie-markdown-paragraph">Produce a handoff record that names the prompt identity, source owner, destination allocation and release condition. Then trace those fields through the pinned connector. The key skill is distinguishing request completion from permission to reuse the memory that another worker still needs.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">State crossing the boundary</h2><p class="ie-markdown-paragraph">For the homogeneous Llama 3.1 8B pair, the prompt's BF16 KV payload has 32 layers, eight KV heads and 128 values per head. Both keys and values must correspond to the same ordered input token IDs, positions and model weights. A compatible shape cannot repair a different prefix.</p><p class="ie-markdown-paragraph">The worker contract in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-03.html" data-discover="true">the disaggregated workers lesson</a> fixes revision, precision, layout and parallelism. Keep adapters, positional settings and tokenizer behavior identical too. Any experiment that changes those settings needs a new compatibility check and a new correctness baseline.</p><p class="ie-markdown-paragraph">A source block number identifies storage within one engine. It is not a portable destination address. The connector exchanges engine identity and metadata, allocates destination blocks, and maps the remote blocks into the local transfer operation.</p><p class="ie-markdown-paragraph">The request metadata carries control information rather than the cache bytes themselves. In the pinned NIXL path, the decoder initiates a read through the transport after it has enough information to locate the producer's registered memory. HTTP payload size therefore does not measure KV transfer volume.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The pinned handoff</h2><p class="ie-markdown-paragraph">The v0.11.0 toy proxy sends the original request to P with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">max_tokens=1</code>, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">do_remote_decode=true</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">do_remote_prefill=false</code>. It waits for the complete P response and extracts <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">kv_transfer_params</code>. The project client follows this protocol and additionally refuses a missing or malformed handoff.</p><p class="ie-markdown-paragraph">P returns fields including <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">remote_engine_id</code>, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">remote_block_ids</code>, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">remote_host</code>, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">remote_port</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">tp_size</code>. The connector delays freeing P blocks when a length-capped request will hand them to another worker. The one-token first-stage limit makes that state transition part of the protocol.</p><p class="ie-markdown-paragraph">D receives the original prompt and the returned metadata. The toy proxy does not append P's generated text or forward its token as the user's first output. The measured first output is from D, after the handoff, so count the complete P stage in client TTFT.</p><p class="ie-markdown-paragraph">Using exact token IDs avoids changing the prompt through text concatenation and re-tokenization. The project also requests returned token IDs to compare the original prompt with the server's account of it. Keep P's token separately as a diagnostic, outside the decoder's output sequence.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Ownership and readiness</h2><p class="ie-markdown-paragraph">The teaching machine below refuses a read while the source is being written. It also refuses release and generation while a read is incomplete. The states are deliberately small so the ownership rule is visible; they are not native NIXL state names.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>handoff_ownership.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># handoff_ownership.py: teaching states, not native NIXL field names</span>
+<span class="ie-syntax-keyword">class</span> Handoff:
+    <span class="ie-syntax-keyword">def</span> __init__(self):
+        self.state, self.source_held, self.destination_valid = <span class="ie-syntax-string">"writing"</span>, <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-constant">False</span>
+    <span class="ie-syntax-keyword">def</span> act(self, event):
+        <span class="ie-syntax-keyword">if</span> event == <span class="ie-syntax-string">"publish"</span> <span class="ie-syntax-keyword">and</span> self.state == <span class="ie-syntax-string">"writing"</span>:
+            self.state = <span class="ie-syntax-string">"ready"</span>
+        <span class="ie-syntax-keyword">elif</span> event == <span class="ie-syntax-string">"read"</span> <span class="ie-syntax-keyword">and</span> self.state == <span class="ie-syntax-string">"ready"</span>:
+            self.state = <span class="ie-syntax-string">"reading"</span>
+        <span class="ie-syntax-keyword">elif</span> event == <span class="ie-syntax-string">"complete"</span> <span class="ie-syntax-keyword">and</span> self.state == <span class="ie-syntax-string">"reading"</span>:
+            self.destination_valid, self.state = <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-string">"loaded"</span>
+        <span class="ie-syntax-keyword">elif</span> event == <span class="ie-syntax-string">"ack"</span> <span class="ie-syntax-keyword">and</span> self.state == <span class="ie-syntax-string">"loaded"</span>:
+            self.source_held, self.state = <span class="ie-syntax-constant">False</span>, <span class="ie-syntax-string">"released"</span>
+        <span class="ie-syntax-keyword">elif</span> event == <span class="ie-syntax-string">"decode"</span> <span class="ie-syntax-keyword">and</span> self.destination_valid:
+            <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">"allowed"</span>
+        <span class="ie-syntax-keyword">else</span>:
+            <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">"refused"</span>
+        <span class="ie-syntax-keyword">return</span> self.state
+h = Handoff()
+<span class="ie-syntax-keyword">for</span> event <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">"read"</span>, <span class="ie-syntax-string">"publish"</span>, <span class="ie-syntax-string">"read"</span>, <span class="ie-syntax-string">"ack"</span>, <span class="ie-syntax-string">"decode"</span>, <span class="ie-syntax-string">"complete"</span>, <span class="ie-syntax-string">"ack"</span>, <span class="ie-syntax-string">"decode"</span>):
+    print(event, h.act(event), <span class="ie-syntax-string">"source_held="</span> + str(h.source_held))</code></pre><pre class="ie-code-output">read refused source_held=True
+publish ready source_held=True
+read reading source_held=True
+ack refused source_held=True
+decode refused source_held=True
+complete loaded source_held=True
+ack released source_held=False
+decode allowed source_held=False</pre></figure><p class="ie-markdown-paragraph">The source remains held through the read. Once the destination is valid, generation can use its own cache, while the acknowledgement permits P storage to be reused. A production implementation can overlap some operations, but it must preserve the underlying data-lifetime guarantees.</p><p class="ie-markdown-paragraph">Transfer completion and first output are different events. The decoder may still wait in a runnable queue or execute boundary work after the cache arrives. Conversely, a client disconnect does not prove that a device operation has stopped touching the source buffer.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Source trace</h2><p class="ie-markdown-paragraph">Open <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">NixlConnectorScheduler.get_num_new_matched_tokens</code> and predict how D reports remotely available prompt positions. At this pin it returns the remaining prompt count with an asynchronous-loading flag when <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">do_remote_prefill</code> is set. Follow that result into scheduler cache allocation and the remote-load waiting state.</p><p class="ie-markdown-paragraph">Next inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">update_state_after_alloc</code>. It records the request and destination blocks to receive, then clears the request's remote-prefill trigger so the same request does not repeatedly schedule a transfer. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">build_connector_meta</code> carries that work to the worker side.</p><p class="ie-markdown-paragraph">Finally inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">request_finished</code> and the worker's notification handling. P's retained blocks receive an expiry through <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">VLLM_NIXL_ABORT_REQUEST_TIMEOUT</code>, whose default is 120 seconds. D's successful read notification and abort-related paths provide the normal release mechanisms; the timeout limits abandoned retention.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Event to establish</th><th>Source location at the pin</th><th>Evidence to retain</th></tr></thead><tbody><tr><td>P completion retains transferable blocks</td><td><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">request_finished</code></td><td>Request ID, transfer metadata and P log</td></tr><tr><td>D allocates before loading</td><td><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">update_state_after_alloc</code></td><td>Local/remote block relationship in connector diagnostics</td></tr><tr><td>D issues and finishes a read</td><td>Worker read/poll methods</td><td>Transfer trace or connector completion record</td></tr><tr><td>P storage becomes reusable</td><td>Notification/expiry handling</td><td>Release evidence and post-request memory behavior</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Debug logging can expose request and transport details. Use it only in the local lab and keep the records with the experiment. Do not expose worker ports or treat returned remote-address metadata as a public client interface.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Failure handling</h2><p class="ie-markdown-paragraph">If D fails after P has finished, the client records a failed request even if prefill succeeded. Preserve the handoff metadata for diagnosis and stop admitting more work to the broken path. The launcher's final cleanup bounds the experiment, while connector release/expiry governs memory during the run.</p><p class="ie-markdown-paragraph">A retry needs an explicit policy. A new request may recompute its prompt on a healthy colocated worker, but replaying an old engine identity after a restart is unsafe. Report retries as extra work and preserve the original failure in the service denominator.</p><p class="ie-markdown-paragraph">The debug SharedStorageConnector uses synchronous filesystem save/load operations and is a different integration. Its directory checks do not supply a general distributed commit protocol. This module uses NIXL for the learner-run pair and does not infer production guarantees from that debug connector.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: diagnose the handoff</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Modify the teaching sequence so <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">decode</code> occurs immediately after <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">complete</code>, before <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">ack</code>. Should it be allowed, and may P already reuse the source?</li><li class="ie-markdown-paragraph">D restarts with the same HTTP port before a saved handoff is replayed. Which identity must be re-established, and what conservative recovery preserves correctness?</li><li class="ie-markdown-paragraph">P returns success but the transfer metadata is absent. The decoder later returns the expected text. What can the report claim about KV transfer?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Readiness answer.</strong> Decode is allowed once the destination is valid. The source remains held until acknowledgement in this teaching protocol. Destination readiness and source reclamation are separate conditions, even though both follow the completed read.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Restart answer.</strong> Re-establish the live engine and registered-memory identity, not merely its HTTP address. Discard the stale handoff and submit a fresh request under an explicit recompute/retry policy. Retain the interrupted attempt in failure and work accounting.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Evidence answer.</strong> Expected text establishes only that the request produced that output. It cannot show whether D recomputed the prompt. Mark transfer evidence missing, inspect logs, and collect a fresh run with valid metadata and connector completion evidence before claiming mechanism reproduction.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="21-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Build Prefill &amp; Decode Workers</div></a>
+          <a class="nav-card" href="21-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Measure Transfer Cost &amp; the Crossover Point</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

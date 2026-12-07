@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a search service — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="search-engine-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>16 Product designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~11 min read · 2327 words</span>
+            <span class="meta-pill">2 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a search service</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">search</span><span class="tag-chip">indexing</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A search service turns a few words into an ordered list of documents. For a team&#x27;s documentation, that means finding useful matches while respecting edits, deletions and access changes. The index helps find candidates quickly; the document service still owns what each person may read.</p>
+<p>We&#x27;ll follow a query through retrieval and permission checks, carry source changes into the index, and replace that index without exposing an unfinished build. Then we&#x27;ll add shards and pagination. A small HTTP experiment makes the update and deletion behavior observable.</p>
+<h2>Decide what the search box promises</h2>
+<p>Our product searches documents that we own. Ada can search public documents and her own private documents; Bo has the same rule for his account. The first version supports literal words with OR matching: <code>cache copies</code> can match either word. Ranking puts stronger matches first.</p>
+<p>An edit is accepted when the document and its indexing obligation are saved. Search may take longer to find its new words. A query must, however, check current access and deletion state before returning a document. If that authority is unavailable, the request fails instead of trusting old permissions.</p>
+<p>For this design, we also require the indexed version to match the version being returned. A document can temporarily disappear after an edit until indexing catches up. That is a deliberate freshness choice: the alternative could return today&#x27;s document because yesterday&#x27;s text matched.</p>
+<p>This is narrower than searching the public web. Crawling introduces discovery, fetch scheduling and uncertain deletion evidence, covered in <a href="crawler-and-indexing-pipeline.html">the crawler design</a>. Here, accepted source writes provide the change stream. Autocomplete, spelling suggestions and personal query history remain separate features.</p>
+<h2>Two paths through the service</h2>
+<p>The write path keeps the source durable and makes indexing recoverable. The read path retrieves candidates, checks them and returns a bounded ranked answer. These responsibilities can begin in one application; each box need not become a separately deployed service.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 416.0" role="img" aria-label="Search reads an index and checks the source">
+  <defs>
+    <marker id="searchengine-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="searchengine-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M66.5 135.2 L69.1 145.4 L72.5 158.7 L75.7 170.8 L78.5 181.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-1-solid)"/><path d="M85.5 226.4 L86.3 237.0 L87.2 249.9 L88.0 261.4 L88.8 272.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-1-solid)"/><path d="M99.3 308.8 L105.2 319.5 L113.1 333.8 L120.2 346.6 L125.6 356.3" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-1-solid)"/><path d="M191.0 52.2 L191.0 62.3 L191.0 75.4 L191.0 87.1 L191.0 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-1-solid)"/><path d="M187.5 135.3 L177.9 182.3 L152.0 309.0 L152.0 309.0 L152.0 309.0 L148.0 327.1 L144.2 344.6 L141.7 355.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-1-solid)"/><rect x="121.0" y="300.5" width="62.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="152.0" y="312.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Retrieve</text><path d="M170.9 134.0 L155.7 146.0 L134.6 162.8 L117.0 176.8 L108.2 183.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-1-solid)"/><rect x="113.4" y="154.3" width="42.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="134.6" y="166.3" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Check</text><rect x="16.0" y="99.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="62.0" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Writer</text><path d="M25.6 188.0 L25.6 220.0 A58.4 6.0 0 0 0 142.4 220.0 L142.4 188.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="84.0" cy="188.0" rx="58.4" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="84.0" y="211.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Source + log</text><rect x="44.0" y="273.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="90.0" y="295.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Indexer</text><path d="M91.0 362.0 L91.0 394.0 A46.0 6.0 0 0 0 183.0 394.0 L183.0 362.0 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="137.0" cy="362.0" rx="46.0" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="137.0" y="385.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Index</text><rect x="145.0" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="191.0" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Reader</text><rect x="140.0" y="99.0" width="102.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="191.0" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Search API</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Search reads an index and checks the source</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The proposed query service authenticates the request and binds its account before interpreting search parameters. It normalizes the query using the same tokenization agreement as the index, selects an index generation, then retrieves candidates. A generation identifies a complete index representation, including the analyzer and ranking configuration used with it.</p>
+<p>For a larger collection, workers would use a search engine&#x27;s persistent postings and statistics. The executable below instead keeps source rows and index tables in one SQLite file and reads the small collection into memory. It exercises the ownership boundaries with real transactions, rather than implementing a production search engine.</p>
+<p>LinkedIn&#x27;s 2014 Galene account separated query rewriting, shard retrieval and ranking, with brokers merging results. Its offline builds also prepared data used by query processing. The useful lesson for our design is to version the pieces that determine an answer together; we are not reproducing LinkedIn&#x27;s architecture or its historical scale.</p>
+<h2>Retain enough information to repair the index</h2>
+<p>A source transaction saves the document and a change record together. A worker can retry that retained change after a restart. Calling the index after committing the document, without retaining the obligation, leaves work that can disappear when the caller stops.</p>
+<p>The <a href="search-index-synchronization.html">synchronization lesson</a> supplies three distinct identities:</p>
+<div class="table-wrap"><table><thead><tr><th>Stored value</th><th>What it answers</th></tr></thead><tbody><tr><td>Document ID and version</td><td>Is this the newest accepted state of this document?</td></tr><tr><td>Change sequence</td><td>Which source changes has the consumer covered?</td></tr><tr><td>Index generation</td><td>Which representation did the reader use?</td></tr></tbody></table></div>
+<p>Our change contains the ID, version, text, owner and deletion flag. The worker compares versions while replacing the indexed document and its <a href="inverted-index-and-posting-lists.html">posting-list entries</a>. Repeated deliveries do not duplicate entries. A delayed older change cannot replace a newer value.</p>
+<p>A deletion retains its version in a tombstone while removing its searchable terms. Otherwise a delayed creation could appear to be a new document. Keep that marker, and enough source history for repair, until older work can no longer return through retries, restores or rebuilds.</p>
+<p>Consumer progress must also respect gaps. Applying change ten before nine does not mean the index has covered everything through ten. When nine arrives, an obsolete document value can be ignored while its receipt closes the gap. In a partitioned stream, track these boundaries per partition rather than inventing one global sequence.</p>
+<p>An indexing acknowledgment can precede search visibility inside the engine too. Elasticsearch distinguishes its normal write response from <code>refresh=wait_for</code>, which waits for a refresh to expose the change to search. Forcing a refresh after every write can create many small segments and extra work. Neither option makes an external source database and the index one transaction.</p>
+<h2>Follow one query</h2>
+<p>Ada asks for <code>cache</code>. The query service selects a generation and obtains candidates from its postings. It then checks each candidate&#x27;s current source record: the document must exist, be undeleted, belong to Ada or be public, and have the same version as the index entry.</p>
+<p>Only eligible candidates enter the result limit. Consider an index ranking <code>d2</code>, <code>d1</code>, then <code>d4</code>, where <code>d2</code> is private to Bo. Taking the first two and removing <code>d2</code> returns only one row. Filtering before selecting two retains <code>d1</code> and <code>d4</code>. A distributed implementation that filters later needs a way to fetch more candidates.</p>
+<p>The remaining documents use <a href="bm25-production-ranking.html">BM25</a> with a fixed tokenizer and parameters. The example orders by full-precision score, then document ID. Rounding is only presentation. Repeated query terms do not increase their weight in this particular scorer.</p>
+<p>The source check must cover every exposed field, including a title or highlighted snippet. Checking permission only when the reader opens the document would already have exposed its search preview. The experiment returns the matched version&#x27;s source text; a production snippet builder should highlight that same authorized version.</p>
+<p>The local query reads source and index state in one SQLite snapshot. A deletion committed before that snapshot is excluded. A deletion that overlaps an already running read cannot retract text the read has obtained. With separate services, define when the permission decision is made and how document retrieval binds to that decision; a network call alone does not create a shared snapshot.</p>
+<p>Slack&#x27;s March 2025 enterprise-search account described a different choice for external systems: query their search APIs with the user&#x27;s delegated access instead of keeping an external-content index in Slack&#x27;s database. That moves much of the freshness and permission work to each source, while making requests depend on those sources. Our owned collection can instead maintain its own index and source check.</p>
+<h2>An empty result has a boundary</h2>
+<p>Suppose <code>d1</code> gains the word <code>repair</code>, but the index still holds its earlier version. A query for <code>repair</code> cannot discover it through the old postings. A query for an old matching word may nominate it, but our version check omits it. The source check prevents stale exposure; it cannot supply missing candidates.</p>
+<p>The response therefore carries the selected generation, the contiguous applied change position and the source head observed by the read. <code>fresh=false</code> says some source changes remain unapplied. It does not mean every returned document is stale, nor does the difference between sequence numbers measure seconds of delay.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 497.0" role="img" aria-label="An accepted edit can wait for search visibility">
+  <defs>
+    <marker id="searchengine-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="searchengine-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M107.7 52.2 L107.7 62.3 L107.7 75.4 L107.7 87.1 L107.7 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-2-solid)"/><path d="M107.7 135.2 L107.7 145.3 L107.7 158.4 L107.7 170.1 L107.7 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-2-solid)"/><path d="M107.7 218.2 L107.7 228.3 L107.7 241.4 L107.7 253.1 L107.7 264.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-2-solid)"/><path d="M107.7 301.4 L107.7 311.4 L107.7 324.4 L107.7 336.5 L107.7 347.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-2-solid)"/><path d="M107.7 398.0 L107.7 409.0 L107.7 422.0 L107.7 433.5 L107.7 444.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#searchengine-m-2-solid)"/><rect x="27.1" y="16.0" width="161.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="107.7" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Source saves d1 v2</text><rect x="27.1" y="99.0" width="161.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="107.7" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Index still has v1</text><rect x="19.7" y="182.0" width="176.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="107.7" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">cache query: omit d1</text><rect x="30.8" y="265.0" width="153.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="107.7" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Worker indexes v2</text><rect x="23.4" y="348.0" width="168.6" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="107.7" y="369.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">repair query: check</text><text x="107.7" y="384.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">access</text><rect x="16.0" y="445.0" width="183.4" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="107.7" y="467.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Allowed: return d1 v2</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>An accepted edit can wait for search visibility</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>A UI can say that results are still updating rather than claiming that no document exists. For a writer who must find their own edit immediately, offer a source read or wait for that edit&#x27;s searchable boundary. A timeout while waiting must not imply that the already committed edit was rejected.</p>
+<p>For private collections, ranking itself needs an isolation decision. The example calculates BM25 statistics over all live indexed documents, including documents hidden from Ada. Their text is not returned, but their presence can influence her visible ordering. Per-tenant statistics or isolated indexes address a stronger requirement at additional operational cost.</p>
+<h2>Replace an index without replacing the truth</h2>
+<p>Changing a tokenizer or field mapping may require rebuilding every document. Build a new generation beside the selected one. Read a consistent source snapshot and its covered change position, then retain and replay the changes that arrive after that boundary.</p>
+<p>Before publication, verify the candidate&#x27;s document versions, deletion markers and posting contents. Count equality is insufficient: eight wrong documents are still eight documents. Run known queries and permission cases against the candidate as well. Reserve room for the old index, new index and build workspace.</p>
+<p>The local <code>publish</code> transaction pauses SQLite writers, applies the remaining changes, compares documents and term frequencies against the source, then switches the selection pointer. An exception rolls the entire publication back. This makes the demonstration exact, but it is not a distributed, pause-free cutover protocol.</p>
+<p>A production publisher needs a defined cutover boundary and a plan for updates that arrive during the switch. It must not acknowledge a generation before the query-serving replicas can use it. Keep the old generation until existing readers finish, and keep it caught up if it is intended as a rollback target.</p>
+<p>Elasticsearch aliases can provide the routing switch. A remove/add operation alone does not validate a rebuilt index or ensure it has caught up. Its API can also report partial action failures; require the intended failure behavior, inspect action results, and verify the resulting alias before declaring publication successful.</p>
+<h2>Add capacity where requests spend it</h2>
+<p>Start with one logical index owner and measure posting traversal, scoring, source checks and result construction separately. An index replica can share query load. Document sharding spreads storage and indexing work, but a broad query now asks multiple owners for an answer.</p>
+<p>Under a common scoring rule and a deterministic total order, each disjoint shard&#x27;s best <code>k</code> eligible documents suffice for the global best <code>k</code>. If a coordinator changes scores or removes results afterward, that argument no longer holds. <a href="search-index-sharding.html">The sharding lesson</a> derives the merge and the refill problem.</p>
+<p>Make missing shards explicit. A complete response from three of four required shards is still an incomplete search. Either fail the request or return a clearly partial answer, keeping that status separate from index freshness. A fast replica must also satisfy the selected generation and freshness agreement.</p>
+<p>As a sizing example, suppose a workload reaches 300 queries per second and each query visits four shards. That creates 1,200 shard requests per second before retries. At a mean 25 milliseconds per shard request, about 30 shard requests are in flight on average. Those assumptions size concurrency; they do not establish a latency guarantee or a safe machine count.</p>
+<p>Set limits on query length, result size and expensive query forms. Use request deadlines and cancellation so work does not continue indefinitely after the caller leaves. Budget reindexing and catch-up alongside serving traffic: a rebuild competing for the same disks can make both freshness and query latency worse.</p>
+<p>A candidate cache can retain IDs while still requiring current permission and version checks. Key it by the query, filters and index revision, or invalidate entries when indexed content changes; generation alone is insufficient for an index that continues receiving edits. A cached final response that skips those checks weakens the revocation promise. The local HTTP service uses <code>Cache-Control: no-store</code> and makes no cache-performance claim.</p>
+<h2>Give later pages a stable position</h2>
+<p>Pagination is an extension, absent from the executable. A page number alone does not describe a stable ranked view: edits between requests can move documents across the page boundary. Large offsets also make shards retain candidates for results the client will discard.</p>
+<p>Use a cursor tied to the query, filters, ranking version and search snapshot, plus the last result&#x27;s complete sort tuple. Elasticsearch offers <code>search_after</code> with a point-in-time view for this kind of traversal. A unique tie-breaker matters when scores are equal; an expired snapshot needs an explicit restart response.</p>
+<p>A preserved search snapshot must not preserve old permission to read a document. Recheck access on each page. Revocations can shorten a page, so refill from later candidates within the same view when the contract requires a full page. Bind any cursor to the requesting scope and validate it before use; do not accept client-supplied account IDs as authority.</p>
+<h2>Run the update and deletion sequence</h2>
+<p>Save the <a href="https://fanout.sh/course-assets/system-design/m17-http.py" target="_blank" rel="noopener noreferrer">search HTTP replay</a>, <a href="https://fanout.sh/course-assets/system-design/m17-search.py" target="_blank" rel="noopener noreferrer">index implementation</a>, <a href="https://fanout.sh/course-assets/system-design/m16-search.py" target="_blank" rel="noopener noreferrer">shared scorer</a> and <a href="https://fanout.sh/course-assets/system-design/m16-corpus.json" target="_blank" rel="noopener noreferrer">eight-document corpus</a> together. The program uses a temporary SQLite database and an actual loopback HTTP server, then removes its files. Its fixed Ada and Bo tokens are test identities, not production credentials.</p>
+<p><code>GET /search</code> accepts one <code>q</code> and an optional <code>limit</code> from one to three. Input is normalized ASCII letters, digits and spaces, bounded to 64 characters. Quoted phrases, owner constraints and pagination are rejected. Source writes and index publication are local methods, not exposed HTTP routes.</p>
+<p>The first eight changes seed the documents; change nine makes <code>d2</code> private to Bo. The replay queries <code>cache</code>, adds <code>repair</code> to <code>d1</code>, deletes <code>d4</code>, then queries <code>repair</code> after ingestion. Generation two also includes a later <code>d8</code> edit. Reopening finally queries <code>cache</code> again.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m17-http.py search</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">Ada cache: 200 generation=1 indexed=9 source=9 fresh=True ids=[&#x27;d1&#x27;, &#x27;d4&#x27;]
+Ada database: 200 generation=1 indexed=9 source=9 fresh=True ids=[&#x27;d5&#x27;]
+Bo database: 200 generation=1 indexed=9 source=9 fresh=True ids=[&#x27;d2&#x27;, &#x27;d5&#x27;]
+no match: 200 generation=1 indexed=9 source=9 fresh=True ids=[]
+no identity: 401 unauthorized
+repeated q: 400 unsupported parameters
+unsupported constraint: 400 invalid input
+source update before index: 200 generation=1 indexed=9 source=10 fresh=False ids=[&#x27;d4&#x27;]
+delete before index: 200 generation=1 indexed=9 source=11 fresh=False ids=[]
+ingestion: [&#x27;applied&#x27;, &#x27;applied&#x27;]; repeated=duplicate
+after ingestion: 200 generation=1 indexed=11 source=11 fresh=True ids=[&#x27;d1&#x27;]
+prepared generation: 1 selected; snapshot=11
+after generation switch: 200 generation=2 indexed=12 source=12 fresh=True ids=[&#x27;d8&#x27;, &#x27;d1&#x27;]
+reopened API: 200 generation=2 indexed=12 source=12 fresh=True ids=[&#x27;d1&#x27;]
+unchanged corpus evaluation: {&quot;dcg&quot;:9.130929753571458,&quot;hits&quot;:3,&quot;idcg&quot;:9.392789260714373,&quot;ndcg&quot;:0.9721212198129313,&quot;precision&quot;:1.0,&quot;recall&quot;:1.0,&quot;relevant&quot;:3,&quot;rr&quot;:1.0}</code></pre>
+</figure>
+<p>Before ingestion, <code>d1</code> is omitted because its source version advanced, and <code>d4</code> disappears immediately after deletion. After ingestion, the new term finds <code>d1</code>. Preparing generation two does not select it; publication includes the retained tail and then changes the reader&#x27;s selection. Replacing the HTTP server preserves that committed selection.</p>
+<h2>Check usefulness as well as correctness</h2>
+<p>The final evaluation line uses the unchanged original corpus and judgments, separately from the edited documents. It retrieves all three judged-relevant documents for <code>cache copies</code>, giving precision and recall at three of one. Its graded order is imperfect, so nDCG is about 0.972. These numbers check a fixed reference, not the quality of a new product.</p>
+<p>Build <a href="search-evaluation-metrics.html">relevance judgments</a> for the documents a particular user can actually search. A relevance test that rewards a private document in Ada&#x27;s results would conflict with the access contract. Evaluate common queries, rare vocabulary, empty results and changed documents before adding learned reranking or <a href="vector-search-and-hybrid-retrieval.html">a vector candidate path</a>.</p>
+<p>In operation, separate slow requests, missing shards and permission-service failures from successful searches with no matches. Track the oldest unapplied change, source-to-search visibility delay, failed builds and repair work. Sample queries with their analyzer, scorer and generation versions so a ranking change can be reproduced. Query logs themselves need restricted access and retention.</p>
+<p>Try making <code>d1</code> private to Bo before indexing the permission change. It must disappear from her next read snapshot, while Bo may temporarily miss it until its new version is indexed. Then interrupt publication after applying its tail but before switching generations. Reopening should retain the old selection and allow a complete retry. Those two exercises test the boundary between finding a candidate and being allowed to return it.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="payment-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: a payment system</div></a>
+          <a class="nav-card" href="recommendation-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a recommendation system</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

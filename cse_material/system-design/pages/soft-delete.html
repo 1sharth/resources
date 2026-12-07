@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Soft delete — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="soft-delete" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>03 Data modeling and SQL</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 622 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Soft delete</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">databases</span><span class="tag-chip">data-retention</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A user deletes a project, then asks to restore it. If the product promises undo, it needs to retain enough state to bring that project back. One option is <strong>soft delete</strong>: keep the row and mark it as deleted.</p>
+<p>A nullable <code>deleted_at</code> timestamp is a common representation. <code>NULL</code> means live; a timestamp means hidden from normal use. This makes recovery possible, but changes which rows queries, constraints and workflows should consider.</p>
+<h2>Hiding is a read rule</h2>
+<p>For an existing project table with that column, deletion and ordinary listing look like this:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · mark and filter</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="mark and filter" tabindex="0"><code class="language-sql">UPDATE projects
+SET deleted_at = now()
+WHERE id = $1 AND deleted_at IS NULL;
+
+SELECT id, title
+FROM projects
+WHERE owner_id = $1 AND deleted_at IS NULL;</code></pre>
+</figure>
+<p>These are the state/filter fragments; the application must also authorize the caller. A request for a deleted project by its ID must follow the same visibility rule as the listing.</p>
+<p>Centralize ordinary reads in a repository or a live-row view, and test deleted rows in those paths. A view only constrains callers whose access is routed through it. PostgreSQL row-level security can enforce visibility for appropriate roles too, with explicit handling for owners and roles that bypass policies.</p>
+<p>A foreign key still sees the retained row. That can preserve references during a workflow, but it does not mean the referenced project is active. Invitations, scheduled jobs and uploads must check the state their operation requires. The marker does not automatically revoke sessions or remove a cached response.</p>
+<h2>Decide whether names may be reused</h2>
+<p>Suppose an account&#x27;s email is unique. With a normal unique constraint, a soft-deleted account still reserves its email. That may be the intended rule.</p>
+<p>If the product permits a new account to reuse the address, PostgreSQL can enforce uniqueness only among live accounts:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · unique among live accounts</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="unique among live accounts" tabindex="0"><code class="language-sql">CREATE UNIQUE INDEX users_live_email
+ON users (email)
+WHERE deleted_at IS NULL;</code></pre>
+</figure>
+<p>This assumes <code>email</code> is non-null and no broader unique constraint still forbids reuse. Choose normalization and comparison rules separately; this small example uses identical email strings.</p>
+<p>Now consider two rows:</p>
+<div class="table-wrap"><table><thead><tr><th>Account ID</th><th>Email</th><th>State</th></tr></thead><tbody><tr><td>1</td><td><code>ana@example.com</code></td><td>Deleted</td></tr><tr><td>2</td><td><code>ana@example.com</code></td><td>Live</td></tr></tbody></table></div>
+<p><strong>Can restoring account 1 simply set <code>deleted_at = NULL</code>?</strong> No. That would create two live accounts with the same email, so the partial unique index rejects it. Restoration must resolve the conflict under the product&#x27;s rules. Never transfer old account data to the new account merely because the address matches.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/soft-delete-replay.sql" target="_blank" rel="noopener noreferrer">downloadable SQL exercise</a> reproduces this sequence with temporary tables. Run it in a disposable PostgreSQL database:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">psql -X -f soft-delete-replay.sql</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">retained accounts: 2
+live accounts: 1
+restore conflict: 23505
+original account still deleted: true
+reference still points to account: 1
+live accounts after changing the restored address: 2</code></pre>
+</figure>
+<p>Verified on PostgreSQL 16.10 on September 17, 2026. The fixture catches the expected uniqueness error, then gives account 1 a different address before restoring it. In a product, that change also requires ownership verification. The SQL rolls back all its temporary work; it does not implement an account-recovery flow.</p>
+<h2>Retention needs a separate plan</h2>
+<p>Soft-deleted rows still take space. Full indexes and backups can retain them, and an unfiltered query can expose them. A partial index can make a live subset cheaper to query, but does not remove the underlying rows.</p>
+<p>Choose the retention window and the conditions for a later purge. Bound cleanup work, account for dependent rows, and make an interrupted cleanup resumable. List derived copies, including search documents, caches, exports and analytics, and decide how deletion reaches each one. Restoring an older backup must not silently republish previously deleted records.</p>
+<p>A timestamp is also not a complete audit history. It does not establish who performed the action, earlier edits, or a previous delete-and-restore cycle. Keep a separate history when those facts matter.</p>
+<div class="table-wrap"><table><thead><tr><th>Product need</th><th>Suitable direction</th></tr></thead><tbody><tr><td>Recover a recently deleted project</td><td>Retain state for an explicit undo window, then purge</td></tr><tr><td>Preserve a completed order&#x27;s history</td><td>Model its lifecycle and retained facts explicitly</td></tr><tr><td>Discard expired temporary work</td><td>Delete it when recovery is not required</td></tr><tr><td>Remove retained personal information</td><td>Design deletion across stores; hiding one row is insufficient</td></tr></tbody></table></div>
+<p>Soft delete is useful when recovery is part of the product promise. It should not become the default meaning of deletion for every table. <a href="data-retention-and-deletion.html">Data retention and deletion</a> covers the wider lifecycle beyond the database row.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="schema-evolution.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Schema evolution</div></a>
+          <a class="nav-card" href="nosql-decision-boundaries.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">NoSQL decision boundaries</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

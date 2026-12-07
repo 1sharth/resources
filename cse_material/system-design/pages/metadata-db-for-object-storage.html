@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Metadata database for object storage — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="metadata-db-for-object-storage" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 768 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Metadata database for object storage</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">object-storage</span></div>
+        </header>
+
+        <div class="prose">
+          <p>An object store needs an authoritative record of which names exist and which bytes they identify. Keeping that metadata in a database lets us list names, check access and publish changes without scanning the storage fleet.</p>
+<p>We&#x27;ll organize the metadata, then use a small SQLite example to connect publication, conditional writes and retries.</p>
+<h2>What belongs in metadata?</h2>
+<p>Object metadata is more than a filename and a disk address. Different parts of it answer different requests:</p>
+<div class="table-wrap"><table><thead><tr><th>Metadata</th><th>Purpose</th></tr></thead><tbody><tr><td>Account, bucket and object key</td><td>Identify the namespace and support ordered listings.</td></tr><tr><td>Size, content type, checksum and modified time</td><td>Describe and verify the selected representation.</td></tr><tr><td>Current version and retained version references</td><td>Resolve reads and preserve the version history promised by the service.</td></tr><tr><td>Owner, policy references and tags</td><td>Evaluate access and classify objects.</td></tr><tr><td>Retention rules, storage class and location pointers</td><td>Decide what must remain, where it lives and when it may be reclaimed.</td></tr></tbody></table></div>
+<p>These need not occupy one giant object row. Bucket policy and lifecycle settings can live in shared records; object versions hold their own immutable representation details. A policy granting an analytics role access to <code>reports/</code> avoids repeating the same grant on every object. Listing names and reading bytes are separate permissions to evaluate.</p>
+<p>For our proposed store, an ordered <code>(bucket_id, object_key)</code> index supports bucket and prefix listings. Large buckets can span several key ranges. <code>HEAD</code> can return metadata without loading the object body; <code>GET</code> resolves a pointer and then reads bytes. A storage-node scan would mix published objects with abandoned uploads and miss the authoritative access rules.</p>
+<h2>A smaller executable model</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m13-object-store.py" target="_blank" rel="noopener noreferrer">object-storage example</a> keeps one private namespace in SQLite and two byte copies in local directories. Its <code>objects</code> table stores key, current version, deletion state, length, digest, content type and filename. It retains neither a version chain nor bucket policies. Deleted names cannot be reused in this fixture; that is not an S3 requirement.</p>
+<p>The <code>receipts</code> table stores an operation ID, request fingerprint, result status and accepted version. The fingerprint covers the key, payload digest, expected version, content type and mutation kind. Reusing an ID with different intent is rejected.</p>
+<p>A logical version and an operation ID do different jobs. The version detects a competing replacement. The receipt lets a caller recover the result of its own earlier request.</p>
+<h2>Publish the row and receipt together</h2>
+<p>A mutation begins <code>BEGIN IMMEDIATE</code>, obtaining SQLite&#x27;s write transaction before checking state. Only one writer can hold that transaction at a time; another connection must wait within its configured timeout or receive a busy error.</p>
+<p>Inside the transaction, the example checks for a matching receipt and compares the caller&#x27;s expected version with the current version. For a new write, it prepares and verifies the byte copies, then changes the object row and inserts the receipt. Both database changes commit together before success is returned.</p>
+<p>The fixture holds the writer while synchronizing its tiny files. A larger service can prepare bytes outside a shorter transaction, then recheck version and ownership before publication. It must protect that candidate from cleanup while publication is still possible.</p>
+<p>The ordering matters because <strong>a database rollback does not undo an external file write</strong>. Verified but unpublished bytes can remain after failure. Publishing a pointer before its bytes are safely prepared would instead expose an unreadable object.</p>
+<h2>Two writers expecting the same version</h2>
+<p>Run the example:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m13-object-store.py metadata</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">before publication: visible=[]
+publish: (201, 1, False)
+same operation: (201, 1, True)
+changed operation: 409 operation payload changed
+two connections expected version=1: [&quot;published&quot;,&quot;version conflict&quot;]
+reopen: version=2 receipts=2
+metadata exists, copies missing: 503 no verified copy</code></pre>
+</figure>
+<p>The first attempt stops after preparing files but before committing metadata. Retrying publishes version 1; the next identical call returns its saved receipt. Each tuple is <code>(status, version, receipt_replay)</code>. The status numbers are local results, not HTTP traffic in this mode.</p>
+<p>Two actual threads then open separate connections and try to replace version 1. One publishes version 2. The other sees that its expectation is stale and fails. The sorted output does not identify which thread ran first.</p>
+<p>Reopening finds two receipts: the initial creation and the winning replacement. The example then removes both current byte copies. A read returns 503 because the metadata says the object exists, but no verified copy remains. Treating this as 404 would hide a storage failure.</p>
+<h2>Reclaim bytes only after their references expire</h2>
+<p>A file with no published reference may still belong to an active upload or retry. Cleanup must establish that no permitted publication, retained version or reader can need it. Age alone does not prove that.</p>
+<p>Deletion similarly removes an object from current listing/read results before its physical bytes necessarily disappear. Retained versions and readers may keep those bytes alive. This fixture keeps old copies and has no concurrent garbage collector.</p>
+<p>Metadata has its own recovery requirement: two copies of object bytes do not replicate the database that names them. Preserve the database, receipts and their referenced data together. The <a href="append-only-object-storage-stream-layer.html">stream layer</a> changes how bytes are packed, while keeping this publication boundary intact.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="partition-manager-and-map-table.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Partition manager and map table</div></a>
+          <a class="nav-card" href="append-only-object-storage-stream-layer.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Append-only stream layer</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

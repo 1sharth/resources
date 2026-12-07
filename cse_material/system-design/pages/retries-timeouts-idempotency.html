@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Retries, timeouts, and idempotency — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="retries-timeouts-idempotency" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>02 APIs, services and protocols</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 841 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            <span class="meta-pill" style="border-color:var(--status-ok);color:var(--status-ok)">editorial synthesis</span>
+            
+          </div>
+          <h1>Retries, timeouts, and idempotency</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">reliability</span><span class="tag-chip">retries</span></div>
+        </header>
+
+        <div class="prose">
+          <p>In February 2017, Stripe engineer Brandur Leach documented a failure mode every payments API encounters: a client submits a charge, the server commits it to Postgres, and the TCP connection drops before the <code>200 OK</code> reaches the caller. From the caller&#x27;s seat, a lost request and a lost reply look identical. Retry blindly without deduplication and you double-charge the customer; refuse to retry and transient packet loss drops legitimate revenue.</p>
+<p>Marc Brooker (AWS Principal Engineer, <em>Amazon Builders&#x27; Library</em>: &quot;Timeouts, retries, and backoff with jitter&quot;) pairs this with the complementary hazard at fleet scale: <strong>retries without backoff, jitter, and global budgets amplify a partial brownout into a self-inflicted outage</strong>. Timeouts bound waiting, retries recover transient faults, and idempotency makes replay safe. None of the three substitutes for the others.</p>
+<h2>Timeouts: derive the ceiling from downstream p99.9</h2>
+<p>Threads, sockets, and connection pools are finite resources. Waiting indefinitely on a stalled peer pins those resources until callers upstream collapse too. Yet setting timeouts aggressively short triggers <strong>false timeouts</strong>—canceling requests that were 95% done and immediately converting them into extra retry traffic.</p>
+<p>Brooker&#x27;s rule of thumb in AWS services is to pick an acceptable false-timeout budget (typically <strong>0.1%</strong>) and set the per-attempt timeout near the downstream service&#x27;s <strong>p99.9 latency</strong>, paired with a separate end-to-end <strong>request deadline</strong> propagated across hops. If an operation has a 1,000 ms overall budget and 650 ms has elapsed across queueing and attempt 1, attempt 2 must inherit the remaining 350 ms—not start a fresh 1,000 ms clock.</p>
+<h2>Backoff + Full Jitter breaks retry synchronization</h2>
+<p>Plain exponential backoff (<code>1s, 2s, 4s, 8s...</code>, capped at a ceiling such as 20s) gives a degraded dependency breathing room, but introduces a subtler failure: <strong>synchronized waves</strong>. When 5,000 clients fail against a recovering shard at <code>t = 0</code>, deterministic backoff aligns all 5,000 retries at <code>t = 1s</code>, <code>t = 3s</code>, and <code>t = 7s</code>—hammering the recovering shard in periodic spikes.</p>
+<p>AWS&#x27;s benchmark of backoff variants recommends <strong>Full Jitter</strong>, drawing each sleep uniformly across <code>[0, cap_delay]</code>:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · exponential backoff with full jitter (AWS Builders&#x27; Library)</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="exponential backoff with full jitter (AWS Builders&#x27; Library)" tabindex="0"><code class="language-python">import random
+
+def backoff_with_full_jitter(attempt: int, base_ms: float = 100.0, cap_ms: float = 20_000.0) -&gt; float:
+    exp_ceiling = min(cap_ms, base_ms * (2 ** attempt))
+    return random.uniform(0.0, exp_ceiling)</code></pre>
+</figure>
+<p>Full Jitter spreads retry load smoothly across time while preserving lower average completion latency than fixed backoff.</p>
+<h2>Retry amplification and retry budgets</h2>
+<p>If layer A retries 3 times, layer B retries 3 times, and layer C retries 3 times, a single failing leaf call causes <code>3^3 = 27</code> upstream attempts—a classic <strong>retry storm</strong>. Two production guardrails prevent this:</p>
+<ol><li><strong>Retry at a single layer</strong> (typically closest to the caller that owns the UX or durable job), while internal hops fail fast with explicit retryability headers.</li><li><strong>Enforce a retry budget</strong> (popularized by Google SRE and Finagle/Envoy): track total requests vs. retries in a rolling window and cap retries at <strong>~10% of total traffic</strong> (plus a small baseline allowance for low-QPS periods). Once the budget drains, fail fast rather than fueling a congestive death spiral.</li></ol>
+<h2>Idempotency keys turn network ambiguity into safe replay</h2>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 844.0 586.0" role="img" aria-label="Sequence diagram">
+  <defs>
+    <marker id="retriestimeo-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="retriestimeo-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="532.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Client</text><rect x="42.0" y="532.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="553.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Client</text><line x1="266.0" y1="54.0" x2="266.0" y2="532.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API</text><rect x="198.0" y="532.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="553.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API</text><line x1="422.0" y1="54.0" x2="422.0" y2="532.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Postgres Ledger</text><rect x="354.0" y="532.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="553.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Postgres Ledger</text><line x1="578.0" y1="54.0" x2="578.0" y2="532.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Ledger-</text><rect x="510.0" y="532.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="553.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Ledger-</text><line x1="734.0" y1="54.0" x2="734.0" y2="532.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="666.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API-</text><rect x="666.0" y="532.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="553.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">API-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">POST /charges</text><text x="188.0" y="107.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">(Idempotency-Key: k1)</text><line x1="113.0" y1="116.0" x2="262.0" y2="116.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/><text x="344.0" y="149.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">INSERT INTO idempotency_keys</text><text x="344.0" y="163.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">(key=k1, state=in_flight)</text><line x1="269.0" y1="172.0" x2="418.0" y2="172.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/><text x="344.0" y="205.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit charge + update key</text><text x="344.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">response_snapshot</text><line x1="269.0" y1="228.0" x2="418.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/><rect x="52.0" y="250.0" width="272.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="188.0" y="266.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Reply packet dropped on</text><text x="188.0" y="280.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">network</text><text x="188.0" y="319.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry POST /charges</text><text x="188.0" y="333.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">(Idempotency-Key: k1)</text><line x1="113.0" y1="342.0" x2="262.0" y2="342.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/><text x="344.0" y="375.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">SELECT response_snapshot</text><text x="344.0" y="389.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">WHERE key=k1</text><line x1="269.0" y1="398.0" x2="418.0" y2="398.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/><text x="422.0" y="431.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Found committed snapshot</text><line x1="575.0" y1="440.0" x2="270.0" y2="440.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/><text x="422.0" y="473.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Replay saved 200 OK (no</text><text x="422.0" y="487.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">second charge)</text><line x1="731.0" y1="496.0" x2="114.0" y2="496.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#retriestimeo-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Architectural diagram</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Following Stripe&#x27;s Postgres pattern, an idempotency key (<code>UUIDv4</code> generated once per user intent, not per HTTP attempt) protects mutations through three invariants:</p>
+<ul><li><strong>Payload fingerprint check:</strong> Store a hash of the request parameters alongside the key; reject reuse of the same key with different parameters (<code>422</code>/<code>409</code>) instead of silently returning the old result.</li><li><strong>Atomic recovery points:</strong> Record progress inside the same local ACID transaction as the business mutation, or split external side effects into explicit recovery phases so a crash mid-flight leaves a deterministic resume point.</li><li><strong>Concurrent duplicate lock:</strong> When two identical retries arrive simultaneously before either finishes, return <code>409 Conflict</code> (&quot;request in progress&quot;) rather than executing twice.</li></ul>
+<div class="table-wrap"><table><thead><tr><th>Mechanism</th><th>Primary Failure Prevented</th><th>Key Parameter / Invariant</th><th>Production Source</th></tr></thead><tbody><tr><td>Attempt timeout + deadline</td><td>Hung threads &amp; pool exhaustion</td><td>~p99.9 downstream + propagated remaining budget</td><td>AWS Builders&#x27; Library</td></tr><tr><td>Full Jitter backoff</td><td>Synchronized thundering-herd retry waves</td><td><code>uniform(0, min(cap, base * 2^attempt))</code></td><td>Marc Brooker (AWS)</td></tr><tr><td>Retry budget (~10%)</td><td>Multi-hop <code>3^N</code> retry amplification storms</td><td>Cap retries as a fraction of active traffic</td><td>Google SRE / Envoy</td></tr><tr><td>Idempotency ledger</td><td>Duplicate side effects on lost replies</td><td>Unique <code>(actor, key)</code> + payload hash + saved response</td><td>Brandur Leach (Stripe)</td></tr></tbody></table></div>
+<h2>Useful References</h2>
+<ul><li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/" target="_blank" rel="noopener noreferrer">Marc Brooker — Timeouts, retries, and backoff with jitter (AWS Builders&#x27; Library)</a></li><li><a href="https://brandur.org/idempotency-keys" target="_blank" rel="noopener noreferrer">Brandur Leach — Implementing Stripe-like Idempotency Keys in Postgres</a></li><li><a href="case-stripe-idempotency-keys.html">Case: Stripe&#x27;s idempotency keys</a></li><li><a href="load-shedding.html">Load shedding</a></li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="event-contracts.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Event contracts</div></a>
+          <a class="nav-card" href="batching.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Batching</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

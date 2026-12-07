@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Multi-tenant design — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="multi-tenant-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>14 Reliability and operations</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1141 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Multi-tenant design</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">tenancy</span><span class="tag-chip">isolation</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A multi-tenant service serves several customers on shared infrastructure. A <strong>tenant</strong> is the customer boundary, often a company or workspace. Users within that boundary can still have different permissions.</p>
+<p>Sharing lowers the amount of infrastructure to operate, but it creates two separate problems: keeping customers&#x27; data apart and preventing one customer&#x27;s workload from consuming everyone else&#x27;s capacity.</p>
+<p>We&#x27;ll use the private notes service to:</p>
+<ul><li>Choose what to share and what to separate.</li><li>Follow tenant identity through reads, caches and background jobs.</li><li>Test deliberate ID collisions, then consider resource limits and tenant lifecycle operations.</li></ul>
+<h2>Choose the boundary</h2>
+<p>There is more than one way to host a customer. The boundary can differ between components: shared application workers might use a dedicated database for a large tenant.</p>
+<div class="table-wrap"><table><thead><tr><th>Tenancy model</th><th>What it changes</th></tr></thead><tbody><tr><td>Shared tables with a tenant key</td><td>One schema to migrate; every data path must enforce tenant scope. Indexes and uniqueness constraints must match that scope.</td></tr><tr><td>Separate schemas</td><td>Distinct namespaces within a database. Roles and grants enforce access; migrations must reach every schema. Compute is usually still shared.</td></tr><tr><td>Separate databases</td><td>Independent database administration and potentially separate restore operations. Provisioning, connections and migrations multiply; databases on one server can still contend.</td></tr><tr><td>Separate accounts or clusters</td><td>More infrastructure dedicated to each tenant, reducing shared resource contention and the reach of some failures. Costs, onboarding and fleet management grow.</td></tr></tbody></table></div>
+<p>A separate database does not fix incorrect routing: connecting Amber&#x27;s request to Blue&#x27;s database can still expose Blue&#x27;s data. Pick a boundary that satisfies the product&#x27;s isolation promise, then verify the identity used to enter it.</p>
+<p>Our example uses shared tables. It deliberately gives both customers a note called <code>n1</code>, so losing the tenant key produces an observable mistake.</p>
+<h2>Establish tenant context once</h2>
+<p><a href="security-and-abuse-prevention.html">The security lesson</a> introduced server-owned identities. Ada belongs to Amber, Bo to Blue, and Cy to Amber. Ada owns Amber&#x27;s <code>n1</code> (“red note”); Bo owns Blue&#x27;s <code>n1</code> (“blue note”). Cy owns Amber&#x27;s <code>n2</code> (“green note”).</p>
+<p>Ada cannot read Cy&#x27;s private note just because they share a tenant. The service checks both tenant membership and note ownership.</p>
+<p>The fixture&#x27;s credential map supplies tenant and actor. A request cannot switch tenants by adding a query parameter or body field. In a real product with workspace switching, the server must verify membership in the selected workspace before using it as request context.</p>
+<p>A composite key identifies a record using several fields together. Here, the tenant remains part of that identity beyond the first database lookup:</p>
+<div class="table-wrap"><table><thead><tr><th>Record</th><th>Key and permission check</th></tr></thead><tbody><tr><td>Note</td><td><code>(tenant, note_id)</code>; the caller must own the note.</td></tr><tr><td>Cache, search or object copy</td><td><code>(kind, tenant, note_id)</code>; derived state cannot grant access on its own.</td></tr><tr><td>Operation receipt</td><td><code>(tenant, actor, operation)</code>; current note permission is checked before returning a saved result.</td></tr><tr><td>Queued job</td><td><code>(tenant, actor, operation)</code>; it also stores the note ID, expected version and proposed body.</td></tr></tbody></table></div>
+<p>These key fields cannot be null. Ada and Bo can both call an operation <code>same</code> without sharing its receipt. A globally unique note ID would reduce accidental collisions, but would not replace authorization.</p>
+<p>Shared-table databases can add another enforcement layer. PostgreSQL row-level security applies policies to ordinary reads and writes; enabling it without a policy denies those operations. The application&#x27;s database role matters: owners normally bypass policies, and superusers and <code>BYPASSRLS</code> roles bypass them. Our SQLite fixture uses explicit application checks instead.</p>
+<h2>Carry context into copies and jobs</h2>
+<p>Search first selects candidates within the caller&#x27;s tenant and ownership scope, then checks current source permission. Cache and object reads check permission before looking up a copy, and compare its owner, version and body with current source state.</p>
+<p>Those source reads make this an isolation demonstration, not a cache-performance demonstration. Avoiding them would require another way to keep content and permissions current. A warm cache is not evidence that a revoked caller still has access.</p>
+<p>Background work needs the same care. The worker uses the tenant and actor saved with the job, then rechecks current account and note permission. Authorization at enqueue time does not authorize the job forever.</p>
+<p>The diagram shows logical responsibilities inside the local program. The permission check and update execute in one transaction; these are not separate deployed services.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 342.0 487.9" role="img" aria-label="Tenant context through a queued update">
+  <defs>
+    <marker id="multitenantd-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="multitenantd-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M189.0 66.4 L189.0 76.9 L189.0 89.4 L189.0 101.4 L189.0 112.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#multitenantd-m-1-solid)"/><path d="M189.0 179.3 L189.0 190.4 L189.0 202.9 L189.0 214.3 L189.0 225.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#multitenantd-m-1-solid)"/><path d="M189.0 276.4 L189.0 287.0 L189.0 299.6 L189.0 311.3 L189.0 322.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#multitenantd-m-1-solid)"/><path d="M167.3 374.4 L156.7 386.4 L143.7 401.0 L132.3 413.9 L124.7 422.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#multitenantd-m-1-solid)"/><rect x="116.0" y="392.5" width="55.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="143.7" y="404.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Allowed</text><path d="M210.9 374.4 L223.7 388.7 L239.8 406.6 L252.6 421.0 L260.1 429.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#multitenantd-m-1-solid)"/><rect x="215.3" y="398.1" width="49.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="239.8" y="410.1" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Denied</text><rect x="123.2" y="16.0" width="131.6" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="189.0" y="37.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">API</text><text x="189.0" y="52.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Tenant + actor</text><rect x="115.8" y="113.0" width="146.4" height="66.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="189.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Job</text><text x="189.0" y="150.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Tenant + actor +</text><text x="189.0" y="165.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">operation</text><rect x="108.4" y="226.0" width="161.2" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="189.0" y="247.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Worker</text><text x="189.0" y="262.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Read saved context</text><polygon points="189.0,323.0 270.5,349.0 189.0,375.0 107.5,349.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="189.0" y="353.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Current access?</text><rect x="16.0" y="421.9" width="176.0" height="50.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="104.0" y="443.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Update tenant&#x27;s note</text><text x="104.0" y="458.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Save scoped receipt</text><rect x="224.0" y="428.9" width="102.0" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="275.0" y="450.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Cancel job</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Tenant context through a queued update</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<h2>Test collisions, not just success codes</h2>
+<p>Keep <a href="https://fanout.sh/course-assets/system-design/m28-core.py" target="_blank" rel="noopener noreferrer">the fixture core</a> and <a href="https://fanout.sh/course-assets/system-design/m28-lab.py" target="_blank" rel="noopener noreferrer">runner</a> together. This run reads both <code>n1</code> records, searches each tenant and attempts a tenant override. Both callers then submit the same operation name and job name.</p>
+<p>The worker writes “amber job” to Amber&#x27;s note and “blue job” to Blue&#x27;s. Projection refreshes the copies. Finally, revoking Ada makes her warm cache refuse access while Bo can still read. These are authored inputs, freshly checked on September 18, 2026.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m28-lab.py tenancy tenancy-measurement.json</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">colliding_ids [&quot;red note&quot;,&quot;blue note&quot;]
+tenant_override 404
+cache_before [&quot;red note&quot;,&quot;blue note&quot;]
+scoped_search [[&quot;amber:n1&quot;],[&quot;blue:n1&quot;]]
+same_operation [201,201]
+jobs [202,202]
+worker [[&quot;amber&quot;,&quot;job&quot;,&quot;done&quot;],[&quot;blue&quot;,&quot;job&quot;,&quot;done&quot;]]
+cache_after [&quot;amber job&quot;,&quot;blue job&quot;]
+objects [&quot;amber job&quot;,&quot;blue job&quot;]
+other_owner 404
+revoked_cache 403
+other_tenant 200
+scoped_rows {&quot;cache&quot;:3,&quot;jobs&quot;:2,&quot;notes&quot;:3,&quot;receipts&quot;:4}</code></pre>
+</figure>
+<p>The three note and cache rows include Cy&#x27;s untouched note. Four receipts represent two direct updates and two worker updates. Both completed jobs retain their identity but clear their body payloads. Revocation stops access; it does not itself run the full deletion worker.</p>
+<p>Check the returned bodies, not only the status codes. A worker reporting success would hide a tenant mix-up if the test never inspected which record changed. Also test revocation after enqueue but before execution: the pending job must not restore the caller&#x27;s lost permission.</p>
+<h2>Keep shared capacity usable</h2>
+<p>Correctly separated data can still suffer from a noisy neighbor: one customer&#x27;s export occupies all the workers while another customer&#x27;s small update waits.</p>
+<p>Limit the scarce resource. Request-rate limits help at admission, while per-tenant concurrent-job limits and fair scheduling protect workers. A long export may also need bounded batches so it cannot hold a database connection indefinitely. Choose limits from the workload; the three-note fixture measures none of them.</p>
+<p>For cost attribution, record usage such as stored bytes, query work or worker time under tenant context. Keep detailed tenant records in a controlled usage store. Adding every tenant ID to every time-series metric can multiply series beyond what the monitoring system can retain.</p>
+<p>Audit records need tenant, actor, action, target and outcome so an investigation can reconstruct who did what. Scope access to those records too; avoid copying note bodies or credentials into them.</p>
+<h2>Plan for a tenant to leave</h2>
+<p>Export, deletion and restore must find the same tenant across tables, search, caches, objects and pending jobs. Keep that inventory as the schema grows. A database filter alone cannot prove that an old object or queued payload has gone.</p>
+<p>Shared backups complicate a single-tenant restore. One approach is to restore the backup into an isolated environment, extract the tenant&#x27;s records, reconcile current deletion and permission state, then import them through a controlled process. Restoring the whole shared database in place would also rewind other customers.</p>
+<p>Per-tenant encryption keys can separate key management and revocation. They do not replace access checks, and retiring one key does not remove plaintext exports or copies encrypted with other keys. Account for those paths before promising deletion.</p>
+<p>Try tracing Amber&#x27;s export from request to download: which identity selects the rows, owns the queued job, names the output object and authorizes retrieval? That trace should remain unambiguous even when Blue uses the same local IDs.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="sliding-window-rate-limiter.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Sliding window rate limiter</div></a>
+          <a class="nav-card" href="url-shortener-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a URL shortener, one machine</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

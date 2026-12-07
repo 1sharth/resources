@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BM25 production ranking — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="bm25-production-ranking" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>09 Search and retrieval</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1241 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/tiny-search-engine.html" style="text-decoration:none">Build: Tiny Search Engine ↗</a>
+          </div>
+          <h1>BM25 production ranking</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">search</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A document can repeat the same query word many times without becoming proportionally more useful. Another document may mention the word once inside a much longer discussion. We need separate controls for those effects, so that changing repetition does not silently substitute for deciding how document length should affect a match.</p>
+<p>We&#x27;ll separate repetition from length, reproduce a score, and use that breakdown to decide what to tune.</p>
+<h2>Repetition and length</h2>
+<p><a href="tf-idf-relevance-scoring.html">The TF-IDF lesson</a> used logarithmic term frequency and the magnitude of a complete weighted vector. BM25 takes another approach: each matched term contributes a score whose growth slows with repetition, and whose denominator also depends on document length relative to the corpus average. The replay calculates this ranking formula. A search service still needs the source, query and permission boundaries established earlier.</p>
+<p>Slowing toward a limit is called saturation. Here, the term-frequency factor approaches a finite value as occurrences grow while document length is held fixed. That qualification matters: inserting repeated words into actual text usually changes both the occurrence count and the length. A formula probe and an edited document answer different questions.</p>
+<p>We retain the same tokenizer and immutable corpus, including the word <code>a</code>. Document length means the number of retained tokens, rather than bytes or characters. The corpus contains fifty tokens across eight documents, giving an average length of 6.25 by division. We use body text only; titles, boosts, phrases and field-specific weights remain outside the score.</p>
+<h2>The precise variant</h2>
+<p>BM25 has implementation variants. We choose Lucene&#x27;s positive IDF expression and the explicit term-frequency factor below. This documents our arithmetic without claiming bit-for-bit agreement with Lucene&#x27;s stored field norms or complete query execution.</p>
+<p>There are two fixture parameters. <code>k1</code>, chosen as 1.2, controls term-frequency saturation; <code>b</code>, chosen as 0.75, controls the contribution of relative document length. These are also Lucene 10.3.1 defaults, but we have not tuned them for this corpus or established that defaults suit another product.</p>
+<p>In the formula, <code>N</code> is the number of corpus documents, <code>df</code> counts documents containing the term, <code>tf</code> counts its occurrences in this document, and <code>dl</code> is this document&#x27;s token length. <code>avgdl</code> is the corpus average length. We sum each distinct known query term once; repeated query words do not add another contribution.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · The chosen BM25 contract</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="The chosen BM25 contract" tabindex="0"><code class="language-text">idf(term)    = ln(1 + (N - df(term) + 0.5) / (df(term) + 0.5))
+length_part  = 1 - b + b * dl / avgdl
+factor(term) = tf * (k1 + 1) / (tf + k1 * length_part)
+score(q, d)  = sum(idf(term) * factor(term) for distinct matching query terms)</code></pre>
+</figure>
+<p>An absent term contributes zero. Empty input or input with only unknown terms produces no scored documents. We sort on full-precision score descending and then identifier ascending; rounding affects display only. These are the same deterministic tie and empty-answer rules that future shard merging will need to preserve.</p>
+<h2>Scores from the shared corpus</h2>
+<p>For <code>cache index</code>, each matching document contains one query term once. Both query terms have the same document frequency, so document length determines the factor difference in this particular query. The replay prints every nonzero per-term input and contribution. Its omitted query term has TF zero and contributes zero to that document.</p>
+<p>The final three rows are separate scoring probes, not added corpus documents: <code>p1</code> is <code>cache</code>, <code>p2</code> is <code>cache cache</code>, and <code>p3</code> is the original <code>d1</code> sentence. They use the frozen eight-document statistics. Keeping those statistics fixed isolates the effect of their chosen text changes without secretly recomputing IDF.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m16-search.py" target="_blank" rel="noopener noreferrer">Python replay</a> reads the adjacent <a href="https://fanout.sh/course-assets/system-design/m16-corpus.json" target="_blank" rel="noopener noreferrer">corpus file</a>. It recomputes the TF-IDF order with the preceding lesson&#x27;s formula on the same query and documents.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 public/course-assets/system-design/m16-search.py bm25</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">N=8 tokens=50 avgdl=6.25 k1=1.2 b=0.75; query=cache index
+d8: length=5 term=index tf=1 df=2 idf=1.280934 factor=1.089109 score=1.395076
+d1: length=6 term=cache tf=1 df=2 idf=1.280934 factor=1.016636 score=1.302243
+d4: length=6 term=cache tf=1 df=2 idf=1.280934 factor=1.016636 score=1.302243
+d5: length=6 term=index tf=1 df=2 idf=1.280934 factor=1.016636 score=1.302243
+repeat query unchanged: True
+TF-IDF order: d1 d5 d8 d4
+BM25 order: d8 d1 d4 d5
+probe p1: tf=1 length=1 score=1.951561
+probe p2: tf=2 length=2 score=2.177786
+probe p3: tf=1 length=6 score=1.302243
+unknown/empty: (empty) (empty)</code></pre>
+</figure>
+<p><code>d8</code> contains five tokens while the other matches contain six, which explains its higher score under equal matched TF and IDF. The three six-token matches tie. TF-IDF orders them differently because it normalizes by all weighted coordinates, including the non-query terms. That rank change is an observation about formulas, not evidence that one answer better serves a reader.</p>
+<p>The probe pair <code>p1</code> and <code>p2</code> increases both TF and length, and the second score rises by less than a doubling. Comparing <code>p1</code> with <code>p3</code> keeps the query occurrence count fixed while adding other words; the longer text receives a smaller factor. These are measured arithmetic consequences under frozen statistics, not a claim about spam detection or writing quality.</p>
+<h2>Parameter and query decisions</h2>
+<p>We deduplicate query terms because typing <code>cache cache index</code> is not intended to double the importance of <code>cache</code> in this exercise. A product with weighted query syntax could deliberately express that preference, but it should expose the weight as a contract and evaluate it. Silently mixing deduplication in one path with query TF in another makes score explanations disagree.</p>
+<p>For a document of average length, the term factor simplifies to <code>tf * 2.2 / (tf + 1.2)</code>. Holding that length fixed gives factors of 1.000, 1.375 and 1.774 at one, two and five occurrences. The increases shrink; the formula&#x27;s limiting value is 2.2. This isolates TF by replacing other tokens rather than making the document longer.</p>
+<p>The curve holds <code>dl = avgdl = 20</code> and omits IDF. A larger <code>k1</code> keeps giving appreciable credit to later occurrences. Both curves count the same words under different parameter choices.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 680 240" role="img" aria-label="BM25 term frequency saturation curves for k1=1.2 and k1=5.0">
+  <defs>
+    <marker id="bm25-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="bm25-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="bm25-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <line x1="64" y1="188.0" x2="624" y2="188.0" stroke="var(--border-structural)" stroke-width="0.7" stroke-dasharray="2 3"/>
+  <text x="56" y="192.0" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">0</text>
+  <line x1="64" y1="156.5" x2="624" y2="156.5" stroke="var(--border-structural)" stroke-width="0.7" stroke-dasharray="2 3"/>
+  <text x="56" y="160.5" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">1</text>
+  <line x1="64" y1="124.9" x2="624" y2="124.9" stroke="var(--border-structural)" stroke-width="0.7" stroke-dasharray="2 3"/>
+  <text x="56" y="128.9" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">2</text>
+  <line x1="64" y1="93.4" x2="624" y2="93.4" stroke="var(--border-structural)" stroke-width="0.7" stroke-dasharray="2 3"/>
+  <text x="56" y="97.4" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">3</text>
+  <line x1="64" y1="61.8" x2="624" y2="61.8" stroke="var(--border-structural)" stroke-width="0.7" stroke-dasharray="2 3"/>
+  <text x="56" y="65.8" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">4</text>
+  <line x1="64" y1="30.3" x2="624" y2="30.3" stroke="var(--border-structural)" stroke-width="0.7" stroke-dasharray="2 3"/>
+  <text x="56" y="34.3" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">5</text>
+  <text x="64.0" y="204" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">0</text>
+  <text x="204.0" y="204" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">5</text>
+  <text x="344.0" y="204" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">10</text>
+  <text x="484.0" y="204" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">15</text>
+  <text x="624.0" y="204" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">20</text>
+  <line x1="64" y1="24" x2="64" y2="188" stroke="var(--border-strong)" stroke-width="1"/>
+  <line x1="64" y1="188" x2="624" y2="188" stroke="var(--border-strong)" stroke-width="1"/>
+  <polyline fill="none" stroke="var(--accent)" stroke-width="2" points="64.0,188.0 92.0,156.5 120.0,133.9 148.0,117.0 176.0,103.9 204.0,93.4 232.0,84.8 260.0,77.6 288.0,71.6 316.0,66.4 344.0,61.8 372.0,57.9 400.0,54.4 428.0,51.3 456.0,48.6 484.0,46.1 512.0,43.8 540.0,41.8 568.0,39.9 596.0,38.2 624.0,36.6"/>
+  <polyline fill="none" stroke="var(--text-primary)" stroke-width="2" stroke-dasharray="5 3" points="64.0,188.0 92.0,156.5 120.0,144.6 148.0,138.4 176.0,134.6 204.0,132.0 232.0,130.2 260.0,128.8 288.0,127.7 316.0,126.8 344.0,126.0 372.0,125.4 400.0,124.9 428.0,124.5 456.0,124.1 484.0,123.8 512.0,123.5 540.0,123.2 568.0,123.0 596.0,122.7 624.0,122.5"/>
+  <text x="616" y="48" text-anchor="end" fill="var(--accent)" font-family="var(--font-mono)" font-size="11">k1 = 5.0 (slow saturation)</text>
+  <text x="616" y="136" text-anchor="end" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">k1 = 1.2 (rapid saturation)</text>
+  <text x="344.0" y="224" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Term frequency (tf) in 20-token document</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>BM25 term-frequency saturation curves (k1 = 1.2 vs k1 = 5.0)</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Setting <code>k1</code> to zero makes each present term contribute only its IDF in this variant. Larger positive values let repeated occurrences matter for longer before leveling off. That is a tuning choice, not a spam filter.</p>
+<p>Setting <code>b</code> to zero would remove the relative-length adjustment. Increasing it toward one gives relative length more influence. Neither option answers whether a long manual or a short reference card should win for a particular need. Keep the chosen value while building an evaluation set; change it in a controlled comparison that holds judgments and retrieval policy fixed.</p>
+<p>For uniformly sized fields there may be little length variation to correct. For mixed reference cards and long manuals, check which judged answers length normalization moves. A document category alone is not evidence for raising or lowering <code>b</code>.</p>
+<h2>Explain a surprising result</h2>
+<p>Start with one query and two documents whose order seems wrong. Compare their analyzed terms, matched frequencies, document lengths, corpus statistics and boosts. The replay&#x27;s per-term rows make that comparison visible for <code>d8</code> and <code>d1</code>.</p>
+<p>In Elasticsearch, <code>POST /&lt;index&gt;/_explain/&lt;id&gt;</code> with a query body explains why a particular document matches or does not match. Its explanation tree exposes term frequency, IDF, length inputs and query boosts. Use the same query and routing as the search you are investigating. This is a diagnostic API to run against your own index; our Python replay does not call it.</p>
+<p>If the expected term never reached the index, changing <code>k1</code> cannot restore it. If all inputs are correct but the ordering is unhelpful, compare parameter choices against judged queries. Field boosts, phrase evidence, freshness or a later reranker may answer needs that lexical frequency alone misses. Permissions remain eligibility rules, never a soft score adjustment.</p>
+<p>For distributed retrieval, use a stated statistics boundary. Splitting this corpus and calculating each shard&#x27;s own document frequency changes the input to IDF. Locally sorted results may then use different meanings of the same number. <a href="search-index-sharding.html">Index sharding</a> measures that disagreement and compares ways to obtain a consistent ordering.</p>
+<p>Use this BM25 variant as an explainable baseline. It provides bounded repetition influence and an explicit length denominator, while leaving permission checks, fresh indexing and response limits to their owners. <a href="search-evaluation-metrics.html">Search evaluation</a> decides whether its ordering improves the chosen judged queries.</p>
+<p>Before spending more time adjusting scores, check what reaches the scorer. <a href="stop-words-and-champion-lists.html">The stop-word lesson</a> removes terms and caps candidate lists, then shows a document that even the correct scoring formula can no longer recover.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="tf-idf-relevance-scoring.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">TF-IDF relevance scoring</div></a>
+          <a class="nav-card" href="stop-words-and-champion-lists.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Stop words and champion lists</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

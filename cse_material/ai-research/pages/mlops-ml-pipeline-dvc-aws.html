@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ML Pipeline with DVC &amp; AWS S3 — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="mlops-ml-pipeline-dvc-aws" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>MLOps</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 11</span>
+            <span class="meta-pill">~3 min read · 670 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>ML Pipeline with DVC &amp; AWS S3</h1>
+        </header>
+
+        <div class="prose">
+          <p>A small spam classifier has three steps: normalize training text, learn a word rule, then evaluate it. You can run three Python scripts by hand. But when one input changes, which scripts need to run again?</p>
+<p>A <strong>pipeline</strong> makes that relationship explicit. DVC records each stage&#x27;s command, dependencies and outputs, then uses those declarations to decide what is out of date.</p>
+<h2>Make the files tell the story</h2>
+<p>Use a fresh directory with Python and DVC installed. The following tiny classifier is for inspecting pipeline behavior, not for filtering real mail.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="bash snippet" tabindex="0"><code class="language-bash">mkdir dvc-pipeline-practice
+cd dvc-pipeline-practice
+git init -b main
+dvc init</code></pre>
+</figure>
+<p>Save these training examples as <code>raw.json</code>:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="json snippet" tabindex="0"><code class="language-json">[
+  {&quot;text&quot;: &quot;Win a prize&quot;, &quot;spam&quot;: true},
+  {&quot;text&quot;: &quot;claim prize&quot;, &quot;spam&quot;: true},
+  {&quot;text&quot;: &quot;project meeting&quot;, &quot;spam&quot;: false}
+]</code></pre>
+</figure>
+<p>Save separate evaluation examples as <code>test.json</code>:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="json snippet" tabindex="0"><code class="language-json">[
+  {&quot;text&quot;: &quot;prize today&quot;, &quot;spam&quot;: true},
+  {&quot;text&quot;: &quot;project review&quot;, &quot;spam&quot;: false},
+  {&quot;text&quot;: &quot;win the project&quot;, &quot;spam&quot;: false}
+]</code></pre>
+</figure>
+<p>The preparation script, <code>prepare.py</code>, turns each text into lowercase tokens while preserving its label:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import json
+from pathlib import Path
+
+rows = json.loads(Path(&quot;raw.json&quot;).read_text())
+prepared = [{&quot;tokens&quot;: row[&quot;text&quot;].lower().split(), &quot;spam&quot;: row[&quot;spam&quot;]}
+            for row in rows]
+Path(&quot;train.json&quot;).write_text(json.dumps(prepared, indent=2))</code></pre>
+</figure>
+<p>The fitting script, <code>fit.py</code>, remembers words seen in spam but not in non-spam training examples. That learned set is our model:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import json
+from pathlib import Path
+
+rows = json.loads(Path(&quot;train.json&quot;).read_text())
+positive, negative = set(), set()
+for row in rows:
+    words = positive if row[&quot;spam&quot;] else negative
+    words.update(row[&quot;tokens&quot;])
+model = {&quot;spam_words&quot;: sorted(positive - negative)}
+Path(&quot;model.json&quot;).write_text(json.dumps(model, indent=2))</code></pre>
+</figure>
+<p>Finally, <code>evaluate.py</code> predicts spam when any learned spam word occurs and writes the fraction of correct test predictions:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import json
+from pathlib import Path
+
+words = set(json.loads(Path(&quot;model.json&quot;).read_text())[&quot;spam_words&quot;])
+rows = json.loads(Path(&quot;test.json&quot;).read_text())
+predictions = [bool(words.intersection(row[&quot;text&quot;].lower().split())) for row in rows]
+correct = sum(prediction == row[&quot;spam&quot;] for prediction, row in zip(predictions, rows))
+metrics = {&quot;accuracy&quot;: correct / len(rows), &quot;examples&quot;: len(rows)}
+Path(&quot;metrics.json&quot;).write_text(json.dumps(metrics, indent=2))
+print(metrics)</code></pre>
+</figure>
+<p>The rule misclassifies “win the project.” A word seen in spam can appear in an ordinary message. This visible error will stay in the evaluation; pipeline automation should not hide it.</p>
+<h2>Declare what each command reads and writes</h2>
+<p>Run these commands from the directory containing the five files:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="bash snippet" tabindex="0"><code class="language-bash">dvc stage add -n prepare -d prepare.py -d raw.json -o train.json python prepare.py
+dvc stage add -n fit -d fit.py -d train.json -o model.json python fit.py
+dvc stage add -n evaluate -d evaluate.py -d model.json -d test.json -M metrics.json python evaluate.py
+dvc repro
+dvc dag</code></pre>
+</figure>
+<p><code>-d</code> declares a dependency, <code>-o</code> a cached output, and <code>-M</code> a metric file kept outside the DVC data cache. Stage definitions go into <code>dvc.yaml</code>; <code>dvc.lock</code> records the dependency/output state of the reproduced pipeline.</p>
+<div class="table-wrap"><table><thead><tr><th>Stage</th><th>Declared inputs</th><th>Output</th></tr></thead><tbody><tr><td><code>prepare</code></td><td><code>prepare.py</code>, <code>raw.json</code></td><td><code>train.json</code></td></tr><tr><td><code>fit</code></td><td><code>fit.py</code>, <code>train.json</code></td><td><code>model.json</code></td></tr><tr><td><code>evaluate</code></td><td><code>evaluate.py</code>, <code>model.json</code>, <code>test.json</code></td><td><code>metrics.json</code></td></tr></tbody></table></div>
+<p>The first reproduction creates the outputs and reports accuracy 2/3. A second unchanged <code>dvc repro</code> skips the work. DVC compares declared inputs and output state; it does not discover every file or environment setting a script might secretly use.</p>
+<p>Add only a comment to <code>prepare.py</code>, then run <code>dvc repro</code> again. The script is a declared dependency, so preparation is out of date. Must fitting and evaluation also run?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">Not necessarily. In this example, preparation writes exactly the same train.json bytes, so fitting still has unchanged inputs and can be skipped; evaluation can be skipped too. A changed upstream script does not imply changed downstream data. Inspect DVC&#x27;s output rather than assuming every later stage reran.</p></details>
+<p>Keep the scripts, small input fixtures, <code>dvc.yaml</code>, <code>dvc.lock</code>, metric file and DVC configuration under Git. Large real inputs can themselves be tracked by DVC. The fitted model and preprocessing output are cached data artifacts, rather than files to add directly to Git.</p>
+<h2>Where S3 fits</h2>
+<p>The pipeline runs on your machine or runner. <strong>Amazon S3</strong> stores objects; it does not run these Python stages.</p>
+<p>A local remote lets you practice the storage step without a cloud account:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="bash snippet" tabindex="0"><code class="language-bash">mkdir ../dvc-pipeline-store
+dvc remote add -d backup ../dvc-pipeline-store
+dvc push</code></pre>
+</figure>
+<p>For an existing S3 bucket, the remote URL would instead look like <code>s3://YOUR_BUCKET/dvc-store</code>. DVC&#x27;s <a href="https://doc.dvc.org/user-guide/data-management/remote-storage/amazon-s3" target="_blank" rel="noopener noreferrer">S3 storage guide</a> explains the S3 backend and authentication. Use appropriate role or temporary credentials supplied by your environment, with access to the required bucket/prefix; credentials do not belong in committed pipeline files.</p>
+<p><strong>Inspect one dependency:</strong> <a href="https://doc.dvc.org/command-reference/repro" target="_blank" rel="noopener noreferrer">DVC&#x27;s repro reference</a> explains stage selection and caching. Try this in the practice directory:</p>
+<ol><li>Back up the configuration with <code>cp dvc.yaml dvc.yaml.backup</code>.</li><li>In <code>dvc.yaml</code>, find <code>stages → prepare → deps</code> and remove only its <code>prepare.py</code> entry. Keep the script file and the <code>python prepare.py</code> command.</li><li>Run <code>dvc repro</code> once after changing the declaration. Then add another comment to <code>prepare.py</code> and run <code>dvc repro</code> again.</li></ol>
+<p>The second run can skip preparation: the edited script is no longer a declared dependency. DVC still runs the command when needed, but it does not infer that the command&#x27;s script should be tracked. Restore the configuration with <code>mv dvc.yaml.backup dvc.yaml</code> and run <code>dvc repro</code> to restore its recorded state.</p>
+<h2>Key notes</h2>
+<ul><li>A DVC stage declares a command, dependencies and outputs; include the script itself as a dependency.</li><li>dvc repro runs out-of-date stages or reuses available cached results based on declared state.</li><li>Unchanged downstream input can let later stages skip even after an upstream script reruns.</li><li>dvc.yaml defines the pipeline; dvc.lock records reproduced dependency/output state.</li><li>S3 stores data and model objects; it does not execute the training pipeline. Keep credentials outside committed configuration.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="mlops-data-versioning-dvc.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Data Versioning with DVC</div></a>
+          <a class="nav-card" href="mlops-mlflow-experiment-tracking.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">MLflow | Experiment Tracking</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

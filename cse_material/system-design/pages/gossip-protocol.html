@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gossip protocol — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="gossip-protocol" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>06 Distributed coordination</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 724 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/gossip-protocol.html" style="text-decoration:none">Build: Gossip Protocol ↗</a>
+          </div>
+          <h1>Gossip protocol</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">coordination</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Gossip spreads information through repeated exchanges between peers. A node tells a few others what it knows; they carry that information into later exchanges. The original sender does not have to reach the whole group itself.</p>
+<p>We&#x27;ll follow a small push-pull implementation, see how conflicting records merge, and reconnect an isolated peer. Then we&#x27;ll separate spreading membership information from deciding that a node has failed.</p>
+<h2>What peers exchange</h2>
+<p>Gossip can distribute membership, failure-detector observations, cache or routing metadata, and peer addresses. Related anti-entropy protocols compare replicas to repair differences that earlier delivery missed. These jobs tolerate some temporary disagreement; they do not all use the same record format or merge rule.</p>
+<p>An exchange can work in three directions:</p>
+<div class="table-wrap"><table><thead><tr><th>Mode</th><th>What the initiating node does</th></tr></thead><tbody><tr><td>Push</td><td>Sends information it already has</td></tr><tr><td>Pull</td><td>Asks the peer for information</td></tr><tr><td>Push-pull</td><td>Exchanges information in both directions</td></tr></tbody></table></div>
+<p>The number of peers contacted in an iteration is <em>fanout</em>. More contacts create more opportunities to spread an update, at a communication cost. The interval, peer selection and bytes per exchange matter too. Sending the entire growing state to two peers is not constant bandwidth merely because two is fixed.</p>
+<p>Our Code example uses this push-pull loop:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">each iteration:
+  select a few peers
+  for each peer:
+    peer merges a copy of our records
+    we merge a copy of the peer&#x27;s resulting records</code></pre>
+</figure>
+<p>The copied list is an in-memory snapshot. Production protocols can instead exchange compact summaries or recent updates, with occasional fuller reconciliation. Serf, used by Consul for membership, combines UDP gossip with less frequent full-state exchanges over TCP.</p>
+<h2>Agreeing on a record</h2>
+<p>Delivery can repeat or arrive in a different order. Our implementation keeps the largest record under this ordering:</p>
+<ol><li>Higher per-key version wins.</li><li>At equal versions, the lexically greater origin ID wins.</li><li>If both tie, the greater string value wins.</li></ol>
+<p>For example, A&#x27;s <code>(flag=on, version=1, origin=A)</code> loses to B&#x27;s <code>(flag=off, version=1, origin=B)</code>. Both nodes make the same choice, whichever record arrives first. A duplicate makes no change.</p>
+<p>The counter advances from the local version the writer knows. It is neither a wall-clock timestamp nor a global revision. Equal versions can represent separate concurrent writes; the origin tie-break chooses one without proving it is the latest real-world observation.</p>
+<p>This rule is useful for inspecting convergence, but it discards a value. Don&#x27;t reuse it for balances or collaborative edits that must preserve both updates. Define what merging means for the actual data.</p>
+<h2>Reconnect an isolated peer</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m11-gossip-replay.mjs" target="_blank" rel="noopener noreferrer">gossip replay</a> contains the same <code>GossipNode</code> and <code>GossipNetwork</code> classes as the Code view. Its harness chooses explicit peer pairs so we can inspect every exchange. C initially receives nothing.</p>
+<p>The first exchange pushes A&#x27;s record to B, where it loses, then pulls B&#x27;s record back to A. Later, allowing B to contact C brings C up to date. This diagram shows those two exchanges; the replay also tries a duplicate between them.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 844.0 550.0" role="img" aria-label="Gossip reaches an isolated peer">
+  <defs>
+    <marker id="gossipprotoc-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="gossipprotoc-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="496.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A</text><rect x="42.0" y="496.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="517.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A</text><line x1="266.0" y1="54.0" x2="266.0" y2="496.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">B</text><rect x="198.0" y="496.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="517.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">B</text><line x1="422.0" y1="54.0" x2="422.0" y2="496.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C</text><rect x="354.0" y="496.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="517.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C</text><line x1="578.0" y1="54.0" x2="578.0" y2="496.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">B-</text><rect x="510.0" y="496.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="517.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">B-</text><line x1="734.0" y1="54.0" x2="734.0" y2="496.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="666.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C-</text><rect x="666.0" y="496.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="734.0" y="517.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">C-</text><rect x="52.0" y="82.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="117.0" y="98.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">on/v1/A</text><rect x="208.0" y="126.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="142.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">off/v1/B</text><rect x="364.0" y="170.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="429.0" y="186.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Empty</text><text x="188.0" y="225.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Push on/v1/A</text><text x="188.0" y="239.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">B keeps its record</text><line x1="113.0" y1="248.0" x2="262.0" y2="248.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#gossipprotoc-m-1-solid)"/><text x="344.0" y="281.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Pull off/v1/B</text><text x="344.0" y="295.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">A adopts it</text><line x1="575.0" y1="304.0" x2="114.0" y2="304.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#gossipprotoc-m-1-solid)"/><rect x="208.0" y="326.0" width="272.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="344.0" y="342.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Reconnect C</text><text x="344.0" y="381.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Push off/v1/B</text><text x="344.0" y="395.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">C adopts it</text><line x1="269.0" y1="404.0" x2="418.0" y2="404.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#gossipprotoc-m-1-solid)"/><text x="500.0" y="437.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Pull off/v1/B</text><text x="500.0" y="451.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">No change at B</text><line x1="731.0" y1="460.0" x2="270.0" y2="460.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#gossipprotoc-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Gossip reaches an isolated peer</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Run the download with Node. <code>accepted</code> counts newly adopted records across both directions. All calls are synchronous and in memory; isolation means the harness omits exchanges, not that it runs a real network partition.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">node m11-gossip-replay.mjs</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">initial A:flag=on (v1, A) | B:flag=off (v1, B) | C:empty
+A-B accepted=1; A:flag=off (v1, B) | B:flag=off (v1, B) | C:empty
+duplicate B-A accepted=0; C isolated=true
+heal B-C accepted=1; converged=true
+A update; A:flag=on (v2, A) | B:flag=off (v1, B) | C:flag=off (v1, B)
+C-A then A-B; A:flag=on (v2, A) | B:flag=on (v2, A) | C:flag=on (v2, A)
+converged=true</code></pre>
+</figure>
+<p>After healing, A writes version two. C/A and A/B exchanges spread it. The Code view&#x27;s seeded demo chooses peers instead; its nodes run sequentially within each displayed round, so an update can travel several hops in that round. Neither demo measures network latency or a convergence probability.</p>
+<p>Convergence needs a merge rule that settles consistently and enough successful exchanges to carry the retained updates to everyone. For a fixed final state, updates must also stop. Leave C isolated forever and it remains stale forever.</p>
+<h2>Membership needs more than a merge</h2>
+<p>A new node needs an initial contact address before peer exchange can help it discover others. Later, an unanswered probe can mean a dead peer, a slow peer, a broken path, or an overloaded observer.</p>
+<p>SWIM separates probing from spreading membership changes. Its refined protocol tries indirect probes through other peers, then spreads a suspicion and allows time to refute it before declaring failure. This reduces false detections; it cannot eliminate them.</p>
+<p>Removal also needs a protocol. Simply deleting a local record can let another peer restore the old copy. A versioned deletion marker, often called a tombstone, carries the removal; discarding that marker too soon can let an old record return. Our fixture implements neither deletion nor restart recovery.</p>
+<p>Finally, decide what stale information permits. A reachability report may help route a request to a replaceable worker. It does not authorize taking over that worker&#x27;s exclusive writes. <a href="metadata-service-and-node-discovery.html">Metadata and discovery</a> makes that assignment and routing contract explicit.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="circuit-breakers-and-timeouts.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Circuit breakers and timeouts</div></a>
+          <a class="nav-card" href="metadata-service-and-node-discovery.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Metadata service and node discovery</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

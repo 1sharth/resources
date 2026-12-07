@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Follow KV Allocation &amp; Block Management — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="27-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>27 Read an Inference Engine</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~5 min read · 1029 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">27.04</span>
+          </div>
+          <h1>Follow KV Allocation &amp; Block Management</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Two requests share a cached prefix, and one finishes. Freeing every block in its table would destroy state still referenced by the other request. Correct recovery depends on ownership counts and cache eligibility, not simply on whether one request has ended.</p><p class="ie-markdown-paragraph">Trace prefix lookup, allocation and release through the pinned KV manager and block pool. Keep three notions separate: a request's logical blocks, physical blocks with live references, and unreferenced blocks that may still hold reusable cached contents. Your artifact should explain when a block becomes reusable or evictable.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Prefix lookup boundary</h2><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">get_computed_blocks</code> looks for reusable full blocks under the selected cache configuration. The inspected path skips prefix caching when it is disabled or when prompt log probabilities are requested. A cache-compatible prompt does not force every request mode to use the hit.</p><p class="ie-markdown-paragraph">The lookup caps a potential hit below the full prompt length so the final prompt position can be recomputed to obtain logits. Full-block alignment can cause an entire block to be recomputed. This is a concrete example of why a token-count estimate must follow the engine's boundary rather than just the text prefix.</p><p class="ie-markdown-paragraph">The arithmetic below assumes matching resident full blocks, block size four and no other cache exclusion. Before running it, compare an eight-position prompt with a nine-position prompt. The second half is a constructed ownership ledger, not an instance of the real block pool.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>cache_boundaries.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># cache_boundaries.py: constructed full-block prefix and reference counts</span>
+block_size = <span class="ie-syntax-number">4</span>
+<span class="ie-syntax-keyword">for</span> prompt <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">9</span>):
+    hit = ((prompt - <span class="ie-syntax-number">1</span>) // block_size) * block_size
+    print(<span class="ie-syntax-string">'prompt'</span>, prompt, <span class="ie-syntax-string">'max_full_block_hit'</span>, hit, <span class="ie-syntax-string">'recompute'</span>, prompt - hit)
+refs = {<span class="ie-syntax-string">'shared'</span>: <span class="ie-syntax-number">2</span>, <span class="ie-syntax-string">'tail_A'</span>: <span class="ie-syntax-number">1</span>, <span class="ie-syntax-string">'tail_B'</span>: <span class="ie-syntax-number">1</span>}
+<span class="ie-syntax-keyword">for</span> block <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'tail_A'</span>, <span class="ie-syntax-string">'shared'</span>):
+    refs[block] -= <span class="ie-syntax-number">1</span>
+print(<span class="ie-syntax-string">'after_A_free'</span>, refs)
+print(<span class="ie-syntax-string">'evictable'</span>, sorted(k <span class="ie-syntax-keyword">for</span> k, count <span class="ie-syntax-keyword">in</span> refs.items() <span class="ie-syntax-keyword">if</span> count == <span class="ie-syntax-number">0</span>))</code></pre><pre class="ie-code-output">prompt 8 max_full_block_hit 4 recompute 4
+prompt 9 max_full_block_hit 8 recompute 1
+after_A_free {'shared': 1, 'tail_A': 0, 'tail_B': 1}
+evictable ['tail_A']</pre></figure><p class="ie-markdown-paragraph">The eight-position prompt can reuse four full positions under the final-position rule, leaving four to compute. The nine-position prompt can reuse eight and recompute one. Exact engine results also depend on which compatible blocks are resident and the configured attention/cache groups.</p><p class="ie-markdown-paragraph">When A releases its references, the shared block retains one reference from B. Only A's tail reaches zero in this constructed ledger. Zero references make a block eligible for reuse or eviction under the cache policy; they do not imply that its stored bytes were immediately erased.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Allocation ordering</h2><p class="ie-markdown-paragraph">Follow <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">allocate_slots</code> through skipped-block removal, required-slot calculation and the coordinator's block-count estimate. The manager compares needed new blocks with available free blocks before touching reusable blocks and allocating new ones. A failed allocation returns a failure signal to the scheduler.</p><p class="ie-markdown-paragraph">Skipped-block removal can happen before that failure, for example with an attention window. Therefore, allocation failure should not be described as a transaction that changes no state whatsoever. Inspect which ownership mutations can precede the capacity check in the chosen model configuration.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Operation</th><th>State to inspect</th><th>Required invariant</th></tr></thead><tbody><tr><td>Reuse a cached block</td><td>Hash compatibility and live references</td><td>Correct weights/input context and valid contents</td></tr><tr><td>Allocate new slots</td><td>Request table and physical free pool</td><td>No live block is reassigned to unrelated work</td></tr><tr><td>Share a block</td><td>Reference count and request tables</td><td>Every live owner remains represented</td></tr><tr><td>Free request ownership</td><td>Reference decrements and free queue</td><td>Shared owners keep their valid state</td></tr><tr><td>Evict cached content</td><td>Cache hash lookup and physical reuse</td><td>Old cache identity stops resolving to overwritten contents</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The block pool's <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">touch</code> operation removes an unreferenced cached block from the free queue when it becomes live again and increments its reference count. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">free_blocks</code> decrements references and queues eligible zero-reference blocks. Read these methods together; either operation in isolation gives an incomplete ownership story.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Cache publication</h2><p class="ie-markdown-paragraph">The manager distinguishes allocated capacity from finalized tokens eligible for caching. Draft speculative positions may need slots while remaining unsuitable for a reusable committed prefix. The inspected path caps cacheable token work at the request's finalized token count.</p><p class="ie-markdown-paragraph">That distinction prevents another request from treating tentative content as a stable prefix. It also explains why allocated block count, computed token count and reusable cached-token count can differ. Retain the measurement boundary for each metric in a trace.</p><p class="ie-markdown-paragraph">Request release flows through the coordinator, and the manager documents tail-first release for cache eviction behavior. Attention types and cache groups influence the implementation below that coordinator. Keep the simple full-attention example bounded instead of assuming every model uses one identical list of blocks.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Failure diagnosis</h2><p class="ie-markdown-paragraph">When a request cannot allocate, inspect its new-slot demand, reusable prefix, lookahead reservation and available physical blocks. Check whether existing owners or cached entries explain the difference between apparent free memory and allocatable blocks. The scheduler's response may include preemption, which changes the next allocation attempt's conditions.</p><p class="ie-markdown-paragraph">To test cleanup on a learner-owned run, retain the block ownership state before admission, after sharing and after each request ends. Require that the surviving request's output stays correct. A falling allocation counter alone cannot prove that the right blocks were released.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: change block ownership</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Under the same full-hit premises, use a twelve-position prompt with block size four. What maximum aligned prefix hit and recomputation follow?</li><li class="ie-markdown-paragraph">B now finishes after A. Which entries in the toy reference ledger become newly evictable, and which was already eligible?</li><li class="ie-markdown-paragraph">An allocation returns failure after removing skipped window blocks. Why is retrying against a copied pre-call ownership snapshot incorrect?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The lookup caps reuse at eleven positions, which aligns down to eight full positions. Four positions must be recomputed under this example's rule. This is a maximum compatible resident hit, not a promise that eight positions are actually cached.</p><p class="ie-markdown-paragraph">The shared block falls from one reference to zero, and B's tail also reaches zero. A's tail was already eligible after A finished. Physical reuse or cache eviction still follows the allocator's policy rather than immediate byte erasure.</p><p class="ie-markdown-paragraph">The real manager may have released blocks that the pre-call snapshot still treats as owned. Reconcile from the actual post-call state and selected coordinator contract. A failure signal does not reverse earlier skipped-block removal automatically.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="27-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Follow the Scheduler &amp; Request State</div></a>
+          <a class="nav-card" href="27-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Follow Model Execution &amp; Attention Dispatch</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

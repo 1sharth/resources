@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Byte-range indexed object storage — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="byte-range-indexed-object-storage" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 703 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Byte-range indexed object storage</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">object-storage</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A byte-range read retrieves part of an object. Add an index from logical keys to byte locations, and a large dictionary or catalog can answer a point lookup without transferring its entire data file.</p>
+<p>The application supplies the lookup logic; object storage supplies bytes. We&#x27;ll translate an index entry into a range, verify a local read, then handle response validation, compression and access control.</p>
+<h2>Name the object as well as the position</h2>
+<p>The <a href="file-backed-dictionary-storage-engine.html">dictionary design</a> needs an entry shaped like this:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">key -&gt; object identity, start byte, length</code></pre>
+</figure>
+<p>Object identity must select the version used to build the index. An unchanged offset in a replaced object can return a different value with a perfectly valid length. Use immutable object names or an explicit retained version; <a href="immutable-versioned-data-files.html">the next lesson</a> covers publication and cleanup.</p>
+<p>Our exercise uses a separate color pack: <code>red\n</code>, <code>green\n</code>, then <code>purple\n</code>. The newline is one byte, making the values four, six and seven bytes long. This is not the previous lesson&#x27;s word-meaning file.</p>
+<div class="table-wrap"><table><thead><tr><th>Key</th><th>Half-open byte slice and length</th></tr></thead><tbody><tr><td>apple</td><td><code>[0:4]</code>: 4 bytes</td></tr><tr><td>pear</td><td><code>[4:10]</code>: 6 bytes</td></tr><tr><td>plum</td><td><code>[10:17]</code>: 7 bytes</td></tr></tbody></table></div>
+<p>A program slice excludes its right endpoint. HTTP byte ranges include it, so pear&#x27;s six bytes become <code>Range: bytes=4-9</code>. For a nonempty indexed value, the last byte is <code>start + length - 1</code>. An empty value needs no body read; do not turn zero length into an invalid reversed range.</p>
+<h2>Exercise the boundary</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m13-object-store.py" target="_blank" rel="noopener noreferrer">object-storage download</a> writes this 17-byte pack in a private temporary directory. It compares a full read with a seek to pear&#x27;s offset, then tries invalid metadata and an actually shortened source file.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m13-object-store.py ranges</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">pack bytes: 17 ; index: {&quot;apple&quot;:[0,4],&quot;pear&quot;:[4,6],&quot;plum&quot;:[10,7]}
+full: b&#x27;red\ngreen\npurple\n&#x27;
+pear slice [4:10] -&gt; b&#x27;green\n&#x27;
+HTTP range spelling: bytes=4-9; returned length=6
+index (-1,1): invalid indexed boundary
+index (10,8): invalid indexed boundary
+shortened source: truncated source</code></pre>
+</figure>
+<p>The helper rejects a negative offset or an interval beyond the recorded complete length. It also checks the returned byte count. A valid-looking index cannot make a shortened source return all its promised bytes.</p>
+<p>This mode performs local file reads. Its HTTP line is calculated syntax, not a network response or an S3 measurement. Returned bytes also do not tell us the number of physical disk reads.</p>
+<h2>Check what the server actually returned</h2>
+<p>A served single HTTP range uses <code>206 Partial Content</code> and a <code>Content-Range</code> describing the interval. An unsatisfiable range can produce <code>416</code>. A server may also ignore Range and send the full representation, so sending the header does not guarantee a partial response.</p>
+<p>For our six-byte lookup, require the expected interval and body length before decoding. Handle a full response explicitly within a bounded fallback policy, rather than passing its first bytes off as the requested value. A short body, wrong version or unexpected encoding is a failed read.</p>
+<p>S3&#x27;s GetObject supports one selected range per request, and <code>versionId</code> can select a retained version where versioning is supported. The server still does not know which logical dictionary key the interval represents. Our index makes that connection.</p>
+<h2>Keep compression and caching aligned</h2>
+<p>As in <a href="custom-binary-file-format.html">the format lesson</a>, HTTP offsets refer to the encoded representation. Offsets measured before whole-file compression cannot generally locate independently decodable values afterward. Keep data uncompressed, compress each record independently, or index compressed blocks and decode the containing block locally.</p>
+<p>A block can contain several values, so requesting one key may still fetch its neighbors. Verify the appropriate block or record checksum against trusted metadata before using it. Matching length alone misses same-length substitutions; fetching the whole object for every checksum would defeat a small-range read.</p>
+<p>Cache frequently requested values near the API. Include the object generation and logical key in the cache identity so an update cannot reuse the old answer accidentally. Fetching nearby entries together may reduce request overhead; measure the extra bytes against the saved requests.</p>
+<p>This pattern also suits indexed file sections and selected media chunks. It is less attractive when every request needs most of the object, or values require frequent independent updates. Separate objects give each value its own lifecycle; a pack trades that independence for one published collection.</p>
+<h2>Authorize the key before deriving the range</h2>
+<p>Accept a logical key at the API, check the caller&#x27;s permission, then look up its trusted location. Allowing arbitrary object paths and byte offsets would let a caller reach neighboring data outside that key&#x27;s policy.</p>
+<p>Bound the range length, total returned bytes, retries and request rate. Check the expected content type and encoding. Storage failures remain errors; they must not become “key missing” or a cached partial value. With those boundaries in place, the index provides precise access without turning the byte store into a database.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="custom-binary-file-format.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Custom binary file format</div></a>
+          <a class="nav-card" href="immutable-versioned-data-files.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Immutable versioned data files</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

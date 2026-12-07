@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Build Prefill &amp; Decode Workers — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="21-03" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>21 Prefill/Decode Disaggregation</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~8 min read · 1771 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">21.03</span>
+          </div>
+          <h1>Build Prefill &amp; Decode Workers</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Two healthy HTTP endpoints can still fail at the first KV handoff. A model revision mismatch, incompatible block layout or missing transport library may appear only after requests start. Establish one reproducible worker contract before tuning either phase independently.</p><p class="ie-markdown-paragraph">The artifact is a pair of local workers, their effective configuration and a retained startup/cleanup record. The same launcher also starts two ordinary colocated replicas for the resource-matched baseline. Request orchestration and correctness checks arrive in the module project.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Hardware and runtime</h2><p class="ie-markdown-paragraph">Use a learner-owned Linux host with two H100 80 GB GPUs, a compatible NVIDIA driver and a working NIXL/UCX path between devices. Each worker loads the entire BF16 Llama 3.1 8B model with tensor parallelism one. Verify free GPU memory, host RAM and disk space before starting.</p><p class="ie-markdown-paragraph">Pin vLLM to 0.11.0 and NIXL to 0.5.1. The tagged connector requirements specify NIXL at least 0.5.1; this lesson selects that exact lower-bound release for a reproducible dependency choice. Hardware/driver compatibility still needs a local smoke test and has not been executed here.</p><p class="ie-markdown-paragraph">The inspected vLLM tag resolves to commit <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">b8b302cde434df8c9289a2b465406b47ebab1c2d</code>. The model is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">NousResearch/Meta-Llama-3.1-8B</code> at revision <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">1f47e50cdbe801ad8a5174156ec3a0655108fb9f</code>, the same ungated base-model mirror used in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the long-context systems module</a>. Preserve the complete snapshot and tokenizer provenance in the experiment manifest.</p><p class="ie-markdown-paragraph">In a new learner-owned experiment directory, create an environment and save the installed package list. The commands install software only; model weights are an explicit prerequisite from the earlier lab. Set MODEL_DIR to that complete local snapshot, including weight shards and tokenizer files.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>setup_workers.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># setup_workers.sh: learner Linux host, not executed by this chapter
+set -eu
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install 'vllm==0.11.0' 'nixl==0.5.1' 'httpx==0.28.1'
+python -m pip check
+python -m pip freeze &gt; installed-packages.txt
+: "${MODEL_DIR:?Set MODEL_DIR to the complete pinned model snapshot}"
+nvidia-smi --query-gpu=index,name,uuid,memory.total,memory.free,driver_version \
+  --format=csv &gt; gpu-inventory.csv
+nvidia-smi topo -m &gt; topology.txt</code></pre></figure><p class="ie-markdown-paragraph">This lab does not allocate machines or authorize paid compute. A local run occupies both selected GPUs and can use substantial host memory and trace storage. If the host lacks the required hardware or transport, complete the CPU contract and analysis exercises while leaving hardware gates open.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Compatibility contract</h2><p class="ie-markdown-paragraph">Keep model weights, tokenizer, adapters, positional settings, cache dtype, block size and layout consistent across the pair. This module chooses homogeneous TP=1 workers and BF16 cache to make that check narrow. Heterogeneous parallelism or precision requires a separately verified conversion path.</p><p class="ie-markdown-paragraph">The CPU gate demonstrates why matching endpoint names is insufficient. Its fields are a minimal teaching subset, so compare the full launch commands and startup logs as well. An <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">accept</code> here verifies only the supplied manifests, not files loaded by a real process.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>worker_contract.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># worker_contract.py: CPU compatibility gate, constructed manifests</span>
+<span class="ie-syntax-keyword">from</span> dataclasses <span class="ie-syntax-keyword">import</span> dataclass, replace
+@dataclass(frozen=<span class="ie-syntax-constant">True</span>)
+<span class="ie-syntax-keyword">class</span> Worker:
+    revision: str
+    dtype: str = <span class="ie-syntax-string">"bfloat16"</span>
+    kv_dtype: str = <span class="ie-syntax-string">"auto"</span>
+    block_size: int = <span class="ie-syntax-number">16</span>
+    tensor_parallel: int = <span class="ie-syntax-number">1</span>
+    max_model_len: int = <span class="ie-syntax-number">8192</span>
+p = Worker(<span class="ie-syntax-string">"1f47e50cdbe801ad8a5174156ec3a0655108fb9f"</span>)
+d = replace(p)
+<span class="ie-syntax-keyword">for</span> label, candidate <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-string">"matched"</span>, d), (<span class="ie-syntax-string">"wrong block"</span>, replace(d, block_size=<span class="ie-syntax-number">32</span>))):
+    mismatches = [k <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> p.__dataclass_fields__
+                  <span class="ie-syntax-keyword">if</span> getattr(p, k) != getattr(candidate, k)]
+    print(label, <span class="ie-syntax-string">"accept"</span> <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> mismatches <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">"reject: "</span> + <span class="ie-syntax-string">", "</span>.join(mismatches))</code></pre><pre class="ie-code-output">matched accept
+wrong block reject: block_size</pre></figure><p class="ie-markdown-paragraph">Both workers use <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">NixlConnector</code> with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">kv_role=kv_both</code>. At this pin the connector ignores that role setting and uses per-request transfer parameters to distinguish work. Calling an endpoint a prefiller without sending those parameters does not establish a remote-prefill path.</p><p class="ie-markdown-paragraph">HTTP ports are 8100 and 8200; NIXL side-channel ports are 5600 and 5601. Keep every port unique and local. The side-channel address identifies the metadata path, while UCX controls the underlying transport; NCCL environment settings do not select a UCX transport.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Bounded launcher</h2><p class="ie-markdown-paragraph">Save the following complete program as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">launch_workers.py</code>. It requires a new output directory, refuses occupied lab ports, waits at most ten minutes for health, and caps the entire session at thirty minutes. It starts only its own process groups and retains both worker logs.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>launch_workers.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># launch_workers.py: learner Linux/GPU entrypoint; no inference run supplied</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> importlib.metadata <span class="ie-syntax-keyword">as</span> metadata
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> os
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> signal
+<span class="ie-syntax-keyword">import</span> socket
+<span class="ie-syntax-keyword">import</span> subprocess
+<span class="ie-syntax-keyword">import</span> time
+<span class="ie-syntax-keyword">from</span> urllib.request <span class="ie-syntax-keyword">import</span> urlopen
+
+
+<span class="ie-syntax-keyword">def</span> main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument(<span class="ie-syntax-string">'mode'</span>, choices=[<span class="ie-syntax-string">'split'</span>, <span class="ie-syntax-string">'colocated'</span>])
+    ap.add_argument(<span class="ie-syntax-string">'output'</span>, type=Path)
+    args = ap.parse_args()
+    model = Path(os.environ[<span class="ie-syntax-string">'MODEL_DIR'</span>]).resolve()
+    <span class="ie-syntax-keyword">assert</span> (model / <span class="ie-syntax-string">'config.json'</span>).is_file(), <span class="ie-syntax-string">'Complete model snapshot required'</span>
+    <span class="ie-syntax-keyword">assert</span> metadata.version(<span class="ie-syntax-string">'vllm'</span>) == <span class="ie-syntax-string">'0.11.0'</span>
+    <span class="ie-syntax-keyword">assert</span> metadata.version(<span class="ie-syntax-string">'nixl'</span>) == <span class="ie-syntax-string">'0.5.1'</span>
+    <span class="ie-syntax-keyword">for</span> port <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">8100</span>, <span class="ie-syntax-number">8200</span>, <span class="ie-syntax-number">5600</span>, <span class="ie-syntax-number">5601</span>):
+        <span class="ie-syntax-keyword">with</span> socket.socket() <span class="ie-syntax-keyword">as</span> sock:
+            sock.bind((<span class="ie-syntax-string">'127.0.0.1'</span>, port))  <span class="ie-syntax-comment"># Refuse an occupied lab port.</span>
+    args.output.mkdir(parents=<span class="ie-syntax-constant">True</span>, exist_ok=<span class="ie-syntax-constant">False</span>)
+    processes, logs = [], []
+    status = {<span class="ie-syntax-string">'mode'</span>: args.mode, <span class="ie-syntax-string">'state'</span>: <span class="ie-syntax-string">'starting'</span>, <span class="ie-syntax-string">'commands'</span>: []}
+    <span class="ie-syntax-keyword">def</span> save():
+        (args.output / <span class="ie-syntax-string">'status.json'</span>).write_text(json.dumps(status, indent=<span class="ie-syntax-number">2</span>))
+    <span class="ie-syntax-keyword">def</span> interrupted(signum, frame):
+        <span class="ie-syntax-keyword">raise</span> KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupted)
+    deadline = time.monotonic() + <span class="ie-syntax-number">1800</span>  <span class="ie-syntax-comment"># Includes startup and requests.</span>
+    <span class="ie-syntax-keyword">try</span>:
+        <span class="ie-syntax-keyword">for</span> gpu, port, side <span class="ie-syntax-keyword">in</span> ((<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">8100</span>, <span class="ie-syntax-number">5600</span>), (<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">8200</span>, <span class="ie-syntax-number">5601</span>)):
+            env = os.environ.copy()
+            env.update(CUDA_VISIBLE_DEVICES=str(gpu),
+                       VLLM_NIXL_SIDE_CHANNEL_HOST=<span class="ie-syntax-string">'127.0.0.1'</span>,
+                       VLLM_NIXL_SIDE_CHANNEL_PORT=str(side),
+                       VLLM_NIXL_ABORT_REQUEST_TIMEOUT=<span class="ie-syntax-string">'120'</span>)
+            <span class="ie-syntax-keyword">if</span> env.get(<span class="ie-syntax-string">'PROFILE_DIR'</span>):
+                dest = Path(env[<span class="ie-syntax-string">'PROFILE_DIR'</span>]).resolve() / str(port)
+                dest.mkdir(parents=<span class="ie-syntax-constant">True</span>, exist_ok=<span class="ie-syntax-constant">False</span>)
+                env[<span class="ie-syntax-string">'VLLM_TORCH_PROFILER_DIR'</span>] = str(dest)
+            command = [<span class="ie-syntax-string">'vllm'</span>, <span class="ie-syntax-string">'serve'</span>, str(model), <span class="ie-syntax-string">'--served-model-name'</span>, <span class="ie-syntax-string">'phase-base'</span>,
+                       <span class="ie-syntax-string">'--host'</span>, <span class="ie-syntax-string">'127.0.0.1'</span>, <span class="ie-syntax-string">'--port'</span>, str(port), <span class="ie-syntax-string">'--dtype'</span>, <span class="ie-syntax-string">'bfloat16'</span>,
+                       <span class="ie-syntax-string">'--kv-cache-dtype'</span>, <span class="ie-syntax-string">'auto'</span>, <span class="ie-syntax-string">'--tensor-parallel-size'</span>, <span class="ie-syntax-string">'1'</span>,
+                       <span class="ie-syntax-string">'--block-size'</span>, <span class="ie-syntax-string">'16'</span>, <span class="ie-syntax-string">'--max-model-len'</span>, <span class="ie-syntax-string">'8192'</span>,
+                       <span class="ie-syntax-string">'--max-num-seqs'</span>, <span class="ie-syntax-string">'16'</span>, <span class="ie-syntax-string">'--max-num-batched-tokens'</span>, <span class="ie-syntax-string">'2048'</span>,
+                       <span class="ie-syntax-string">'--gpu-memory-utilization'</span>, <span class="ie-syntax-string">'0.8'</span>, <span class="ie-syntax-string">'--enforce-eager'</span>,
+                       <span class="ie-syntax-string">'--no-enable-prefix-caching'</span>, <span class="ie-syntax-string">'--seed'</span>, <span class="ie-syntax-string">'0'</span>]
+            <span class="ie-syntax-keyword">if</span> args.mode == <span class="ie-syntax-string">'split'</span>:
+                command += [<span class="ie-syntax-string">'--kv-transfer-config'</span>, json.dumps(
+                    {<span class="ie-syntax-string">'kv_connector'</span>: <span class="ie-syntax-string">'NixlConnector'</span>, <span class="ie-syntax-string">'kv_role'</span>: <span class="ie-syntax-string">'kv_both'</span>})]
+            status[<span class="ie-syntax-string">'commands'</span>].append(command)
+            log = (args.output / f<span class="ie-syntax-string">'{port}.log'</span>).open(<span class="ie-syntax-string">'w'</span>)
+            logs.append(log)
+            processes.append(subprocess.Popen(command, env=env, stdout=log,
+                                              stderr=subprocess.STDOUT,
+                                              start_new_session=<span class="ie-syntax-constant">True</span>))
+        save()
+        startup = min(deadline, time.monotonic() + <span class="ie-syntax-number">600</span>)
+        pending = {<span class="ie-syntax-number">8100</span>, <span class="ie-syntax-number">8200</span>}
+        <span class="ie-syntax-keyword">while</span> pending <span class="ie-syntax-keyword">and</span> time.monotonic() &lt; startup:
+            <span class="ie-syntax-keyword">assert</span> all(p.poll() <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> processes), <span class="ie-syntax-string">'Worker exited during startup'</span>
+            <span class="ie-syntax-keyword">for</span> port <span class="ie-syntax-keyword">in</span> list(pending):
+                <span class="ie-syntax-keyword">try</span>:
+                    <span class="ie-syntax-keyword">with</span> urlopen(f<span class="ie-syntax-string">'http://127.0.0.1:{port}/health'</span>, timeout=<span class="ie-syntax-number">2</span>) <span class="ie-syntax-keyword">as</span> r:
+                        <span class="ie-syntax-keyword">if</span> r.status == <span class="ie-syntax-number">200</span>:
+                            pending.remove(port)
+                <span class="ie-syntax-keyword">except</span> OSError:
+                    <span class="ie-syntax-keyword">pass</span>
+            <span class="ie-syntax-keyword">if</span> pending:
+                time.sleep(<span class="ie-syntax-number">1</span>)
+        <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-keyword">not</span> pending, f<span class="ie-syntax-string">'Health deadline exceeded: {pending}'</span>
+        status[<span class="ie-syntax-string">'state'</span>] = <span class="ie-syntax-string">'ready'</span>
+        save()
+        print(<span class="ie-syntax-string">'Ready: 8100 and 8200. Run the client in another terminal.'</span>, flush=<span class="ie-syntax-constant">True</span>)
+        <span class="ie-syntax-keyword">while</span> time.monotonic() &lt; deadline:
+            <span class="ie-syntax-keyword">assert</span> all(p.poll() <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> processes), <span class="ie-syntax-string">'Worker exited after readiness'</span>
+            time.sleep(<span class="ie-syntax-number">1</span>)
+        status[<span class="ie-syntax-string">'state'</span>] = <span class="ie-syntax-string">'session_deadline'</span>
+    <span class="ie-syntax-keyword">except</span> KeyboardInterrupt:
+        status[<span class="ie-syntax-string">'state'</span>] = <span class="ie-syntax-string">'stopped'</span>
+    <span class="ie-syntax-keyword">except</span> Exception <span class="ie-syntax-keyword">as</span> error:
+        status.update(state=<span class="ie-syntax-string">'error'</span>, error=repr(error))
+        <span class="ie-syntax-keyword">raise</span>
+    <span class="ie-syntax-keyword">finally</span>:
+        <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> processes:
+            <span class="ie-syntax-keyword">try</span>:
+                os.killpg(p.pid, signal.SIGTERM)
+            <span class="ie-syntax-keyword">except</span> ProcessLookupError:
+                <span class="ie-syntax-keyword">pass</span>
+        end = time.monotonic() + <span class="ie-syntax-number">15</span>
+        <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> processes:
+            <span class="ie-syntax-keyword">try</span>:
+                p.wait(timeout=max(<span class="ie-syntax-number">0.01</span>, end - time.monotonic()))
+            <span class="ie-syntax-keyword">except</span> subprocess.TimeoutExpired:
+                <span class="ie-syntax-keyword">pass</span>
+        <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> processes:
+            <span class="ie-syntax-keyword">try</span>:
+                os.killpg(p.pid, signal.SIGKILL)  <span class="ie-syntax-comment"># Only groups started by this launcher.</span>
+            <span class="ie-syntax-keyword">except</span> ProcessLookupError:
+                <span class="ie-syntax-keyword">pass</span>
+            p.wait()
+        <span class="ie-syntax-keyword">for</span> log <span class="ie-syntax-keyword">in</span> logs:
+            log.close()
+        status[<span class="ie-syntax-string">'exit_codes'</span>] = [p.returncode <span class="ie-syntax-keyword">for</span> p <span class="ie-syntax-keyword">in</span> processes]
+        save()
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    main()</code></pre></figure><p class="ie-markdown-paragraph">The default flags reserve 80% of each GPU for the engine, set a total context ceiling of 8,192 positions, allow sixteen sequences and use 2,048 scheduled tokens per iteration. Startup must confirm the effective configuration and sufficient cache capacity. A health response confirms the HTTP service is ready, while the first handoff remains a separate acceptance check.</p><p class="ie-markdown-paragraph">Eager execution is an intentional control shared by both arrangements. It reduces one source of graph-related setup differences in this initial experiment. Do not generalize its measured result to a graph-enabled production configuration without another matched comparison.</p><p class="ie-markdown-paragraph">Start the pair in the foreground and run the project client from another terminal. Use a new result directory for each run so logs cannot overwrite an earlier experiment. Stop the foreground launcher with Ctrl-C after the client and any capture finish.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>21-03 example 4</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># Start one arrangement at a time in the activated environment.
+python launch_workers.py split workers-split-1
+# After Ctrl-C and checking GPU workers exited, run the baseline:
+python launch_workers.py colocated workers-colocated-1</code></pre></figure><p class="ie-markdown-paragraph">The launcher's cleanup sends TERM, allows fifteen seconds, then sends KILL to the groups it created. Keep its status file and verify the expected GPU processes exited with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">nvidia-smi</code>. An external scheduler kill or host failure can prevent final bookkeeping, so an old <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">starting</code> record is not evidence of a clean shutdown.</p><p class="ie-markdown-paragraph">For a short diagnostic capture, set PROFILE_DIR to a new absolute path before launch. Each worker gets a separate trace directory. The profiling commands in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-02.html" data-discover="true">the prefill and decode resource needs lesson</a> then become available; ordinary timing runs should start fresh workers without that variable.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">First-request boundary</h2><p class="ie-markdown-paragraph">A successful launch proves that the selected software and model can initialize on the host. Follow it with one split request using the project client, which requires valid transfer metadata, exact prompt identity, complete output token counts and terminal stream markers. Retain the connector evidence separately.</p><p class="ie-markdown-paragraph">If the handoff fails, keep the first error and worker logs. Check the installed NIXL version, transport initialization, side-channel reachability and layout before changing performance knobs. Reproduce the smallest one-caller request after the cause is corrected.</p><p class="ie-markdown-paragraph">No worker launch was performed while authoring this chapter. The code is source-checked and its control flow is exercised with CPU fixtures. Local hardware results belong in the learner's report, including a refusal or failure if the configuration cannot run.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: inspect the worker contract</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Keep block size 16 but change the decoder's cache dtype to FP8. Should the supplied compatibility gate accept it, and which additional evidence would make a different protocol defensible?</li><li class="ie-markdown-paragraph">Both workers answer <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">/health</code>, but P advertises side-channel port 5601. What record identifies the mismatch, and which successful check is still missing?</li><li class="ie-markdown-paragraph">A worker exits during initialization. What artifacts and cleanup behavior should remain, and why should the launcher avoid terminating every process named <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">vllm</code>?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Dtype answer.</strong> Reject the pair because the cache representations differ. A defensible conversion needs a supported connector path, compatible scales/layout, quality checks and measured cost. This homogeneous lab supplies none of those permissions or conversions.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Port answer.</strong> Compare the launch environment, returned transfer metadata and each worker log. P should advertise 5600 in this lab; 5601 belongs to D. HTTP readiness does not validate the handoff, so collect a valid one-request transfer before moving to load tests.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Cleanup answer.</strong> Retain status, command arguments, both logs and available exit codes. The launcher stops only groups it started. A host-wide process-name kill could terminate unrelated work and would make the experiment's ownership boundary unreliable.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="21-02.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Size Prefill &amp; Decode Worker Pools</div></a>
+          <a class="nav-card" href="21-04.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Transfer KV Between Workers</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

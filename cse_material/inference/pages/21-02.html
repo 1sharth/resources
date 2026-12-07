@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Size Prefill &amp; Decode Worker Pools — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="21-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>21 Prefill/Decode Disaggregation</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1203 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">21.02</span>
+          </div>
+          <h1>Size Prefill &amp; Decode Worker Pools</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A dashboard shows high GPU utilization on both phase workers, yet one queue keeps growing. That percentage cannot tell you whether to add prompt capacity, generation capacity or bandwidth. Build a demand sheet from matched workloads, then connect each limiting resource to a trace.</p><p class="ie-markdown-paragraph">Use the same model and cache configuration established in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the long-context systems module</a>. The output is one row per workload shape, containing actual prompt/output counts, phase timings, device evidence, queueing and a capacity estimate. A profile without these controls cannot support an allocation decision.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Matched shapes</h2><p class="ie-markdown-paragraph">Start with exact token-ID prompts of 2,048 and 4,096 positions, each generating 64 tokens. Include the beginning-of-sequence token once in those counts. Keep prefix reuse disabled so a repeated request does not quietly become a different amount of prefill work.</p><p class="ie-markdown-paragraph">Run an isolated prompt-heavy request, an isolated generation request after its prompt is ready, and a mixed arrival sequence. Then repeat at several in-flight counts. This separates a phase's shape from the scheduling effects introduced when requests overlap.</p><p class="ie-markdown-paragraph">The project client in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-07.html" data-discover="true">the disaggregated serving project</a> records token IDs and phase endpoint times. Use it with the worker launcher in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="21-03.html" data-discover="true">the disaggregated workers lesson</a>, first at one caller and then at four. Reuse the exact saved input file and record which requests warm the server.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Measurement boundaries</h2><p class="ie-markdown-paragraph">A client measures time until the prefiller responds, then time until the decoder returns its first token IDs. The first interval includes HTTP handling, queues and first-stage completion. The second includes decoder queueing, KV movement and first output work. Neither isolates a GPU kernel.</p><p class="ie-markdown-paragraph">Inside a worker, scheduler events can identify when a request waits for cache loading or becomes runnable. Device traces show attention, matrix operations, copies and idle gaps. Align these records with request IDs where the instrumentation exposes them; timestamps on different machines require clock treatment.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Record</th><th>Boundary</th><th>Useful diagnosis</th></tr></thead><tbody><tr><td>Client prefill response interval</td><td>Before P HTTP request to its complete response</td><td>Queue plus prefill-stage delay</td></tr><tr><td>Client decode first-output interval</td><td>Before D HTTP request to first returned token IDs</td><td>Transfer, queue and first-step exposure</td></tr><tr><td>Scheduler cache-load wait</td><td>Request waiting for externally supplied KV</td><td>Remote dependency on the critical path</td></tr><tr><td>GPU kernel and transfer intervals</td><td>Device timeline within the captured range</td><td>Resource use and actual overlap</td></tr><tr><td>Completion tokens per run second</td><td>All finished output over the full window</td><td>Aggregate capacity at this workload</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The launcher can set <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">VLLM_TORCH_PROFILER_DIR</code> before each worker starts. With <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">PROFILE_DIR</code> set to a new absolute directory, issue a short capture on the ready local pair. Save the following as a shell script on that same learner-owned Linux host.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>capture_phases.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash"># capture_phases.sh: requires workers and the 21.07 client/workload
+set -eu
+stop_capture() {
+  for port in 8100 8200; do
+    curl --fail --silent --max-time 15 -X POST       "http://127.0.0.1:$port/stop_profile" &gt;/dev/null || true
+  done
+}
+trap stop_capture EXIT INT TERM
+for port in 8100 8200; do
+  curl --fail --silent --max-time 15 -X POST     "http://127.0.0.1:$port/start_profile"
+done
+python phase_client.py split workload.json profile.jsonl --limit 1 --count 2</code></pre></figure><p class="ie-markdown-paragraph">Trace output belongs under the per-worker directory selected by the launcher. A failed start endpoint or missing trace is a capture failure, not proof that the device was idle. Keep the response and worker log, check the profiler environment, and retry only after correcting the setup.</p><p class="ie-markdown-paragraph">The shell trap requests a stop if the client fails. The launcher's overall deadline and process cleanup remain the final boundary if a profiler endpoint hangs. Keep captures short because profiling adds overhead and can consume substantial host storage.</p><p class="ie-markdown-paragraph">Collect benchmark timings in a fresh unprofiled worker run. A profiler can change both scheduling and execution time, especially for short operations. Its trace supports diagnosis; use the unprofiled run for the latency comparison.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Resource demand</h2><p class="ie-markdown-paragraph">The worksheet below uses constructed capacities, chosen for arithmetic rather than measured H100 rates. Prefill capacity is input tokens per second at the chosen prompt length. Decode capacity is output tokens per second at the chosen context, output length and concurrency.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>phase_capacity.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># phase_capacity.py: constructed independent worker rates</span>
+arrival = <span class="ie-syntax-number">8.0</span>
+prompt_tokens, output_tokens = <span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">64</span>
+prefill_tokens_s, decode_tokens_s = <span class="ie-syntax-number">40000</span>, <span class="ie-syntax-number">900</span>
+print(<span class="ie-syntax-string">"phase demand_tokens_s one_worker_utilization workers_at_70pct"</span>)
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">for</span> phase, length, capacity <span class="ie-syntax-keyword">in</span> (
+    (<span class="ie-syntax-string">"prefill"</span>, prompt_tokens, prefill_tokens_s),
+    (<span class="ie-syntax-string">"decode"</span>, output_tokens, decode_tokens_s),
+):
+    demand = arrival * length
+    print(phase, f<span class="ie-syntax-string">"{demand:.0f}"</span>, f<span class="ie-syntax-string">"{demand / capacity:.3f}"</span>,
+          math.ceil(demand / (<span class="ie-syntax-number">0.70</span> * capacity)))</code></pre><pre class="ie-code-output">phase demand_tokens_s one_worker_utilization workers_at_70pct
+prefill 32768 0.819 2
+decode 512 0.569 1</pre></figure><p class="ie-markdown-paragraph">At eight arrivals per second, one constructed prefiller exceeds the chosen 70% utilization planning limit. One decoder remains below it. That arithmetic suggests two P workers and one D worker only if the rates remain applicable after placement and concurrency change.</p><p class="ie-markdown-paragraph">The 70% limit is a planning assumption. Queue distributions depend on burstiness, service-time variation and scheduling, so this margin does not guarantee a percentile. Validate the proposed allocation with an arrival trace and latency goals.</p><p class="ie-markdown-paragraph">Decode demand charges all 64 emitted tokens here. A particular split protocol may perform extra first-stage work or replay a boundary token on D. Include that work when measuring capacity; do not silently subtract a token just because the architecture has two phases.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reading the trace</h2><p class="ie-markdown-paragraph">If prefill spends most time in large matrix operations, increased batching or compute resources may help. If attention dominates at longer contexts, prompt tokens per second may fall with length. A single average across both shapes hides that change.</p><p class="ie-markdown-paragraph">For generation, inspect how matrix sizes, KV reads and occupancy change with active sequences. A one-request decode trace can be memory-sensitive while a larger batch shifts the balance. Compare the same shape and concurrency before concluding that all decode work needs the same resource mix.</p><p class="ie-markdown-paragraph">If both workers show idle gaps while the client waits, inspect transfer readiness, network paths and queues before adding compute. Conversely, a busy prefiller with a growing D queue can be producing work faster than the decoder can admit it. Capacity planning must account for the complete path.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: repair the demand sheet</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change only output length from 64 to 128 in the constructed worksheet. How many decode workers meet the same planning limit? Explain which measured rate may no longer be reusable.</li><li class="ie-markdown-paragraph">A split run has a 40 ms interval from D submission to first output and a 12 ms device trace. Can you label the other 28 ms as network transfer?</li><li class="ie-markdown-paragraph">The mixed profile shows large decode gaps, but those gaps disappear in the unprofiled run. What comparison should determine the architecture choice?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Demand answer.</strong> Demand becomes 1,024 output tokens/s and requires two workers at the constructed 900-token/s rate and 70% limit. Longer generation changes resident cache length and scheduling, so remeasure the rate instead of treating that estimate as an achieved capacity.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Boundary answer.</strong> The remainder includes queueing, HTTP/runtime work, transfer and synchronization. A GPU capture may also omit work outside its range. Use connector/device timestamps and scheduler state to attribute the interval; subtracting two broad measurements cannot identify its cause.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Capture answer.</strong> Use matched unprofiled runs with complete request records for the service decision. Retain the profile as a diagnostic artifact and reduce its overhead or range before interpreting the gaps. Report the discrepancy instead of presenting profiler-induced delays as normal service behavior.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="21-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Why Separate Prefill and Decode</div></a>
+          <a class="nav-card" href="21-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Build Prefill &amp; Decode Workers</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

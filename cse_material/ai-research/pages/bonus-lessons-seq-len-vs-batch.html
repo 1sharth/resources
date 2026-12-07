@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Train LLM — Sequence Length vs Batch Size — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="bonus-lessons-seq-len-vs-batch" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>Bonus</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 12</span>
+            <span class="meta-pill">~3 min read · 621 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Train LLM — Sequence Length vs Batch Size</h1>
+        </header>
+
+        <div class="prose">
+          <p>You have 32 token positions to process. You could arrange them as four sequences of eight tokens or two sequences of sixteen. Both layouts contain 32 positions, but a token can read different context in each one.</p>
+<p><strong>Batch size</strong> counts sequences processed together. <strong>Sequence length</strong> counts positions in each sequence. In ordinary causal attention, a position can read earlier positions in its own row, including itself, but cannot read another batch row.</p>
+<h2>Follow token 8</h2>
+<p>Use the numbers 0 through 31 as token IDs. Here they identify positions in an invented stream; we are not tokenizing a real sentence.</p>
+<div class="table-wrap"><table><thead><tr><th>Layout</th><th>First row</th><th>Second row</th><th>Where are tokens 7 and 8?</th></tr></thead><tbody><tr><td>Four rows of length 8</td><td>0 through 7</td><td>8 through 15</td><td>Different rows</td></tr><tr><td>Two rows of length 16</td><td>0 through 15</td><td>16 through 31</td><td>Same row</td></tr></tbody></table></div>
+<p>Can token 8 use token 7 as context in each layout?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">Only in the length-16 layout. In the length-8 layout, token 8 starts a new independent row. Keeping the same total number of positions does not keep the same attention relationships.</p></details>
+<p>Call the batch size B and the row length L. The first position can read one position, the second can read two, and so on. One row therefore permits 1 + 2 + … + L = L(L + 1)/2 pairs. Multiply by B to count all rows.</p>
+<p>Run this with ordinary Python. It counts relationships in a causal mask; it does not train or time a model.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · context_layout.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="context_layout.py" tabindex="0"><code class="language-python">tokens = list(range(32))
+for length in [8, 16]:
+    rows = [tokens[i:i + length] for i in range(0, len(tokens), length)]
+    batch = len(rows)
+    allowed_pairs = batch * length * (length + 1) // 2
+    same_row = 8 // length == 7 // length
+    print(&quot;shape:&quot;, (batch, length))
+    print(&quot;8 can read 7:&quot;, same_row)
+    print(&quot;causal pairs:&quot;, allowed_pairs)</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">shape: (4, 8)
+8 can read 7: False
+causal pairs: 144
+shape: (2, 16)
+8 can read 7: True
+causal pairs: 272</code></pre>
+</figure>
+<p>The longer rows allow more pairs even though both layouts contain 32 positions. A full dense attention-score array has B × L² entries per head: 256 versus 512 here. That count is not a measurement of total GPU memory or runtime. Implementations such as <a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener noreferrer">FlashAttention</a> avoid storing the whole score array in high-bandwidth memory.</p>
+<p>Change the lengths to <code>[4, 32]</code>. Predict whether 8 can read 7 and how many causal pairs each layout permits before running it.</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">Length 4 gives eight rows, separates 7 and 8, and permits 80 pairs. Length 32 gives one row, keeps them together, and permits 528 pairs. More within-row context changes what can be learned from the stream.</p></details>
+<h2>Accumulation changes the update, not the row</h2>
+<p>A <strong>microbatch</strong> is one batch processed in a forward/backward pass. Gradient accumulation combines several such passes before one optimizer update. With full, equally sized sequences:</p>
+<aside class="callout"><div class="callout-title">Equation</div><pre style="margin:0;font:13.5px/1.6 var(--font-mono);white-space:pre-wrap">\text{input positions per update}=B\times L\times A\times D</pre></aside>
+<p>A is the number of accumulated microbatches; D is the number of data-parallel workers. For B = 4, L = 8, A = 2 and D = 1, an update processes 64 input positions. Each sequence still has length 8. Accumulation does not let its tokens read the other microbatch.</p>
+<p>Count actual supervised target tokens separately when padding or ignored labels are present. Equal token exposure, equal optimizer updates and equal elapsed time are different experiment budgets.</p>
+<p><strong>Audit a real schedule:</strong> Section 3.4 of <a href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noopener noreferrer">The Llama 3 Herd of Models</a> describes how Llama 3 405B changed its sequence length and tokens per step during pre-training. For each stage, divide tokens per step by sequence length to get the number of sequences per step. Note which stages change B, which change L and which change both, then decide which budget a comparison across two stages actually holds fixed.</p>
+<h2>Key notes</h2>
+<ul><li>Batch size counts sequences; sequence length counts positions in each sequence. Ordinary causal attention stays within each batch row.</li><li>The same 32 positions can form four length-8 rows or two length-16 rows. Token 8 can read token 7 only in the second layout.</li><li>A causal row allows L(L + 1)/2 pairs. Count and implementation matter; pair counts alone do not measure total memory or runtime.</li><li>Gradient accumulation accumulates gradients from microbatches before one optimizer update, without extending any sequence&#x27;s context.</li><li>B × L × accumulation × workers counts full input positions per update. Padding and ignored labels change the supervised-token count.</li><li>Match the experiment&#x27;s actual budget: tokens, optimizer updates and elapsed time are different controls.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="mlops-prometheus-grafana-eks.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Prometheus-Grafana on EKS</div></a>
+          <a class="nav-card" href="bonus-lessons-swiglu.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">SwiGLU: two projections and a gate</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

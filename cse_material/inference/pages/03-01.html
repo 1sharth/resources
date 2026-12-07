@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Why Autoregressive Generation Recomputes Work — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="03-01" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>03 Prefill, Decode, KV Cache &amp; Memory</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 2 · How LLM inference works</span>
+            <span class="meta-pill">~3 min read · 669 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <span class="meta-pill">03.01</span>
+          </div>
+          <h1>Why Autoregressive Generation Recomputes Work</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">Understanding one token</a> ended holding a question, and this lesson answers it by counting. The tiny loop from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-05.html" data-discover="true">the generation-loop lesson</a> re-fed the entire growing sequence through the model on every trip; here we count exactly what that costs, name the two phases every generation splits into, and meet the fix. As in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">understanding one token</a>, the decisive numbers are measured on the real model.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Counting the waste</h2><p class="ie-markdown-paragraph">Run the accounting for the loop from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-05.html" data-discover="true">the generation-loop lesson</a> at the length the graph below measures: the 6-token canonical prompt generating 32 tokens. Step one processes 6 positions, step two processes 7, and the last step processes 37. Total positions pushed through the model's 32 blocks: <code class="ie-inline-data">6 + 7 + ... + 37 = 688</code>.</p><p class="ie-markdown-paragraph">Now count what the run actually needed. Each prompt position needs processing once: 6. Each new token needs its position processed once: 32. Necessary total: <code class="ie-inline-data">38</code>, the napkin convention that counts every token of the finished sequence through the model once. The naive loop did <code class="ie-inline-data">688</code>, eighteen times the work, and the ratio worsens as sequences grow, because the waste is a triangle: every step re-pays for the entire past. A 500-token answer on a 100-token prompt pushes <code class="ie-inline-data">174,750</code> positions through the model against <code class="ie-inline-data">600</code> necessary, nearly three hundred times too much.</p><p class="ie-markdown-paragraph">The reason the recomputation is pure waste, and not just inefficiency, is a fact you already own. The mask from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-02.html" data-discover="true">causal attention</a> means position <code class="ie-inline-data">i</code> can only see positions up to <code class="ie-inline-data">i</code>, so nothing about an old position's computation changes when new tokens arrive; the loop reproduces bit-identical results for every old position, every step (measured: the shared six rows of logits agree to the last bit between a 6-position and a 7-position pass). What a new token actually needs from the past is only what attention reads: every earlier position's keys and values.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The fix, and its name</h2><p class="ie-markdown-paragraph">If the keys and values never change, compute them once and keep them. That is the entire idea: after each position is processed, its K and V tensors stay in memory next to the model, and every later step reads them instead of rebuilding them. The kept tensors are the KV cache.</p><p class="ie-markdown-paragraph">Each step then feeds the model one token, not the whole sequence. The work per step stops growing, the triangle collapses to a line, and nothing about the output changes, because the cached values are exactly the ones the naive loop kept recomputing.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Prefill and decode</h2><p class="ie-markdown-paragraph">The cache splits generation into two phases with different shapes, and the field names them. The prompt's tokens are all known up front, so the model processes them together in one parallel pass, filling the cache as it goes: prefill. Generated tokens then come strictly one at a time, each conditioned on the last: decode. You can feel the boundary from outside any chat product: the pause before the first word is prefill, and the steady rhythm afterward is decode.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The measured run</h2><p class="ie-markdown-paragraph">Here is the whole argument on the real model, both loops generating the same 32 tokens from the canonical prompt:</p><figure class="ie-plate" data-kind="static"><div class="ie-plate-heading"><strong>The triangle and the line</strong></div><div class="ie-plate-body"><div class="ie-steps-graph"><svg viewBox="0 0 560 200" role="img" aria-label="Per-step generation times over 32 steps: uncached climbing to 1.9 seconds per step, cached holding near 0.08 seconds"><line class="axis" x1="40" x2="546" y1="172" y2="172"></line><line class="axis" x1="40" x2="40" y1="14" y2="172"></line><path class="uncached" d="M40.0,151.8 L56.3,148.4 L72.6,144.5 L89.0,139.6 L105.3,135.4 L121.6,132.1 L137.9,127.5 L154.3,122.9 L170.6,119.6 L186.9,112.7 L203.2,109.5 L219.5,105.2 L235.9,101.9 L252.2,86.6 L268.5,96.0 L284.8,90.1 L301.2,82.5 L317.5,82.2 L333.8,76.4 L350.1,78.4 L366.5,75.2 L382.8,70.5 L399.1,69.8 L415.4,66.2 L431.7,63.0 L448.1,50.3 L464.4,54.2 L480.7,52.0 L497.0,50.2 L513.4,45.0 L529.7,25.7 L546.0,30.6"></path><path class="cached" d="M40.0,151.9 L56.3,166.0 L72.6,163.7 L89.0,165.8 L105.3,166.0 L121.6,165.9 L137.9,165.8 L154.3,165.8 L170.6,166.1 L186.9,165.8 L203.2,165.9 L219.5,166.0 L235.9,166.0 L252.2,166.0 L268.5,165.8 L284.8,165.9 L301.2,166.0 L317.5,166.0 L333.8,165.9 L350.1,165.9 L366.5,166.0 L382.8,165.8 L399.1,165.9 L415.4,166.0 L431.7,165.8 L448.1,166.0 L464.4,165.9 L480.7,165.9 L497.0,165.8 L513.4,165.7 L529.7,165.7 L546.0,165.8"></path><text x="35" y="175" text-anchor="end">0</text><text x="35" y="28.703703703703724" text-anchor="end">1.9s</text><text x="40" y="185" text-anchor="middle">step 1</text><text x="546" y="185" text-anchor="middle">32</text><text x="366.4516129032258" y="67.21462738436911">uncached</text><text x="366.4516129032258" y="157.9846541322556">cached</text></svg></div></div><figcaption>Course CPU reference run, each loop in its own fresh process with the weights pre-warmed. Solid is the uncached loop, climbing as the sequence grows; dashed is the cached loop, holding level after its one prefill step.</figcaption></figure><p class="ie-markdown-paragraph">The uncached run spent <code class="ie-inline-data">33.82 s</code> and its final steps cost seven times its first ones; the cached run spent <code class="ie-inline-data">2.74 s</code>, its steps holding between <code class="ie-inline-data">0.077 s</code> and <code class="ie-inline-data">0.082 s</code> apart from one early <code class="ie-inline-data">0.107 s</code> wobble, produced character-identical text, and got there by declining to redo finished work. Every serving system you will ever touch runs the cached loop.</p><p class="ie-markdown-paragraph">The two phases now need separate treatment, because they stress the hardware in opposite ways. The <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-02.html" data-discover="true">next lesson</a> measures prefill; <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-03.html" data-discover="true">decode measurement</a> measures decode and lands the imbalance the course has been promising since <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="in-01.html" data-discover="true">inference engineering</a>.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="02-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Visual Lab — Trace One Token End-to-End</div></a>
+          <a class="nav-card" href="03-02.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Understand &amp; Measure the Prefill Phase</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

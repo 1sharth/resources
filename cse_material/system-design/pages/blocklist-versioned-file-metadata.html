@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blocklists and file revisions — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="blocklist-versioned-file-metadata" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>13 Media, files and CDN</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 923 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Blocklists and file revisions</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">file-sync</span><span class="tag-chip">metadata</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A blocklist records which pieces make up a file and in what order. An immutable revision preserves that recipe, while a mutable path pointer selects the version users currently see. Publishing the recipe must wait until its referenced bytes are ready to read.</p>
+<p>We&#x27;ll connect the blocklist to a namespace journal, follow the publication transaction, and test missing bytes, corruption and retries in the local sync service.</p>
+<h2>One file, several kinds of identity</h2>
+<p>A path names a location within a namespace. A revision identifies an accepted publication. A digest identifies bytes. Two revisions can contain identical bytes, and two positions in one file can reference the same blob.</p>
+<p>Our sixteen-byte file still contains <code>AAAA</code>, <code>BBBB</code>, <code>CCCC</code>, <code>AAAA</code>. Its four ordered references need three stored blobs. Turning the blocklist into a set loses the final <code>AAAA</code>; sorting the references can produce a different file.</p>
+<div class="table-wrap"><table><thead><tr><th>Record</th><th>Key</th><th>Relevant content</th></tr></thead><tbody><tr><td>Journal entry</td><td>Namespace and revision</td><td>Path, ordered blocks, size, digest, deletion state</td></tr><tr><td>Current path</td><td>Namespace and path</td><td>Selected revision</td></tr><tr><td>Operation receipt</td><td>Device and operation</td><td>Exact proposal and accepted result</td></tr><tr><td>Blob</td><td>Content digest within allowed storage</td><td>Verified immutable bytes</td></tr></tbody></table></div>
+<p>A fuller file model may also retain timestamps, permissions and application metadata. Keep server acceptance order separate from client modification time. Dropbox&#x27;s 2016 Magic Pocket account describes the same broad separation of mutable file history from immutable stored blocks; our SQLite schema is a teaching implementation, not its production database.</p>
+<h2>The cursor spans the namespace</h2>
+<p>A journal cursor answers “which accepted changes have I learned about?” across the file tree. A file&#x27;s base revision answers “which version of this path did I edit?” Those numbers can differ.</p>
+<p>For example, suppose <code>notes.txt</code> is revision 14 and another file changes at revision 15. A device can read through cursor 15 while still proposing a new <code>notes.txt</code> version against base 14. Rejecting it merely because 14 is not the namespace head would create a conflict with an unrelated edit.</p>
+<p>The proposed query has this shape:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · changes.sql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="changes.sql" tabindex="0"><code class="language-sql">SELECT revision, path, blocks, digest, size, deleted
+FROM file_journal
+WHERE namespace_id = :namespace
+  AND revision &gt; :after
+ORDER BY revision
+LIMIT :page_size;</code></pre>
+</figure>
+<p>The server derives the permitted namespace from authenticated access. A page returns a continuation position for the rows it actually supplies; a client must not skip straight to a later head while earlier pages remain unread. Receiving metadata also does not mean its files have been applied locally.</p>
+<p>Our fixture holds only Ada&#x27;s namespace, so its tables omit a namespace column. It caps history and returns all later rows without pagination. Publication allocates revisions inside the transaction. Its restricted append/rollback path maintains contiguous history; SQLite <code>AUTOINCREMENT</code> alone does not promise gap-free IDs.</p>
+<h2>Prepare bytes before selecting the revision</h2>
+<p>The <a href="metadata-db-for-object-storage.html">object-metadata lesson</a> separated stored bytes from published state. Apply the same ordering here:</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 427.9" role="img" aria-label="Publishing a reconstructable revision">
+  <defs>
+    <marker id="blocklistver-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="blocklistver-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M115.1 66.0 L115.1 77.0 L115.1 90.0 L115.1 101.5 L115.1 112.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#blocklistver-m-1-solid)"/><path d="M115.1 149.1 L115.1 159.3 L115.1 172.4 L115.1 184.1 L115.1 195.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#blocklistver-m-1-solid)"/><path d="M115.1 232.3 L115.1 242.4 L115.1 255.3 L115.1 267.4 L115.1 278.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#blocklistver-m-1-solid)"/><path d="M115.1 329.0 L115.1 339.9 L115.1 353.0 L115.1 364.4 L115.1 375.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#blocklistver-m-1-solid)"/><rect x="27.1" y="16.0" width="176.0" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="37.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Check permission and</text><text x="115.1" y="52.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">base</text><rect x="16.0" y="113.0" width="198.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Verify referenced blobs</text><rect x="19.7" y="196.0" width="190.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="218.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Synchronize blob files</text><rect x="30.8" y="279.0" width="168.6" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="300.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Commit metadata and</text><text x="115.1" y="315.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">receipt</text><rect x="30.8" y="375.9" width="168.6" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="115.1" y="397.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Reply with revision</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Publishing a reconstructable revision</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>A new blob is written to a temporary file, flushed and synchronized, then renamed to its final address and followed by directory synchronization. The lab repeats synchronization for an identical existing blob: a previous attempt may have left complete bytes but failed before reporting preparation success.</p>
+<p>Publication verifies each referenced length and digest and the assembled whole-file identity. One SQLite transaction then appends the revision, moves the path pointer and records the operation&#x27;s result. A failure rolls back these metadata changes together.</p>
+<p>The file writes occur outside SQLite&#x27;s storage format; this is not one atomic transaction spanning arbitrary files and a database. The ordering allows unreferenced prepared blobs after a failed publication, which cleanup can handle. It avoids intentionally committing a reference before preparation succeeds.</p>
+<p>The fixture serializes upload, publication and cleanup through SQLite write transactions, including verification and synchronization. That makes the boundary straightforward but holds the writer while doing file I/O. Preparing outside that lock in a larger service needs a pin or equivalent ownership rule so cleanup cannot remove bytes before commitment.</p>
+<h2>Run the publication boundary</h2>
+<p>Download <a href="https://fanout.sh/course-assets/system-design/m25-sync.py" target="_blank" rel="noopener noreferrer">the publication example</a>. The command uses temporary private files and SQLite. The corruption step alters only its own fixture and restores the original bytes before retrying.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">uv venv --quiet --allow-existing --python 3.12.12 /tmp/fanout-m25
+/tmp/fanout-m25/bin/python m25-sync.py publication</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">before blocks=409
+uploaded unique bytes=12; visible paths before commit=0
+published=201; revision=1; ordered references=4
+reconstructed bytes=16; identical=True
+duplicate commit=200
+corrupt referenced block=503
+restored-byte retry=201
+stale base=409
+reopened revisions=2; first ordered digests=[&#x27;63c1dd95&#x27;, &#x27;4a8d8134&#x27;, &#x27;90b4853e&#x27;, &#x27;63c1dd95&#x27;]</code></pre>
+</figure>
+<p>Twelve uploaded bytes initially expose zero paths. Publication selects four references, and the other device reconstructs all sixteen bytes. The last digest display repeats the first because the file repeats that block; storage uses full digests, not these eight-character labels.</p>
+<p>Changing stored <code>BBBB</code> to same-length <code>xxxx</code> defeats a size-only check but fails digest verification. No revision is published until the bytes are restored and synchronized again. The stale base still refuses afterward.</p>
+<p>The database uses <code>synchronous=EXTRA</code>; files and directories have explicit synchronization calls. Reopening verifies retained records, but this experiment does not test power loss, disk-controller behavior or replicated durability.</p>
+<h2>Recover an operation without authorizing a new one</h2>
+<p>A matching receipt must be checked before rejecting its now-old base: the original proposal may already have advanced the path. Current device permission still comes first. Reusing an operation ID with a different path, base or payload is a conflict.</p>
+<p>That distinction lets a lost reply recover the original revision while a new stale proposal receives a conflict. Receipt device/operation fields are non-null and unique together; missing identity must not bypass the rule. The original payload is retained so equality can be checked.</p>
+<p>Revision history also creates lifecycle work. A deletion record, or tombstone, tells an offline client that absence is intentional. Renames need a defined identity model: this fixture atomically tombstones the old path and appends the destination; a stable file ID can instead preserve identity while its path changes.</p>
+<p>Keep blocks while any retained revision still needs them, including history retained after deletion. Then separately decide when history expires, how an old cursor recovers, and how privacy deletion reaches shared blobs and backups. Immutability makes old versions readable; it does not decide how long they should remain.</p>
+<p>The <a href="file-sync-system-design.html">complete file-sync service</a> exercises those rename, replay and cleanup paths. <a href="data-retention-and-deletion.html">Data retention and deletion</a> develops the broader lifecycle policy.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="fixed-block-chunking-and-content-addressing.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Fixed-block chunking and content addressing</div></a>
+          <a class="nav-card" href="observability-for-distributed-systems.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Observability for distributed systems</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

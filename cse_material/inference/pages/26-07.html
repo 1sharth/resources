@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RL Rollout Inference — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="26-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>26 Specialized Inference Workloads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~6 min read · 1208 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">26.07</span>
+          </div>
+          <h1>RL Rollout Inference</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A learner receives sampled tokens from an inference worker, but the worker changed weights halfway through collection. The record contains text and rewards without identifying which policy produced each action. The learner cannot reconstruct the probability ratio needed by its update rule.</p><p class="ie-markdown-paragraph">Audit a rollout record before treating generation speed as useful training throughput. A rollout is a sampled interaction produced by a behavior policy, together with the information required to evaluate or learn from its actions. The exact required fields depend on the learning algorithm.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Behavior-policy identity</h2><p class="ie-markdown-paragraph">Retain an immutable behavior-policy version for each sampled segment or trajectory. Include the tokenizer, prompt formatting and actual sampling policy, such as temperature or truncation settings. The stored behavior log probability must describe the distribution that sampled the action under the algorithm's convention.</p><p class="ie-markdown-paragraph">Changing weights, adapter state or sampling transformations can change that distribution. Pin one policy snapshot across the record or explicitly represent segment boundaries that the learner knows how to consume. A current-model name without a revision is insufficient to establish what generated yesterday's tokens.</p><p class="ie-markdown-paragraph">Generated assistant actions and environment observations have different roles. Tool responses, prompt tokens and padding usually need masks that distinguish them from sampled actions. Preserve termination and truncation reasons too, because they can affect returns and which positions participate in the learning objective.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Per-action ratios</h2><p class="ie-markdown-paragraph">The PPO paper defines a probability ratio between the current policy and the behavior policy for an action at its state. With stored log probabilities, compute it as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">exp(current_logp - behavior_logp)</code>. Its clipped surrogate takes the minimum of the ordinary and clipped ratio multiplied by the advantage.</p><p class="ie-markdown-paragraph">The advantage expresses how favorable an action was relative to the algorithm's baseline estimate. Its sign matters: multiplying by a negative advantage reverses which candidate is smaller. Follow the minimum in the objective rather than clipping a ratio and assuming that alone implements the full expression.</p><p class="ie-markdown-paragraph">The constructed example uses two action positions, chosen log probabilities and supplied advantages. It demonstrates the arithmetic only, without sampling, reward estimation or model training. Predict which term becomes more negative after the lower ratio is clipped upward.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>rollout_contract.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># rollout_contract.py: PPO-style token objective on constructed log probabilities</span>
+<span class="ie-syntax-keyword">from</span> math <span class="ie-syntax-keyword">import</span> exp, isfinite
+old_logp, current_logp, advantage = [-<span class="ie-syntax-number">2.0</span>, -<span class="ie-syntax-number">1.0</span>], [-<span class="ie-syntax-number">1.8</span>, -<span class="ie-syntax-number">1.4</span>], [<span class="ie-syntax-number">1.0</span>, -<span class="ie-syntax-number">1.0</span>]
+<span class="ie-syntax-keyword">assert</span> len(old_logp) == len(current_logp) == len(advantage) &gt; <span class="ie-syntax-number">0</span>
+<span class="ie-syntax-keyword">assert</span> all(isfinite(x) <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> old_logp + current_logp + advantage)
+terms = []
+<span class="ie-syntax-keyword">for</span> old, current, a <span class="ie-syntax-keyword">in</span> zip(old_logp, current_logp, advantage):
+    ratio = exp(current - old)
+    clipped = min(<span class="ie-syntax-number">1.2</span>, max(.<span class="ie-syntax-number">8</span>, ratio))
+    term = min(ratio * a, clipped * a)
+    terms.append(term)
+    print(<span class="ie-syntax-string">'ratio'</span>, round(ratio, <span class="ie-syntax-number">4</span>), <span class="ie-syntax-string">'clipped_term'</span>, round(term, <span class="ie-syntax-number">4</span>))
+print(<span class="ie-syntax-string">'mean_objective'</span>, round(sum(terms) / len(terms), <span class="ie-syntax-number">4</span>))
+print(<span class="ie-syntax-string">'sequence_ratio'</span>, round(exp(sum(current_logp) - sum(old_logp)), <span class="ie-syntax-number">4</span>))
+behavior_version, current_version, max_lag = <span class="ie-syntax-number">7</span>, <span class="ie-syntax-number">9</span>, <span class="ie-syntax-number">1</span>
+print(<span class="ie-syntax-string">'accepted_by_constructed_lag_rule'</span>, <span class="ie-syntax-number">0</span> &lt;= current_version - behavior_version &lt;= max_lag)
+print(<span class="ie-syntax-string">'generated_action_mask'</span>, [<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">1</span>])</code></pre><pre class="ie-code-output">ratio 1.2214 clipped_term 1.2
+ratio 0.6703 clipped_term -0.8
+mean_objective 0.2
+sequence_ratio 0.8187
+accepted_by_constructed_lag_rule False
+generated_action_mask [0, 0, 1, 1]</pre></figure><p class="ie-markdown-paragraph">The first ratio is approximately 1.2214, so its positive-advantage term is capped at 1.2 for a clipping width of 0.2. The second ratio is approximately 0.6703. With advantage negative one, the minimum selects negative 0.8 rather than approximately negative 0.6703.</p><p class="ie-markdown-paragraph">The mean of those two terms is 0.2. Multiplying the ratios gives a sequence ratio of approximately 0.8187, which answers a different probability question. It does not replace the per-action clipped terms in this example's objective.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Record contract</h2><p class="ie-markdown-paragraph">Before batching rollouts for a learner, validate their policy identity, token alignment and mask lengths. Reject non-finite log probabilities and inconsistent array shapes. Keep reward and advantage provenance separate from the token stream so a reward change cannot silently masquerade as a new policy rollout.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Field</th><th>Required relationship</th><th>Defect it exposes</th></tr></thead><tbody><tr><td>Policy and tokenizer revisions</td><td>Match the sampled action distribution</td><td>Unknown or incompatible behavior policy</td></tr><tr><td>Tokens and behavior log probabilities</td><td>Align at every participating action</td><td>Shifted probabilities or missing actions</td></tr><tr><td>Action mask</td><td>Excludes non-action positions under the algorithm</td><td>Learning from prompt, padding or tool observations</td></tr><tr><td>Reward and advantage provenance</td><td>Uses the declared task and estimator</td><td>Mixed evaluation rules</td></tr><tr><td>Termination and policy age</td><td>Meet the learner's acceptance contract</td><td>Stale or incorrectly truncated samples</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The toy mask contains two prompt positions followed by two generated actions. Its values are zero, zero, one and one. A tool-using trajectory can contain more transitions, so derive the mask from explicit role and generation boundaries rather than assuming every token after the prompt is an action.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Weight synchronization</h2><p class="ie-markdown-paragraph">Serving workers need a defined transition from one policy snapshot to another. Drain, pause or otherwise coordinate in-flight work according to the training system's protocol, then invalidate state that depends on changed weights. KV computed under old weights is incompatible with continuing an allegedly new-policy trajectory unless the algorithm explicitly models that history.</p><p class="ie-markdown-paragraph">The pinned vLLM RLHF documentation describes inference as part of a larger training loop and points to weight-update integration. Those interfaces do not choose the learning algorithm's allowed policy age for you. Record the serving and learner versions together when inspecting such an integration.</p><p class="ie-markdown-paragraph">The example's maximum lag of one is a constructed admission rule. A behavior version of seven is rejected when the learner is at nine, but would pass that particular age rule at eight. Passing an age check does not establish valid log probabilities, correct masks or suitability for every RL algorithm.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Useful rollout throughput</h2><p class="ie-markdown-paragraph">Measure accepted action tokens or complete accepted trajectories per unit time under the learner's contract. Count rejected stale samples, interrupted trajectories and synchronization pauses. A faster sampler can reduce useful throughput if the learner discards its output or spends longer waiting for compatible batches.</p><p class="ie-markdown-paragraph">Keep task quality and training behavior separate from this admission metric. Valid records allow an update to be computed; they do not establish that training improves the policy. A real extension needs the algorithm's numerical checks, evaluation workload and controlled comparison as well as generation measurements.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: inspect a rollout record</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Keep the two ratios but change the second advantage from negative one to positive one. Which second term and mean follow from the same clipped objective?</li><li class="ie-markdown-paragraph">Insert a tool-result token between the two sampled actions. How should the action mask change, and what else must stay aligned?</li><li class="ie-markdown-paragraph">A record passes the maximum-lag rule but its log probabilities were computed before a sampling transformation that changed the distribution. Is age validation sufficient?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The second term becomes the smaller of approximately 0.6703 and 0.8, yielding approximately 0.6703. The mean with 1.2 is approximately 0.9352. The changed sign alters which branch of the minimum is selected.</p><p class="ie-markdown-paragraph">For two prompt positions, one action, one tool observation and one action, the mask becomes zero, zero, one, zero, one under this convention. Token positions, action log probabilities, rewards and advantage indexing must still agree. The observation contributes context without automatically becoming a sampled policy action.</p><p class="ie-markdown-paragraph">No. Policy age and probability correctness are separate checks. Reconstruct or retain behavior probabilities consistent with the actual sampling distribution and the algorithm's convention, then validate numerical alignment. A recent but incorrectly described sample still gives the learner the wrong ratio.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="26-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Batch Inference</div></a>
+          <a class="nav-card" href="26-diffusion-sampling.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Diffusion Inference: Denoising &amp; Sampling</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

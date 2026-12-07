@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distributed task scheduler — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="distributed-task-scheduler" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>08 Async work and streams</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 985 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Distributed task scheduler</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">scheduling</span><span class="tag-chip">workflows</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A worker can finish every job it receives and still miss tonight&#x27;s cleanup. Someone must turn “run this later” into durable work, release it when due, and recover when a worker disappears. That is the scheduler&#x27;s responsibility.</p>
+<p>We&#x27;ll separate a schedule from its individual runs, follow the path to execution, then measure lateness and retry an interrupted run.</p>
+<h2>Turn a rule into concrete runs</h2>
+<p>A <strong>schedule definition</strong> holds the instruction, calendar rule, time zone and version. An <strong>occurrence</strong> is one run owed under that definition. Retrying today&#x27;s cleanup should revisit today&#x27;s occurrence; tomorrow&#x27;s cleanup gets another identity.</p>
+<p>For example, a rule for every ten minutes can produce absolute due times at 10:00, 10:10 and 10:20 UTC. A <strong>materializer</strong>, also called a populator, expands the rule into these rows. Give each row a unique identity such as <code>(rule_id, version, scheduled_at)</code>. Repeating expansion can then encounter an existing row without creating duplicate work.</p>
+<p>A proposed <code>task_runs</code> table also holds <code>state</code>, <code>picked_at</code>, <code>attempt</code> and a payload or immutable input reference. Save the definition version so an edit cannot silently change the meaning of accepted work. Versioning alone does not cancel old runs: the edit policy must decide which future occurrences survive.</p>
+<p>Materialize a bounded distance ahead. Enough ready-made occurrences let the selection stage continue during a short materializer outage. A huge horizon creates more rows and more work when rules change. Monitor how far each active rule has been expanded; an empty queue cannot reveal a missing occurrence.</p>
+<h2>Separate selection from execution</h2>
+<p>The following is our proposed architecture when executors consume from a separate queue. Registration saves the rule. Materialization creates runs. A fleet of pullers finds due runs and records the messages that must reach the queue.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 746.0" role="img" aria-label="From calendar rule to task execution">
+  <defs>
+    <marker id="distributedt-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="distributedt-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M115.1 52.2 L115.1 62.3 L115.1 75.4 L115.1 87.1 L115.1 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><path d="M115.1 135.2 L115.1 145.3 L115.1 158.4 L115.1 170.1 L115.1 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><path d="M115.1 218.4 L115.1 228.4 L115.1 241.4 L115.1 253.5 L115.1 264.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><path d="M115.1 315.0 L115.1 326.0 L115.1 339.0 L115.1 350.5 L115.1 361.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><path d="M115.1 398.2 L115.1 408.3 L115.1 421.4 L115.1 433.1 L115.1 444.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><rect x="61.4" y="412.9" width="107.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="115.1" y="424.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">One transaction</text><path d="M115.1 481.2 L115.1 491.3 L115.1 504.4 L115.1 516.1 L115.1 527.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><path d="M115.1 564.2 L115.1 574.3 L115.1 587.4 L115.1 599.1 L115.1 610.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><path d="M115.1 647.1 L115.1 657.3 L115.1 670.4 L115.1 682.1 L115.1 693.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#distributedt-m-1-solid)"/><rect x="41.9" y="16.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Registration API</text><rect x="45.6" y="99.0" width="139.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Versioned rules</text><rect x="56.7" y="182.0" width="116.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Materializer</text><rect x="19.7" y="265.0" width="190.8" height="50.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="286.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Runs with absolute due</text><text x="115.1" y="301.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">times</text><rect x="45.6" y="362.0" width="139.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="384.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Due-run pullers</text><rect x="16.0" y="445.0" width="198.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="467.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Dispatch state + outbox</text><rect x="69.1" y="528.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="550.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Relay</text><rect x="69.1" y="611.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="115.1" y="633.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Queue</text><rect x="53.0" y="694.0" width="124.2" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="115.1" y="716.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Executor pool</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>From calendar rule to task execution</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Keep expensive execution out of the puller&#x27;s selection loop. A slow cleanup should occupy an executor, not prevent the scheduler from discovering other due work. Independent pools also let you scale selection and execution separately.</p>
+<p>The outbox repairs a handoff gap: marking a run dispatched and then sending a message can lose it if the process stops between those writes. Save dispatch state and the outgoing message together, then retry publication with the same occurrence identity. The earlier <a href="event-bus-for-product-events.html">event-bus lesson</a> explains this boundary.</p>
+<p>A separate broker is optional. Workers can claim the due rows directly, which is what the local replay below does. The <a href="postgres-skip-locked-work-queue.html">next lesson</a> implements that claim with Postgres. Start with indexed due rows when their measured cost fits; time buckets or managed delayed delivery introduce different ownership, cancellation and recovery behavior to verify.</p>
+<h2>Find where a late run waited</h2>
+<p><strong>Scheduling delay</strong> is <code>actual_start_time - scheduled_at</code>. Execution duration starts after that boundary. A cleanup due at 10:00:00 and started at 10:00:12 is twelve seconds late, even if it then takes five minutes to finish.</p>
+<p>Record when the occurrence became available, when it was selected, when its queue handoff completed and when execution started. Those timestamps locate the wait:</p>
+<div class="table-wrap"><table><thead><tr><th>Observation</th><th>What to investigate</th></tr></thead><tbody><tr><td>Expected occurrence does not exist</td><td>Materializer progress, disabled rules, calendar policy</td></tr><tr><td>Due row waits before selection</td><td>Poll interval, query plan, locks, puller capacity</td></tr><tr><td>Selected run has a pending handoff</td><td>Relay failures and queue acceptance</td></tr><tr><td>Queued run waits to start</td><td>Executor capacity, priority, slow or blocking jobs</td></tr></tbody></table></div>
+<p>Use <a href="queue-lag.html">unfinished-work age</a> alongside start-delay measurements. Measuring only runs that start hides those that never do. Keep execution failures and duration visible separately.</p>
+<p>Scale the constrained stage. Run-table shards by tenant, rule hash or schedule group can divide selection work, provided every shard has an owner and takeover path. Concurrent pullers can skip locked rows. Separate priority or tenant queues can keep a busy customer from consuming every executor. More executors help only while their dependencies have capacity; containers and serverless workers do not remove that limit.</p>
+<h2>Recover the same occurrence</h2>
+<p>Being due does not mean running, and running does not mean the effect happened. A claim gives a worker temporary ownership, an expiry and an increasing token. An expired worker may resume, so the receiving resource must reject stale ownership atomically with its write.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m15-workflows.py" target="_blank" rel="noopener noreferrer">workflow replay</a> isolates this boundary in a private SQLite database. It uses logical due ticks ten and twenty, with no seconds or time-zone conversion implied. Expanding <code>cleanup/v1</code> twice leaves two runs. Two connections compete for the first due run; SQLite serializes their write transactions.</p>
+<p>The first worker records the effect but omits completion. After its five-tick lease expires, a replacement claims the same occurrence with token two. The business identity stays unchanged.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m15-workflows.py scheduler</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">materialize twice: occurrences=2
+tick 9 claim: None
+tick 10 competing claims: accepted=1 token=1
+tick 11 effect, completion omitted: inserted
+tick 15 reclaim: occurrence=cleanup/v1/10 token=2
+tick 15 old completion: stale
+tick 15 new completion: replayed
+reopen states: cleanup/v1/10=done, cleanup/v1/20=ready
+business effects=1</code></pre>
+</figure>
+<p>The effect receipt is unique by occurrence. Its transaction checks the current token and unexpired lease before inserting the receipt or marking completion. The replacement finds the first worker&#x27;s receipt, so it finishes without recording a second effect. Each operation opens a connection, and the final read observes committed rows.</p>
+<p>This proves the chosen local recovery, not distributed execution or a scheduling-delay target. An email provider is outside SQLite&#x27;s transaction and needs its own stable operation identity and repeat-safe acceptance contract. Changing an idempotency key on every claim would make the retry look like new work.</p>
+<h2>Decide what late work means</h2>
+<p>A daily local-time schedule differs from a fixed 24-hour interval. Specify the zone and what happens when a clock change skips or repeats the requested local time. Products make different choices; the calendar policy belongs in the schedule contract, not in an accidental timestamp conversion.</p>
+<p>After an outage, a daily export may owe every missed interval. A cache refresh may only need the latest state. Catch up separately when each interval is an obligation; coalesce only when the product permits it. Also decide whether a new occurrence may overlap a still-running predecessor and how late a start remains useful.</p>
+<p>Give retries one owner, a backoff policy and a stopping condition. Otherwise the scheduler and queue can create competing attempts while hiding the real backlog. Preserve the occurrence identity when an operator resumes failed work. Cancelling future eligibility cannot recall an effect already sent.</p>
+<p>The scheduler now tells us which work is due. Next, we&#x27;ll write the short SQL transaction that lets several workers claim different eligible rows.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="queue-lag.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Queue lag</div></a>
+          <a class="nav-card" href="postgres-skip-locked-work-queue.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Postgres SKIP LOCKED work queue</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

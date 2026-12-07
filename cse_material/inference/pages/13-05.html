@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Write Softmax &amp; RMSNorm — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="13-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>13 Triton &amp; Kernel Engineering</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 6 · Runtime &amp; kernel engineering</span>
+            <span class="meta-pill">~10 min read · 2038 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">13.05</span>
+          </div>
+          <h1>Write Softmax &amp; RMSNorm</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Between the matrix multiplications that dominate a transformer's arithmetic sit smaller operations with one shared shape: read a row of numbers, reduce it to a single summary, rescale the row by what came back. Softmax is that shape with a maximum and a sum inside it, and it turns a row of attention scores into weights. RMSNorm is the same shape with a mean of squares inside it, and it standardizes a position's vector each time the residual stream enters a sublayer. This lesson writes both as complete Triton kernels, because the pair teaches something neither would alone: the skeleton does not care which reduction you put in it.</p><p class="ie-markdown-paragraph">Neither kernel runs on this page. The module has no device behind it, so the listings compile, every API is checked against the pinned sources, and the printed verdicts belong to your course box. The last section holds the pair against the kernels the engine actually ships.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A whole row in one program</h2><p class="ie-markdown-paragraph">Both kernels use launch geometry the module already owns. The grid is one-dimensional with one program per row, so <code class="ie-inline-code">tl.program_id</code> names the row a program is responsible for, in the grammar <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> anchored. Each program then covers its whole row with one span of lanes: <code class="ie-inline-code">BLOCK_N</code> is the next power of two at or above the row width, <code class="ie-inline-code">tl.arange(0, BLOCK_N)</code> spans it, and a mask retires the lanes past the end. The tutorial that ships with the pinned Triton release builds its softmax the same way and states the reason: a block must hold a power-of-two number of elements, so the row is padded up and the memory operations are guarded.</p><p class="ie-markdown-paragraph">That geometry carries a constraint that comes before any code. The whole row has to fit in one program. At this course's hidden width of <code class="ie-inline-data">4096</code> it fits with room to spare, and <code class="ie-inline-code">BLOCK_N</code> lands exactly on <code class="ie-inline-data">4096</code>. A row that grows without bound, such as a row of attention scores at long context, eventually fits in nothing fixed, and the escape is the running-pair rewrite <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-02.html" data-discover="true">the tiled attention and online softmax lesson</a> built, which never needs the finished row, not a bigger block. This page stays on the near side of that line on purpose.</p><p class="ie-markdown-paragraph">A mask on a plain load or store only decides which lanes touch memory; in front of a reduction it also decides what the retired lanes contribute to it, so each kernel has to choose what its padding lanes hold, and the two kernels choose differently.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The softmax kernel</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-03.html" data-discover="true">The attention math lesson</a> established both halves of what this kernel must do: the two steps, exponentiate and normalize, and the safety move, subtracting the row maximum first so the largest exponent is <code class="ie-inline-data">e⁰</code> and nothing can overflow. The kernel performs that subtraction itself, on every launch. Reading down the body: one masked load brings the row in, <code class="ie-inline-code">tl.max</code> reduces it to its maximum, the subtraction and <code class="ie-inline-code">tl.exp</code> produce the numerators, <code class="ie-inline-code">tl.sum</code> reduces those to the denominator, and one masked store writes the finished weights.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>row_kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># row_kernels.py — softmax and RMSNorm as single-pass row kernels.</span>
+<span class="ie-syntax-comment"># Written against triton 3.8.0. Nothing in this file is timed.</span>
+<span class="ie-syntax-keyword">import</span> torch
+<span class="ie-syntax-keyword">import</span> triton
+<span class="ie-syntax-keyword">import</span> triton.language <span class="ie-syntax-keyword">as</span> tl
+
+
+@triton.jit
+<span class="ie-syntax-keyword">def</span> softmax_row_kernel(x_ptr, out_ptr, n_cols, BLOCK_N: tl.constexpr):
+    row = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    cols = tl.arange(<span class="ie-syntax-number">0</span>, BLOCK_N)
+    mask = cols &lt; n_cols
+    <span class="ie-syntax-comment"># Padding lanes hold -inf: they cannot win the maximum, and they</span>
+    <span class="ie-syntax-comment"># exponentiate to exactly zero, so they cannot enter the sum either.</span>
+    x = tl.load(x_ptr + row * n_cols + cols, mask=mask, other=-float(<span class="ie-syntax-string">"inf"</span>))
+    x = x - tl.max(x, axis=<span class="ie-syntax-number">0</span>)
+    numerator = tl.exp(x)
+    denominator = tl.sum(numerator, axis=<span class="ie-syntax-number">0</span>)
+    tl.store(out_ptr + row * n_cols + cols, numerator / denominator, mask=mask)
+
+
+<span class="ie-syntax-keyword">def</span> softmax_rows(x):
+    n_rows, n_cols = x.shape
+    <span class="ie-syntax-keyword">assert</span> x.is_contiguous()
+    out = torch.empty_like(x)
+    BLOCK_N = triton.next_power_of_2(n_cols)
+    grid = (n_rows,)
+    softmax_row_kernel[grid](x, out, n_cols, BLOCK_N=BLOCK_N)
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">One padding value serves both reductions at once, which is a small piece of luck softmax happens to have: negative infinity is invisible to a maximum, and it becomes an exact zero under the exponential, invisible to the sum.</p><p class="ie-markdown-paragraph">Between the load and the store, the row exists once, in the program's registers. Run the same three steps as separate eager operations and each intermediate, the shifted scores, the exponentials, the weights, is written to global memory and read back; here they are passing stages of one resident row, read once and written once.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The RMSNorm kernel</h2><p class="ie-markdown-paragraph">The formula is the one <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> measured on the real model: divide the row by <code class="ie-inline-data">sqrt(mean(x²) + ε)</code>, then multiply by the learned <code class="ie-inline-data">[4096]</code> gain, with the config's <code class="ie-inline-code">rms_norm_eps</code> of <code class="ie-inline-data">1e-05</code> inside the root so a near-zero row cannot divide by zero. Why the ε sits there, and what it visibly does to a tiny row, <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> already measured; here it is one added term in one line.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>row_kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python">@triton.jit
+<span class="ie-syntax-keyword">def</span> rmsnorm_row_kernel(x_ptr, w_ptr, out_ptr, n_cols, eps, BLOCK_N: tl.constexpr):
+    row = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    cols = tl.arange(<span class="ie-syntax-number">0</span>, BLOCK_N)
+    mask = cols &lt; n_cols
+    <span class="ie-syntax-comment"># Padding lanes hold 0.0, the value a sum of squares cannot see.</span>
+    x = tl.load(x_ptr + row * n_cols + cols, mask=mask, other=<span class="ie-syntax-number">0.0</span>)
+    mean_sq = tl.sum(x * x, axis=<span class="ie-syntax-number">0</span>) / n_cols
+    rstd = tl.rsqrt(mean_sq + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=<span class="ie-syntax-number">0.0</span>)
+    tl.store(out_ptr + row * n_cols + cols, x * rstd * w, mask=mask)
+
+
+<span class="ie-syntax-keyword">def</span> rmsnorm_rows(x, weight, eps=1e-<span class="ie-syntax-number">5</span>):
+    n_rows, n_cols = x.shape
+    <span class="ie-syntax-keyword">assert</span> x.is_contiguous() <span class="ie-syntax-keyword">and</span> weight.shape == (n_cols,)
+    out = torch.empty_like(x)
+    BLOCK_N = triton.next_power_of_2(n_cols)
+    grid = (n_rows,)
+    rmsnorm_row_kernel[grid](x, weight, out, n_cols, eps, BLOCK_N=BLOCK_N)
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">Two lines differ from softmax in kind rather than detail. The reduction divides by <code class="ie-inline-code">n_cols</code>, the true row width, never by <code class="ie-inline-code">BLOCK_N</code>: the mask keeps padding out of the sum, but nothing keeps the divisor honest except you. And the kernel takes a second pointer, because RMSNorm has a second input: the gain is a single <code class="ie-inline-data">[4096]</code> row that every program in the grid reads, where softmax needed nothing beyond the row itself.</p><p class="ie-markdown-paragraph">The padding value inverts too, to <code class="ie-inline-data">0.0</code>. The neutral element belongs to the reduction, not to the mask.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The shape they share</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>stage</th><th>softmax</th><th>RMSNorm</th></tr></thead><tbody><tr><td>padding value</td><td><code class="ie-inline-code">-float("inf")</code></td><td><code class="ie-inline-data">0.0</code></td></tr><tr><td>reductions</td><td>maximum, then sum of exponentials</td><td>one sum of squares</td></tr><tr><td>scalar the row waits on</td><td>the denominator</td><td><code class="ie-inline-data">rsqrt(mean(x²) + ε)</code></td></tr><tr><td>elementwise tail</td><td><code class="ie-inline-data">exp(x − m) / denominator</code></td><td><code class="ie-inline-data">x · rstd · g</code></td></tr><tr><td>second input</td><td>none</td><td>the learned gain, one row for the whole grid</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Everything the table leaves out is identical: the grid, the row arithmetic on <code class="ie-inline-code">tl.program_id</code>, the offsets, the mask, one visit to each element on the way in and one on the way out. A row kernel is a skeleton you have now instantiated twice, and the rest of the module keeps editing its slots rather than starting over.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The harness</h2><p class="ie-markdown-paragraph">The check follows the harness discipline <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-04.html" data-discover="true">the vector and reduction kernels lesson</a> set down: run the kernel, run an eager reference, compare with <code class="ie-inline-code">torch.allclose</code> at tolerances you can argue rather than defaults you inherited. For softmax the reference is <code class="ie-inline-code">torch.softmax</code>. For RMSNorm it is the formula from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> spelled out in tensor ops, the same role <code class="ie-inline-code">forward_native</code> plays inside the engine. Without any device at all, the interpreter switch from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> will still step these kernels op by op on CPU.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>check_row_kernels.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># check_row_kernels.py — each kernel's answer against an eager reference,</span>
+<span class="ie-syntax-comment"># at a tolerance the arithmetic can defend. Run on your course GPU box.</span>
+<span class="ie-syntax-keyword">import</span> torch
+
+<span class="ie-syntax-keyword">from</span> row_kernels <span class="ie-syntax-keyword">import</span> rmsnorm_rows, softmax_rows
+
+torch.manual_seed(<span class="ie-syntax-number">0</span>)
+x = torch.randn(<span class="ie-syntax-number">64</span>, <span class="ie-syntax-number">4096</span>, device=<span class="ie-syntax-string">"cuda"</span>) * <span class="ie-syntax-number">4.0</span>
+
+ref = torch.softmax(x, dim=<span class="ie-syntax-number">1</span>)
+got = softmax_rows(x)
+print(<span class="ie-syntax-string">"softmax  max abs gap"</span>, (got - ref).abs().max().item())
+print(<span class="ie-syntax-string">"softmax  allclose   "</span>, torch.allclose(got, ref, rtol=1e-<span class="ie-syntax-number">5</span>, atol=1e-<span class="ie-syntax-number">6</span>))
+
+
+<span class="ie-syntax-keyword">def</span> rmsnorm_reference(x, weight, eps=1e-<span class="ie-syntax-number">5</span>):
+    <span class="ie-syntax-comment"># 02.03's formula, spelled in tensor ops: the role forward_native</span>
+    <span class="ie-syntax-comment"># plays inside the engine.</span>
+    rms = torch.sqrt(x.pow(<span class="ie-syntax-number">2</span>).mean(dim=<span class="ie-syntax-number">1</span>, keepdim=<span class="ie-syntax-constant">True</span>) + eps)
+    <span class="ie-syntax-keyword">return</span> (x / rms) * weight
+
+
+weight = torch.empty(<span class="ie-syntax-number">4096</span>, device=<span class="ie-syntax-string">"cuda"</span>).normal_(mean=<span class="ie-syntax-number">1.0</span>, std=<span class="ie-syntax-number">0.1</span>)
+ref = rmsnorm_reference(x, weight)
+got = rmsnorm_rows(x, weight)
+print(<span class="ie-syntax-string">"rmsnorm  max abs gap"</span>, (got - ref).abs().max().item())
+print(<span class="ie-syntax-string">"rmsnorm  allclose   "</span>, torch.allclose(got, ref, rtol=1e-<span class="ie-syntax-number">5</span>, atol=1e-<span class="ie-syntax-number">6</span>))</code></pre></figure><p class="ie-markdown-paragraph">The tolerances are an argument, not a habit. Everything here is float32, both outputs are order-one numbers (weights bounded by 1, normed entries near the gain), and the two liberties the kernels take are known. The pinned tutorial documents <code class="ie-inline-code">tl.exp</code> as "fast but approximate (i.e., think <code class="ie-inline-code">__expf</code> in CUDA)", and reductions add the same terms in a different order, which <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-02.html" data-discover="true">the tiled attention and online softmax lesson</a> showed moves last places only. A relative bound of <code class="ie-inline-data">1e-5</code> sits far above both effects, and bit equality is deliberately not the demand. When the engine tests its own norm kernel it loosens all the way to <code class="ie-inline-data">atol=1e-2, rtol=1e-2</code>, for a reason its test states in place, "LayerNorm operators (including RMS) typically have larger numerical errors than other operators because they involve reductions", and because the same test must pass at float16 and bfloat16, where a last place is thousands of times coarser.</p><p class="ie-markdown-paragraph">Run it twice, not once. The width above is a power of two, so the masks never fire. Change <code class="ie-inline-data">4096</code> to <code class="ie-inline-data">769</code> in both places and run it again, the same trick the engine's test plays with widths like <code class="ie-inline-data">769</code> and <code class="ie-inline-data">8199</code>. A <code class="ie-inline-code">False</code> from either check reads in order: suspect the padding value first, the <code class="ie-inline-code">n_cols</code> divisor second, the mask itself third.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The engine's row kernels</h2><p class="ie-markdown-paragraph">Per token, the course model runs RMSNorm 65 times: two per block across 32 blocks, plus the final norm, one application for each of the 65 <code class="ie-inline-data">[4096]</code> gains in the inventory <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-02.html" data-discover="true">the tensor shapes lesson</a> counted. At the vLLM pin that work lands in a kernel with precisely this page's shape, written in CUDA rather than Triton. <code class="ie-inline-code">csrc/layernorm_kernels.cu</code> gives each row to one thread block, the unit <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-01.html" data-discover="true">the GPU threads and warps lesson</a> opened, has the threads accumulate partial sums of squares in float32, reduces across the block, and computes <code class="ie-inline-code">rsqrtf(variance / hidden_size + epsilon)</code>, the ε inside the root exactly where <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> put it, before the gain multiply. The dispatch that chooses it over the eager form is <code class="ie-inline-code">RMSNorm.forward_cuda</code> in <code class="ie-inline-code">vllm/model_executor/layers/layernorm.py</code>.</p><p class="ie-markdown-paragraph">The tree carries a Triton version of the same kernel too, in its Mamba model path: <code class="ie-inline-code">layernorm_gated.py</code>, one program per row, a masked whole-row load, <code class="ie-inline-code">1 / tl.sqrt(var + eps)</code>. Its wrapper refuses any row too wide for one block, with the error "This layer norm doesn't support feature dim &gt;= 64KB". The constraint this page stated as geometry ships there as a message.</p><p class="ie-markdown-paragraph">Softmax tells the opposite story, and the asymmetry is the production lesson. Its count is even higher, one row per attention head per block, 1,024 rows for every generated token, yet at the pin the engine ships no standalone softmax kernel for this model: the only custom softmax outside the attention files serves MoE routing, a path the course model never takes. The softmax over attention scores lives inside the attention kernels in the online form, and <code class="ie-inline-code">triton_unified_attention.py</code> carries it in the same <code class="ie-inline-code">tl</code> ops you just wrote, a running maximum through <code class="ie-inline-code">tl.maximum</code>, the correction factor <code class="ie-inline-code">tl.exp(M - m_j)</code>, the rescaled accumulator. Your single-pass row kernel is the honest form of the operation. The engine's is <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-02.html" data-discover="true">the tiled attention and online softmax lesson</a>'s rewrite of it, folded into the kernel next door, because a row of scores is worth exponentiating while it is still resident.</p><p class="ie-markdown-paragraph">Folding into the neighbor is where the module goes from here, and the engine file already hints at it: beside <code class="ie-inline-code">rms_norm</code> sits <code class="ie-inline-code">fused_add_rms_norm</code>, the residual add absorbed into the norm so the stream is touched once instead of twice, which is the <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-06.html" data-discover="true">next lesson</a>. Earning a place against the kernel it replaces takes a timer, and the module picks one up in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-07.html" data-discover="true">the kernel benchmarking lesson</a>.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="13-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Write Vector &amp; Reduction Kernels</div></a>
+          <a class="nav-card" href="13-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Write RoPE &amp; Fused Operators</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

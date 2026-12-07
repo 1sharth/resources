@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: chat and messaging — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="chat-and-messaging-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>16 Product designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~12 min read · 2602 words</span>
+            <span class="meta-pill">3 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: chat and messaging</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">chat</span><span class="tag-chip">messaging</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A chat service keeps a conversation available when its participants come and go. It accepts messages, establishes their order, and lets devices catch up after losing a connection. The small status beneath a message (sending, sent, delivered or read) depends on different parts of that system.</p>
+<p>We will follow a private conversation between Ada and Bo:</p>
+<ul><li>Accept Ada&#x27;s send even when its reply gets lost.</li><li>Recover Bo&#x27;s missing messages through a different server.</li><li>Separate conversation order, device delivery and account read state.</li><li>Grow the design into a gateway fleet without making sockets responsible for history.</li></ul>
+<p>Our starting product supports private text conversations and retained history. We will discuss groups, multiple devices and attachments as extensions. The downloadable example implements one two-member room with one scripted client per member; it is not a miniature implementation of everything in the larger design.</p>
+<h2>What does “sent” promise?</h2>
+<p>Ada types “Hello” and presses Send. Her app can immediately show a pending bubble, but it should call the message sent only after the server confirms acceptance. Bo may still be offline.</p>
+<div class="table-wrap"><table><thead><tr><th>State shown to Ada</th><th>Evidence available</th></tr></thead><tbody><tr><td>Sending</td><td>Her client has a pending operation</td></tr><tr><td>Sent</td><td>The conversation authority accepted it</td></tr><tr><td>Delivered</td><td>A recipient device reports applying it</td></tr><tr><td>Read</td><td>The recipient&#x27;s client reports a read indication</td></tr></tbody></table></div>
+<p>A connection closing without a response leaves Ada uncertain. It does not establish that the send failed. Her client retains the pending operation and retries with the same identity; creating a new identity could produce a second message.</p>
+<p>For a browser app, persist the pending text and retry identity before depending on the network. If local storage fails, keep the text in the composer and show the failure. A reload should not silently turn an unconfirmed send into a new operation. The Python example constructs the identity explicitly and does not implement this browser persistence.</p>
+<p>The server also needs an explicit durability promise. In our exercise, sent means committed to the local SQLite database. A replicated deployment must state which durable replicas acknowledge before replying and which failures that protects against. “Never lose a message” without a failure model is not a storage design.</p>
+<h2>Conversation history and live delivery</h2>
+<p>The durable part owns membership, accepted messages and retry receipts. The delivery part holds connections and tries to move those messages to devices quickly. Keeping these responsibilities separate lets Bo recover after the gateway that held his old connection disappears.</p>
+<p>Here is the proposed service layout. Arrows name responsibilities; the diagram does not claim that the five boxes run as five processes in the download.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 408.0" role="img" aria-label="Chat history and live delivery">
+  <defs>
+    <marker id="chatandmessa-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="chatandmessa-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M137.6 51.8 L129.3 62.8 L118.3 77.4 L108.8 89.9 L102.0 99.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-1-solid)"/><rect x="61.3" y="68.9" width="114.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="118.3" y="80.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">send and history</text><path d="M89.4 135.2 L89.5 145.2 L89.7 158.2 L89.8 170.2 L89.9 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-1-solid)"/><path d="M90.4 226.4 L90.6 237.0 L90.7 249.9 L90.9 261.4 L91.0 272.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-1-solid)"/><rect x="30.5" y="241.4" width="120.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="90.7" y="253.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">committed changes</text><path d="M103.7 309.2 L111.7 320.1 L122.2 334.5 L131.2 346.9 L137.7 355.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-1-solid)"/><path d="M157.4 355.8 L165.4 336.9 L177.2 309.0 L177.2 309.0 L177.2 309.0 L178.2 135.0 L178.2 135.0 L178.2 135.0 L178.2 99.0 L178.2 99.0 L178.2 99.0 L169.8 79.9 L162.2 62.5 L157.7 52.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-1-solid)"/><rect x="134.2" y="126.5" width="88.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="178.2" y="138.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">live updates</text><rect x="84.4" y="16.0" width="131.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="150.2" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Client devices</text><rect x="16.0" y="99.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="89.2" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Conversation API</text><path d="M28.1 188.0 L28.1 220.0 A62.1 6.0 0 0 0 152.3 220.0 L152.3 188.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="90.2" cy="188.0" rx="62.1" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="90.2" y="211.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Durable store</text><rect x="21.7" y="273.0" width="139.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="91.2" y="295.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Delivery worker</text><rect x="65.9" y="356.0" width="168.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="150.2" y="378.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Connection gateways</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Chat history and live delivery</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>A send goes through the conversation API. After commit, delivery workers learn about it through a recoverable change stream or a transactional outbox: a row written beside the message that a relay later publishes. Retrying that relay may repeat an event, so downstream application must tolerate duplicates.</p>
+<p>The outbox closes the gap between storing a message and scheduling its delivery. It does not make the queue and database one transaction, or make the relay permanently available. If delivery stalls, accepted history remains readable while the outbox grows.</p>
+<p>Gateways keep device connections. A routing directory maps an authenticated device&#x27;s current session to a gateway, or gateways subscribe to the conversations their clients need. Those entries can expire or become stale. An unsuccessful live handoff therefore leaves the history intact for catch-up.</p>
+<p>Slack&#x27;s April 2023 engineering account describes channel servers forwarding updates to subscribed gateway servers, which then reach connected clients. That is useful evidence for separating channel routing from connection ownership. It is not evidence for our database transactions or receipt policy.</p>
+<p>The <a href="realtime-database-and-websocket-scaling.html">realtime storage lesson</a> makes the same recovery boundary concrete. Our download runs two HTTP listeners, A and B, in one process against a private SQLite file. Its streams poll retained history and use optional wake-up hints; it has no outbox or distributed routing directory.</p>
+<h2>Accepting one message</h2>
+<p>Three identities need clear jobs. The authenticated actor says who may send. A client request identity says which operation is being retried. A conversation position says where an accepted message belongs.</p>
+<p>The receipt key is <code>(conversation, sender, request)</code>. Ada&#x27;s <code>m1</code> and Bo&#x27;s <code>m1</code> are different operations. Ada reusing <code>m1</code> with changed text is a conflict. This builds on <a href="retries-timeouts-idempotency.html">idempotent retries</a>; a fresh timestamp or random key on each attempt cannot recover an earlier acceptance.</p>
+<p>Inside one transaction, the example:</p>
+<ol><li>Checks current membership and permission to send.</li><li>Looks for an existing receipt and compares the text.</li><li>Advances the conversation head for a new operation.</li><li>Inserts the message and its receipt, then commits.</li></ol>
+<p>The reply contains the accepted position. If the reply is lost after commit, retry finds the receipt and returns that same position. If the transaction rolls back, neither the message nor its position becomes visible. Concurrent attempts cannot independently claim the same next position.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 688.0 488.0" role="img" aria-label="A lost send reply and a later delivery">
+  <defs>
+    <marker id="chatandmessa-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="chatandmessa-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="434.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Ada</text><rect x="42.0" y="434.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="455.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Ada</text><line x1="266.0" y1="54.0" x2="266.0" y2="434.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Authority</text><rect x="198.0" y="434.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="455.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Authority</text><line x1="422.0" y1="54.0" x2="422.0" y2="434.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Bo</text><rect x="354.0" y="434.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="455.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Bo</text><line x1="578.0" y1="54.0" x2="578.0" y2="434.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><rect x="510.0" y="434.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="455.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">m1, Hello</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/><rect x="208.0" y="124.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="273.0" y="140.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit position 1</text><text x="188.0" y="179.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry m1, Hello</text><line x1="113.0" y1="188.0" x2="262.0" y2="188.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/><text x="344.0" y="221.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Accepted at 1</text><line x1="575.0" y1="230.0" x2="114.0" y2="230.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/><text x="344.0" y="263.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">History after 0</text><line x1="419.0" y1="272.0" x2="270.0" y2="272.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/><text x="500.0" y="305.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Message 1</text><line x1="575.0" y1="314.0" x2="426.0" y2="314.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/><text x="344.0" y="347.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Delivered through 1</text><line x1="419.0" y1="356.0" x2="270.0" y2="356.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/><text x="344.0" y="389.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Read through 1</text><line x1="419.0" y1="398.0" x2="270.0" y2="398.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#chatandmessa-m-2-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A lost send reply and a later delivery</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>This sequence isolates one message. The executable trace later adds a second message before Bo reconnects, so its recipient positions advance through 2.</p>
+<p>The authority defines order within a conversation. Client clocks and the order of arrivals at separate gateways do not. No ordering is required between Ada&#x27;s conversation with Bo and an unrelated room. <a href="distributed-id-generation.html">Identifier generation</a> explains why a globally unique identifier need not also establish that order.</p>
+<p>For a partitioned deployment, assign each conversation to one write authority backed by durable storage. Moving it requires a fenced ownership transition: the old owner must lose permission to commit before the replacement writes. Consistent hashing can find an owner; it cannot by itself prevent two owners from accepting conflicting histories.</p>
+<h2>The data and API behind the example</h2>
+<p>The tables keep operation memory separate from readable history. That matters later when old messages expire.</p>
+<div class="table-wrap"><table><thead><tr><th>Record</th><th>Identity and contents</th></tr></thead><tbody><tr><td>Conversation bounds</td><td>Conversation → highest position and retained floor</td></tr><tr><td>Membership</td><td>Conversation + actor → permission</td></tr><tr><td>Message</td><td>Conversation + position → sender and text</td></tr><tr><td>Send receipt</td><td>Conversation + sender + request → original text and position</td></tr><tr><td>Recipient position</td><td>Conversation + actor → delivered-through and read-through</td></tr></tbody></table></div>
+<p>The fixture creates <code>room</code> with Ada and Bo. Fake credentials resolve the actor at the HTTP boundary; neither a send nor an acknowledgement may select another actor through its JSON body. Eve&#x27;s credentials identify her, but she has no room membership.</p>
+<p>The routes are intentionally small:</p>
+<ul><li><code>POST /room/publish</code> accepts <code>request</code> and <code>text</code>. A new acceptance returns 201; an identical retry returns 200 with the original <code>seq</code>.</li><li><code>GET /room/history?after=0</code> returns ordered retained events plus <code>head</code> and <code>floor</code>.</li><li><code>GET /room/stream</code> carries retained events over SSE, beginning after the supplied cursor.</li><li><code>POST /room/ack</code> accepts <code>kind</code> and <code>through</code>, updating only the caller&#x27;s recipient positions.</li></ul>
+<p>The example accepts text up to 256 UTF-8 bytes and request identities up to 64 bytes. These are chosen teaching limits, not recommendations for a chat product. A production API also needs per-account and per-conversation admission limits so one noisy sender cannot consume all write capacity.</p>
+<h2>Catching up without losing a message between requests</h2>
+<p>Bo reconnects with cursor 0 after Ada has sent positions 1 and 2. Endpoint B reads that history even though A accepted the sends. Bo applies both records in order. If A later repeats position 2, the client recognizes it and skips the duplicate application.</p>
+<p>A cursor means an applied prefix, not the largest number observed. If Bo has applied through 1 and receives 3, he must recover 2 before claiming delivery through 3. A durable client would commit the received data and its new cursor together; advancing only the cursor could permanently skip data after a crash.</p>
+<p>The fixture&#x27;s duplicate guard is an in-memory set. Restarting that scripted client loses it. Its SSE reader validates complete events before applying them, and its server repeatedly queries the next retained position, so a lost wake-up hint does not lose a message.</p>
+<p>A fleet must also close the handoff between catch-up and live subscription. One option is to subscribe first, buffer live updates within a limit, read history through a captured head, then merge the buffer by position. An overflow triggers a fresh catch-up. Fetching history and only then subscribing leaves an interval in which a message can escape both paths.</p>
+<p>SSE plus HTTP sends supports this design. WebSocket is useful when sends and receives share a duplex session, but neither transport supplies the history contract. The <a href="websockets-vs-sse-vs-long-polling.html">transport comparison</a> covers that choice. Matrix v1.16 provides another concrete design: incremental sync tokens, explicit limited timelines and separate history requests to fill gaps. Our integer cursor is a simpler protocol, not an implementation of Matrix.</p>
+<p>A full app also needs a conversation-list index keyed by account. On reconnect, it can compare the known position for each visible conversation with the latest available head. At larger scale, an account change feed can identify changed rooms without scanning them all. Its cross-room cursor is separate from each room&#x27;s message position.</p>
+<h2>One account, several devices</h2>
+<p>The local example stores one recipient position per member. Suppose we extend it to Bo&#x27;s phone and laptop. The phone has applied through 42; the laptop has only applied through 38. A shared delivered-through value of 42 would conceal four missing messages on the laptop.</p>
+<p>Keep the recovery position per device and conversation. Device identity comes from an authenticated registration, and each device advances its own contiguous prefix. Bo&#x27;s phone cannot acknowledge delivery on behalf of his laptop.</p>
+<p>Read state can have a different scope. If the product treats a conversation as read everywhere after Bo opens it on one device, an account read marker can merge valid reports by taking the larger position. That marker may clear the laptop&#x27;s badge, but it must not advance the laptop&#x27;s delivery cursor. The laptop still needs messages 39–42.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Phone read watermark vs offline laptop sync state">
+  <defs>
+    <marker id="chat-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="chat-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="chat-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Phone (online)</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">read_seq = 42 · synced</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Laptop (offline)</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">local_seq = 31 · stale</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#chat-dash)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--accent)" font-family="var(--font-mono)" font-size="10.5">independent device cursors</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Reading on one device does not advance another device&#x27;s local replica.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Per-device sync watermark vs server read cursor</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The fixture demonstrates the underlying rule on one client: read-through-2 fails until delivered-through-2 succeeds. A later read-through-1 cannot move the stored value backward. In the multi-device extension, validate a read report against the reporting device&#x27;s delivered prefix before merging it into account state.</p>
+<p>Read remains a client indication. It cannot prove attention or comprehension. Products can also distinguish private notification clearing from a read receipt shown to other members; Matrix specifies separate private and shared receipts. Do not expose a private marker merely because both are called “read” internally.</p>
+<p>Ada&#x27;s other devices need her accepted messages too. A fanout rule that targets only “everyone except the sender” would omit her laptop. Target authorized sessions, including the sender&#x27;s other devices, and deduplicate the originating device&#x27;s optimistic message when acceptance arrives.</p>
+<p>An unread count needs its own definition. <code>head - read_position</code> includes one&#x27;s own messages and can include filtered or expired records. The <a href="newly-unread-indicator.html">newly-unread badge</a> follows a different product contract again; sequence arithmetic is not a universal badge implementation.</p>
+<h2>Groups change the delivery work</h2>
+<p>Before choosing a fleet size, separate accepted messages from copies sent to devices. As a planning example, 2,000 messages per second at 400 encoded bytes each gives 0.8 MB/s of message payload. An average of five target devices raises attempted delivery payload to 4 MB/s, before protocol overhead or retries.</p>
+<p>A single group message targeting 800 devices adds 320 KB of payload. At 20 such messages per second, that one group adds 6.4 MB/s. These are chosen decimal-byte assumptions, not measured throughput. Socket count, TLS work, history reads and database indexes add separate costs.</p>
+<p>For private conversations, shared history plus per-device cursors can be enough. Durable device inboxes add explicit pending-delivery work and make reconnect reads direct, but every targeted device creates more stored work. If inboxes expire, reconnect must fall back to retained history under a stated policy.</p>
+<p>For a large channel, store the message once and let active readers fetch ranges. Live hints can announce a newer head. Batch or suppress typing and receipt broadcasts rather than making every member&#x27;s update another broadcast to every other member. The <a href="fanout-patterns.html">fanout tradeoff</a> follows recipient work and latency requirements, not a universal group-size cutoff.</p>
+<p>Partitioning by conversation keeps history reads local, but a popular room can dominate one partition. Time buckets bound old storage segments; they do not spread today&#x27;s traffic for one hot room. Cache or coalesce identical history reads, limit concurrent work per conversation, and isolate unusually busy rooms when measurements justify it.</p>
+<p>Discord&#x27;s March 2023 storage account describes both channel/time-bucket partitions and request coalescing ahead of the database. Those are separate remedies for different pressures. Bucketing alone did not eliminate hot-partition load.</p>
+<h2>Membership, retention and failure</h2>
+<p>An authenticated connection does not grant permanent membership. Recheck authorization for sends and history, and propagate revocation to active subscriptions. Decide whether a new group member may read earlier messages; a join position can express “from joining onward,” while a different product might allow all retained history.</p>
+<p>The fixture orders its membership checks and outgoing writes with a process lock. Revoking Bo causes later history, send and acknowledgement attempts to return 403. Bytes already handed to a socket cannot be recalled. Holding that lock during a slow write is acceptable for inspecting this small example, but would block unrelated work in a fleet.</p>
+<p>Production gateways need bounded output queues. Disconnect a persistently slow consumer and let it resume from its durable cursor. Drain deployments gradually and have clients reconnect with backoff and jitter; abruptly closing an entire fleet turns steady traffic into a burst of authentication and catch-up work.</p>
+<p>Monitor acceptance latency separately from delivery delay. Track the oldest unpublished outbox entry, history recovery failures, gateway queue depth and reconnect rate. An offline recipient should not make healthy online delivery look slow; measure those populations separately.</p>
+<p>Retention creates another explicit boundary. Trimming through position 1 makes cursor 0 too old: the fixture returns <code>resync_required</code>. A missing position above the retained floor instead yields <code>history_gap</code>, an internal inconsistency. Neither becomes a successful empty conversation.</p>
+<p>Ada&#x27;s receipt still remembers “Hello” after history trimming, so retry can recover its accepted position. That retained text is another copy. An erasure policy must cover receipts, device caches, backups and any media, not just the history table. Edits and deletes would also need versioned changes or tombstones so offline devices can learn about them.</p>
+<p>Attachments should upload through a separate object lifecycle and become message references only after ownership and readiness checks. <a href="direct-to-object-storage-upload.html">Direct uploads</a> covers that path. An upload that never becomes a message needs cleanup; sending a reference does not make the object permanent or public.</p>
+<p>Mobile push can wake an offline user, but provider acceptance is not device delivery. Avoid relying on notification text as authoritative history, and do not promise to retract bytes already displayed. The <a href="notification-system-design.html">notification design</a> follows those boundaries. End-to-end encryption adds device keys, key changes and encrypted-history recovery; it is a separate design requirement, not just a text-column substitution.</p>
+<p>If the storage authority is unavailable, return a retryable failure while the client retains its pending intent. A region failover must preserve the acknowledged log before resuming the same ordering promise. If the replacement is behind, cursors can expose that fact; deduplication cannot reconstruct missing accepted data.</p>
+<h2>Run the offline-recipient example</h2>
+<p>Open the <a href="https://fanout.sh/course-assets/system-design/m21-realtime.py" target="_blank" rel="noopener noreferrer">chat example</a> and run this command with Python 3. It uses only the standard library, private temporary storage and two loopback HTTP listeners. The following capture was reproduced on 18 September 2026.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m21-realtime.py chat</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">sender reply lost after commit
+sender retry: 200 seq=1
+changed send: 409 request_conflict
+recipient offline: 201 seq=2
+Bo reconnect: seq=1 applied
+Bo reconnect: seq=2 applied
+duplicate live delivery: duplicate
+Bo read through 2: 409 {&quot;error&quot;:&quot;read_beyond_delivered&quot;}
+Bo delivered through 2: 200 {&quot;delivered&quot;:2,&quot;read&quot;:0}
+Bo read through 2: 200 {&quot;delivered&quot;:2,&quot;read&quot;:2}
+Bo read through 1: 200 {&quot;delivered&quot;:2,&quot;read&quot;:2}
+forged receipt owner: 400 invalid_ack
+nonmember send: 403 forbidden
+retained: messages=2 send_receipts=2 position_rows=1 message_json_bytes=79
+revoked history: 403 forbidden
+revoked send: 403 forbidden
+revoked ack: 403 forbidden
+expired cursor: 409 resync_required
+receipt survives trim: 200 seq=1</code></pre>
+</figure>
+<p>The 79 bytes measure only the compact message JSON array. They exclude receipts, database pages and transport framing. This run demonstrates state transitions, not connection capacity or a replication benchmark.</p>
+<p>Try two changes before extending the program. First, make Ada and Bo use the same request identity: both sends should be accepted because their sender identities differ. Then reuse Ada&#x27;s identity with different text: that must conflict without advancing the head.</p>
+<p>Finally, sketch Bo&#x27;s phone at delivery position 2 and laptop at 0. Mark the conversation read on the phone. Which value may move on the laptop? Its account read marker may update; its delivery cursor must stay at 0 until it actually applies the missing history.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="recommendation-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: a recommendation system</div></a>
+          <a class="nav-card" href="social-feed-system-design-case-study.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a social feed</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

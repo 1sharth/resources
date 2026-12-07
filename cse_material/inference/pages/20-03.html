@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KV Quantization &amp; Context-Saving Techniques — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-03" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~5 min read · 1069 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.03</span>
+          </div>
+          <h1>KV Quantization &amp; Context-Saving Techniques</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A memory reduction is useful only if the request still answers the question it was sent to answer. With long documents, that contract includes facts far from the end, relationships across sections and the ability to cite the right evidence. This lesson leaves a decision table that separates a smaller cache from a successful answer.</p><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="11-05.html" data-discover="true">the KV quantization lesson</a> established the byte saving from one-byte KV elements. Here the choice is broader: store each element more compactly, send fewer positions, or reuse an exact prefix. These interventions change different parts of the computation.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What each intervention preserves</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Intervention</th><th>Quantity reduced</th><th>What must be checked</th></tr></thead><tbody><tr><td>BF16 KV to a supported FP8 form</td><td>Bytes per retained element</td><td>Scale provenance, backend support and output quality</td></tr><tr><td>Retrieve selected document sections</td><td>Number of input positions</td><td>Relevant evidence and necessary relationships survive selection</td></tr><tr><td>Replace history with a summary</td><td>Number of input positions</td><td>Names, numbers, exceptions and dependencies survive rewriting</td></tr><tr><td>Use a shorter attention window</td><td>Positions visible to attention</td><td>Model/backend support and lost long-range dependencies</td></tr><tr><td>Reuse an identical computed prefix</td><td>Repeated prefill computation</td><td>Exact cache identity and enough active cache capacity</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The course model's config describes full attention, so an operator cannot silently impose a sliding window and claim the same model computation. Retrieval and summarization produce a changed input. Exact prefix reuse keeps the input's meaning and avoids repeated work, but the reused KV still needs storage during attention.</p><p class="ie-markdown-paragraph">A successful single-fact lookup is a useful check, not a complete long-context evaluation. Include a question requiring evidence from two distant sections, one with a late correction to an early statement, and one with no answer in the document. Freeze the documents, questions and rubrics before comparing variants.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What the FP8 row assumes</h2><p class="ie-markdown-paragraph">The FP8 row in that table halves bytes per cached element and changes nothing else about the input. How good those bytes are depends on where the per-layer K and V scales came from (a calibrated checkpoint, one runtime calculation, or the 1.0 default), and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="11-05.html" data-discover="true">the KV quantization lesson</a> walks through the flag, the three scale sources and what this release does and does not claim. For long documents one extra point matters: a one-time scale calculation is not recalibrated against every later long document, so record which path set the scales. At this vLLM tag the scale-aware FlashAttention path also needs FlashAttention 3 on a capability-9 GPU, so check the running backend before trusting <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--kv-cache-dtype fp8</code> just because the flag parses.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A constrained choice</h2><p class="ie-markdown-paragraph">Assume an explicitly constructed 8 GiB cache budget and a 65,536-token document, with 64 output tokens reserved. The following quality results are invented for a decision exercise, not measurements from this model. The contract requires all 12 fixed questions to pass; the memory model includes 16-token block rounding but excludes auxiliary allocations.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>context_choice.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># context_choice.py: constructed choices and quality scores</span>
+<span class="ie-syntax-keyword">import</span> math
+
+budget = <span class="ie-syntax-number">8</span> * <span class="ie-syntax-number">2</span>**<span class="ie-syntax-number">30</span>
+<span class="ie-syntax-comment"># name, retained prompt tokens, bytes per KV element, quality passes / 12</span>
+choices = [(<span class="ie-syntax-string">"full_bf16"</span>, <span class="ie-syntax-number">65536</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">12</span>),
+           (<span class="ie-syntax-string">"full_fp8"</span>, <span class="ie-syntax-number">65536</span>, <span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">11</span>),
+           (<span class="ie-syntax-string">"retrieved_bf16"</span>, <span class="ie-syntax-number">32768</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">10</span>),
+           (<span class="ie-syntax-string">"summary_bf16"</span>, <span class="ie-syntax-number">16384</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">12</span>)]
+print(<span class="ie-syntax-string">"choice KV_GiB capacity quality candidate"</span>)
+<span class="ie-syntax-keyword">for</span> name, n, width, passed <span class="ie-syntax-keyword">in</span> choices:
+    reserved = math.ceil((n + <span class="ie-syntax-number">64</span>) / <span class="ie-syntax-number">16</span>) * <span class="ie-syntax-number">16</span>
+    size = reserved * <span class="ie-syntax-number">2</span> * <span class="ie-syntax-number">32</span> * <span class="ie-syntax-number">8</span> * <span class="ie-syntax-number">128</span> * width
+    fits, quality = size &lt;= budget, passed == <span class="ie-syntax-number">12</span>
+    print(name, f<span class="ie-syntax-string">"{size / 2**30:.6f}"</span>, fits, quality, fits <span class="ie-syntax-keyword">and</span> quality)</code></pre><pre class="ie-code-output">choice KV_GiB capacity quality candidate
+full_bf16 8.007812 False True False
+full_fp8 4.003906 True False False
+retrieved_bf16 4.007812 True False False
+summary_bf16 2.007812 True True True</pre></figure><p class="ie-markdown-paragraph">Only the summary row passes both fixture gates. That makes it a candidate for a timed comparison, not a general recommendation to summarize. The full FP8 row fits memory but fails one required answer; the retrieved row loses two. A real result sheet needs the failed question IDs and explanations, not just a score.</p><p class="ie-markdown-paragraph">The summary row's smaller cache also omits the time and resources used to create the summary. If summaries are prepared offline and reused, state that boundary. If they are generated for each request, add that latency, failure mode and cost to the end-to-end comparison.</p><p class="ie-markdown-paragraph">Scale calibration data and the evaluation set serve different purposes. Choose representative calibration prompts, then hold out documents for evaluation across the lengths and positions the application expects. Adjusting the representation until it passes the same small set is not evidence of general quality preservation.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Keeping the decision reversible</h2><p class="ie-markdown-paragraph">Retain the original document and the exact transformed input for every evaluated request. Store retrieval section IDs or the summary artifact beside the generated answer. If a required fact disappears, those files let you locate whether selection, rewriting or generation caused the failure.</p><p class="ie-markdown-paragraph">The comparator must charge rejected, timed-out and malformed outputs as failures. Judge capacity, latency and quality together on the same workload. A technique that only wins after discarding difficult long documents has changed the evaluated population.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: change the quality contract</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">The FP8 variant is recalibrated on separate data and now passes all 12 fixed questions. Its cache allocation is unchanged. Which candidates remain, and what evidence is still needed to choose between them?</li><li class="ie-markdown-paragraph">A new held-out question needs an exact identifier discarded by the summary. The summary now passes 12 of 13 questions while FP8 passes all 13. Under an all-questions contract, what changes in the decision?</li><li class="ie-markdown-paragraph">A prefix-cache dashboard reports a high hit rate for the full document. Does that make the original BF16 row fit the 8 GiB single-request budget? Explain what was saved and what is still needed during attention.</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Candidate answer.</strong> Both full FP8 and summary pass the original fixture gates. Compare measured client latency, task-quality results on held-out documents, scale provenance, backend compatibility and any summary-preparation cost. The memory row alone cannot rank those trade-offs.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Held-out answer.</strong> The summary fails the expanded contract. Full FP8 remains eligible if its 13/13 score and runtime support are verified. Preserve the missing-identifier example as a regression case rather than weakening the rubric after seeing the result.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Reuse answer.</strong> Prefix reuse avoids repeating prefill for matching positions. It does not remove those positions from the request's active full-attention cache. The 8.007812 GiB reservation still exceeds the constructed 8 GiB budget unless another mechanism changes placement, representation or input length.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="20-02.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Long-Context Prefill &amp; Attention Bottlenecks</div></a>
+          <a class="nav-card" href="20-04.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">CPU, SSD &amp; Remote KV Offload</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

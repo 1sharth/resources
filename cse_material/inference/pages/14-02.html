@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tiled Attention &amp; Online Softmax — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="14-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>14 Attention Optimization</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 6 · Runtime &amp; kernel engineering</span>
+            <span class="meta-pill">~14 min read · 3022 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">14.02</span>
+          </div>
+          <h1>Tiled Attention &amp; Online Softmax</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-01.html" data-discover="true">last lesson</a> closed on a claim it did not prove: the traffic it had just counted is optional. Proving it takes one observation about softmax. The function subtracts the largest score in a row before exponentiating, a largest score is a fact about the whole row, and knowing a fact about the whole row means having already seen all of it. That dependency is what forces the row into memory, and this lesson removes it.</p><p class="ie-markdown-paragraph">Everything below is arithmetic you can check, and the last section of this page runs it.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Why the row has to exist</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-03.html" data-discover="true">The attention math lesson</a> gave softmax in two steps, exponentiate and normalize, and gave the stabilization that lets it survive real arithmetic: subtract the largest score from every score first, so the largest exponent becomes <code class="ie-inline-data">e⁰</code> and nothing overflows. Both steps are statements about a complete row. The normalizer is a sum over every entry, and the maximum is a maximum over every entry.</p><p class="ie-markdown-paragraph">In attention that reading order is the entire problem. One query's scores are one row of the <code class="ie-inline-data">[seq, seq]</code> table <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-03.html" data-discover="true">the attention math lesson</a> shape-checked, and the straightforward arrangement finishes the whole table before it weighs anything with it.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A running maximum and a running normalizer</h2><p class="ie-markdown-paragraph">The way out was published in 2018 by Maxim Milakov and Natalia Gimelshein at NVIDIA, three years before the same correction turned up inside an attention algorithm. Their subject was softmax over a vocabulary rather than over scores, and their aim was to compute the same classical softmax "with fewer memory accesses". The safe three-pass form reads the input once for the maximum, once for the normalizer, and once for the output, and they wanted the first two of those passes to be one.</p><p class="ie-markdown-paragraph">Their algorithm 3 walks the input once and carries two values, a running maximum <code class="ie-inline-data">m</code> and a running normalizer <code class="ie-inline-data">d</code>. Spelling the paper's subscripts out as before and after, each new entry <code class="ie-inline-data">x</code> updates the pair like this:</p><p class="ie-markdown-paragraph"><code class="ie-inline-data">m_new = max(m_old, x)</code></p><p class="ie-markdown-paragraph"><code class="ie-inline-data">d_new = d_old · exp(m_old - m_new) + exp(x - m_new)</code></p><p class="ie-markdown-paragraph">The second line is the whole idea. <code class="ie-inline-data">d</code> is always a sum of exponentials measured against the current maximum, so when a new entry raises that maximum, every term already inside <code class="ie-inline-data">d</code> was measured against the old one and is too large by exactly the same factor. Multiplying <code class="ie-inline-data">d</code> by <code class="ie-inline-data">exp(m_old - m_new)</code> corrects all of them in one operation, and it can be one operation precisely because the correction is common to every term. When the maximum does not move the factor is <code class="ie-inline-data">exp(0) = 1</code> and nothing happens.</p><p class="ie-markdown-paragraph">The paper does not leave that as an observation. Its theorem 1 states that the loop computes the true maximum and the true normalizer measured against it, and proves the statement by induction on the length of the input. The two forms therefore agree by argument, before either one is run. A second result matters more here than it did there: section 3.1 rewrites the recurrence as a binary operation on <code class="ie-inline-data">(maximum, normalizer)</code> pairs and notes that the operation is associative and commutative. A block of scores can therefore be summarized on its own and merged with what came before, which is what turns a one-entry-at-a-time recurrence into a tile-at-a-time one, a tile being one such block.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>online_softmax_check.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># online_softmax_check.py — does the online form return the same numbers as the</span>
+<span class="ie-syntax-comment"># one-shot form? Standard library only: no model, no engine, no GPU. Every value</span>
+<span class="ie-syntax-comment"># here is a Python float, which is IEEE 754 binary64.</span>
+<span class="ie-syntax-keyword">import</span> math
+
+TILE = <span class="ie-syntax-number">4</span>              <span class="ie-syntax-comment"># the traced example consumes four scores at a time</span>
+TRACE = [<span class="ie-syntax-number">1.0</span>, <span class="ie-syntax-number">3.0</span>, <span class="ie-syntax-number">2.0</span>, <span class="ie-syntax-number">0.5</span>, <span class="ie-syntax-number">2.5</span>, <span class="ie-syntax-number">1.5</span>, <span class="ie-syntax-number">0.0</span>, <span class="ie-syntax-number">2.0</span>, <span class="ie-syntax-number">9.0</span>, <span class="ie-syntax-number">1.0</span>, <span class="ie-syntax-number">3.0</span>, <span class="ie-syntax-number">2.0</span>]
+
+
+<span class="ie-syntax-keyword">def</span> total(values):
+    <span class="ie-syntax-string">"""Addition left to right, written out. The builtin sum compensates for
+    rounding on newer Pythons, and this file is about what plain addition
+    does when the same terms arrive in a different order."""</span>
+    acc = <span class="ie-syntax-number">0.0</span>
+    <span class="ie-syntax-keyword">for</span> value <span class="ie-syntax-keyword">in</span> values:
+        acc += value
+    <span class="ie-syntax-keyword">return</span> acc
+
+
+<span class="ie-syntax-keyword">def</span> one_shot_softmax(scores):
+    <span class="ie-syntax-string">"""00.03's softmax: subtract the maximum, exponentiate, normalize. The
+    maximum is a fact about the whole row, so the whole row has to exist."""</span>
+    m = max(scores)
+    weights = [math.exp(s - m) <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> scores]
+    denominator = total(weights)
+    <span class="ie-syntax-keyword">return</span> [w / denominator <span class="ie-syntax-keyword">for</span> w <span class="ie-syntax-keyword">in</span> weights]
+
+
+<span class="ie-syntax-keyword">def</span> online_softmax(scores, tile):
+    <span class="ie-syntax-string">"""Milakov and Gimelshein's algorithm 3, run a tile at a time. m is the
+    running maximum; d is the running normalizer, always measured against
+    that m, which is why it is rescaled whenever m moves."""</span>
+    m, d = -math.inf, <span class="ie-syntax-number">0.0</span>
+    <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, len(scores), tile):
+        block = scores[start:start + tile]
+        m_new = max(m, max(block))
+        d = d * math.exp(m - m_new) + total([math.exp(s - m_new) <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> block])
+        m = m_new
+    <span class="ie-syntax-keyword">return</span> [math.exp(s - m) / d <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> scores]</code></pre></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Watching the correction fire</h2><p class="ie-markdown-paragraph">Twelve scores, four at a time, arranged so the largest arrives last. The first tile holds <code class="ie-inline-data">1.0, 3.0, 2.0, 0.5</code>, the second <code class="ie-inline-data">2.5, 1.5, 0.0, 2.0</code>, and the third opens with <code class="ie-inline-data">9.0</code>.</p><p class="ie-markdown-paragraph">Tile one starts from <code class="ie-inline-data">m = -inf</code>, so its factor is <code class="ie-inline-data">exp(-inf) = 0</code> and there is nothing to carry. Tile two's largest score is <code class="ie-inline-data">2.5</code>, below the running maximum, so its factor is exactly <code class="ie-inline-data">1</code> and the normalizer only grows. Tile three raises the maximum from <code class="ie-inline-data">3.0</code> to <code class="ie-inline-data">9.0</code>, its factor is <code class="ie-inline-data">exp(3.0 - 9.0)</code>, which is <code class="ie-inline-data">0.002479</code>, and that single multiplication corrects everything the first eight scores contributed. You can check the number without running anything: <code class="ie-inline-data">e⁻⁶</code> is about one four-hundredth.</p><p class="ie-markdown-paragraph">Deleting the rescale is the cleanest way to see that it carries the argument rather than tidying up after it. The second function below is the same loop with that one multiplication removed, kept as a control.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>online_softmax_check.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> online_softmax_unrescaled(scores, tile):
+    <span class="ie-syntax-string">"""The same loop with the rescale deleted: a control, not an algorithm."""</span>
+    m, d = -math.inf, <span class="ie-syntax-number">0.0</span>
+    <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, len(scores), tile):
+        block = scores[start:start + tile]
+        m_new = max(m, max(block))
+        d = d + total([math.exp(s - m_new) <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> block])
+        m = m_new
+    <span class="ie-syntax-keyword">return</span> [math.exp(s - m) / d <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> scores]
+
+
+<span class="ie-syntax-keyword">def</span> walk(scores, tile):
+    <span class="ie-syntax-string">"""The running pair after each tile, with the factor applied on entry."""</span>
+    out, m, d = [], -math.inf, <span class="ie-syntax-number">0.0</span>
+    <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, len(scores), tile):
+        block = scores[start:start + tile]
+        m_new = max(m, max(block))
+        rescale = math.exp(m - m_new)
+        d = d * rescale + total([math.exp(s - m_new) <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> block])
+        m = m_new
+        out.append((start // tile + <span class="ie-syntax-number">1</span>, max(block), rescale, m, d))
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">On these twelve scores the online weights match the one-shot weights in every bit, and the control misses by <code class="ie-inline-data">0.729</code> on numbers that are weights between zero and one.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>One tile at a time</strong></div><div class="ie-plate-body"><div class="ie-tilewalk"><div class="ie-tilewalk-tiles"><div class="ie-tilewalk-tile" data-state="next"><span>tile 1</span><div class="ie-tilewalk-row"><b>1.0</b><b data-max="true">3.0</b><b>2.0</b><b>0.5</b></div></div><div class="ie-tilewalk-tile" data-state="pending"><span>tile 2</span><div class="ie-tilewalk-row"><b data-max="true">2.5</b><b>1.5</b><b>0.0</b><b>2.0</b></div></div><div class="ie-tilewalk-tile" data-state="pending"><span>tile 3</span><div class="ie-tilewalk-row"><b data-max="true">9.0</b><b>1.0</b><b>3.0</b><b>2.0</b></div></div></div><div class="ie-tilewalk-readouts" aria-live="polite"><div><span>factor on entry</span><b>not yet</b></div><div><span>running maximum</span><b>not yet</b></div><div><span>running normalizer</span><b>not yet</b></div></div><div class="ie-tilewalk-verdict" aria-live="polite" data-pending="true">the comparison against the one-shot weights appears once every tile is in</div><div class="ie-stepper-controls"><button type="button" data-secondary="true" aria-disabled="true">Back</button><span class="ie-stepper-meta">nothing consumed yet</span><span class="ie-tilewalk-buttons"><button type="button" data-secondary="true">Restart</button><button type="button" aria-disabled="false">Next tile</button></span></div></div></div><figcaption>The normalizer falls when the third tile lands, from <code class="ie-inline-data">2.832627</code> to <code class="ie-inline-data">1.010747</code>. It is a total measured against a maximum, and that maximum has just moved.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">From a row to a tile</h2><p class="ie-markdown-paragraph">With softmax freed from needing finished rows, the rest of attention follows. Take one query row, walk the keys and values a tile at a time, and for each tile compute that tile's partial scores, update the running maximum and normalizer, and update a running output vector. The output vector needs the identical correction. It is a weighted sum whose weights were measured against the old maximum, so a moved maximum multiplies it by the same factor <code class="ie-inline-data">exp(m_old - m_new)</code> before the new tile's contributions land. The same factor is computed once per tile and applied to both running values.</p><p class="ie-markdown-paragraph">Markus Rabe and Charles Staats wrote exactly this pair of updates for attention in 2021, carrying three running values against a maximum they renormalize "as needed". They were direct about what the rearrangement costs: the memory-efficient algorithm "is not an approximation, but computes the same function". Their argument was about memory rather than about traffic, and their paper does not cite the 2018 one, so the two arrived at the same correction independently. Read as a sequence rather than a descent, it runs: a softmax recurrence, then an attention algorithm carrying the same correction, then a hardware argument.</p><p class="ie-markdown-paragraph">What no longer exists is the <code class="ie-inline-data">[seq, seq]</code> table. Nothing here holds more than a tile of scores, and per query row three running values: a maximum, a normalizer, and an output vector as wide as one head. The traffic the previous lesson counted was the cost of writing that table down and reading it back, and this arrangement never writes it.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>online_softmax_check.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> dot(a, b):
+    acc = <span class="ie-syntax-number">0.0</span>
+    <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(len(a)):
+        acc += a[i] * b[i]
+    <span class="ie-syntax-keyword">return</span> acc
+
+
+<span class="ie-syntax-keyword">def</span> reference_attention(Q, K, V):
+    <span class="ie-syntax-string">"""softmax(QKt / sqrt(d)) . V arranged the way 00.03 arranges it: a query's
+    whole score row is built, then weighed, then spent on the rows of V."""</span>
+    width = len(Q[<span class="ie-syntax-number">0</span>])
+    scale = <span class="ie-syntax-number">1.0</span> / math.sqrt(width)
+    out = []
+    <span class="ie-syntax-keyword">for</span> q <span class="ie-syntax-keyword">in</span> Q:
+        scores = [scale * dot(q, k) <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> K]
+        w = one_shot_softmax(scores)
+        out.append([total([w[j] * V[j][i] <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> range(len(V))])
+                    <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(width)])
+    <span class="ie-syntax-keyword">return</span> out
+
+
+<span class="ie-syntax-keyword">def</span> tiled_attention(Q, K, V, tile):
+    <span class="ie-syntax-string">"""The same function with no score row ever held: one query, keys and
+    values in tiles, and three running values sharing one rescale factor."""</span>
+    width = len(Q[<span class="ie-syntax-number">0</span>])
+    scale = <span class="ie-syntax-number">1.0</span> / math.sqrt(width)
+    out = []
+    <span class="ie-syntax-keyword">for</span> q <span class="ie-syntax-keyword">in</span> Q:
+        m, d, acc = -math.inf, <span class="ie-syntax-number">0.0</span>, [<span class="ie-syntax-number">0.0</span>] * width
+        <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, len(K), tile):
+            keys, values = K[start:start + tile], V[start:start + tile]
+            scores = [scale * dot(q, k) <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> keys]
+            m_new = max(m, max(scores))
+            rescale = math.exp(m - m_new)
+            d = d * rescale + total([math.exp(s - m_new) <span class="ie-syntax-keyword">for</span> s <span class="ie-syntax-keyword">in</span> scores])
+            <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(width):
+                acc[i] *= rescale
+            <span class="ie-syntax-keyword">for</span> j, s <span class="ie-syntax-keyword">in</span> enumerate(scores):
+                weight = math.exp(s - m_new)
+                <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(width):
+                    acc[i] += weight * values[j][i]
+            m = m_new
+        out.append([a / d <span class="ie-syntax-keyword">for</span> a <span class="ie-syntax-keyword">in</span> acc])
+    <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">Two simplifications in that listing need naming before the numbers arrive. It takes one query row at a time, where an implementation built for a real device stages a tile of query rows as well. It also takes its tile size from an argument, where a real one picks a size that fits a specific piece of hardware. Code of that second kind is written against one specific chip at a time, and no page in this module writes it.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Running it</h2><p class="ie-markdown-paragraph">The remaining listing is the file's scaffolding: deterministic inputs, the comparison, and the three cases the run prints. Nothing is imported beyond <code class="ie-inline-data">math</code>.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>online_softmax_check.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> numbers(count, seed):
+    <span class="ie-syntax-string">"""A stand-in for a draw, written out rather than imported: a linear
+    congruential generator over integers, so the inputs are the same on every
+    Python and only the arithmetic under test can move."""</span>
+    state, out = seed, []
+    <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(count):
+        state = (state * <span class="ie-syntax-number">6364136223846793005</span> + <span class="ie-syntax-number">1442695040888963407</span>) % <span class="ie-syntax-number">2</span> ** <span class="ie-syntax-number">64</span>
+        out.append((state &gt;&gt; <span class="ie-syntax-number">11</span>) / float(<span class="ie-syntax-number">2</span> ** <span class="ie-syntax-number">53</span>) * <span class="ie-syntax-number">2.0</span> - <span class="ie-syntax-number">1.0</span>)   <span class="ie-syntax-comment"># in [-1, 1)</span>
+    <span class="ie-syntax-keyword">return</span> out
+
+
+<span class="ie-syntax-keyword">def</span> rows(count, width, seed):
+    values = numbers(count * width, seed)
+    <span class="ie-syntax-keyword">return</span> [values[i * width:(i + <span class="ie-syntax-number">1</span>) * width] <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(count)]
+
+
+<span class="ie-syntax-keyword">def</span> shared_direction(Q):
+    <span class="ie-syntax-string">"""A direction every query points along: the sum of the query rows. Its
+    dot product with any one query is dominated by that query's own length, so
+    it outscores every drawn key for every query at once."""</span>
+    <span class="ie-syntax-keyword">return</span> [total([q[i] <span class="ie-syntax-keyword">for</span> q <span class="ie-syntax-keyword">in</span> Q]) <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(len(Q[<span class="ie-syntax-number">0</span>]))]
+
+
+<span class="ie-syntax-keyword">def</span> max_tiles(Q, K, tile):
+    <span class="ie-syntax-string">"""Which tile holds each query's largest score. Evidence rather than
+    decoration: the claim that the rescale fires late has to hold for every
+    query, and this is how that gets checked instead of assumed."""</span>
+    out = []
+    <span class="ie-syntax-keyword">for</span> q <span class="ie-syntax-keyword">in</span> Q:
+        scores = [dot(q, k) <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> K]
+        out.append(scores.index(max(scores)) // tile + <span class="ie-syntax-number">1</span>)
+    <span class="ie-syntax-keyword">return</span> out
+
+
+<span class="ie-syntax-keyword">def</span> compare(a, b):
+    <span class="ie-syntax-string">"""Largest absolute gap, that gap counted in last places of the largest
+    entry of the correct answer, and how many entries agree in every bit. A
+    last place is the smallest step binary64 can take at a given magnitude,
+    which is what math.ulp returns. The gap is taken against the answer's own
+    scale rather than entry by entry, because an entry that lands near zero
+    has no useful relative gap."""</span>
+    worst = max(abs(x - y) <span class="ie-syntax-keyword">for</span> x, y <span class="ie-syntax-keyword">in</span> zip(a, b))
+    scale = max(abs(x) <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> a)
+    same = sum(<span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">for</span> x, y <span class="ie-syntax-keyword">in</span> zip(a, b) <span class="ie-syntax-keyword">if</span> x == y)
+    <span class="ie-syntax-keyword">return</span> worst, worst / math.ulp(scale), same, len(a)
+
+
+<span class="ie-syntax-keyword">def</span> flat(matrix):
+    <span class="ie-syntax-keyword">return</span> [x <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> matrix <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> row]
+
+
+<span class="ie-syntax-keyword">def</span> main():
+    print(<span class="ie-syntax-string">"binary64 throughout; standard library only; no model, no GPU"</span>)
+
+    print(<span class="ie-syntax-string">"\n[1] twelve scores, tiles of %d, the largest arriving in tile 3"</span> % TILE)
+    print(<span class="ie-syntax-string">"    tile  block max   rescale      running m   running d"</span>)
+    <span class="ie-syntax-keyword">for</span> index, block_max, rescale, m, d <span class="ie-syntax-keyword">in</span> walk(TRACE, TILE):
+        print(<span class="ie-syntax-string">"    %4d  %9.4f  %.6f      %9.4f   %9.6f"</span>
+              % (index, block_max, rescale, m, d))
+    one_shot = one_shot_softmax(TRACE)
+    worst, _, same, count = compare(one_shot, online_softmax(TRACE, TILE))
+    print(<span class="ie-syntax-string">"    one-shot vs online       max abs %.3e   identical %d/%d"</span>
+          % (worst, same, count))
+    worst, _, _, _ = compare(one_shot, online_softmax_unrescaled(TRACE, TILE))
+    print(<span class="ie-syntax-string">"    one-shot vs no-rescale   max abs %.3e   on weights that cannot"</span>
+          <span class="ie-syntax-string">" exceed 1"</span> % worst)
+
+    print(<span class="ie-syntax-string">"\n[2] one row of 4096 generated scores, tiles of 128"</span>)
+    row = [<span class="ie-syntax-number">12.0</span> * x <span class="ie-syntax-keyword">for</span> x <span class="ie-syntax-keyword">in</span> numbers(<span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">20260830</span>)]
+    worst, ulps, same, count = compare(one_shot_softmax(row),
+                                       online_softmax(row, <span class="ie-syntax-number">128</span>))
+    print(<span class="ie-syntax-string">"    max abs %.3e = %.2f last places of the largest weight"</span>
+          <span class="ie-syntax-string">"   identical %d/%d"</span> % (worst, ulps, same, count))
+
+    print(<span class="ie-syntax-string">"\n[3] attention, 8 queries x 512 keys at head width 128, tiles of 64"</span>)
+    Q, K, V = rows(<span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">128</span>, <span class="ie-syntax-number">11</span>), rows(<span class="ie-syntax-number">512</span>, <span class="ie-syntax-number">128</span>, <span class="ie-syntax-number">22</span>), rows(<span class="ie-syntax-number">512</span>, <span class="ie-syntax-number">128</span>, <span class="ie-syntax-number">33</span>)
+    K[-<span class="ie-syntax-number">3</span>] = shared_direction(Q)           <span class="ie-syntax-comment"># the one key every query scores on</span>
+    print(<span class="ie-syntax-string">"    every query's largest score lands in tile %s of %d"</span>
+          % (sorted(set(max_tiles(Q, K, <span class="ie-syntax-number">64</span>))), -(-len(K) // <span class="ie-syntax-number">64</span>)))
+    worst, ulps, same, count = compare(flat(reference_attention(Q, K, V)),
+                                       flat(tiled_attention(Q, K, V, <span class="ie-syntax-number">64</span>)))
+    print(<span class="ie-syntax-string">"    max abs %.3e = %.2f last places of the largest entry"</span>
+          <span class="ie-syntax-string">"   identical %d/%d"</span> % (worst, ulps, same, count))
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">"__main__"</span>:
+    main()</code></pre></figure><p class="ie-markdown-paragraph">The third case runs at the course model's head width of <code class="ie-inline-data">128</code>, against <code class="ie-inline-data">512</code> keys in tiles of <code class="ie-inline-data">64</code>. One key in the last tile is replaced by a direction every query points along, which makes it the highest-scoring key whichever query is asking. The run prints the tile each query's maximum landed in, and for all eight it is the last one, so every rescale fires after almost all of the accumulation. That is the arrangement the rescale has to survive.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>shell</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 online_softmax_check.py</code></pre><pre class="ie-code-output">binary64 throughout; standard library only; no model, no GPU
+
+[1] twelve scores, tiles of 4, the largest arriving in tile 3
+    tile  block max   rescale      running m   running d
+       1     3.0000  0.000000         3.0000    1.585300
+       2     2.5000  1.000000         3.0000    2.832627
+       3     9.0000  0.002479         9.0000    1.010747
+    one-shot vs online       max abs 0.000e+00   identical 12/12
+    one-shot vs no-rescale   max abs 7.287e-01   on weights that cannot exceed 1
+
+[2] one row of 4096 generated scores, tiles of 128
+    max abs 8.674e-18 = 10.00 last places of the largest weight   identical 0/4096
+
+[3] attention, 8 queries x 512 keys at head width 128, tiles of 64
+    every query's largest score lands in tile [8] of 8
+    max abs 1.804e-16 = 6.50 last places of the largest entry   identical 46/1024</pre></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Exact, and not bit-for-bit</h2><p class="ie-markdown-paragraph">The three cases give one answer at two scales. On twelve scores the two forms agree in every bit of all twelve weights. On 4,096 scores not one weight comes back bit-identical, and the largest disagreement is ten last places of the largest weight, a last place being the smallest step this number format can take at that magnitude. On the attention case 46 of the 1,024 output numbers come back unchanged and the rest move in their last places, with the largest disagreement under seven last places of the largest output number.</p><p class="ie-markdown-paragraph">That pattern is the honest form of the exactness claim, and this course already has the reason for it. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="04-04.html" data-discover="true">The reproducible benchmarking lesson</a> established that floating-point addition is not associative, so the same terms added in a different order can differ in their low bits. The online form adds the same terms in a different order by construction, which is what tiling means.</p><p class="ie-markdown-paragraph">No approximation was introduced anywhere: no term was dropped, no series was truncated, no distribution was assumed. What the run measures is rounding, and it stays at rounding's own scale on inputs chosen to make the rescale work hardest.</p><p class="ie-markdown-paragraph">The one claim this page does not make is about time. Nothing here was timed, and nothing here should be. The arrangement moves fewer bytes than the straightforward one, and whether moving fewer bytes buys anything is a property of the machine doing the moving. This program ran on a laptop-class processor with no device memory in the picture at all.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The size of the working set</h2><p class="ie-markdown-paragraph">The algorithm now fits in a small working set: one tile of keys, one tile of values, and three running values per query row. Which memory that working set has to fit in, and how the size of that memory decides the size of the tile, are facts about hardware rather than about the mathematics. They are also what separates a correct rearrangement from a useful one. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-03.html" data-discover="true">The FlashAttention lesson</a> reads the 2022 paper that made the argument on real machines, under the name FlashAttention.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="14-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Profile Attention &amp; Its Memory Movement</div></a>
+          <a class="nav-card" href="14-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">FlashAttention</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

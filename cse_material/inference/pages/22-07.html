@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Multi-Model &amp; Multi-Replica Serving — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="22-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>22 Production Serving &amp; Model Lifecycle</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~5 min read · 1149 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">22.07</span>
+          </div>
+          <h1>Multi-Model &amp; Multi-Replica Serving</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Several model names appear in the API response, so an operator assumes several models are independently loaded and replicated. In reality, names may be aliases for one base engine or adapters sharing its weights. Inspect the serving topology before reasoning about memory, isolation or failover.</p><p class="ie-markdown-paragraph">Your artifact is a placement sheet that maps public names to loaded models, engine instances, GPUs and failure domains. Include per-instance memory and readiness state. A name count is not a capacity count.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Names and loaded state</h2><p class="ie-markdown-paragraph">The pinned vLLM model registry lists base-model paths and loaded adapters. Its name-resolution method can return the first base-model name for ordinary requests. Multiple served names can therefore identify one loaded base model rather than create independent engines.</p><p class="ie-markdown-paragraph">An adapter changes behavior while sharing a compatible base model through its supported execution path. It is not equivalent to loading an unrelated second base model. Include adapter identity and memory/quality effects in the release contract.</p><p class="ie-markdown-paragraph">Independent replicas each own their engine state and request KV. They may share downloaded files or host pages, but that does not make device memory or prefix reuse automatically shared. A second replica can improve capacity while also adding another model copy.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Arrangement</th><th>Shared state</th><th>Distinct state</th></tr></thead><tbody><tr><td>Several aliases on one engine</td><td>Base execution and its resources</td><td>Public request names</td></tr><tr><td>Base plus supported adapters</td><td>Compatible base weights</td><td>Adapter identity/state and request behavior</td></tr><tr><td>Two replicas of one release</td><td>Artifact identity, possibly local files</td><td>Engine instance, GPU allocations and request cache</td></tr><tr><td>Different base models</td><td>Possibly runtime infrastructure</td><td>Weights, tokenizer, contract and readiness</td></tr></tbody></table></div><p class="ie-markdown-paragraph">Trace a request from its public model field to the engine that executes it. Retain that mapping in the release record so a routing error cannot hide behind a familiar alias. Unknown or incompatible model names should fail explicitly rather than silently selecting another model.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Memory before placement</h2><p class="ie-markdown-paragraph">Budget weights, request KV and execution workspace for each concurrently resident engine. Add model-specific reservations and operational headroom before deciding that co-residency fits. A process memory fraction is not a cross-process admission controller.</p><p class="ie-markdown-paragraph">The following GiB values are constructed after a system reserve. They are not a measurement of the H100 or exact Llama weight size. The example tests whether independent replicas fit and whether aliases change the number of loaded weight copies.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>replica_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># replica_budget.py: constructed GiB after system reserve</span>
+usable = <span class="ie-syntax-number">60</span>
+weights, kv, workspace = <span class="ie-syntax-number">16</span>, <span class="ie-syntax-number">12</span>, <span class="ie-syntax-number">6</span>
+print(<span class="ie-syntax-string">"replicas required_GiB fits"</span>)
+<span class="ie-syntax-keyword">for</span> replicas <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">2</span>):
+    required = replicas * (weights + kv + workspace)
+    print(replicas, required, required &lt;= usable)
+print(<span class="ie-syntax-string">"aliases_for_one_engine"</span>, <span class="ie-syntax-number">3</span>, <span class="ie-syntax-string">"loaded_weight_copies"</span>, <span class="ie-syntax-number">1</span>)
+print(<span class="ie-syntax-string">"two_replicas_one_host host_failures_tolerated"</span>, <span class="ie-syntax-number">0</span>)</code></pre><pre class="ie-code-output">replicas required_GiB fits
+1 34 True
+2 68 False
+aliases_for_one_engine 3 loaded_weight_copies 1
+two_replicas_one_host host_failures_tolerated 0</pre></figure><p class="ie-markdown-paragraph">Two independent replicas exceed the constructed budget even though either one fits. If both are configured independently to consume most of the same GPU, startup can fail or the processes can interfere. Use explicit allocations or separate GPUs, then validate under simultaneous load.</p><p class="ie-markdown-paragraph">Even when two models fit, shared compute, memory bandwidth and host resources can create noisy-neighbor effects. A latency-sensitive model may need isolation despite spare memory. Compare the mixed workload with the isolated baseline at the same resource accounting boundary.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Readiness by target</h2><p class="ie-markdown-paragraph">Track readiness per release/engine pair, not merely for the host. One healthy model does not make another cold or failed model ready. A router must select an eligible instance of the requested contract.</p><p class="ie-markdown-paragraph">If a model is loaded on demand, include acquisition, device loading and warmup in its admission policy. Bound waiting requests and reject explicitly when the deadline cannot be met. Otherwise a cold model can accumulate a queue that never had a realistic service promise.</p><p class="ie-markdown-paragraph">A warm replica reserve trades idle capacity for replacement speed. Size that reserve from the service objective and observed startup, not from the number of aliases. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">The routing and autoscaling module</a> develops routing and fleet decisions; this lesson establishes the units those decisions operate on.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Failure domains</h2><p class="ie-markdown-paragraph">Two replicas on one host can survive some individual process failures, but they share the host's failure domain. A host or power failure removes both. Replicas on separate hosts can still share another dependency, such as an artifact source, network path or configuration service.</p><p class="ie-markdown-paragraph">State the failure being tolerated before calling the arrangement redundant. Also verify that surviving capacity can carry the required load. A surviving replica that misses every latency goal provides less useful availability than a simple alive/dead count suggests.</p><p class="ie-markdown-paragraph">Rolling an update temporarily changes the number of eligible replicas. Budget overlap for a warming candidate and a draining old instance. If the host cannot fit both, the rollout needs another placement or an explicitly accepted service interruption.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Model changes and cache locality</h2><p class="ie-markdown-paragraph">Switching an alias between models invalidates assumptions about tokenizer, prompt protocol and prefix state. Use the release identities from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-05.html" data-discover="true">the release identity lesson</a> to filter eligible targets. Do not treat a cache hit from an incompatible release as a routing advantage.</p><p class="ie-markdown-paragraph">Replicas can develop different prefix-locality histories under the same workload. Sticky routing may preserve reuse but can concentrate queues. Compare those effects in the routing module after verifying that the candidate instances are compatible and ready.</p><p class="ie-markdown-paragraph">The minimal project facade maps one declared release to one backend. It demonstrates lifecycle ownership before adding a fleet. Running several facades does not by itself implement load balancing, shared reservations or cross-host failover.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Placement evidence</h2><p class="ie-markdown-paragraph">Complete the sheet with public alias, release ID, instance ID, model/adapters, device allocation, memory budget and current readiness. Add the failure domain and surviving-capacity assumption. Each row should correspond to something the operator can inspect.</p><p class="ie-markdown-paragraph">Then evaluate one change: a larger KV reservation, another model, or removal of a host. Predict the new bottleneck before running a learner-owned experiment. When hardware is unavailable, keep the arithmetic labeled as a capacity hypothesis rather than a deployment result.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: revise placement</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Reduce each replica's constructed KV reservation from twelve to eight GiB. Do two replicas fit the sixty-GiB budget, and what remains unproven?</li><li class="ie-markdown-paragraph">Three public names all map to the same base-model path in one engine. How many independent engine failures can that naming arrangement tolerate?</li><li class="ie-markdown-paragraph">Two hosts each carry one replica, but either replica alone can serve only half the required peak load. What qualification belongs on the failover claim?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Memory answer.</strong> Each replica needs thirty GiB, so two exactly fill the constructed sixty-GiB budget. That leaves no additional headroom under the model and proves neither real fit nor acceptable simultaneous latency. Measure actual reservations and contention.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Alias answer.</strong> None. Aliases do not create another engine instance. The single engine remains a shared failure point for all three names.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failover answer.</strong> The system can retain one live replica after a host failure but cannot meet the stated full peak-load requirement. Add justified spare capacity, reduce admission under failure or narrow the availability promise explicitly.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="22-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Canary Releases, Shadow Traffic &amp; Rollbacks</div></a>
+          <a class="nav-card" href="22-08.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Project — Productionize Your Optimized Server</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

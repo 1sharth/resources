@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Build a KV Cache — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="03-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>03 Prefill, Decode, KV Cache &amp; Memory</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 2 · How LLM inference works</span>
+            <span class="meta-pill">~2 min read · 484 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">03.04</span>
+          </div>
+          <h1>Build a KV Cache</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The fastest way to trust a mechanism is to drive it yourself. This lesson upgrades the loop from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-05.html" data-discover="true">the generation-loop lesson</a> to the cached form every serving system runs, inspects the cache as a live object with real shapes, and proves the upgrade changes the work without changing a single character of output.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The cache as an object</h2><p class="ie-markdown-paragraph">Ask the model to keep its cache and it returns the object:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>inspect_cache.py · with model and enc from the forward-pass trace</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py · with model and enc from the forward-pass trace"># after 01.02's load
+with torch.inference_mode():
+    out = model(**enc, use_cache=True)
+
+cache = out.past_key_values
+k0 = cache.layers[0].keys
+print(type(cache).__name__, len(cache.layers), "layers")
+print(k0.shape, k0.dtype)</code></pre><pre class="ie-code-output">DynamicCache 32 layers
+torch.Size([1, 8, 6, 128]) torch.bfloat16</pre></figure><p class="ie-markdown-paragraph">Every axis of that shape is something you already know. One batch; <code class="ie-inline-data">8</code> KV heads, the grouped-query groups from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">the transformer architecture refresher</a> in the flesh; <code class="ie-inline-data">6</code> positions, one per prompt token with BOS included, because this single prefill pass filled the cache; <code class="ie-inline-data">128</code> dims per head. One such tensor for keys and one for values, per layer, 32 layers: the keys and values the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-02.html" data-discover="true">causal attention</a> showed every future step needs from the past, stored instead of recomputed.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The cached loop</h2><p class="ie-markdown-paragraph">The upgrade to the loop from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-05.html" data-discover="true">the generation-loop lesson</a> is three changes: track a cache between trips, branch the forward call, and feed only the newest token plus the cache.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>cached_loop.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="py"><span class="ie-syntax-keyword">def</span> generate_cached(prompt, max_new_tokens=<span class="ie-syntax-number">4</span>):
+    seq = tokenizer(prompt, return_tensors=<span class="ie-syntax-string">"pt"</span>).input_ids.to(model.device)
+    past = <span class="ie-syntax-constant">None</span>
+    <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(max_new_tokens):
+        <span class="ie-syntax-keyword">with</span> torch.inference_mode():
+            <span class="ie-syntax-keyword">if</span> past <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+                out = model(input_ids=seq, use_cache=<span class="ie-syntax-constant">True</span>)            <span class="ie-syntax-comment"># prefill</span>
+            <span class="ie-syntax-keyword">else</span>:
+                out = model(input_ids=seq[:, -<span class="ie-syntax-number">1</span>:], past_key_values=past,
+                            use_cache=<span class="ie-syntax-constant">True</span>)                           <span class="ie-syntax-comment"># decode</span>
+        past = out.past_key_values
+        next_id = out.logits[<span class="ie-syntax-number">0</span>, -<span class="ie-syntax-number">1</span>].argmax()
+        <span class="ie-syntax-keyword">if</span> next_id == tokenizer.eos_token_id:
+            <span class="ie-syntax-keyword">break</span>
+        seq = torch.cat([seq, next_id.view(<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">1</span>)], dim=<span class="ie-syntax-number">1</span>)
+    <span class="ie-syntax-keyword">return</span> tokenizer.decode(seq[<span class="ie-syntax-number">0</span>], skip_special_tokens=<span class="ie-syntax-constant">True</span>)
+
+print(generate_cached(<span class="ie-syntax-string">"The capital of France is"</span>))</code></pre><pre class="ie-code-output">The capital of France is a city of many</pre></figure><p class="ie-markdown-paragraph">The first branch runs the prefill the lesson on <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-02.html" data-discover="true">prefill measurement</a> measured: whole prompt in, cache primed. Every later trip is the decode from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-03.html" data-discover="true">decode measurement</a>: <code class="ie-inline-code">seq[:, -1:]</code> hands the model exactly one token, <code class="ie-inline-code">past_key_values</code> hands it everything else, and the returned cache has grown by one position. The model's own <code class="ie-inline-code">generate()</code> has run this exact division since <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">running your first LLM</a>; <code class="ie-inline-code">use_cache=True</code> is its default, which means the black box you opened was already built right.</p><aside class="ie-markdown-callout"><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Inspect this.</strong> Print <code class="ie-inline-code">past.layers[0].keys.shape</code> inside the loop: <code class="ie-inline-data">[1, 8, 6, 128]</code> after prefill, then <code class="ie-inline-data">7</code>, <code class="ie-inline-data">8</code>, <code class="ie-inline-data">9</code> as decode steps append. The growing third axis is the module's whole subject made visible.</p></aside><p class="ie-markdown-paragraph">The output is character-identical to the uncached loop's, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-01.html" data-discover="true">the recomputation lesson</a> already measured what the identity cost: nothing. It saved the triangle. The new bill is memory, and who holds that bill, and how much of the GPU it claims, is where the module turns <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-05.html" data-discover="true">next</a>.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="03-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Understand &amp; Measure the Decode Phase</div></a>
+          <a class="nav-card" href="03-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Calculate Model &amp; Runtime Memory</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

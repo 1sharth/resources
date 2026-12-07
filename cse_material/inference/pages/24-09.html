@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project — Break and Recover the Service — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="24-09" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>24 Observability, Reliability &amp; Security</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~16 min read · 3379 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">24.09</span>
+          </div>
+          <h1>Project — Break and Recover the Service</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A worker exits after sending part of a response. The API has already returned HTTP 200, so a status-code-only monitor reports success. This project makes the client inspect the full response and verify what happened to the work it owned.</p><p class="ie-markdown-paragraph">Create an incident evidence directory with client attempts, server events, metric snapshots, process exits and a recovery decision. Run a no-fault control, inject one failure at a time and retain the failed attempts after recovery. Finish by explaining which properties the CPU fixture proves and which require a real inference engine.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Setup and evidence boundary</h2><p class="ie-markdown-paragraph">This project runs an actual loopback HTTP service and actual owned CPU child processes. Each child emits four known fixture token IDs, or follows one controlled fault mode. It performs no model inference, GPU allocation, remote service call or hosted Fanout execution.</p><p class="ie-markdown-paragraph">Use Python 3.11 or later on a local POSIX system, such as Linux or macOS. The author run used Python 3.14.6, FastAPI 0.118.0, Starlette 0.48.0, Uvicorn 0.37.0, HTTPX 0.28.1 and AnyIO 4.15.1. These are the fixture dependencies, not a validated vLLM or Kubernetes deployment stack.</p><p class="ie-markdown-paragraph">Create a fresh directory and virtual environment, then save the two complete files below there. Install these versions inside that environment. The installation command was not rerun for every check; the fixture executed against the listed installed versions.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>24-09 example 1</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install fastapi==0.118.0 starlette==0.48.0 uvicorn==0.37.0 httpx==0.28.1 anyio==4.15.1</code></pre></figure><p class="ie-markdown-paragraph">The fixture binds only to 127.0.0.1. Its demonstration keys are public strings, and its management routes intentionally expose controlled fault operations to the demo administrator. Keep it local and disposable; it is not a public-facing security template.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Request and failure contract</h2><p class="ie-markdown-paragraph">A valid request asks for exactly four output tokens. Completion requires token IDs 100, 101, 102 and 103 in order, followed by a complete marker with count four. The protocol is newline-delimited JSON for teaching, not the OpenAI streaming API.</p><p class="ie-markdown-paragraph">The service has three total admission slots and two per authenticated fixture tenant. It performs no automatic retry. Each generation owns one disposable worker process, which differs from a persistent shared inference engine.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Case</th><th>Intervention</th><th>Required observation</th></tr></thead><tbody><tr><td>Control</td><td>Normal child output</td><td>Exact tokens and complete marker</td></tr><tr><td>Admission</td><td>Hold three bounded streams</td><td>Tenant and global overload return 429</td></tr><tr><td>Crash before output</td><td>Child exits with code 23</td><td>Error without a complete marker</td></tr><tr><td>Crash after output</td><td>Child exits after two tokens</td><td>Partial response remains a failure</td></tr><tr><td>Bad fixture token</td><td>Child emits unexpected ID</td><td>Protocol validation rejects it</td></tr><tr><td>Stall</td><td>Child sleeps beyond stream deadline</td><td>Deadline error and owned child cleanup</td></tr><tr><td>Disconnect</td><td>Client stops reading early</td><td>Slot released and child exit recorded</td></tr><tr><td>New service instance</td><td>Gracefully replace owned server</td><td>New identity, counter reset and valid response</td></tr></tbody></table></div><p class="ie-markdown-paragraph">A worker or protocol failure makes the fixture unready for new generation. Existing sibling workers are independent in this teaching design; it does not model a single failed tensor-parallel group. Recovery first checks cleanup, then validates a fresh normal worker before reopening admission.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Complete service</h2><p class="ie-markdown-paragraph">Save <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">fault_service.py</code>. Only its fixed worker modes can create child behavior; request input cannot select a command, model path or URL. The request schema does not impose a production upload-size limit, and the demo keys do not provide production credential security.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fault_service.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># fault_service.py</span>
+<span class="ie-syntax-string">"""Loopback CPU fixture; fault controls and public demo keys are lab-only."""</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> asyncio
+<span class="ie-syntax-keyword">from</span> collections <span class="ie-syntax-keyword">import</span> Counter
+<span class="ie-syntax-keyword">from</span> contextlib <span class="ie-syntax-keyword">import</span> asynccontextmanager
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> sys
+<span class="ie-syntax-keyword">import</span> time
+
+<span class="ie-syntax-comment"># The worker branch has no server dependencies and runs in an owned child process.</span>
+<span class="ie-syntax-keyword">if</span> len(sys.argv) == <span class="ie-syntax-number">3</span> <span class="ie-syntax-keyword">and</span> sys.argv[<span class="ie-syntax-number">1</span>] == <span class="ie-syntax-string">'--worker'</span>:
+    mode = sys.argv[<span class="ie-syntax-number">2</span>]
+    <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'stall'</span>:
+        time.sleep(<span class="ie-syntax-number">10</span>)
+    <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'crash-before'</span>:
+        sys.exit(<span class="ie-syntax-number">23</span>)
+    <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">4</span>):
+        <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'crash-after'</span> <span class="ie-syntax-keyword">and</span> i == <span class="ie-syntax-number">2</span>:
+            sys.exit(<span class="ie-syntax-number">23</span>)
+        print(json.dumps({<span class="ie-syntax-string">'token'</span>: <span class="ie-syntax-number">999</span> <span class="ie-syntax-keyword">if</span> mode == <span class="ie-syntax-string">'bad-token'</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">100</span> + i}), flush=<span class="ie-syntax-constant">True</span>)
+        time.sleep(<span class="ie-syntax-number">0.08</span>)
+    print(json.dumps({<span class="ie-syntax-string">'done'</span>: <span class="ie-syntax-constant">True</span>}), flush=<span class="ie-syntax-constant">True</span>)
+    sys.exit(<span class="ie-syntax-number">0</span>)
+
+<span class="ie-syntax-keyword">import</span> anyio
+<span class="ie-syntax-keyword">from</span> fastapi <span class="ie-syntax-keyword">import</span> FastAPI, HTTPException, Request
+<span class="ie-syntax-keyword">from</span> fastapi.responses <span class="ie-syntax-keyword">import</span> PlainTextResponse, StreamingResponse
+<span class="ie-syntax-keyword">from</span> starlette.background <span class="ie-syntax-keyword">import</span> BackgroundTask
+<span class="ie-syntax-keyword">import</span> uvicorn
+
+KEYS = {<span class="ie-syntax-string">'alpha-lab-key'</span>: <span class="ie-syntax-string">'alpha'</span>, <span class="ie-syntax-string">'beta-lab-key'</span>: <span class="ie-syntax-string">'beta'</span>}
+ADMIN = <span class="ie-syntax-string">'admin-lab-key'</span>
+FAULTS = {<span class="ie-syntax-string">'normal'</span>, <span class="ie-syntax-string">'stall'</span>, <span class="ie-syntax-string">'crash-before'</span>, <span class="ie-syntax-string">'crash-after'</span>, <span class="ie-syntax-string">'bad-token'</span>}
+phase, armed, instance = <span class="ie-syntax-string">'ready'</span>, <span class="ie-syntax-string">'normal'</span>, <span class="ie-syntax-string">'unset'</span>
+lock, jobs, counts = asyncio.Lock(), {}, Counter()
+serial = <span class="ie-syntax-number">0</span>
+
+
+<span class="ie-syntax-keyword">def</span> admin(request):
+    <span class="ie-syntax-keyword">if</span> request.headers.get(<span class="ie-syntax-string">'x-lab-key'</span>) != ADMIN:
+        <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">403</span>, <span class="ie-syntax-string">'admin required'</span>)
+
+
+<span class="ie-syntax-keyword">def</span> event(kind, **fields):
+    print(json.dumps(dict(event=kind, instance=instance,
+                          monotonic=time.monotonic(), **fields)), flush=<span class="ie-syntax-constant">True</span>)
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> spawn(mode):
+    <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-keyword">await</span> asyncio.create_subprocess_exec(
+        sys.executable, str(Path(__file__).resolve()), <span class="ie-syntax-string">'--worker'</span>, mode,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> stop(proc):
+    <span class="ie-syntax-keyword">if</span> proc <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span> <span class="ie-syntax-keyword">or</span> proc.returncode <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+        <span class="ie-syntax-keyword">return</span>
+    <span class="ie-syntax-keyword">try</span>:
+        proc.terminate()
+    <span class="ie-syntax-keyword">except</span> ProcessLookupError:
+        <span class="ie-syntax-keyword">pass</span>
+    <span class="ie-syntax-keyword">try</span>:
+        <span class="ie-syntax-keyword">await</span> asyncio.wait_for(proc.wait(), <span class="ie-syntax-number">1</span>)
+    <span class="ie-syntax-keyword">except</span> TimeoutError:
+        proc.kill()
+        <span class="ie-syntax-keyword">await</span> proc.wait()
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> release(job):
+    <span class="ie-syntax-comment"># Shared cleanup path for normal, failed and disconnected streams.</span>
+    <span class="ie-syntax-keyword">with</span> anyio.CancelScope(shield=<span class="ie-syntax-constant">True</span>):
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+            <span class="ie-syntax-keyword">if</span> job[<span class="ie-syntax-string">'id'</span>] <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> jobs:
+                <span class="ie-syntax-keyword">return</span>
+            <span class="ie-syntax-keyword">await</span> stop(job[<span class="ie-syntax-string">'proc'</span>])
+            jobs.pop(job[<span class="ie-syntax-string">'id'</span>])
+            counts[job[<span class="ie-syntax-string">'outcome'</span>]] += <span class="ie-syntax-number">1</span>
+            event(<span class="ie-syntax-string">'release'</span>, request=job[<span class="ie-syntax-string">'id'</span>], outcome=job[<span class="ie-syntax-string">'outcome'</span>], active=len(jobs),
+                  worker_exit=job[<span class="ie-syntax-string">'proc'</span>].returncode <span class="ie-syntax-keyword">if</span> job[<span class="ie-syntax-string">'proc'</span>] <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-constant">None</span>)
+
+
+@asynccontextmanager
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> lifespan(app):
+    <span class="ie-syntax-keyword">yield</span>
+    <span class="ie-syntax-keyword">for</span> job <span class="ie-syntax-keyword">in</span> list(jobs.values()):
+        <span class="ie-syntax-keyword">await</span> release(job)
+    event(<span class="ie-syntax-string">'shutdown_complete'</span>, active=len(jobs))
+
+
+app = FastAPI(lifespan=lifespan, docs_url=<span class="ie-syntax-constant">None</span>, redoc_url=<span class="ie-syntax-constant">None</span>, openapi_url=<span class="ie-syntax-constant">None</span>)
+
+
+@app.get(<span class="ie-syntax-string">'/live'</span>)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> live():
+    <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'instance'</span>: instance}
+
+
+@app.get(<span class="ie-syntax-string">'/status'</span>)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> status(request: Request):
+    admin(request)
+    <span class="ie-syntax-keyword">return</span> dict(instance=instance, phase=phase, active=len(jobs),
+                counts=dict(counts), children=[j[<span class="ie-syntax-string">'proc'</span>].pid <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> jobs.values()
+                                             <span class="ie-syntax-keyword">if</span> j[<span class="ie-syntax-string">'proc'</span>] <span class="ie-syntax-keyword">and</span> j[<span class="ie-syntax-string">'proc'</span>].returncode <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>])
+
+
+@app.get(<span class="ie-syntax-string">'/metrics'</span>, response_class=PlainTextResponse)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> metrics(request: Request):
+    admin(request)
+    rows=[<span class="ie-syntax-string">'# TYPE fixture_active gauge'</span>, f<span class="ie-syntax-string">'fixture_active {len(jobs)}'</span>,
+          <span class="ie-syntax-string">'# TYPE fixture_terminal_total counter'</span>]
+    rows += [f<span class="ie-syntax-string">'fixture_terminal_total{{outcome="{k}"}} {counts[k]}'</span>
+             <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-string">'complete'</span>, <span class="ie-syntax-string">'worker_error'</span>, <span class="ie-syntax-string">'deadline'</span>, <span class="ie-syntax-string">'cancelled'</span>,
+                       <span class="ie-syntax-string">'unauthorized'</span>, <span class="ie-syntax-string">'invalid'</span>, <span class="ie-syntax-string">'overloaded'</span>, <span class="ie-syntax-string">'unready'</span>)]
+    <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'\n'</span>.join(rows) + <span class="ie-syntax-string">'\n'</span>
+
+
+@app.post(<span class="ie-syntax-string">'/admin/fault/{mode}'</span>)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> fault(mode: str, request: Request):
+    <span class="ie-syntax-keyword">global</span> armed
+    admin(request)
+    <span class="ie-syntax-keyword">if</span> mode <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> FAULTS:
+        <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">400</span>, <span class="ie-syntax-string">'unknown fault'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+        armed = mode
+    <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'armed'</span>: armed}
+
+
+@app.post(<span class="ie-syntax-string">'/admin/recover'</span>)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> recover(request: Request):
+    <span class="ie-syntax-keyword">global</span> phase
+    admin(request)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+        <span class="ie-syntax-keyword">if</span> jobs <span class="ie-syntax-keyword">or</span> phase == <span class="ie-syntax-string">'warming'</span>:
+            <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">409</span>, <span class="ie-syntax-string">'wait for cleanup'</span>)
+        phase = <span class="ie-syntax-string">'warming'</span>
+    proc = <span class="ie-syntax-constant">None</span>
+    <span class="ie-syntax-keyword">try</span>:
+        <span class="ie-syntax-keyword">with</span> anyio.CancelScope(shield=<span class="ie-syntax-constant">True</span>):
+            proc = <span class="ie-syntax-keyword">await</span> spawn(<span class="ie-syntax-string">'normal'</span>)
+        data, _ = <span class="ie-syntax-keyword">await</span> asyncio.wait_for(proc.communicate(), <span class="ie-syntax-number">2</span>)
+        rows = [json.loads(line) <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> data.splitlines()]
+        <span class="ie-syntax-keyword">if</span> proc.returncode != <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">or</span> rows != [{<span class="ie-syntax-string">'token'</span>: i} <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">100</span>,<span class="ie-syntax-number">104</span>)] + [{<span class="ie-syntax-string">'done'</span>: <span class="ie-syntax-constant">True</span>}]:
+            <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'warm validation failed'</span>)
+        phase = <span class="ie-syntax-string">'ready'</span>
+        event(<span class="ie-syntax-string">'recovered'</span>)
+        <span class="ie-syntax-keyword">return</span> {<span class="ie-syntax-string">'phase'</span>: phase}
+    <span class="ie-syntax-keyword">except</span> asyncio.CancelledError:
+        phase = <span class="ie-syntax-string">'failed'</span>
+        <span class="ie-syntax-keyword">raise</span>
+    <span class="ie-syntax-keyword">except</span> Exception:
+        phase = <span class="ie-syntax-string">'failed'</span>
+        <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">503</span>, <span class="ie-syntax-string">'recovery failed'</span>)
+    <span class="ie-syntax-keyword">finally</span>:
+        <span class="ie-syntax-keyword">with</span> anyio.CancelScope(shield=<span class="ie-syntax-constant">True</span>):
+            <span class="ie-syntax-keyword">await</span> stop(proc)
+
+
+@app.post(<span class="ie-syntax-string">'/generate'</span>)
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> generate(request: Request):
+    <span class="ie-syntax-keyword">global</span> serial, armed, phase
+    tenant = KEYS.get(request.headers.get(<span class="ie-syntax-string">'x-lab-key'</span>))
+    <span class="ie-syntax-keyword">if</span> tenant <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+        counts[<span class="ie-syntax-string">'unauthorized'</span>] += <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">401</span>, <span class="ie-syntax-string">'fixture key required'</span>)
+    <span class="ie-syntax-comment"># Deliberately fixed request schema; no model path, URL, fault or tenant override.</span>
+    <span class="ie-syntax-keyword">try</span>:
+        body = <span class="ie-syntax-keyword">await</span> request.json()
+    <span class="ie-syntax-keyword">except</span> ValueError:
+        body = <span class="ie-syntax-constant">None</span>
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> (isinstance(body, dict) <span class="ie-syntax-keyword">and</span> set(body) == {<span class="ie-syntax-string">'output_tokens'</span>}
+            <span class="ie-syntax-keyword">and</span> type(body[<span class="ie-syntax-string">'output_tokens'</span>]) <span class="ie-syntax-keyword">is</span> int <span class="ie-syntax-keyword">and</span> body[<span class="ie-syntax-string">'output_tokens'</span>] == <span class="ie-syntax-number">4</span>):
+        counts[<span class="ie-syntax-string">'invalid'</span>] += <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">400</span>, <span class="ie-syntax-string">'expected output_tokens=4 only'</span>)
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> lock:
+        <span class="ie-syntax-keyword">if</span> phase != <span class="ie-syntax-string">'ready'</span>:
+            counts[<span class="ie-syntax-string">'unready'</span>] += <span class="ie-syntax-number">1</span>
+            <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">503</span>, <span class="ie-syntax-string">'fixture unready'</span>)
+        <span class="ie-syntax-keyword">if</span> len(jobs) &gt;= <span class="ie-syntax-number">3</span> <span class="ie-syntax-keyword">or</span> sum(j[<span class="ie-syntax-string">'tenant'</span>] == tenant <span class="ie-syntax-keyword">for</span> j <span class="ie-syntax-keyword">in</span> jobs.values()) &gt;= <span class="ie-syntax-number">2</span>:
+            counts[<span class="ie-syntax-string">'overloaded'</span>] += <span class="ie-syntax-number">1</span>
+            <span class="ie-syntax-keyword">raise</span> HTTPException(<span class="ie-syntax-number">429</span>, <span class="ie-syntax-string">'fixture admission limit'</span>)
+        serial += <span class="ie-syntax-number">1</span>
+        job = dict(id=f<span class="ie-syntax-string">'q{serial}'</span>, tenant=tenant, mode=armed,
+                   proc=<span class="ie-syntax-constant">None</span>, outcome=<span class="ie-syntax-string">'cancelled'</span>)
+        armed = <span class="ie-syntax-string">'normal'</span>
+        jobs[job[<span class="ie-syntax-string">'id'</span>]] = job
+        event(<span class="ie-syntax-string">'admit'</span>, request=job[<span class="ie-syntax-string">'id'</span>], tenant=tenant, active=len(jobs))
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> stream():
+        <span class="ie-syntax-keyword">global</span> phase
+        <span class="ie-syntax-keyword">try</span>:
+            <span class="ie-syntax-comment"># Shield creation so cleanup always receives the owned process handle.</span>
+            <span class="ie-syntax-keyword">with</span> anyio.CancelScope(shield=<span class="ie-syntax-constant">True</span>):
+                job[<span class="ie-syntax-string">'proc'</span>] = <span class="ie-syntax-keyword">await</span> spawn(job[<span class="ie-syntax-string">'mode'</span>])
+            seen = <span class="ie-syntax-number">0</span>
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(<span class="ie-syntax-number">1.2</span>):
+                <span class="ie-syntax-keyword">while</span> <span class="ie-syntax-constant">True</span>:
+                    line = <span class="ie-syntax-keyword">await</span> job[<span class="ie-syntax-string">'proc'</span>].stdout.readline()
+                    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> line:
+                        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'worker ended before marker'</span>)
+                    row = json.loads(line)
+                    <span class="ie-syntax-keyword">if</span> row == {<span class="ie-syntax-string">'done'</span>: <span class="ie-syntax-constant">True</span>}:
+                        <span class="ie-syntax-keyword">if</span> seen != <span class="ie-syntax-number">4</span> <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">await</span> job[<span class="ie-syntax-string">'proc'</span>].wait() != <span class="ie-syntax-number">0</span>:
+                            <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'incomplete worker result'</span>)
+                        job[<span class="ie-syntax-string">'outcome'</span>] = <span class="ie-syntax-string">'complete'</span>
+                        <span class="ie-syntax-keyword">yield</span> json.dumps({<span class="ie-syntax-string">'complete'</span>: <span class="ie-syntax-constant">True</span>, <span class="ie-syntax-string">'count'</span>: seen}) + <span class="ie-syntax-string">'\n'</span>
+                        <span class="ie-syntax-keyword">break</span>
+                    <span class="ie-syntax-keyword">if</span> row != {<span class="ie-syntax-string">'token'</span>: <span class="ie-syntax-number">100</span> + seen} <span class="ie-syntax-keyword">or</span> seen &gt;= <span class="ie-syntax-number">4</span>:
+                        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'bad fixture token'</span>)
+                    seen += <span class="ie-syntax-number">1</span>
+                    event(<span class="ie-syntax-string">'token'</span>, request=job[<span class="ie-syntax-string">'id'</span>], position=seen)
+                    <span class="ie-syntax-keyword">yield</span> json.dumps(row) + <span class="ie-syntax-string">'\n'</span>
+        <span class="ie-syntax-keyword">except</span> (ValueError, json.JSONDecodeError):
+            job[<span class="ie-syntax-string">'outcome'</span>], phase = <span class="ie-syntax-string">'worker_error'</span>, <span class="ie-syntax-string">'failed'</span>
+            <span class="ie-syntax-keyword">yield</span> json.dumps({<span class="ie-syntax-string">'error'</span>: <span class="ie-syntax-string">'worker_error'</span>}) + <span class="ie-syntax-string">'\n'</span>
+        <span class="ie-syntax-keyword">except</span> TimeoutError:
+            job[<span class="ie-syntax-string">'outcome'</span>], phase = <span class="ie-syntax-string">'deadline'</span>, <span class="ie-syntax-string">'failed'</span>
+            <span class="ie-syntax-keyword">yield</span> json.dumps({<span class="ie-syntax-string">'error'</span>: <span class="ie-syntax-string">'deadline'</span>}) + <span class="ie-syntax-string">'\n'</span>
+        <span class="ie-syntax-keyword">finally</span>:
+            <span class="ie-syntax-keyword">await</span> release(job)
+    <span class="ie-syntax-keyword">return</span> StreamingResponse(stream(), media_type=<span class="ie-syntax-string">'application/x-ndjson'</span>,
+                             headers={<span class="ie-syntax-string">'x-fixture-instance'</span>: instance, <span class="ie-syntax-string">'x-request-id'</span>:job[<span class="ie-syntax-string">'id'</span>]},
+                             background=BackgroundTask(release, job))
+
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument(<span class="ie-syntax-string">'--port'</span>, type=int, required=<span class="ie-syntax-constant">True</span>)
+    p.add_argument(<span class="ie-syntax-string">'--instance'</span>, required=<span class="ie-syntax-constant">True</span>)
+    a=p.parse_args()
+    instance=a.instance
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> main():
+        server=uvicorn.Server(uvicorn.Config(app, host=<span class="ie-syntax-string">'127.0.0.1'</span>, port=a.port,
+                                            log_level=<span class="ie-syntax-string">'warning'</span>, timeout_graceful_shutdown=<span class="ie-syntax-number">3</span>))
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> expire():
+            <span class="ie-syntax-keyword">await</span> asyncio.sleep(<span class="ie-syntax-number">120</span>)
+            server.should_exit=<span class="ie-syntax-constant">True</span>
+        timer=asyncio.create_task(expire())
+        <span class="ie-syntax-keyword">try</span>:
+            <span class="ie-syntax-keyword">await</span> server.serve()
+        <span class="ie-syntax-keyword">finally</span>:
+            timer.cancel()
+    asyncio.run(main())</code></pre></figure><p class="ie-markdown-paragraph">The shielded process-creation and cleanup paths preserve ownership during stream cancellation. Cleanup waits for the child, removes the reservation and records its exit code once. An idempotent background cleanup provides the same release path if the response lifecycle ends through another route.</p><p class="ie-markdown-paragraph">The stream deadline begins after child creation and bounds its reading phase. The parent experiment also has an overall limit, while the server has a finite lifetime. These bounds control a trusted local fixture; they are not a hostile-code sandbox or proof that arbitrary child processes terminate safely.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Complete experiment client</h2><p class="ie-markdown-paragraph">Save <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">exercise_recovery.py</code> beside the service file. It creates only its own loopback target and refuses a mismatched instance identity if another process takes the briefly released port. It does not accept an external service URL.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>exercise_recovery.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># exercise_recovery.py</span>
+<span class="ie-syntax-string">"""Run only the owned loopback CPU fixture; never accepts an external target URL."""</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> asyncio
+<span class="ie-syntax-keyword">from</span> contextlib <span class="ie-syntax-keyword">import</span> AsyncExitStack
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> socket
+<span class="ie-syntax-keyword">import</span> signal
+<span class="ie-syntax-keyword">import</span> subprocess
+<span class="ie-syntax-keyword">import</span> sys
+<span class="ie-syntax-keyword">import</span> time
+<span class="ie-syntax-keyword">import</span> uuid
+<span class="ie-syntax-keyword">import</span> httpx
+
+ADMIN={<span class="ie-syntax-string">'x-lab-key'</span>:<span class="ie-syntax-string">'admin-lab-key'</span>}
+ALPHA={<span class="ie-syntax-string">'x-lab-key'</span>:<span class="ie-syntax-string">'alpha-lab-key'</span>}
+BETA={<span class="ie-syntax-string">'x-lab-key'</span>:<span class="ie-syntax-string">'beta-lab-key'</span>}
+PAYLOAD={<span class="ie-syntax-string">'output_tokens'</span>:<span class="ie-syntax-number">4</span>}
+
+
+<span class="ie-syntax-keyword">class</span> Fixture:
+    <span class="ie-syntax-keyword">def</span> __init__(self, out, index):
+        self.out, self.index, self.closed = out, index, <span class="ie-syntax-constant">False</span>
+        self.instance=str(uuid.uuid4())
+        <span class="ie-syntax-keyword">with</span> socket.socket() <span class="ie-syntax-keyword">as</span> s:
+            s.bind((<span class="ie-syntax-string">'127.0.0.1'</span>,<span class="ie-syntax-number">0</span>))
+            port=s.getsockname()[<span class="ie-syntax-number">1</span>]
+        self.url=f<span class="ie-syntax-string">'http://127.0.0.1:{port}'</span>
+        self.log=(out/f<span class="ie-syntax-string">'server-{index}.jsonl'</span>).open(<span class="ie-syntax-string">'w'</span>)
+        self.proc=subprocess.Popen([sys.executable, <span class="ie-syntax-string">'fault_service.py'</span>, <span class="ie-syntax-string">'--port'</span>, str(port),
+                                    <span class="ie-syntax-string">'--instance'</span>, self.instance], stdout=self.log,
+                                   stderr=subprocess.STDOUT)
+        self.client=httpx.AsyncClient(base_url=self.url, timeout=<span class="ie-syntax-number">4</span>, trust_env=<span class="ie-syntax-constant">False</span>)
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> start(self):
+        <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">100</span>):
+            <span class="ie-syntax-keyword">if</span> self.proc.poll() <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+                <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">'owned server exited before readiness; inspect log'</span>)
+            <span class="ie-syntax-keyword">try</span>:
+                r=<span class="ie-syntax-keyword">await</span> self.client.get(<span class="ie-syntax-string">'/live'</span>)
+                <span class="ie-syntax-keyword">if</span> r.status_code==<span class="ie-syntax-number">200</span>:
+                    <span class="ie-syntax-keyword">if</span> r.json().get(<span class="ie-syntax-string">'instance'</span>)!=self.instance:
+                        <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">'port reused by another process; stop this run'</span>)
+                    <span class="ie-syntax-keyword">return</span>
+            <span class="ie-syntax-keyword">except</span> httpx.TransportError:
+                <span class="ie-syntax-keyword">pass</span>
+            <span class="ie-syntax-keyword">await</span> asyncio.sleep(<span class="ie-syntax-number">0.03</span>)
+        <span class="ie-syntax-keyword">raise</span> TimeoutError(<span class="ie-syntax-string">'fixture startup'</span>)
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> status(self):
+        r=<span class="ie-syntax-keyword">await</span> self.client.get(<span class="ie-syntax-string">'/status'</span>,headers=ADMIN)
+        r.raise_for_status()
+        <span class="ie-syntax-keyword">assert</span> r.json()[<span class="ie-syntax-string">'instance'</span>]==self.instance
+        <span class="ie-syntax-keyword">return</span> r.json()
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> idle(self):
+        <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">100</span>):
+            state=<span class="ie-syntax-keyword">await</span> self.status()
+            <span class="ie-syntax-keyword">if</span> state[<span class="ie-syntax-string">'active'</span>]==<span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> state[<span class="ie-syntax-string">'children'</span>]:
+                <span class="ie-syntax-keyword">return</span> state
+            <span class="ie-syntax-keyword">await</span> asyncio.sleep(<span class="ie-syntax-number">0.02</span>)
+        <span class="ie-syntax-keyword">raise</span> AssertionError(<span class="ie-syntax-string">'fixture worker cleanup did not finish'</span>)
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> arm(self, fault):
+        r=<span class="ie-syntax-keyword">await</span> self.client.post(<span class="ie-syntax-string">'/admin/fault/'</span>+fault,headers=ADMIN)
+        r.raise_for_status()
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> recover(self):
+        <span class="ie-syntax-keyword">await</span> self.idle()
+        r=<span class="ie-syntax-keyword">await</span> self.client.post(<span class="ie-syntax-string">'/admin/recover'</span>,headers=ADMIN)
+        r.raise_for_status()
+        <span class="ie-syntax-keyword">assert</span> r.json()[<span class="ie-syntax-string">'phase'</span>]==<span class="ie-syntax-string">'ready'</span>
+
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> close(self):
+        <span class="ie-syntax-keyword">if</span> self.closed:
+            <span class="ie-syntax-keyword">return</span>
+        self.closed=<span class="ie-syntax-constant">True</span>
+        <span class="ie-syntax-keyword">await</span> self.client.aclose()
+        sent_term=<span class="ie-syntax-constant">False</span>
+        <span class="ie-syntax-keyword">if</span> self.proc.poll() <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+            self.proc.terminate()
+            sent_term=<span class="ie-syntax-constant">True</span>
+        <span class="ie-syntax-keyword">try</span>:
+            code=<span class="ie-syntax-keyword">await</span> asyncio.to_thread(self.proc.wait,<span class="ie-syntax-number">8</span>)
+        <span class="ie-syntax-keyword">except</span> subprocess.TimeoutExpired:
+            self.proc.kill()
+            <span class="ie-syntax-keyword">await</span> asyncio.to_thread(self.proc.wait,<span class="ie-syntax-number">3</span>)
+            <span class="ie-syntax-keyword">raise</span> RuntimeError(<span class="ie-syntax-string">'owned server needed forced cleanup; inspect child state'</span>)
+        <span class="ie-syntax-keyword">finally</span>:
+            self.log.close()
+        lines=(self.out/f<span class="ie-syntax-string">'server-{self.index}.jsonl'</span>).read_text().splitlines()
+        events=[json.loads(line) <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> lines <span class="ie-syntax-keyword">if</span> line.startswith(<span class="ie-syntax-string">'{'</span>)]
+        shutdown=any(e.get(<span class="ie-syntax-string">'event'</span>)==<span class="ie-syntax-string">'shutdown_complete'</span> <span class="ie-syntax-keyword">and</span> e.get(<span class="ie-syntax-string">'active'</span>)==<span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">for</span> e <span class="ie-syntax-keyword">in</span> events)
+        clean=shutdown <span class="ie-syntax-keyword">and</span> (code==<span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">or</span> (sent_term <span class="ie-syntax-keyword">and</span> code == -signal.SIGTERM))
+        <span class="ie-syntax-keyword">with</span> (self.out/<span class="ie-syntax-string">'server-exits.jsonl'</span>).open(<span class="ie-syntax-string">'a'</span>) <span class="ie-syntax-keyword">as</span> f:
+            f.write(json.dumps(dict(instance=self.instance,exit_code=code,clean=clean))+<span class="ie-syntax-string">'\n'</span>)
+        <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> clean:
+            <span class="ie-syntax-keyword">raise</span> RuntimeError(f<span class="ie-syntax-string">'owned server cleanup unverified: exit {code}'</span>)
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> attempt(f, name, disconnect=<span class="ie-syntax-constant">False</span>):
+    start=time.monotonic()
+    rows, times=[], []
+    <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> f.client.stream(<span class="ie-syntax-string">'POST'</span>,<span class="ie-syntax-string">'/generate'</span>,headers=ALPHA,json=PAYLOAD) <span class="ie-syntax-keyword">as</span> response:
+        <span class="ie-syntax-keyword">assert</span> response.status_code==<span class="ie-syntax-number">200</span>
+        <span class="ie-syntax-keyword">assert</span> response.headers[<span class="ie-syntax-string">'x-fixture-instance'</span>]==f.instance
+        request_id=response.headers[<span class="ie-syntax-string">'x-request-id'</span>]
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">for</span> line <span class="ie-syntax-keyword">in</span> response.aiter_lines():
+            <span class="ie-syntax-keyword">if</span> line:
+                rows.append(json.loads(line));times.append((time.monotonic()-start)*<span class="ie-syntax-number">1000</span>)
+                <span class="ie-syntax-keyword">if</span> disconnect:
+                    <span class="ie-syntax-keyword">break</span>
+    expected=[{<span class="ie-syntax-string">'token'</span>:i} <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">100</span>,<span class="ie-syntax-number">104</span>)]+[{<span class="ie-syntax-string">'complete'</span>:<span class="ie-syntax-constant">True</span>,<span class="ie-syntax-string">'count'</span>:<span class="ie-syntax-number">4</span>}]
+    result=dict(name=name,instance=f.instance,request_id=request_id,rows=rows,
+                event_ms=times,duration_ms=(time.monotonic()-start)*<span class="ie-syntax-number">1000</span>,
+                valid_complete=rows==expected,client_disconnected=disconnect)
+    <span class="ie-syntax-keyword">await</span> f.idle()
+    <span class="ie-syntax-keyword">return</span> result
+
+
+<span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">def</span> main(out):
+    out.mkdir()  <span class="ie-syntax-comment"># preserve earlier experiments: existing directory is an error</span>
+    attempts=[]
+    f=<span class="ie-syntax-constant">None</span>
+    <span class="ie-syntax-keyword">try</span>:
+        <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> asyncio.timeout(<span class="ie-syntax-number">45</span>):
+            f=Fixture(out,<span class="ie-syntax-number">1</span>);<span class="ie-syntax-keyword">await</span> f.start()
+            attempts.append(<span class="ie-syntax-keyword">await</span> attempt(f,<span class="ie-syntax-string">'baseline'</span>))
+            <span class="ie-syntax-keyword">assert</span> attempts[-<span class="ie-syntax-number">1</span>][<span class="ie-syntax-string">'valid_complete'</span>]
+            c=f.client
+            r=<span class="ie-syntax-keyword">await</span> c.post(<span class="ie-syntax-string">'/generate'</span>,json=PAYLOAD);<span class="ie-syntax-keyword">assert</span> r.status_code==<span class="ie-syntax-number">401</span>
+            r=<span class="ie-syntax-keyword">await</span> c.post(<span class="ie-syntax-string">'/generate'</span>,headers=ALPHA,json={**PAYLOAD,<span class="ie-syntax-string">'tenant'</span>:<span class="ie-syntax-string">'beta'</span>});<span class="ie-syntax-keyword">assert</span> r.status_code==<span class="ie-syntax-number">400</span>
+            r=<span class="ie-syntax-keyword">await</span> c.post(<span class="ie-syntax-string">'/admin/fault/stall'</span>,headers=ALPHA);<span class="ie-syntax-keyword">assert</span> r.status_code==<span class="ie-syntax-number">403</span>
+            print(<span class="ie-syntax-string">'auth schema admin-boundary PASS'</span>)
+            <span class="ie-syntax-keyword">async</span> <span class="ie-syntax-keyword">with</span> AsyncExitStack() <span class="ie-syntax-keyword">as</span> stack:
+                <span class="ie-syntax-keyword">for</span> headers <span class="ie-syntax-keyword">in</span> (ALPHA,ALPHA,BETA):
+                    <span class="ie-syntax-keyword">await</span> f.arm(<span class="ie-syntax-string">'stall'</span>)
+                    response=<span class="ie-syntax-keyword">await</span> stack.enter_async_context(c.stream(<span class="ie-syntax-string">'POST'</span>,<span class="ie-syntax-string">'/generate'</span>,headers=headers,json=PAYLOAD))
+                    <span class="ie-syntax-keyword">assert</span> response.status_code==<span class="ie-syntax-number">200</span>
+                    <span class="ie-syntax-keyword">if</span> headers <span class="ie-syntax-keyword">is</span> ALPHA <span class="ie-syntax-keyword">and</span> (<span class="ie-syntax-keyword">await</span> f.status())[<span class="ie-syntax-string">'active'</span>]==<span class="ie-syntax-number">2</span>:
+                        r=<span class="ie-syntax-keyword">await</span> c.post(<span class="ie-syntax-string">'/generate'</span>,headers=ALPHA,json=PAYLOAD);<span class="ie-syntax-keyword">assert</span> r.status_code==<span class="ie-syntax-number">429</span>
+                <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> f.status())[<span class="ie-syntax-string">'active'</span>]==<span class="ie-syntax-number">3</span>
+                r=<span class="ie-syntax-keyword">await</span> c.post(<span class="ie-syntax-string">'/generate'</span>,headers=BETA,json=PAYLOAD);<span class="ie-syntax-keyword">assert</span> r.status_code==<span class="ie-syntax-number">429</span>
+            <span class="ie-syntax-keyword">await</span> f.idle()
+            <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> f.status())[<span class="ie-syntax-string">'phase'</span>]==<span class="ie-syntax-string">'ready'</span>
+            print(<span class="ie-syntax-string">'tenant-limit global-limit cancellation-cleanup PASS'</span>)
+            <span class="ie-syntax-keyword">for</span> fault, expected_tokens, error <span class="ie-syntax-keyword">in</span> [(<span class="ie-syntax-string">'crash-before'</span>,<span class="ie-syntax-number">0</span>,<span class="ie-syntax-string">'worker_error'</span>),
+                                                  (<span class="ie-syntax-string">'crash-after'</span>,<span class="ie-syntax-number">2</span>,<span class="ie-syntax-string">'worker_error'</span>),
+                                                  (<span class="ie-syntax-string">'bad-token'</span>,<span class="ie-syntax-number">0</span>,<span class="ie-syntax-string">'worker_error'</span>),
+                                                  (<span class="ie-syntax-string">'stall'</span>,<span class="ie-syntax-number">0</span>,<span class="ie-syntax-string">'deadline'</span>)]:
+                <span class="ie-syntax-keyword">await</span> f.arm(fault)
+                result=<span class="ie-syntax-keyword">await</span> attempt(f,fault);attempts.append(result)
+                <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-keyword">not</span> result[<span class="ie-syntax-string">'valid_complete'</span>]
+                <span class="ie-syntax-keyword">assert</span> sum(<span class="ie-syntax-string">'token'</span> <span class="ie-syntax-keyword">in</span> row <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> result[<span class="ie-syntax-string">'rows'</span>])==expected_tokens
+                <span class="ie-syntax-keyword">assert</span> result[<span class="ie-syntax-string">'rows'</span>][-<span class="ie-syntax-number">1</span>]=={<span class="ie-syntax-string">'error'</span>:error}
+                <span class="ie-syntax-keyword">assert</span> (<span class="ie-syntax-keyword">await</span> f.status())[<span class="ie-syntax-string">'phase'</span>]==<span class="ie-syntax-string">'failed'</span>
+                r=<span class="ie-syntax-keyword">await</span> c.post(<span class="ie-syntax-string">'/generate'</span>,headers=ALPHA,json=PAYLOAD);<span class="ie-syntax-keyword">assert</span> r.status_code==<span class="ie-syntax-number">503</span>
+                <span class="ie-syntax-keyword">await</span> f.recover()
+                recovered=<span class="ie-syntax-keyword">await</span> attempt(f,fault+<span class="ie-syntax-string">'-recovery'</span>);attempts.append(recovered)
+                <span class="ie-syntax-keyword">assert</span> recovered[<span class="ie-syntax-string">'valid_complete'</span>]
+                print(fault,<span class="ie-syntax-string">'detected unready recovered PASS'</span>)
+            attempts.append(<span class="ie-syntax-keyword">await</span> attempt(f,<span class="ie-syntax-string">'client-disconnect'</span>,disconnect=<span class="ie-syntax-constant">True</span>))
+            <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-keyword">not</span> attempts[-<span class="ie-syntax-number">1</span>][<span class="ie-syntax-string">'valid_complete'</span>]
+            state=<span class="ie-syntax-keyword">await</span> f.idle()
+            <span class="ie-syntax-keyword">assert</span> state[<span class="ie-syntax-string">'counts'</span>][<span class="ie-syntax-string">'cancelled'</span>]&gt;=<span class="ie-syntax-number">4</span>
+            metrics=<span class="ie-syntax-keyword">await</span> c.get(<span class="ie-syntax-string">'/metrics'</span>,headers=ADMIN);metrics.raise_for_status()
+            (out/<span class="ie-syntax-string">'metrics-before-restart.prom'</span>).write_text(metrics.text)
+            (out/<span class="ie-syntax-string">'state-before-restart.json'</span>).write_text(json.dumps(state,indent=<span class="ie-syntax-number">2</span>))
+            old=f.instance
+            <span class="ie-syntax-keyword">await</span> f.close();f=<span class="ie-syntax-constant">None</span>
+            f=Fixture(out,<span class="ie-syntax-number">2</span>);<span class="ie-syntax-keyword">await</span> f.start()
+            <span class="ie-syntax-keyword">assert</span> f.instance!=old <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> (<span class="ie-syntax-keyword">await</span> f.status())[<span class="ie-syntax-string">'counts'</span>]
+            attempts.append(<span class="ie-syntax-keyword">await</span> attempt(f,<span class="ie-syntax-string">'new-instance'</span>))
+            <span class="ie-syntax-keyword">assert</span> attempts[-<span class="ie-syntax-number">1</span>][<span class="ie-syntax-string">'valid_complete'</span>]
+            print(<span class="ie-syntax-string">'instance-change counter-reset valid-response PASS'</span>)
+    <span class="ie-syntax-keyword">finally</span>:
+        (out/<span class="ie-syntax-string">'attempts.json'</span>).write_text(json.dumps(attempts,indent=<span class="ie-syntax-number">2</span>))
+        <span class="ie-syntax-keyword">if</span> f <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+            <span class="ie-syntax-keyword">await</span> f.close()
+    print(<span class="ie-syntax-string">'evidence CPU fixture; model_quality GPU_cleanup unverified'</span>)
+
+
+<span class="ie-syntax-keyword">if</span> __name__==<span class="ie-syntax-string">'__main__'</span>:
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument(<span class="ie-syntax-string">'--out'</span>,type=Path,required=<span class="ie-syntax-constant">True</span>)
+    args=p.parse_args()
+    asyncio.run(main(args.out))</code></pre></figure><p class="ie-markdown-paragraph">Run the experiment from the directory containing both files. The output directory must not exist; use a different name for another run so the earlier evidence remains intact.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>24-09 example 4</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python exercise_recovery.py --out incident-01</code></pre></figure><p class="ie-markdown-paragraph">Actual output from the local CPU fixture:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>CPU preparation output</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">auth schema admin-boundary PASS
+tenant-limit global-limit cancellation-cleanup PASS
+crash-before detected unready recovered PASS
+crash-after detected unready recovered PASS
+bad-token detected unready recovered PASS
+stall detected unready recovered PASS
+instance-change counter-reset valid-response PASS
+evidence CPU fixture; model_quality GPU_cleanup unverified</code></pre></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reading the incident evidence</h2><p class="ie-markdown-paragraph"><code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">attempts.json</code> retains the client-observed rows, per-event elapsed times, duration, instance and request ID for the eleven directly inspected attempts. The three admission-test streams are instead accounted for in server admit/release events and the pre-restart counters. Rejections and authorization probes remain in that snapshot rather than appearing as completed generations.</p><p class="ie-markdown-paragraph">In the passing author run, fourteen admitted generations had fourteen unique release events with worker exit codes. Before restart, the server recorded five complete, three worker-error, one deadline and four cancelled generations. It also recorded one unauthorized, one invalid, two overloaded and four unready generation requests.</p><p class="ie-markdown-paragraph">Those counter populations include deliberate probes, so they are not a production SLI. The new server instance starts a new counter population and adds another valid control response. Join local request IDs with instance identity rather than assuming q1 is globally unique.</p><p class="ie-markdown-paragraph">The fixture's complete marker means its exact synthetic protocol passed. The bad-token case tests protocol integrity, not task quality of generated language. No latency number in the files is a model-performance measurement.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Cleanup and recovery checks</h2><p class="ie-markdown-paragraph">The first author run exposed a verification mistake: Uvicorn can re-raise SIGTERM after graceful shutdown. The final harness accepts that exit only when it sent the signal and the server logged shutdown_complete with no active jobs. It also requires observed worker exits before treating per-request cleanup as complete.</p><p class="ie-markdown-paragraph">The server-exits file records those exit codes and the cleanup verdict. A forced kill or missing shutdown evidence fails the experiment and requires inspection. Do not equate a terminated parent with confirmed GPU or descendant cleanup in a different system.</p><p class="ie-markdown-paragraph">If startup fails or the instance identity differs, stop that run and inspect the owned server log. If a stream check fails, preserve the partial attempts and fix the specific invariant before adding another fault. The server's finite lifetime is a fallback; the parent remains responsible for its owned process.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Changed conditions and transfer</h2><p class="ie-markdown-paragraph">Repeat in a fresh directory, then compare failures before and after partial output. Inspect the request's token events, error row, release and recovery probe. Explain why both HTTP responses can have status 200 while only the normal response is complete.</p><p class="ie-markdown-paragraph">Change the fixture client's request to an excessive output budget or a tenant override and verify rejection before worker admission. Then inspect the counter reset after server replacement. Retain the altered source bytes so the changed condition is reproducible.</p><p class="ie-markdown-paragraph">A real-engine extension needs the actual <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the production serving module</a> release/readiness contract, <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the routing and autoscaling module</a> fleet identity and an approved disposable hardware environment. Replace synthetic validation with complete output, frozen prompts, generation parameters and scored task quality. Preserve offered logical requests and every attempt, including partial output and rejected retries.</p><p class="ie-markdown-paragraph">For a real failure experiment, verify engine cancellation, affected workers, device state and resource release at their owners. Use the pinned engine's supported failure/recovery path and a bounded workload. The CPU worker exit and local cleanup record cannot satisfy a GPU recovery gate.</p><p class="ie-markdown-paragraph">Write <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">decision.md</code> with the control, fault, affected request set, observed detection, incomplete-output handling, cleanup evidence and recovery observation. Include one failed or limited claim, such as no production SLO or device recovery evidence. A useful report distinguishes restored service from erased incident history.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Retain the control and populations</strong><small>Keep exact source bytes, client attempts, server events and the counter snapshot with its deliberate probes.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Demonstrate incomplete-response handling</strong><small>Show before-output, partial-output and invalid-token failures without a complete marker.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Verify admission and cleanup</strong><small>Record tenant/global limits and one release with an owned worker exit for every admitted generation.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Prove the fixture recovers</strong><small>Validate the recovery response, changed instance identity, counter reset and bounded server shutdown.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Keep hardware claims separate</strong><small>Only after a learner-owned engine run: release identity, scored quality, actual cancellation/device recovery and resource cleanup.</small></button></div></div><figcaption>Record the local fixture evidence in the first four gates. Actual model quality and GPU recovery require a separate learner-owned run.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: defend the recovery report</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">A crash-after attempt returns two tokens and HTTP 200, then an error row. Which outcome belongs in the client report?</li><li class="ie-markdown-paragraph">All thirteen admitted generations before restart have a release event, but one lacks a worker exit code. Is the cleanup claim complete?</li><li class="ie-markdown-paragraph">The second service instance completes its control response. Does that make the first instance's failed attempts successful?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">It is an incomplete failed attempt. Retain the two visible tokens and the error without appending a success marker or silently retrying the stream. HTTP status reflects the started response, not proof of complete generation.</p><p class="ie-markdown-paragraph">No. The missing exit evidence leaves the owned worker's cleanup unresolved even if the local reservation disappeared. Investigate that process boundary before claiming cancellation or recovery is verified.</p><p class="ie-markdown-paragraph">No. The new response demonstrates later fixture availability under a new instance identity. Earlier failures remain in their original request/attempt population. Real quality, device recovery and workload SLO evidence are separate checks.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="24-08.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">API, Network, Tenant &amp; Model Security</div></a>
+          <a class="nav-card" href="25-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Cost per Request &amp; Cost per Million Tokens</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

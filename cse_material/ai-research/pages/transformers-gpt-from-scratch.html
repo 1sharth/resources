@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPT From Scratch — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="transformers-gpt-from-scratch" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>Transformers</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 06</span>
+            <span class="meta-pill">~4 min read · 925 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>GPT From Scratch</h1>
+        </header>
+
+        <div class="prose">
+          <p>A language model predicts the next token from the tokens already present. We can build a tiny one whose entire vocabulary is <code>a</code>, <code>b</code>, and <code>c</code>.</p>
+<p>Give it the training string <code>abcabc</code>. At each position, ask for the following character:</p>
+<div class="table-wrap"><table><thead><tr><th>Input seen at this position</th><th>a</th><th>b</th><th>c</th><th>a</th><th>b</th></tr></thead><tbody><tr><td>Target next character</td><td>b</td><td>c</td><td>a</td><td>b</td><td>c</td></tr></tbody></table></div>
+<p>We use token IDs 0, 1 and 2. An ID is an index into a vocabulary, not a numerical measure of the character. The targets are shifted one position; they are not copies of the input at the same position.</p>
+<h2>Follow one prediction</h2>
+<p>Our decoder transforms five input IDs into five sets of three scores. The table omits the batch axis to show one sequence:</p>
+<div class="table-wrap"><table><thead><tr><th>Point in this decoder</th><th>Shape</th><th>Meaning at one position</th></tr></thead><tbody><tr><td>Input token IDs</td><td>5</td><td>A vocabulary index at a position</td></tr><tr><td>Token vectors plus positions</td><td>5 × 12</td><td>Twelve features for that position</td></tr><tr><td>After one causal block</td><td>5 × 12</td><td>Updated features using permitted context</td></tr><tr><td>Final norm and output layer</td><td>5 × 3</td><td>Scores for the three possible next tokens</td></tr></tbody></table></div>
+<p>An <strong>embedding</strong> looks up a learned vector for each ID. A separate learned vector marks its position. Adding them lets the block receive both character and position information.</p>
+<p>Inside the block, attention mixes information across permitted positions. A triangular mask lets position 2 read positions 0, 1 and 2, but nothing later. A small feed-forward network then transforms each row separately. Both operations add their result to the existing row; these additions are <strong>residual connections</strong>.</p>
+<p>We use LayerNorm before each operation to normalize features within a row. LayerNorm also learns a scale and shift. This is a small pre-normalized, decoder-only transformer, using learned position embeddings and a ReLU feed-forward network, as in the video&#x27;s model. GPT-style models have multiple architectural variants; RoPE and RMSNorm are not required to build this one.</p>
+<p>The training string contains future characters. The mask is what stops the model from using them when making earlier predictions. We can therefore train on all five positions together. Generation is different: the next character does not exist yet.</p>
+<h2>Build the small model</h2>
+<p>Run this in a Python environment with PyTorch installed. It stays on the CPU and downloads no model or dataset. <code>batch</code> means the number of sequences processed together; here it is one.</p>
+<p>Start by reading <code>forward</code>: <code>q</code> and <code>k</code> are queries and keys used to score pairs of positions; <code>v</code> holds the values being mixed. Softmax turns the permitted scores into weights that sum to 1. Below the class, <code>reshape</code> presents the five positions to the loss as five separate next-token comparisons. During generation, <code>scores[:, -1, :]</code> selects only the final position, because its prediction is the character to append.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import torch
+from torch import nn
+from torch.nn import functional as F
+
+torch.manual_seed(7)
+torch.set_num_threads(1)
+vocab = &quot;abc&quot;
+context, width = 5, 12
+
+class TinyDecoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.token = nn.Embedding(len(vocab), width)
+        self.position = nn.Embedding(context, width)
+        self.norm1 = nn.LayerNorm(width)
+        self.qkv = nn.Linear(width, 3 * width, bias=False)
+        self.attention_out = nn.Linear(width, width)
+        self.norm2 = nn.LayerNorm(width)
+        self.mlp = nn.Sequential(
+            nn.Linear(width, 4 * width), nn.ReLU(),
+            nn.Linear(4 * width, width),
+        )
+        self.final_norm = nn.LayerNorm(width)
+        self.head = nn.Linear(width, len(vocab))
+
+    def forward(self, ids):
+        _, length = ids.shape
+        positions = torch.arange(length, device=ids.device)
+        x = self.token(ids) + self.position(positions)
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        scores = (q @ k.transpose(-2, -1)) / (width ** 0.5)
+        allowed = torch.ones(length, length, device=ids.device).tril().bool()
+        scores = scores.masked_fill(~allowed, float(&quot;-inf&quot;))
+        mixed = scores.softmax(dim=-1) @ v
+        x = x + self.attention_out(mixed)
+        x = x + self.mlp(self.norm2(x))
+        return self.head(self.final_norm(x))
+
+model = TinyDecoder()
+ids = torch.tensor([[0, 1, 2, 0, 1]])
+targets = torch.tensor([[1, 2, 0, 1, 2]])
+optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+
+def training_loss():
+    scores = model(ids)  # batch × positions × vocabulary
+    return F.cross_entropy(scores.reshape(-1, 3), targets.reshape(-1))
+
+before = training_loss().item()
+for _ in range(200):
+    optimizer.zero_grad()
+    loss = training_loss()
+    loss.backward()
+    optimizer.step()
+after = training_loss().item()
+print(&quot;scores:&quot;, tuple(model(ids).shape))
+print(&quot;training loss decreased:&quot;, after &lt; before)
+
+model.eval()
+generated = torch.tensor([[0]])  # start with a
+with torch.no_grad():
+    for _ in range(8):
+        scores = model(generated[:, -context:])
+        next_id = scores[:, -1, :].argmax(dim=-1, keepdim=True)
+        generated = torch.cat([generated, next_id], dim=1)
+print(&quot;&quot;.join(vocab[i] for i in generated[0].tolist()))</code></pre>
+</figure>
+<p>The first two lines should show shape <code>(1, 5, 3)</code> and a lower training loss. In the checked CPU run, the generated text was <code>abcabcccc</code>. It starts repeating <code>c</code> despite the falling loss. The model only had to fit five positions; it did not have to learn a rule that works on new windows.</p>
+<p>The generation loop chooses the highest-scoring next character, appends it, then feeds the extended sequence back in. This is <strong>greedy decoding</strong>. Sampling from softmax probabilities would allow other choices. Exact generated characters can vary with the software environment.</p>
+<p>Cross-entropy takes the raw output scores, called <strong>logits</strong>, and penalizes low probability for the correct target. Do not apply softmax before passing scores into PyTorch&#x27;s <code>cross_entropy</code>; it already handles that calculation.</p>
+<p>This code has one block and one attention head. It deliberately fits one tiny string; a lower loss here is evidence of fitting that string, not evidence of language ability or useful generalization. Real evaluation needs held-out text. The rolling context also resets position indices within each cropped window, as the video implementation does.</p>
+<h2>Check what the model is allowed to see</h2>
+<p>Before running this appended check, predict whether changing the last input ID can change the first four positions&#x27; logits.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">with torch.no_grad():
+    altered = ids.clone()
+    altered[0, -1] = 0
+    earlier_same = torch.allclose(model(ids)[:, :-1], model(altered)[:, :-1])
+print(&quot;earlier predictions unchanged:&quot;, earlier_same)</code></pre>
+</figure>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">It prints True. The last input position is blocked from the first four positions by the causal mask. Normalization and the feed-forward network operate separately on each row, so neither creates a route around that mask.</p></details>
+<p>Change <code>targets</code> to equal <code>ids</code> and rerun from a fresh model. The loss may still fall. Why is that an invalid test of next-token prediction?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">Each position already contains its own input token, including through the residual path. Asking it to output that same token rewards copying. A decreasing loss only shows that the chosen objective is being optimized; the one-position shift defines the objective we actually wanted.</p></details>
+<p><strong>Explore a fuller implementation:</strong> open <a href="https://nlp.seas.harvard.edu/annotated-transformer/" target="_blank" rel="noopener noreferrer">The Annotated Transformer</a> from Harvard&#x27;s NLP group. Find <code>subsequent_mask</code> and compare it with the causal mask here: which positions does it block? Then inspect <code>MultiHeadedAttention</code>: independent heads produce outputs that are concatenated and passed through a final linear layer. Those are two concrete changes to understand before adding more layers or a larger dataset. The video&#x27;s model also holds back the last tenth of its text for validation and averages the loss over many batches, which this small fitting exercise does not.</p>
+<h2>Key notes</h2>
+<ul><li>Next-token training pairs input tokens with targets shifted one position ahead.</li><li>The small decoder uses token and learned position embeddings, masked attention, a feed-forward network, LayerNorm and residual connections.</li><li>Output logits have shape batch × positions × vocabulary. PyTorch cross-entropy accepts raw logits.</li><li>Causal masking blocks future information while letting training process known positions together.</li><li>Generation takes the last position&#x27;s scores, chooses a token and appends it. Greedy decoding chooses the largest score.</li><li>Fitting one string does not establish generalization. Check held-out text and verify the causal mask.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="transformers-self-attention.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Self Attention from Scratch</div></a>
+          <a class="nav-card" href="reinforcement-learning-agents-environments.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Agents &amp; Environments</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

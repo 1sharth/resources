@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cache Admission, Eviction &amp; Locality — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1326 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.06</span>
+          </div>
+          <h1>Cache Admission, Eviction &amp; Locality</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A scan through one-use documents can push frequently reused prefixes out of a cache. More storage postpones that failure but does not decide which work is worth keeping. The task here is to choose an admission policy, test it on a request trace and explain when a changed workload would reverse the choice.</p><p class="ie-markdown-paragraph">Admission decides whether to store a candidate. Eviction decides what to remove when space is needed. Locality describes whether future work returns to data still near the compute that can use it. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="10-07.html" data-discover="true">the RadixAttention and eviction lesson</a> introduced cache churn; this lesson adds the transfer cost and readiness constraints of a tiered store.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Value per stored byte</h2><p class="ie-markdown-paragraph">A useful first estimate is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">expected reuse count × (recompute time − load time) − store cost</code>, over an explicitly chosen horizon. Divide by stored bytes when candidates differ in size. This is an estimate of saved time, not a complete scheduling objective: prediction error, contention and service-level constraints can change the outcome.</p><p class="ie-markdown-paragraph">Using assumed costs chosen for arithmetic, a 1 GiB prefix with four expected reuses, 100 ms recomputation, 40 ms load and 40 ms store has a predicted benefit of 200 ms. A 4 GiB prefix with one reuse, 400 ms recomputation, 160 ms load and 160 ms store has 80 ms benefit. The smaller candidate saves more predicted time per byte, even though the larger one takes longer to recompute once.</p><p class="ie-markdown-paragraph">A hit whose load is slower than recomputation can have negative value. A frequently used prefix can still be a poor storage candidate if it occupies many bytes and blocks more valuable work. Measure useful work saved alongside hit rate.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A scan-resistant admission rule</h2><p class="ie-markdown-paragraph">The CPU experiment compares ordinary least-recently-used replacement with a policy that admits a bundle only on its second observed use. Both have capacity for two equal-sized bundles. Each bundle stands for one complete independent prefix, so the script deliberately omits partial-block prefix chains, transfer time and concurrent readers.</p><p class="ie-markdown-paragraph">Predict the number of hits and stores before running. A and B recur, while X, Y and Z form a one-use scan. The second trace starts cold and changes which bundles recur.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>admission_trace.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># admission_trace.py: equal-sized, independent prefix bundles</span>
+<span class="ie-syntax-keyword">from</span> collections <span class="ie-syntax-keyword">import</span> OrderedDict, Counter
+
+<span class="ie-syntax-keyword">def</span> replay(trace, admit_second_use):
+    cache, seen = OrderedDict(), Counter()
+    hits, stores = <span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">0</span>
+    <span class="ie-syntax-keyword">for</span> key <span class="ie-syntax-keyword">in</span> trace:
+        seen[key] += <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">if</span> key <span class="ie-syntax-keyword">in</span> cache:
+            hits += <span class="ie-syntax-number">1</span>
+            cache.move_to_end(key)
+        <span class="ie-syntax-keyword">elif</span> <span class="ie-syntax-keyword">not</span> admit_second_use <span class="ie-syntax-keyword">or</span> seen[key] &gt;= <span class="ie-syntax-number">2</span>:
+            <span class="ie-syntax-keyword">if</span> len(cache) == <span class="ie-syntax-number">2</span>:
+                cache.popitem(last=<span class="ie-syntax-constant">False</span>)
+            cache[key] = <span class="ie-syntax-constant">None</span>
+            stores += <span class="ie-syntax-number">1</span>
+    <span class="ie-syntax-keyword">return</span> hits, stores, list(cache)
+
+trace = [<span class="ie-syntax-string">"A"</span>, <span class="ie-syntax-string">"B"</span>, <span class="ie-syntax-string">"A"</span>, <span class="ie-syntax-string">"B"</span>, <span class="ie-syntax-string">"X"</span>, <span class="ie-syntax-string">"Y"</span>, <span class="ie-syntax-string">"Z"</span>, <span class="ie-syntax-string">"A"</span>, <span class="ie-syntax-string">"B"</span>, <span class="ie-syntax-string">"A"</span>, <span class="ie-syntax-string">"B"</span>]
+<span class="ie-syntax-keyword">for</span> policy <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-constant">False</span>, <span class="ie-syntax-constant">True</span>):
+    hits, stores, final = replay(trace, policy)
+    print(<span class="ie-syntax-string">"second_use"</span>, policy, <span class="ie-syntax-string">"hits"</span>, hits, <span class="ie-syntax-string">"stores"</span>, stores, <span class="ie-syntax-string">"final"</span>, final)
+shifted = [<span class="ie-syntax-string">"X"</span>, <span class="ie-syntax-string">"Y"</span>, <span class="ie-syntax-string">"X"</span>, <span class="ie-syntax-string">"Y"</span>]
+<span class="ie-syntax-keyword">for</span> policy <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-constant">False</span>, <span class="ie-syntax-constant">True</span>):
+    hits, stores, final = replay(shifted, policy)
+    print(<span class="ie-syntax-string">"shifted"</span>, policy, <span class="ie-syntax-string">"hits"</span>, hits, <span class="ie-syntax-string">"stores"</span>, stores, <span class="ie-syntax-string">"final"</span>, final)</code></pre><pre class="ie-code-output">second_use False hits 4 stores 7 final ['A', 'B']
+second_use True hits 4 stores 2 final ['A', 'B']
+shifted False hits 2 stores 2 final ['X', 'Y']
+shifted True hits 0 stores 2 final ['X', 'Y']</pre></figure><p class="ie-markdown-paragraph">On the first trace, both policies produce four hits. Second-use admission writes only two bundles instead of seven, so it avoids scan pollution and write traffic without increasing the hit count in this short example. A conclusion that it achieved more hits would contradict the printed output.</p><p class="ie-markdown-paragraph">On the changed trace, ordinary admission produces two hits while second-use admission produces none. The delayed policy spends each bundle's second occurrence learning that it should be cached. That startup cost matters for short sessions or rapidly changing popular documents.</p><p class="ie-markdown-paragraph">The simulator's <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">seen</code> counter persists for the whole trace. A production policy needs a bounded history and a definition of when old popularity expires. Otherwise a document used twice long ago can remain eligible indefinitely, even after the workload changes.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The unit of reuse</h2><p class="ie-markdown-paragraph">Native vLLM prefix caching uses chained blocks. A later matching block is useful only when the preceding required prefix is available or computed. The offload manager's lookup stops at the first missing or unready block; counting scattered matching blocks as one contiguous hit overstates reusable work.</p><p class="ie-markdown-paragraph">At the v0.11.0 pin, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">LRUOffloadingManager.prepare_store</code> considers eviction only for blocks with no references. If it cannot find enough evictable blocks, it declines the store. The policy has to respect the transfer lifetimes from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="20-05.html" data-discover="true">the tiered KV storage lesson</a>, even when a referenced block has low predicted future value.</p><p class="ie-markdown-paragraph">The GPU block pool and an offload store can have different policies and different availability. A block marked free for reuse by a GPU cache may still have a valid external copy; an external copy may be temporarily unavailable while a store completes. Record the tier and state behind a hit count.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Locality across workers</h2><p class="ie-markdown-paragraph">A prefix cached on worker A helps only if a compatible request reaches A, or if transfer to another worker is worthwhile. Steering every matching request to A can preserve cache locality while creating a queue there. Compare queue delay plus reuse cost with the cost of sending the request to a less busy worker and recomputing or loading its prefix.</p><p class="ie-markdown-paragraph">For a constructed comparison, worker A has 180 ms of queue delay and can reuse locally in 20 ms. Worker B has no queue and can recompute in 140 ms. At those inputs, B reaches the post-prefill boundary sooner despite having no hit. The data is chosen for reasoning; routing needs measured estimates under the actual load.</p><p class="ie-markdown-paragraph">Hash namespaces and isolation requirements can intentionally reduce sharing. Two tenants using the same text are not automatically authorized to share every cached artifact. Preserve the application boundary and use the runtime's supported isolation mechanism; do not erase identity fields to inflate a hit rate.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A policy report</h2><p class="ie-markdown-paragraph">Retain the request order, prefix sizes, reuse distances and chosen horizon alongside results. Count store/load bytes, useful recomputation avoided, rejected admissions, completion failures and client latency. Test a cold start, a scan, a stable popular set and a popularity shift before adopting the policy.</p><p class="ie-markdown-paragraph">The replay program supplies mechanism practice. It has no model-quality or hardware-performance result. A measured policy change should keep the same request trace and correctness checks so improvements can be attributed to placement and reuse.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: reverse the choice</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change cache capacity from two to three bundles in the CPU replay. Predict hits and stores on the original trace for both policies, then run the variant. Which finding survives the added space?</li><li class="ie-markdown-paragraph">The offloaded prefix has four blocks. Blocks one, two and four are ready, while block three is absent. How many leading blocks can the pinned lookup reuse, and why is a 75 percent block-hit statement misleading for scheduling?</li><li class="ie-markdown-paragraph">In the worker example, A's queue falls to 50 ms and all other costs stay fixed. Which worker reaches the same post-prefill boundary first? What additional constraints could still overrule that timing choice?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Capacity answer.</strong> Both policies still give four hits on this trace. Ordinary admission performs seven stores; second-use admission performs two. The scan still displaces the initially resident popular bundles under ordinary LRU, while delayed admission still pays its cold-start misses. Extra capacity changes some residency but does not create a universal policy winner.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Prefix answer.</strong> Only the first two blocks form a ready contiguous prefix. Block four cannot skip the missing causal state at block three. Reporting three ready blocks out of four describes storage membership, not three blocks of immediately reusable leading computation.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Locality answer.</strong> A takes <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">50 + 20 = 70</code> ms versus B's 140 ms, so A wins this constructed timing comparison. Compatibility, isolation, capacity, deadline uncertainty and fairness may still constrain routing. Recompute the decision when the queue or transfer estimate changes.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="20-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Tiered KV Storage &amp; Cache Movement</div></a>
+          <a class="nav-card" href="20-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Lab — Push Context Beyond GPU Memory</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

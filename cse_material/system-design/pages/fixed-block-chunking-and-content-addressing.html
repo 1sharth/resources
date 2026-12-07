@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fixed blocks and content addresses — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="fixed-block-chunking-and-content-addressing" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>13 Media, files and CDN</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 816 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Fixed blocks and content addresses</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">file-sync</span><span class="tag-chip">chunking</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Chunking divides a file into smaller transfer units. Content addressing names each unit by a hash of its bytes, so a sender can ask which pieces the receiver lacks instead of always resending the file.</p>
+<p>We&#x27;ll cut one file into fixed blocks, compare an overwrite with a front insertion, and separate choosing a boundary from identifying the bytes inside it. The four-byte blocks below are deliberately tiny enough to inspect.</p>
+<h2>Cut at predictable offsets</h2>
+<p>Read a file as bytes. Decoding characters or changing line endings before hashing changes what is being identified.</p>
+<p>For length L and block size B, take byte slices <code>[i, min(i+B, L))</code> at offsets <code>0, B, 2B, ...</code>. The ending offset is excluded. A nonempty file has <code>ceil(L/B)</code> blocks; the last may be short. Empty input has none.</p>
+<p>The <a href="remote-file-sync-design.html">sync example</a> uses <code>AAAABBBBCCCCAAAA</code>: sixteen ASCII bytes, no newline. Four-byte cuts give four positions:</p>
+<div class="table-wrap"><table><thead><tr><th>Offset</th><th>Bytes</th><th>Stored content</th></tr></thead><tbody><tr><td>0</td><td><code>AAAA</code></td><td>First block</td></tr><tr><td>4</td><td><code>BBBB</code></td><td>Second block</td></tr><tr><td>8</td><td><code>CCCC</code></td><td>Third block</td></tr><tr><td>12</td><td><code>AAAA</code></td><td>Reuse the first block</td></tr></tbody></table></div>
+<p>Eight bytes produce two full blocks, not a third empty one. Five bytes produce lengths four and one. At a larger chosen scale, a 14 MiB file with 4 MiB blocks gives lengths 4, 4, 4 and 2 MiB; MiB means 1,048,576 bytes.</p>
+<p>Dropbox&#x27;s 2014 description used fixed blocks and SHA-256 blocklists. That historical design is one implementation choice, not a universal chunk size. Smaller blocks reduce the unit of retransmission but increase references, requests and index entries. Larger blocks reverse that tradeoff.</p>
+<p>Independent blocks also make bounded parallel transfer possible. Downloads may complete out of order, but reconstruction must still place them at their original positions.</p>
+<h2>Name a block by its bytes</h2>
+<p>SHA-256 produces 256 bits: 32 digest bytes, usually displayed as 64 hexadecimal characters. Our lab uses the full hexadecimal value as the blob key. <code>AAAA</code> in the table describes the bytes; it is not the actual key.</p>
+<p>Equal blocks have equal hashes, so the first and fourth positions can share storage. The blocklist keeps both references. Deduplication changes how many blobs are stored, not how many positions the file contains.</p>
+<p>On upload, the receiver checks the claimed digest and length before making a block available. If the key already exists, the lab compares actual bytes rather than replacing them. During reconstruction it verifies each block, then the whole-file length and digest.</p>
+<p>This relies on practical collision resistance, not a proof that two different byte strings can never collide. Hashes also do not authenticate an author or grant permission. Reuse is limited to the allowed namespace; exposing another account&#x27;s block inventory would leak information even without returning its bytes.</p>
+<h2>A small edit can move every boundary</h2>
+<p>Replace <code>CCCC</code> with <code>dddd</code>. Only one block changes. The receiver already has the other pieces and needs four new bytes.</p>
+<p>Now prepend <code>x</code> instead. The original content remains intact after that first byte, but all fixed offsets shift:</p>
+<div class="table-wrap"><table><thead><tr><th>Input</th><th>Ordered four-byte pieces</th><th>New distinct bytes</th></tr></thead><tbody><tr><td>Original</td><td><code>AAAA · BBBB · CCCC · AAAA</code></td><td>12 into an empty store</td></tr><tr><td>Overwrite</td><td><code>AAAA · BBBB · dddd · AAAA</code></td><td>4 against the original</td></tr><tr><td>Front insertion</td><td><code>xAAA · ABBB · BCCC · CAAA · A</code></td><td>17 against the original</td></tr></tbody></table></div>
+<p>The middle row reuses twelve <strong>positional</strong> bytes. Its new <strong>distinct</strong> payload is four bytes. These measure different populations: a missing block used twice would transfer once but fill two positions.</p>
+<p>The insertion needs all seventeen bytes in this example. It does not prove every possible insertion defeats reuse; repeated data may still happen to produce matching chunks. It shows why edit location matters even when the logical change is tiny.</p>
+<p>Download <a href="https://fanout.sh/course-assets/system-design/m25-sync.py" target="_blank" rel="noopener noreferrer">the chunking example</a>. This mode slices, hashes and reconstructs real byte strings locally. Every row compares against the same initial cache, without accumulating blocks from earlier rows.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">uv venv --quiet --allow-existing --python 3.12.12 /tmp/fanout-m25
+/tmp/fanout-m25/bin/python m25-sync.py chunking</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">empty: bytes=0; blocks=0; reused positions bytes=0; unique missing bytes=0
+exact: bytes=8; blocks=2; reused positions bytes=8; unique missing bytes=0
+short: bytes=5; blocks=2; reused positions bytes=4; unique missing bytes=1
+repeated: bytes=16; blocks=4; reused positions bytes=16; unique missing bytes=0
+overwrite: bytes=16; blocks=4; reused positions bytes=12; unique missing bytes=4
+front: bytes=17; blocks=5; reused positions bytes=0; unique missing bytes=17
+sha256(AAAA)=63c1dd951ffedf6f7fd968ad4efa39b8ed584f162f46e715114ee184f8de9201
+SHA-256 digest bytes=32; hex characters=64</code></pre>
+</figure>
+<p>The repeated case reconstructs sixteen bytes from three stored values. The short case needs only its final <code>B</code> byte because <code>AAAA</code> is already cached. Full digests still identify every block in the manifest; the summary does not truncate storage keys.</p>
+<h2>Choose boundaries separately from identities</h2>
+<p>Content-defined chunking looks for cut points in the content instead of using only fixed offsets. Borg&#x27;s rolling Buzhash chunker is a concrete example: it tests a moving window while enforcing minimum and maximum chunk lengths.</p>
+<p>After an insertion, unchanged windows can produce matching boundaries farther along the file, preserving more reuse. The rolling hash chooses where to cut; a separate cryptographic hash or MAC identifies each completed chunk. Treating the rolling value as its secure content identity would mix up those jobs.</p>
+<p>This adds computation and tuning, and the gain depends on the input. Fixed blocks remain useful when predictable offsets, simple parallelism and bounded retries matter. Whole-file transfer may be simpler for small files or edits that replace nearly everything. Compare metadata and CPU costs alongside saved payload on representative edits; this lab does not benchmark a content-defined chunker.</p>
+<p>Once a content address is published, keep its bytes immutable. A verification failure should trigger refusal and recovery from a verified copy. The <a href="blocklist-versioned-file-metadata.html">next lesson</a> uses those addresses to publish an ordered, reconstructable file revision.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="remote-file-sync-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Remote file sync design</div></a>
+          <a class="nav-card" href="blocklist-versioned-file-metadata.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Blocklist versioned file metadata</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

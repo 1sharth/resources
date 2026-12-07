@@ -159,6 +159,9 @@ def build_curriculum():
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
   <script defer src="katex/auto-render.min.js"></script>
   <script defer src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
+  <link rel="stylesheet" href="reader-responsive.css">
+  <script defer src="../shared/diagram-explorers.js"></script>
+  <script defer src="../shared/math-probability-explorers.js"></script>
 
   <style>
     :root {{

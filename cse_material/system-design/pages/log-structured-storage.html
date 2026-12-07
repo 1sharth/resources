@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log-structured storage — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="log-structured-storage" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 721 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/write-ahead-log.html" style="text-decoration:none">Build: Write-Ahead Log ↗</a>
+          </div>
+          <h1>Log-structured storage</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Replacing one value in a complete snapshot writes the other values again. A log-structured store records the change at the end of a file instead, leaving earlier records untouched.</p>
+<p>That saves the immediate rewrite, but old values accumulate. We&#x27;ll follow a small log through a replacement, a deletion and reopening, then see where indexing and cleanup enter the design.</p>
+<h2>Record changes in order</h2>
+<p>The interface is still <code>put</code>, <code>get</code> and <code>delete</code>. Here are the first five operations from our storage example:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">put(a, 1)
+put(b, 2)
+put(c, 3)
+put(b, 4)
+delete(a)</code></pre>
+</figure>
+<p>All five append records. The fourth does not overwrite b&#x27;s earlier bytes. The fifth writes a deletion marker, or <strong>tombstone</strong>. Replaying the history produces b=4 and c=3. Dropping the tombstone while keeping a&#x27;s original record would make a reappear on recovery.</p>
+<p>Our single writer assigns increasing sequence numbers in append order. That supplies the newest-operation rule; a wall-clock timestamp is unnecessary for this example. Other logs may need different ordering metadata, but a timestamp alone does not resolve concurrent writers safely.</p>
+<p>Appending groups writes at the end of the file rather than modifying scattered existing records. This is especially useful when seeks are expensive. Synchronization, batching, record size and background work still determine throughput; “append-only” is not a latency guarantee.</p>
+<h2>Give records boundaries</h2>
+<p>A reader needs lengths to locate the next record, an operation kind to distinguish a value from a deletion, and a way to detect damage. Our <a href="custom-binary-file-format.html">F12 format</a> uses a sequence number, operation, key/value lengths and UTF-8 payload. It checks structural validity but has no record checksum.</p>
+<p>Production formats can add checksums and block framing. LevelDB&#x27;s log, for example, checks fragments and distinguishes complete records from first, middle and last fragments. Framing can help locate a later record after corruption; it cannot establish that skipping the damaged operation preserves the application&#x27;s state.</p>
+<p>An append can also stop halfway through a record. Reopening therefore needs a recovery policy, not just a loop that reads until parsing fails.</p>
+<h2>Reopen a real file</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">storage-engine replay</a> writes the five operations to a private temporary file, synchronizes each append, then reopens it. Four puts occupy eleven bytes each; the deletion uses ten. With the four-byte file header, that is 58 bytes.</p>
+<p>It then adds an incomplete sixth record and exercises strict parsing and a narrowly permitted repair:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py log</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">complete records: 5 ; file bytes: 58 ; state: {&quot;b&quot;:&quot;4&quot;,&quot;c&quot;:&quot;3&quot;}
+strict reopen -&gt; incomplete payload at 58
+known unacknowledged tail removed bytes: 10 ; state: {&quot;b&quot;:&quot;4&quot;,&quot;c&quot;:&quot;3&quot;}
+middle/header corruption -&gt; invalid header at 15</code></pre>
+</figure>
+<p>The incomplete record retains ten of its expected eleven bytes. Strict reopening rejects it. The test supplies 58 as an externally known acknowledged boundary; the repair helper validates that entire prefix before allowing the incomplete, unacknowledged suffix to be removed.</p>
+<p>The final injection damages an operation byte inside that prefix. Repair refuses it. The helper neither discovers acknowledgement from file length nor proves that a damaged tail was never accepted. Without the trusted boundary, use strict reopening. A <a href="database-wal-and-recovery.html">durability contract</a> must define what an acknowledged write survives.</p>
+<p>The separate Code tab uses a JavaScript JSONL example that truncates at its first malformed record. That simpler policy does not establish the trusted boundary checked by this Python exercise.</p>
+<h2>Avoid replaying on every read</h2>
+<p>A forward scan can find the newest operation for a key, but repeating it for every <code>get</code> makes reads grow with retained history. There are two useful memory choices:</p>
+<div class="table-wrap"><table><thead><tr><th>Keep in memory</th><th>What a current read does</th></tr></thead><tbody><tr><td>Complete current map</td><td>Return the stored value directly; all current values occupy RAM.</td></tr><tr><td>Key → file, offset, record length</td><td>Look up a location, then read its bytes; the directory must fit RAM.</td></tr></tbody></table></div>
+<p><a href="bitcask-storage-engine.html">Bitcask</a> uses the second arrangement. The next lesson rebuilds such a directory and seeks to b&#x27;s replacement rather than scanning for it again.</p>
+<h2>Rotate, then reclaim</h2>
+<p>When the active file reaches a chosen threshold, close it and start another. Older segments stay readable because they may contain current values. The executable above uses one file; rotation is the next design step.</p>
+<p>Compaction copies still-needed records from closed segments into replacement files. Publish those replacements safely, update locations, and wait for old readers before deleting inputs, as in <a href="immutable-versioned-data-files.html">versioned files</a>. A tombstone must remain while an older value could otherwise become visible. Rewriting consumes I/O and temporary space, so cheap foreground appends create later work.</p>
+<p>The pattern appears in Bitcask, LSM engines, database recovery logs and replication logs, with different serving and retention rules. Kafka&#x27;s compacted topics also remove superseded keyed records, but serve an ordered stream rather than a Bitcask keydir lookup. A current-state log that discards old values is not a complete audit history; retain events separately if the product needs them.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="immutable-versioned-data-files.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Immutable versioned data files</div></a>
+          <a class="nav-card" href="bitcask-storage-engine.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Bitcask storage engine</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

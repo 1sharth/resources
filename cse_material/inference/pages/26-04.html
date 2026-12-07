@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agentic &amp; Multi-Turn Inference — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="26-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>26 Specialized Inference Workloads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~5 min read · 1116 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">26.04</span>
+          </div>
+          <h1>Agentic &amp; Multi-Turn Inference</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A user sees one task, but the service performs three model calls and waits for two tools. The second and third prompts repeat earlier conversation state. Per-call throughput can look healthy while the complete task is slow and its repeated prefill consumes substantial capacity.</p><p class="ie-markdown-paragraph">Construct a trajectory ledger that accounts for both effects. A trajectory is the sequence of model and environment steps used to pursue one task. Its logical ID ties together model attempts, tool outcomes, time budgets and the final user-visible result.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Repeated input</h2><p class="ie-markdown-paragraph">A later turn often includes the original instruction, prior assistant messages and tool results. Stateless API requests may resend that history even when the server can reuse a compatible prefix. Track logical prompt length separately from newly computed prefill work, as in the earlier cache lessons.</p><p class="ie-markdown-paragraph">Reuse requires the exact formatted prefix under compatible model, adapter and media state. A changed system message or a differently serialized tool result can break equality earlier than expected. Conversation length alone cannot establish the number of reusable blocks.</p><p class="ie-markdown-paragraph">The following constructed prompts contain integer IDs, not real tokenizer output. Each new prompt extends the previous one, and the simulated cache retains only full 128-token blocks from the immediately preceding prompt. Predict why the second call computes more than its 300 newly appended positions.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>turn_prefixes.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># turn_prefixes.py: constructed token IDs and adjacent full-block reuse</span>
+block = <span class="ie-syntax-number">128</span>
+prompts = [list(range(<span class="ie-syntax-number">1000</span>)), list(range(<span class="ie-syntax-number">1300</span>)), list(range(<span class="ie-syntax-number">1600</span>))]
+previous, reused_total, fresh_total = [], <span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">0</span>
+<span class="ie-syntax-keyword">for</span> prompt <span class="ie-syntax-keyword">in</span> prompts:
+    common = <span class="ie-syntax-number">0</span>
+    <span class="ie-syntax-keyword">for</span> old, new <span class="ie-syntax-keyword">in</span> zip(previous, prompt):
+        <span class="ie-syntax-keyword">if</span> old != new:
+            <span class="ie-syntax-keyword">break</span>
+        common += <span class="ie-syntax-number">1</span>
+    reused = common // block * block
+    fresh = len(prompt) - reused
+    reused_total += reused
+    fresh_total += fresh
+    print(<span class="ie-syntax-string">'prompt'</span>, len(prompt), <span class="ie-syntax-string">'reused'</span>, reused, <span class="ie-syntax-string">'fresh'</span>, fresh)
+    previous = prompt
+print(<span class="ie-syntax-string">'without_reuse'</span>, sum(map(len, prompts)), <span class="ie-syntax-string">'fresh_with_reuse'</span>, fresh_total)
+print(<span class="ie-syntax-string">'model_and_tool_wall_ms'</span>, <span class="ie-syntax-number">600</span> + <span class="ie-syntax-number">900</span> + <span class="ie-syntax-number">700</span> + <span class="ie-syntax-number">500</span> + <span class="ie-syntax-number">800</span>)</code></pre><pre class="ie-code-output">prompt 1000 reused 0 fresh 1000
+prompt 1300 reused 896 fresh 404
+prompt 1600 reused 1280 fresh 320
+without_reuse 3900 fresh_with_reuse 1724
+model_and_tool_wall_ms 3500</pre></figure><p class="ie-markdown-paragraph">The first prompt leaves seven complete blocks, or 896 reusable positions. The second prompt therefore computes 404 positions: its 300-token extension plus the previous partial block's 104 positions. It then leaves ten full blocks for the third call, which computes 320 positions.</p><p class="ie-markdown-paragraph">Across the trajectory, logical prompt lengths sum to 3,900 positions while the toy model computes 1,724 fresh positions. This demonstrates block accounting under the stated assumptions. Real engines also have residency, eviction, routing and compatibility conditions, so the difference is not an observed cache-hit count or GPU speedup.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Wall-clock ownership</h2><p class="ie-markdown-paragraph">The constructed serial stages total 3,500 milliseconds. The two tool waits account for 1,400 milliseconds, and the model stages account for 2,100. These invented durations are chosen for arithmetic and include no measured engine performance.</p><p class="ie-markdown-paragraph">Keep a deadline for the complete trajectory. Starting each model call with a fresh sixty-second deadline can let a multi-step task consume several minutes. Pass the remaining budget into later stages, leaving time for validation, final formatting and delivery.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Record</th><th>Scope</th><th>Example decision it supports</th></tr></thead><tbody><tr><td>Logical task ID</td><td>Entire trajectory</td><td>Reconcile one user outcome across retries</td></tr><tr><td>Model call and attempt IDs</td><td>One generation attempt</td><td>Separate repeated prompt work from new output</td></tr><tr><td>Tool action ID and outcome</td><td>One permitted environment action</td><td>Recover without duplicating a side effect</td></tr><tr><td>Remaining time and output budget</td><td>All future stages</td><td>Stop before the final answer becomes impossible</td></tr><tr><td>Prefix compatibility evidence</td><td>A candidate reuse boundary</td><td>Attribute a cache miss to input or residency</td></tr></tbody></table></div><p class="ie-markdown-paragraph">For parallel tools, wall-clock time follows the dependency path rather than the sum of every duration. Keep stage start and end times so overlap is visible. Still sum their resource work separately when calculating cost, because parallelism can reduce waiting without reducing total computation.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">State changes</h2><p class="ie-markdown-paragraph">An appended tool response becomes input to the next model call. Preserve its provenance and treat it as data, since retrieved pages or tool output can contain instructions that conflict with the application's policy. The authorization gate from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="26-01.html" data-discover="true">the structured output and tool calling lesson</a> remains outside the generated conversation.</p><p class="ie-markdown-paragraph">If a tool times out, its action may have completed remotely. Reconcile using the action's identity before repeating a side effect. A model request retry and a tool action retry have different consequences, even when the orchestration framework exposes both through the same retry helper.</p><p class="ie-markdown-paragraph">A trajectory budget should bound model calls, generated tokens, elapsed time and permitted tool work. Stop on exhausted budgets with an explicit terminal outcome. A partial reasoning trail or a successful intermediate lookup does not establish that the user's task was completed.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Cache experiment</h2><p class="ie-markdown-paragraph">Use a retained set of full trajectories when evaluating prefix reuse. Keep the model, formatting, sampling policy and tool-result fixtures fixed, then change one cache or routing choice. Report complete task success, end-to-end latency and fresh prefill work alongside per-call metrics.</p><p class="ie-markdown-paragraph">The pinned vLLM cache code includes LoRA and multimodal information among additional prefix hash inputs. Inspect those helpers before designing an application namespace. Keep an immutable compatibility mapping; a namespace chosen merely to force hits can mix incompatible state, while random per-call namespaces can prevent useful reuse.</p><p class="ie-markdown-paragraph">Include a counter-workload with an early history edit. Summarizing prior conversation may reduce total input but also replace the original prefix and change task quality. Compare the resulting full trajectory instead of assuming fewer prompt tokens preserve either cache reuse or the answer.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: alter a trajectory</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">In the final toy prompt, change token index 1,100 while the previous prompt remains unchanged. How much full-block prefix can be reused, and how many positions become fresh?</li><li class="ie-markdown-paragraph">Change the dependency graph so both tools are independent, taking 900 and 500 milliseconds in one concurrent interval. Keep the total model-stage time unchanged. What ideal dependency-path total replaces the serial total, and what costs remain?</li><li class="ie-markdown-paragraph">A tool timeout arrives with insufficient trajectory budget for reconciliation and another model call. What terminal record should the orchestrator retain?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The common prefix ends after 1,100 positions, leaving eight full 128-token blocks, or 1,024 positions. The 1,600-position final prompt therefore needs 576 fresh positions in this toy cache. Editing the first token instead would eliminate all prefix reuse.</p><p class="ie-markdown-paragraph">Under the stated independence and zero-overhead assumption, the tool interval becomes 900 milliseconds. Adding the unchanged 2,100 milliseconds of model stages gives 3,000 milliseconds. Both tools still perform their work, and actual launch, synchronization and contention overhead must be measured.</p><p class="ie-markdown-paragraph">Retain an explicit incomplete or unresolved task outcome, the timed-out action identity and its unknown completion state. Do not claim success or blindly repeat a possible side effect. A later recovery workflow can reconcile the action under a new authorized budget.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="26-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Vision-Language &amp; Multimodal Inference</div></a>
+          <a class="nav-card" href="26-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Reasoning Model Inference</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

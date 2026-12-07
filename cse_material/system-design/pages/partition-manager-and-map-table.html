@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Partition manager and map table — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="partition-manager-and-map-table" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 737 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Partition manager and map table</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">object-storage</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A partition map tells the frontend where to send an object request. When ownership changes, that answer must stay connected to two facts: the new owner has the accepted data, and the former owner can no longer change it.</p>
+<p>We&#x27;ll separate the manager&#x27;s responsibilities from normal request routing, then follow one planned transfer through its final write and a stale-client retry.</p>
+<h2>Who maintains the assignment?</h2>
+<div class="table-wrap"><table><thead><tr><th>Component</th><th>Responsibility</th></tr></thead><tbody><tr><td>Partition map</td><td>Durably record each key range, its serving owner and ownership generation.</td></tr><tr><td>Partition manager</td><td>Assign and move ranges, split busy ranges, merge cold neighbors, and arrange recovery after failures.</td></tr><tr><td>Partition server</td><td>Serve its assigned ranges; one server can own several.</td></tr><tr><td>Coordination authority</td><td>Serialize manager decisions and establish valid ownership.</td></tr></tbody></table></div>
+<p>The frontend caches map entries and sends requests directly to the partition server. The manager stays off this ordinary request path. It examines load and health to decide when assignments should change.</p>
+<p>An assignment carries an <strong>epoch</strong>, a generation that changes on handoff. The receiver must enforce that authority where a write takes effect. A cached address is only a routing hint; publishing a new map cannot stop an old process by itself.</p>
+<p>For this design, a range has <strong>at most one active write owner</strong>. A transfer may briefly leave it with none. Allowing an unavailable interval is safer than accepting independent changes at two owners without a reconciliation protocol.</p>
+<h2>A planned move</h2>
+<p>A owns epoch 1. Its append-only file contains r1: <code>first</code> and a newline, six bytes. We copy those bytes to B while A remains active. Then A accepts r2: <code>second</code> and a newline, another seven bytes.</p>
+<p>B is now behind. Before switching owners, pause new writes at A, wait for any admitted effects to finish, copy the missing tail, and verify the destination. Only then activate B at epoch 2.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 532.0 470.0" role="img" aria-label="Copying the accepted writes before cutover">
+  <defs>
+    <marker id="partitionman-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="partitionman-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="416.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Owner A</text><rect x="42.0" y="416.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="437.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Owner A</text><line x1="266.0" y1="54.0" x2="266.0" y2="416.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Manager</text><rect x="198.0" y="416.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="437.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Manager</text><line x1="422.0" y1="54.0" x2="422.0" y2="416.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Owner B</text><rect x="354.0" y="416.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="437.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Owner B</text><text x="266.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Copy r1: 6 bytes</text><line x1="113.0" y1="102.0" x2="418.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionman-m-1-solid)"/><rect x="52.0" y="124.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="117.0" y="140.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Accept r2: 7 bytes</text><text x="188.0" y="179.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Pause and drain writes</text><line x1="263.0" y1="188.0" x2="114.0" y2="188.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionman-m-1-solid)"/><text x="266.0" y="221.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Copy r2 tail</text><line x1="113.0" y1="230.0" x2="418.0" y2="230.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionman-m-1-solid)"/><text x="276.0" y="263.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Verify complete files match</text><path d="M266.0 272.0 L300.0 272.0 L300.0 290.0 L269.0 290.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionman-m-1-solid)"/><text x="344.0" y="327.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Activate epoch 2</text><line x1="269.0" y1="336.0" x2="418.0" y2="336.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#partitionman-m-1-solid)"/><rect x="52.0" y="358.0" width="130.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="117.0" y="374.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Epoch 1 can no longer write</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Copying the accepted writes before cutover</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>In the <a href="https://fanout.sh/course-assets/system-design/m13-object-store.py" target="_blank" rel="noopener noreferrer">object-storage example</a>, the append and cutover use the same Python lock. A request cannot pass its authority check, wait through cutover, and then append with stale permission. The check and effect occur inside one guarded section.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m13-object-store.py transfer</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">copy snapshot: 6 bytes; A epoch=1 remains owner
+r2 during transfer: accepted
+pause, copy tail: 7 bytes; equal=True; publish B epoch=2
+delayed r3 at A epoch=1: stale or paused
+refreshed r3 at B epoch=2: accepted
+accepted: [&quot;r1&quot;,&quot;r2&quot;,&quot;r3&quot;] ; B bytes: b&#x27;first\nsecond\nthird\n&#x27;
+authority and cutover lock are in memory; files are real</code></pre>
+</figure>
+<p>The delayed r3 attempt adds nothing at A. Retrying against B with epoch 2 appends the third record, bringing B to 19 bytes. If the copied files differ before cutover, the example raises an error and leaves the assignment paused.</p>
+<p>This runs a chosen sequence of calls, not concurrent threads. The files are real, but authority and accepted-operation history live in memory. It has no durable transfer journal or power-loss recovery protocol.</p>
+<h2>How much must we pause?</h2>
+<p>Pausing for the whole transfer is simpler: finish earlier writes, copy a fixed source, verify it, then switch. The cost is an unavailable write interval covering the entire copy.</p>
+<p>Copying while writes continue needs a snapshot boundary and a retained change history. Our append-only file uses a byte offset; a mutable database needs an equivalent agreement between snapshot and log. The final pause accounts for everything accepted after the snapshot. Measure that pause rather than assuming a small example proves acceptable downtime.</p>
+<p>Not every assignment change requires copying object bytes. With a separate durable storage layer, a new partition server can load the existing checkpoint and replay its log. The requirement is still to recover the accepted state and establish exclusive authority before serving writes.</p>
+<h2>Failure is different from a planned move</h2>
+<p>A failed health check means the owner is suspected, not that its writes are impossible. The manager must prevent the old authority from taking effect even if that process resumes. <a href="distributed-locks-and-leases.html">Fencing</a> supplies this boundary only when the resource receiving the writes enforces it.</p>
+<p>The replacement also needs recoverable state outside the failed server. If A held the only copy, changing the map to B cannot recover its data. When replicas or shared storage exist, recover from them and the retained log before making B active.</p>
+<p>Persist transfer progress and assignments through the coordination authority. After a manager restart, it must determine whether B already accepted writes before deciding to resume or abandon a move. Reopening A&#x27;s older file after B became active would discard accepted history. Electing one manager helps serialize decisions; it does not replace durable state or write enforcement.</p>
+<h2>Handling an old map</h2>
+<p>Return an explicit stale-assignment response so the frontend can refresh and retry within its original deadline. Keep the operation identity. If the first attempt succeeded but its reply was lost, the new owner needs the corresponding receipt or another deduplication rule; the rejected-r3 example does not cover that case.</p>
+<p>Those receipts belong with the transferred metadata. The next lesson makes the <a href="metadata-db-for-object-storage.html">object metadata and operation results</a> persistent together.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="range-partitioning-vs-consistent-hashing-storage.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Range partitioning vs consistent hashing for storage</div></a>
+          <a class="nav-card" href="metadata-db-for-object-storage.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Metadata database for object storage</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

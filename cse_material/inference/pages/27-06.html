@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project — Modify and Profile One Engine Component — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="27-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>27 Read an Inference Engine</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~10 min read · 2025 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">27.06</span>
+          </div>
+          <h1>Project — Modify and Profile One Engine Component</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A queue microbenchmark spends time rebuilding a heap after an empty removal request. Adding an early return looks promising. Before presenting it as a serving optimization, determine whether real scheduler callers issue that operation and whether the change preserves queue behavior.</p><p class="ie-markdown-paragraph">Modify the pinned <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">PriorityRequestQueue.remove_requests</code> method, profile its isolated behavior and follow its callers back into the scheduler. The retained artifact is a two-line patch, correctness cases, CPU profiles and a decision about applicability. A negative integration conclusion is a valid project result when the evidence supports it.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Scope and setup</h2><p class="ie-markdown-paragraph">Use Python 3.11 or newer with its standard library; the author run used Python 3.14.6. Save <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">source_probe.py</code> from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="27-01.html" data-discover="true">the vLLM source map lesson</a> and the complete program below as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">queue_lab.py</code> in one working directory. The source helper downloads public pinned code, while the lab executes only the reviewed queue module with a minimal request stand-in.</p><p class="ie-markdown-paragraph">No vLLM package, GPU, model weights or serving endpoint is required. The program verifies the source SHA-256 before execution, retains upstream license headers in the candidate and writes only to a new output directory. A source mismatch fails closed; inspect the requested revision instead of replacing the expected digest to accept unknown code.</p><p class="ie-markdown-paragraph">The stand-in has identity equality and unique arrival times. It exercises priority and arrival ordering without testing equal-key comparisons between actual vLLM request objects. That boundary belongs in the report, together with the fact that the full scheduler is not executed.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Prediction and correctness contract</h2><p class="ie-markdown-paragraph">Predict which operations an empty removal currently performs. Read the pinned method: it constructs a removal set, filters the heap and calls heapify. The proposed change returns after constructing an empty set, preserving the queue while avoiding the later operations.</p><p class="ie-markdown-paragraph">Require the same remaining objects and pop order for empty, nonempty, repeated and generator-based removal inputs. Preserve priority ordering and arrival ordering under the stated unique-arrival fixture. Keep a counter-workload with real removals, since an empty-only test would verify the easiest case and miss a changed filtering contract.</p><p class="ie-markdown-paragraph">The patcher uses the syntax tree to locate the method but inserts text only after its removal-set assignment. The saved diff should contain the early return and no formatting rewrite of the surrounding file. Review that diff before interpreting the profile.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Complete CPU harness</h2><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>queue_lab.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># queue_lab.py: pinned vLLM queue code with a minimal CPU request stand-in</span>
+<span class="ie-syntax-keyword">import</span> argparse
+<span class="ie-syntax-keyword">import</span> ast
+<span class="ie-syntax-keyword">import</span> cProfile
+<span class="ie-syntax-keyword">import</span> difflib
+<span class="ie-syntax-keyword">import</span> hashlib
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">from</span> pathlib <span class="ie-syntax-keyword">import</span> Path
+<span class="ie-syntax-keyword">import</span> platform
+<span class="ie-syntax-keyword">import</span> pstats
+<span class="ie-syntax-keyword">import</span> random
+<span class="ie-syntax-keyword">import</span> time
+
+EXPECTED = <span class="ie-syntax-string">'73f7e18902fea1e38f540a11fe8289a691364e3311a2c69b5030506607db6c8e'</span>
+PIN = <span class="ie-syntax-string">'b8b302cde434df8c9289a2b465406b47ebab1c2d'</span>
+
+<span class="ie-syntax-keyword">class</span> Request:
+    <span class="ie-syntax-keyword">def</span> __init__(self, i):
+        self.request_id = str(i)
+        self.priority = i % <span class="ie-syntax-number">3</span>
+        self.arrival_time = float(i)  <span class="ie-syntax-comment"># Unique: no equal-key Request comparison.</span>
+
+<span class="ie-syntax-keyword">def</span> load_queue(text):
+    <span class="ie-syntax-comment"># Only the inspected, hash-verified source reaches this function.</span>
+    shimmed = text.replace(<span class="ie-syntax-string">'from vllm.v1.request import Request'</span>, <span class="ie-syntax-string">''</span>)
+    namespace = {<span class="ie-syntax-string">'Request'</span>: Request}
+    exec(compile(shimmed, <span class="ie-syntax-string">'&lt;pinned-queue-with-request-stand-in&gt;'</span>, <span class="ie-syntax-string">'exec'</span>), namespace)
+    <span class="ie-syntax-keyword">return</span> namespace[<span class="ie-syntax-string">'PriorityRequestQueue'</span>]
+
+<span class="ie-syntax-keyword">def</span> patched_source(text):
+    tree = ast.parse(text)
+    cls = next(n <span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> tree.body <span class="ie-syntax-keyword">if</span> isinstance(n, ast.ClassDef)
+               <span class="ie-syntax-keyword">and</span> n.name == <span class="ie-syntax-string">'PriorityRequestQueue'</span>)
+    method = next(n <span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> cls.body <span class="ie-syntax-keyword">if</span> isinstance(n, ast.FunctionDef)
+                  <span class="ie-syntax-keyword">and</span> n.name == <span class="ie-syntax-string">'remove_requests'</span>)
+    <span class="ie-syntax-comment"># Original body: docstring, set(requests), filter, heapify.</span>
+    <span class="ie-syntax-keyword">assert</span> isinstance(method.body[<span class="ie-syntax-number">1</span>], ast.Assign)
+    lines = text.splitlines(keepends=<span class="ie-syntax-constant">True</span>)
+    indent = <span class="ie-syntax-string">' '</span> * method.body[<span class="ie-syntax-number">1</span>].col_offset
+    lines.insert(method.body[<span class="ie-syntax-number">1</span>].end_lineno,
+                 indent + <span class="ie-syntax-string">'if not requests_to_remove:\n'</span> + indent + <span class="ie-syntax-string">'    return\n'</span>)
+    <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">''</span>.join(lines)
+
+<span class="ie-syntax-keyword">def</span> fill(cls, rows):
+    queue = cls()
+    <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> rows:
+        queue.add_request(row)
+    <span class="ie-syntax-keyword">return</span> queue
+
+<span class="ie-syntax-keyword">def</span> check(base, candidate):
+    rng = random.Random(<span class="ie-syntax-number">27</span>)
+    <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">100</span>):
+        rows = [Request(i) <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(rng.randrange(<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">65</span>))]
+        remove = [row <span class="ie-syntax-keyword">for</span> row <span class="ie-syntax-keyword">in</span> rows <span class="ie-syntax-keyword">if</span> rng.random() &lt; .<span class="ie-syntax-number">3</span>]
+        <span class="ie-syntax-comment"># Include duplicate removal entries and a generator input.</span>
+        removal = remove + remove[:<span class="ie-syntax-number">1</span>]
+        a, b = fill(base, rows), fill(candidate, rows)
+        a.remove_requests(iter(removal))
+        b.remove_requests(iter(removal))
+        expected = [r <span class="ie-syntax-keyword">for</span> r <span class="ie-syntax-keyword">in</span> sorted(rows, key=<span class="ie-syntax-keyword">lambda</span> r: (r.priority, r.arrival_time))
+                    <span class="ie-syntax-keyword">if</span> r <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> set(remove)]
+        <span class="ie-syntax-keyword">assert</span> list(a) == list(b) == expected
+        <span class="ie-syntax-keyword">assert</span> list(reversed(a)) == list(reversed(b)) == expected[::-<span class="ie-syntax-number">1</span>]
+        <span class="ie-syntax-keyword">while</span> a:
+            <span class="ie-syntax-keyword">assert</span> a.pop_request() <span class="ie-syntax-keyword">is</span> b.pop_request()
+        <span class="ie-syntax-keyword">assert</span> <span class="ie-syntax-keyword">not</span> b
+    <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-number">100</span>
+
+<span class="ie-syntax-keyword">def</span> empty_calls(cls, repetitions=<span class="ie-syntax-number">500</span>):
+    queue = fill(cls, [Request(i) <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">128</span>)])
+    <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(repetitions):
+        queue.remove_requests(())
+    <span class="ie-syntax-keyword">assert</span> len(queue) == <span class="ie-syntax-number">128</span>
+
+<span class="ie-syntax-keyword">def</span> run(source_path, out):
+    raw = source_path.read_bytes()
+    <span class="ie-syntax-keyword">if</span> hashlib.sha256(raw).hexdigest() != EXPECTED:
+        <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">'Source hash differs from inspected vLLM revision'</span>)
+    text = raw.decode()
+    candidate_text = patched_source(text)
+    base, candidate = load_queue(text), load_queue(candidate_text)
+    cases = check(base, candidate)
+    out.mkdir(parents=<span class="ie-syntax-constant">True</span>, exist_ok=<span class="ie-syntax-constant">False</span>)
+    (out / <span class="ie-syntax-string">'candidate.py'</span>).write_text(candidate_text)
+    (out / <span class="ie-syntax-string">'change.diff'</span>).write_text(<span class="ie-syntax-string">''</span>.join(difflib.unified_diff(
+        text.splitlines(<span class="ie-syntax-constant">True</span>), candidate_text.splitlines(<span class="ie-syntax-constant">True</span>),
+        fromfile=<span class="ie-syntax-string">'pinned/request_queue.py'</span>, tofile=<span class="ie-syntax-string">'candidate/request_queue.py'</span>)))
+    report = {<span class="ie-syntax-string">'pin'</span>: PIN, <span class="ie-syntax-string">'source_sha256'</span>: EXPECTED,
+              <span class="ie-syntax-string">'candidate_sha256'</span>: hashlib.sha256(candidate_text.encode()).hexdigest(),
+              <span class="ie-syntax-string">'python'</span>: platform.python_version(), <span class="ie-syntax-string">'machine'</span>: platform.machine(),
+              <span class="ie-syntax-string">'evidence'</span>: <span class="ie-syntax-string">'CPU queue with request stand-in; not a serving benchmark'</span>,
+              <span class="ie-syntax-string">'equivalence_cases'</span>: cases, <span class="ie-syntax-string">'profiles'</span>: {}}
+    <span class="ie-syntax-keyword">for</span> name, cls <span class="ie-syntax-keyword">in</span> [(<span class="ie-syntax-string">'baseline'</span>, base), (<span class="ie-syntax-string">'candidate'</span>, candidate)]:
+        profiler = cProfile.Profile()
+        profiler.runcall(empty_calls, cls)
+        profiler.dump_stats(str(out / (name + <span class="ie-syntax-string">'.prof'</span>)))
+        stats = pstats.Stats(profiler)
+        heapify_calls = sum(v[<span class="ie-syntax-number">1</span>] <span class="ie-syntax-keyword">for</span> k, v <span class="ie-syntax-keyword">in</span> stats.stats.items()
+                            <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-string">'_heapq.heapify'</span> <span class="ie-syntax-keyword">in</span> k[<span class="ie-syntax-number">2</span>])
+        <span class="ie-syntax-comment"># Separate unprofiled timing, retained without a portable speed promise.</span>
+        samples = []
+        <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">5</span>):
+            start = time.perf_counter_ns()
+            empty_calls(cls)
+            samples.append(time.perf_counter_ns() - start)
+        report[<span class="ie-syntax-string">'profiles'</span>][name] = {<span class="ie-syntax-string">'heapify_calls'</span>: heapify_calls,
+                                    <span class="ie-syntax-string">'unprofiled_ns'</span>: samples}
+        print(name, <span class="ie-syntax-string">'heapify_calls'</span>, heapify_calls)
+    (out / <span class="ie-syntax-string">'report.json'</span>).write_text(json.dumps(report, indent=<span class="ie-syntax-number">2</span>) + <span class="ie-syntax-string">'\n'</span>)
+    print(<span class="ie-syntax-string">'equivalence_cases'</span>, cases)
+    print(<span class="ie-syntax-string">'serving_effect unverified; inspect guarded scheduler callers'</span>)
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">'__main__'</span>:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(<span class="ie-syntax-string">'--source'</span>, type=Path, required=<span class="ie-syntax-constant">True</span>)
+    parser.add_argument(<span class="ie-syntax-string">'--out'</span>, type=Path, required=<span class="ie-syntax-constant">True</span>)
+    args = parser.parse_args()
+    run(args.source, args.out)</code></pre></figure><p class="ie-markdown-paragraph">The loader replaces the single vLLM request import with the supplied stand-in. All queue operations remain the pinned implementation or its two-line candidate modification. The digest guard binds that execution to the reviewed upstream file rather than an arbitrary local Python module.</p><p class="ie-markdown-paragraph">The correctness loop uses one hundred deterministic removal scenarios and compares both iteration directions and destructive pop order. These cases support the isolated queue contract under the fixture assumptions. They do not exercise scheduler concurrency, real request expansion or every engine configuration.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Executed comparison</h2><p class="ie-markdown-paragraph">Run the following from the directory containing both Python files. The source file is created exclusively in a new temporary parent, and the report uses a fresh child. Retain the printed path for the subsequent profile and caller inspection.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>27-06 example 2</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">m27_run_dir="$(mktemp -d /tmp/fanout-m27-learner-XXXXXX)"
+printf '%s\n' "$m27_run_dir"
+python3 - "$m27_run_dir/request_queue.py" &lt;&lt;'SOURCE'
+from pathlib import Path
+import sys
+from source_probe import source
+with Path(sys.argv[1]).open('x') as output:
+    output.write(source('vllm/v1/core/sched/request_queue.py'))
+SOURCE
+python3 queue_lab.py --source "$m27_run_dir/request_queue.py" --out "$m27_run_dir/result"</code></pre></figure><p class="ie-markdown-paragraph">After the generated directory path, the executed comparison prints these deterministic operation counts. Wall-clock samples are retained in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">report.json</code> and vary by machine and run; they are deliberately absent from the portable expected output.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>Constructed fixture evaluation</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">baseline heapify_calls 500
+candidate heapify_calls 0
+equivalence_cases 100
+serving_effect unverified; inspect guarded scheduler callers</code></pre></figure><p class="ie-markdown-paragraph">The baseline calls heapify once per empty removal, while the candidate avoids all five hundred calls in this workload. Both queues preserve 128 resident requests. The changed operation count supports the specific mechanism, while unprofiled timing samples describe the isolated local workload rather than serving throughput.</p><p class="ie-markdown-paragraph">Read <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">baseline.prof</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">candidate.prof</code> with Python's profile tools, or inspect the counters in the JSON report. The separate unprofiled timing loop includes queue construction as well as empty removals. Keep that boundary when interpreting the measured intervals; the profiler's timing overhead is not part of those samples.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Caller inspection</h2><p class="ie-markdown-paragraph">Now open <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">Scheduler.update_from_output</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">Scheduler.finish_requests</code> at the same revision. Follow each call to <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">self.waiting.remove_requests</code> and inspect its surrounding condition. Both inspected sites guard the call with a nonempty collection, so the empty-only fast path does not benefit those calls under their current conditions.</p><p class="ie-markdown-paragraph">That result limits the conclusion. The queue microbenchmark demonstrates eliminated work for a valid isolated input, but these scheduler paths do not supply that input. Do not multiply the microbenchmark ratio into an imagined tokens-per-second improvement.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Evidence</th><th>Justified conclusion</th><th>Remaining question</th></tr></thead><tbody><tr><td>Minimal patch</td><td>Empty removal returns before filtering and heapify</td><td>Is that input common in a real caller?</td></tr><tr><td>Equivalence scenarios</td><td>Fixture queue behavior is preserved</td><td>Does the full engine contract add cases?</td></tr><tr><td>CPU operation profile</td><td>Empty-only workload avoids heapify calls</td><td>Does the changed work matter end-to-end?</td></tr><tr><td>Guarded scheduler callers</td><td>Inspected callers skip empty removal already</td><td>Are there other relevant callers or future paths?</td></tr><tr><td>Separate serving run</td><td>Only a learner-owned measurement can supply it</td><td>Does useful request performance improve?</td></tr></tbody></table></div><p class="ie-markdown-paragraph">A useful decision can therefore reject this as a performance change for the inspected serving path while retaining the experiment as a source-reading result. If another caller motivates the change, retain that caller's workload and measure its actual boundary. Do not silently change the workload after seeing a favorable result.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Failure and recovery</h2><p class="ie-markdown-paragraph">A modified or wrong-revision source file must fail the digest check before any queue code executes. An existing output directory is refused so a new run cannot erase an earlier report. Use another new directory after correcting a setup issue; preserve failed-run context where it helps diagnosis.</p><p class="ie-markdown-paragraph">Check the candidate diff and report hashes together. If you modify the queue logic beyond the inserted guard, create a new candidate and expand the equivalence cases before profiling. Timing an incorrect queue is not a valid optimization result.</p><p class="ie-markdown-paragraph">The harness starts no persistent process or service. Keep its owned directory until the patch, report and interpretation are saved, then remove only that exercise directory if desired. Full-engine validation, GPU profiling and upstream publication are learner-owned extensions, not actions performed by this lesson.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Decision artifact</h2><p class="ie-markdown-paragraph">Write one paragraph connecting the initial symptom, patch, correctness evidence, profile boundary and caller result. Include a reproduction command, Python version, source and candidate digests, and the workload's unique-arrival assumption. A reviewer should be able to see why the local mechanism works and why it does not establish a serving benefit.</p><p class="ie-markdown-paragraph">This is also the entry condition for <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the mini-engine module</a>: preserve the discipline of explicit interfaces and observable state when building the smaller teaching engine. Owning its implementation will make some traces easier, but it will not remove the need to test the actual workload and completion contract.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: defend a patch decision</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">A new caller invokes removal on empty collections once per scheduling tick. What new evidence could make the same patch relevant without changing its correctness contract?</li><li class="ie-markdown-paragraph">The candidate is faster but changes the order of two same-priority requests with different arrival times. Can the measured improvement be accepted?</li><li class="ie-markdown-paragraph">A report claims a twofold serving speedup from the isolated queue timings. Which missing boundary and population should the reviewer request?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Retain the new caller, its invocation frequency and queue-size distribution, then measure the changed operation in that context. Repeat correctness cases and an end-to-end controlled comparison if serving benefit is claimed. The old guarded callers still provide no evidence of reaching the empty fast path.</p><p class="ie-markdown-paragraph">No. The queue contract requires earlier arrivals to precede later arrivals at the same priority under this fixture. Repair the ordering defect and rerun correctness checks before interpreting timing. A performance result with changed scheduling semantics belongs to a different experiment.</p><p class="ie-markdown-paragraph">Request the actual serving workload, offered logical requests, quality and latency contract, runtime configuration and complete client measurement. Include failed or cancelled work and identify whether this queue operation is exercised. An isolated host-side timing ratio cannot establish a tokens-per-second or useful-throughput ratio.</p></details></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Evidence gates</h2><p class="ie-markdown-paragraph">The first four gates record the source and CPU project. The final gate requires a separate learner-owned serving comparison; leave it unchecked while that evidence is absent.</p><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Verify the pinned source and retain the ownership trace.</strong><small>Source digest, selected path and caller boundaries are recorded.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Review the minimal patch and queue contract.</strong><small>The diff adds only the empty-set guard and preserves license headers.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Pass equivalence checks and retain CPU profiles.</strong><small>One hundred fixture scenarios, operation counts and separate timing samples.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Explain whether the inspected callers can benefit.</strong><small>Nonempty guards limit the empty-only microbenchmark conclusion.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Separately validate useful performance on learner-owned serving resources.</strong><small>Retain full workload, quality, latency, hardware and terminal outcomes.</small></button></div></div><figcaption>The first four gates record the CPU preparation exercise. The final gate requires separate learner-owned model, quality and hardware evidence.</figcaption></figure></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="27-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Follow Model Execution &amp; Attention Dispatch</div></a>
+          <a class="nav-card" href="28-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Build the Model Runner &amp; Generation Loop</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

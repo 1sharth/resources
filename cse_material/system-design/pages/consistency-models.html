@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Consistency models — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="consistency-models" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>06 Distributed coordination</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 856 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Consistency models</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">consistency</span><span class="tag-chip">replication</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A consistency model defines which histories of reads and writes a system allows. A saved change can be durable while another copy still answers with an older value. The model tells the application whether that answer is permitted.</p>
+<p>We’ll use a profile edit to compare real-time and session guarantees, try a read against a lagging copy, and separate these promises from transaction isolation.</p>
+<h2>Start with the visible history</h2>
+<p>The mutable <code>profile:7</code> begins as Ada. An editor writes Grace and receives success. Another read then starts. A <strong>history</strong> records those calls and results, including which operations overlap.</p>
+<p>Under <strong>linearizability</strong>, each operation appears to take effect at one instant between its call and return. Non-overlapping operations respect real-time order. With no intervening write, a read started after the Grace write completes must return Grace.</p>
+<p>An overlapping read may return Ada or Grace if the full history admits that ordering. “Two clients saw different values” is therefore insufficient evidence of a violation; their operation boundaries matter.</p>
+<p>A globally current read is also not an atomic read-and-update. Two buyers can both read the last item before either decrements stock. The reservation needs a conditional update or transaction around the decision.</p>
+<h2>Guarantees for one session</h2>
+<p>An editor often needs <strong>read-your-writes</strong>: subsequent reads in that session include their accepted changes, or later changes that supersede them. Another session can still see older data under this promise alone.</p>
+<p><strong>Monotonic reads</strong> prevent a session from moving backward through observed state. If a reader sees Grace on one copy, switching to a lagging copy should not bring back Ada. This applies even when someone else made the edit.</p>
+<p>Our exercise uses one authority that accepts writes and one follower that copies them. Versions 1 and 2 identify Ada and Grace in this single write stream; they are not timestamps. The client remembers the greatest version it has written or read.</p>
+<p>A session-protected read can use the follower only when its <em>applied</em>, queryable version reaches that minimum. Merely receiving the update is insufficient.</p>
+<div class="interactive-widget" data-interactive="ReplicationVisibility"></div>
+<p>The default delay is two logical ticks. Before they pass, an unrestricted follower read returns Ada; the protected read waits without a value. The authority can return Grace immediately. After two ticks, the follower can too.</p>
+<p>Reset before choosing another delay or writing again. The controls offer zero through three ticks, not measured milliseconds. Changing a control does not issue a read or repaint a previously returned result.</p>
+<h2>Reproduce the visibility boundary</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m10-replay.py" target="_blank" rel="noopener noreferrer">Python replay</a> executes the same default schedule independently. It models receipt and application in memory, with no network, disk or leader election. This capture used Python 3.14.6 on September 17, 2026.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m10-replay.py visibility</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">initial: authority=1 received=1 applied=1 minimum=1 remaining=0
+write Grace: authority=2 received=2 applied=1 minimum=2 remaining=2
+follower unrestricted: Ada v1
+follower session-minimum: wait; no answer
+authority session-minimum: Grace v2
+tick 1: authority=2 received=2 applied=1 minimum=2 remaining=1
+tick 2: authority=2 received=2 applied=2 minimum=2 remaining=0
+follower session-minimum: Grace v2</code></pre>
+</figure>
+<p>The unrestricted old answer does not lower the remembered minimum. Otherwise one stale response would erase the information protecting the next read.</p>
+<p>Routing editor reads to the current authority is a simple starting point. Waiting for an eligible follower can distribute reads, but needs a deadline. If no suitable copy is reachable, a protected request must fail or keep waiting rather than silently weaken its guarantee.</p>
+<p>This integer minimum works for one ordered stream. Independent writers and records need a richer way to track dependencies.</p>
+<h2>Causality and convergence</h2>
+<p>Suppose someone reads Grace and posts a comment about the corrected name. A reader sees that comment, then requests the profile. Returning Ada, with no intervening name change, violates the dependency the reader has observed.</p>
+<p><strong>Causal consistency</strong> preserves such dependencies while leaving independent operations unordered. It does not require a user to open every earlier record, and it does not refresh a value already displayed on screen.</p>
+<p>Causality alone does not specify how concurrent edits converge. If two disconnected writers choose different names, the system still needs a conflict rule: select one revision, merge where meaningful, or ask for resolution.</p>
+<p><strong>Eventual consistency</strong> promises convergence when writes stop and the required propagation and repair continue. It supplies neither a maximum lag nor read-your-writes on its own. A product requiring a freshness bound must enforce and measure that bound.</p>
+<h2>Transactions answer another question</h2>
+<p>Transactions group several reads and writes into one operation. Two important guarantees apply at that boundary:</p>
+<div class="table-wrap"><table><thead><tr><th>Guarantee</th><th>What it promises</th><th>What to watch for</th></tr></thead><tbody><tr><td>Serializability</td><td>Committed transactions have an outcome equivalent to some one-at-a-time execution</td><td>The definition alone does not require that order to follow real time</td></tr><tr><td>Snapshot isolation</td><td>A transaction reads a stable snapshot, including its own changes; concurrent writes to the same item conflict</td><td>Decisions over different rows can still produce write skew</td></tr></tbody></table></div>
+<p>For example, two on-call staff can each observe the other as available and update only their own row to go off duty. A stable snapshot does not by itself preserve “someone remains on call.” <a href="database-locking-and-isolation.html">Locking and isolation</a> covers the transaction choices.</p>
+<p>Combining serializability with real-time ordering is called <strong>strict serializability</strong>. It is useful to name that stronger requirement explicitly rather than use “strong consistency” for every kind of protection.</p>
+<p>Choose the boundary before choosing the model: one key, a session, a transaction, or several records. For a profile editor, name the old read it must reject. For a public preview that permits older state, state the acceptable age and what happens when the copy cannot meet it.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="distributed-systems-foundations.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Distributed systems foundations</div></a>
+          <a class="nav-card" href="replication.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Replication</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lab — Profile and Optimize an MoE Workload — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="19-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>19 Mixture-of-Experts Inference</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~12 min read · 2585 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">19.06</span>
+          </div>
+          <h1>Lab — Profile and Optimize an MoE Workload</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The useful outcome of this lab is a placement decision that survives a second workload. A faster expert kernel is insufficient if the service drops requests, fails the task, or spends the saved time waiting in dispatch. Collect the evidence needed to accept or reject one change, then retain the reason in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">moe.md</code>.</p><p class="ie-markdown-paragraph">The comparison uses two devices, DP=2 and TP=1 throughout. The baseline tensor-shards every expert across the two ranks; the candidate adds <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--enable-expert-parallel</code> so each rank owns four complete experts. Attention remains replicated by DP, and the collective backend remains fixed. This isolates expert placement more closely than comparing unrelated launch recipes.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Requirements and access</h2><p class="ie-markdown-paragraph">Use a learner-controlled machine with two exclusively allocated NVIDIA GPUs and enough memory for about 48.31 GB of BF16 weights per device plus KV and runtime allocations. Two 80 GB H100s are a candidate, subject to actual startup checks. Keep their topology fixed and record the driver, CUDA, GPU model, usable memory and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">nvidia-smi topo -m</code> output.</p><p class="ie-markdown-paragraph">The environment must already run vLLM 0.11.0 with compatible CUDA/PyTorch, as established in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-09.html" data-discover="true">the setup lab</a>. It also needs Bash, curl, Python 3 and access to the pinned Mixtral weights. Download and loading time can dominate the first run; benchmark arrivals target about six minutes per layout, plus warmup, draining, quality requests and profiling. This lesson does not provision or pay for hardware.</p><p class="ie-markdown-paragraph">Without suitable GPUs, execute the earlier CPU examples and the summary fixture below. Write an analysis-only memo with a proposed comparison and unresolved hardware gates. That earns practice with the evidence model, but does not establish that you ran or optimized an MoE service.</p><p class="ie-markdown-paragraph">Before starting, write the requirement: offered rate, prompt/output lengths, latency limits, task-quality rubric and device budget. The script defaults to a chosen 4 requests/s, 256 input tokens and 64 output tokens. This rate is for a reproducible starting comparison, not an H100 capacity boundary; choose a relevant rate before inspecting candidate results.</p><p class="ie-markdown-paragraph">For this lab, the latency gate requires all offered requests to complete successfully and at least 95 percent to meet both TTFT ≤1,000 ms and TPOT ≤100 ms. Require all ten predeclared quality checks to pass as well. A configuration that fails either gate is rejected regardless of its output throughput.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Quality requests</h2><p class="ie-markdown-paragraph">Create a <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">quality/</code> directory with exactly ten JSON request files named <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">01.json</code> through <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">10.json</code>. Choose prompts from the task you intend to serve and write a pass/fail rubric for each in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">moe.md</code> before testing. Each file follows this API request shape, with its own prompt; this is a request template, not a model answer.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>quality/01.json (request template)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="json">{
+  "model": "mistralai/Mixtral-8x7B-v0.1",
+  "prompt": "Replace this with one fixed task prompt.",
+  "max_tokens": 128,
+  "temperature": 0,
+  "seed": 0
+}</code></pre></figure><p class="ie-markdown-paragraph">Inspect the returned text for every baseline and candidate request, not only the HTTP status. A base model may fail instruction-style prompts; if the baseline fails the intended task, record that failure and stop the optimization claim. Do not relax the rubric after seeing the candidate. Exact generated-text equality is a useful diagnostic, while task correctness follows the declared rubric.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One layout per run directory</h2><p class="ie-markdown-paragraph">Save the script below as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">run_moe.sh</code>. Run <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">bash run_moe.sh tensor tensor-a 4</code>, wait for it to finish, verify the lab's workers released the devices, then run <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">bash run_moe.sh expert expert-a 4</code>. Each invocation refuses to reuse its result directory and stops the server process it started on exit or interruption. Port 8000 must be available for this lab.</p><p class="ie-markdown-paragraph">The script downloads tokenizer files at the same immutable revision as the server model. The v0.11.0 benchmark client accepts a local tokenizer path but does not pass a tokenizer revision in its <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">get_tokenizer</code> call. Supplying that directory prevents a mutable Hub tokenizer from silently changing the workload.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>run_moe.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">#!/usr/bin/env bash
+# run_moe.sh: learner GPU recipe, vLLM 0.11.0
+set -euo pipefail
+layout=${1:?use tensor or expert}
+run_dir=${2:?choose a NEW result directory}
+rate=${3:-4}
+case "$layout" in tensor|expert) ;; *) exit 2 ;; esac
+case "$rate" in ''|*[!0-9]*|0*) echo 'rate must be a positive integer' &gt;&amp;2; exit 2 ;; esac
+quality=(quality/*.json)
+[[ ${#quality[@]} == 10 &amp;&amp; -f "${quality[0]}" ]] || { echo 'provide ten quality/*.json requests' &gt;&amp;2; exit 2; }
+mkdir "$run_dir"                    # refuse to overwrite a prior run
+run_dir=$(cd "$run_dir" &amp;&amp; pwd)
+model=mistralai/Mixtral-8x7B-v0.1
+revision=fc7ac94680e38d7348cfa806e51218e6273104b0
+mkdir "$run_dir/tokenizer" "$run_dir/traces"
+for file in tokenizer.json tokenizer_config.json special_tokens_map.json tokenizer.model; do
+  curl -fLsS "https://huggingface.co/$model/resolve/$revision/$file" \
+    -o "$run_dir/tokenizer/$file"
+done
+if curl -fsS --max-time 2 http://127.0.0.1:8000/v1/models &gt; /dev/null 2&gt;&amp;1; then
+  echo "port 8000 already serves an API; stop your previous lab server first" &gt;&amp;2; exit 1
+fi
+extra=(--tensor-parallel-size 1)
+if [[ "$layout" == expert ]]; then extra+=(--enable-expert-parallel); fi
+# Devices 0,1 must be allocated exclusively to this lab.
+CUDA_VISIBLE_DEVICES=0,1 VLLM_ALL2ALL_BACKEND=allgather_reducescatter \
+VLLM_TORCH_PROFILER_DIR="$run_dir/traces" \
+vllm serve "$model" --revision "$revision" --dtype bfloat16 \
+  --data-parallel-size 2 "${extra[@]}" \
+  --host 127.0.0.1 --port 8000 --max-model-len 4096 \
+  --generation-config vllm --seed 0 &gt; "$run_dir/startup.log" 2&gt;&amp;1 &amp;
+server_pid=$!
+cleanup() { kill "$server_pid" 2&gt;/dev/null || true; wait "$server_pid" 2&gt;/dev/null || true; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+ready=0
+for ((attempt=0; attempt&lt;600; attempt++)); do
+  kill -0 "$server_pid" 2&gt;/dev/null || { echo 'server exited; inspect startup.log' &gt;&amp;2; exit 1; }
+  if curl -fsS --max-time 2 http://127.0.0.1:8000/v1/models &gt; "$run_dir/models.json"; then
+    ready=1; break
+  fi
+  sleep 1
+done
+[[ "$ready" == 1 ]] || { echo 'readiness attempts exhausted' &gt;&amp;2; exit 1; }
+# Quality responses are graded with the predeclared rubric.
+mkdir "$run_dir/quality"
+for request in "${quality[@]}"; do
+  curl -fsS --max-time 120 http://127.0.0.1:8000/v1/completions \
+    -H 'Content-Type: application/json' --data-binary "@$request" \
+    &gt; "$run_dir/quality/$(basename "$request")"
+done
+common=(--model "$model" --tokenizer "$run_dir/tokenizer" \
+  --base-url http://127.0.0.1:8000 --dataset-name random \
+  --random-output-len 64 --ignore-eos --seed 0 --temperature 0)
+# Uninstrumented warmup and three scored repeats per workload.
+for input in 256 2048; do
+  vllm bench serve "${common[@]}" --random-input-len "$input" \
+    --num-prompts 8 --max-concurrency 1 &gt; "$run_dir/warm-$input.log"
+  for rep in 1 2 3; do
+    vllm bench serve "${common[@]}" --random-input-len "$input" \
+      --num-prompts "$((60 * rate))" --request-rate "$rate" \
+      --goodput ttft:1000 tpot:100 \
+      --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,95,99 \
+      --save-result --save-detailed --result-dir "$run_dir" \
+      --result-filename "rate-$input-$rep.json" \
+      --metadata layout="$layout" rate="$rate" devices=2 \
+      &gt; "$run_dir/rate-$input-$rep.log"
+  done
+done
+vllm bench serve "${common[@]}" --random-input-len 256 \
+  --num-prompts 32 --max-concurrency 1 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,95,99 \
+  --save-result --save-detailed --result-dir "$run_dir" \
+  --result-filename one-caller.json &gt; "$run_dir/one-caller.log"
+# Diagnostic run only; never rank layouts using this result.
+vllm bench serve "${common[@]}" --random-input-len 256 \
+  --num-prompts 16 --max-concurrency 4 --profile &gt; "$run_dir/profile.log"
+echo "Saved $layout run in $run_dir; server cleanup follows."</code></pre></figure><p class="ie-markdown-paragraph">These GPU commands were checked against the tagged CLI and exercised with mocked services, not executed on GPUs during authoring. A successful mock checks shell control flow and filenames; it cannot establish CUDA compatibility, model fit or performance.</p><p class="ie-markdown-paragraph">The open-loop client samples arrivals at the specified rate. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">60 × rate</code> is the offered request count for an approximately 60-second arrival horizon, not a promise that the full run lasts exactly 60 seconds. Warmup and benchmark startup, random arrival spacing, queueing and drain all affect elapsed time; use the saved <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">duration</code> when calculating goodput rate.</p><p class="ie-markdown-paragraph">The three repeats use the same seed and synthetic workload for controlled comparisons. They expose some run-to-run variation but are not independent samples of production traffic. After the first pair, repeat in reverse layout order with fresh directories if the difference is small or temperatures/load may have drifted. Keep caching and other engine defaults identical and record their resolved values.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reading the profile</h2><p class="ie-markdown-paragraph">Open the per-worker traces produced under the run's <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">traces/</code> directory with the profiler workflow from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="12-02.html" data-discover="true">the PyTorch profiling lesson</a>. The script collects only 16 requests with profiling enabled; the scored JSON files were created beforehand without active tracing. Check <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">profile.log</code> for successful start/stop and verify trace files exist before describing the run as profiled.</p><p class="ie-markdown-paragraph">Find the router/top-k region, expert projections and communication around one representative layer. Match the expert manager to <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="19-05.html" data-discover="true">the all-to-all communication lesson</a>, then compare rank entry and completion times. Write a hypothesis with the observation that would falsify it: for example, expert compute is imbalanced only if one rank's compute finishes later, rather than every rank spending a long interval after entering the same collective.</p><p class="ie-markdown-paragraph">A standard trace may not contain logical expert histograms. If those counts are unavailable, say so in the report and keep a hot-expert explanation provisional. The first intervention here is tensor versus whole-expert placement; the lab does not require inventing a histogram or enabling EPLB merely to fill a report field.</p><p class="ie-markdown-paragraph">Record the actual expert ownership from startup for the EP candidate and the source-checked tensor layout for the baseline. Match both loading allocations and KV capacity lines to the budget. If the default backend, dtype, device count or context limit changed unexpectedly, repair that mismatch before ranking the results.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Counts and a reproducible summary</h2><p class="ie-markdown-paragraph">The saved benchmark JSON carries successful completions, duration and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">request_goodput</code>. Goodput is already a rate over the full measured run, counting only successful requests inside the selected SLOs. Multiply by duration to recover the integer good count; divide by the offered count to test the 95 percent requirement. Include unsuccessful requests in that denominator.</p><p class="ie-markdown-paragraph">Save the following constructed record as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">fixture.json</code>. It describes arithmetic only and is deliberately not assigned to any GPU, model execution or measured boundary.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fixture.json (constructed)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="json">{"duration": 62.5, "request_goodput": 3.712, "completed": 240}</code></pre></figure><p class="ie-markdown-paragraph">Save the Python program as <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">summarize_moe.py</code>, then run <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">python3 summarize_moe.py fixture.json 240</code>. For a real file, replace both the filename and offered count, which is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">60 × rate</code> for this script. The program fails on missing or inconsistent fields rather than manufacturing a passing row.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>summarize_moe.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># summarize_moe.py: validates one v0.11.0 rate-result record</span>
+<span class="ie-syntax-keyword">import</span> json
+<span class="ie-syntax-keyword">import</span> math
+<span class="ie-syntax-keyword">import</span> sys
+
+path, offered = sys.argv[<span class="ie-syntax-number">1</span>], int(sys.argv[<span class="ie-syntax-number">2</span>])
+d = json.load(open(path))
+<span class="ie-syntax-keyword">def</span> finite_number(key):
+    value = d[key]
+    <span class="ie-syntax-keyword">if</span> isinstance(value, bool) <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> isinstance(value, (int, float)) <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> math.isfinite(value):
+        <span class="ie-syntax-keyword">raise</span> ValueError(f<span class="ie-syntax-string">"invalid {key}"</span>)
+    <span class="ie-syntax-keyword">return</span> value
+
+duration = finite_number(<span class="ie-syntax-string">"duration"</span>)
+goodput = finite_number(<span class="ie-syntax-string">"request_goodput"</span>)
+completed = finite_number(<span class="ie-syntax-string">"completed"</span>)
+<span class="ie-syntax-keyword">if</span> offered &lt;= <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">or</span> duration &lt;= <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">or</span> goodput &lt; <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">or</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">0</span> &lt;= completed &lt;= offered <span class="ie-syntax-keyword">or</span> completed != int(completed):
+    <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"invalid count, duration or rate"</span>)
+good = round(goodput * duration)
+<span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">0</span> &lt;= good &lt;= completed <span class="ie-syntax-keyword">or</span> abs(goodput * duration - good) &gt; <span class="ie-syntax-number">0.01</span>:
+    <span class="ie-syntax-keyword">raise</span> ValueError(<span class="ie-syntax-string">"goodput count disagrees with successful completions"</span>)
+held = completed == offered <span class="ie-syntax-keyword">and</span> good &gt;= math.ceil(<span class="ie-syntax-number">0.95</span> * offered)
+print(f<span class="ie-syntax-string">"completed {int(completed)}/{offered}; good {good}/{offered}"</span>)
+print(f<span class="ie-syntax-string">"goodput {goodput:.3f} req/s; per GPU {goodput / 2:.3f} req/s"</span>)
+print(<span class="ie-syntax-string">"latency gate:"</span>, <span class="ie-syntax-string">"held"</span> <span class="ie-syntax-keyword">if</span> held <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">"failed"</span>)</code></pre><pre class="ie-code-output">completed 240/240; good 232/240
+goodput 3.712 req/s; per GPU 1.856 req/s
+latency gate: held</pre></figure><p class="ie-markdown-paragraph">The fixture passes its latency gate because 232 of 240 is about 96.67 percent and all requests completed. It supplies no quality or hardware evidence. A real memo must identify all ten quality verdicts separately; the summary does not grade generated text.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The comparison record</h2><p class="ie-markdown-paragraph">Make one row per layout, workload and repeat. Include offered/completed/good counts, duration, goodput per device, p95 TTFT and TPOT, the quality verdict and the path to the raw JSON. Preserve the one-caller p95 latency separately because an aggregate throughput gain can hide a regression for a lone user.</p><p class="ie-markdown-paragraph">Choose the layout against the requirement written before the run. If both pass and their performance ranges overlap, report no demonstrated winner and name the next discriminating run. If only one passes, choose it for that tested condition. If neither passes, record that neither met the requirement and propose one next change grounded in the trace.</p><p class="ie-markdown-paragraph">The 2,048-input-token workload is the changed condition. It increases prefill work while keeping output length and offered rate fixed. Explain whether the same placement remains preferable, with the relevant row and a bottleneck observation; do not attribute a difference to routing skew without the counts that support it.</p><p class="ie-markdown-paragraph">Close <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">moe.md</code> with the requirement, chosen layout or inconclusive verdict, the losing or unresolved alternative, quality evidence, second-workload result and expiry condition. Retain startup logs, raw JSON, quality requests/responses and traces. Stop only the processes belonging to this lab, verify device release, and stop any learner-owned rental allocation through its provider after copying the artifacts.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Recovery and completion gates</h2><p class="ie-markdown-paragraph">If startup fails, inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">startup.log</code> before changing anything. Out-of-memory needs a revised per-device budget; a collective hang needs the complete worker logs and topology; an unsupported kernel needs an environment/support check. Do not quietly lower precision, change model revision or switch GPU counts and label the next run as the original comparison.</p><p class="ie-markdown-paragraph">Readiness has a bounded polling loop with at most 600 attempts and a two-second HTTP timeout per attempt. A dead server exits early; a hung startup eventually stops and preserves its log. A benchmark that stalls can be interrupted with Ctrl-C, leaving the run incomplete. Missing traces, quality responses or result JSON leave the corresponding gate open; cleanup may still require inspecting worker PIDs after a failed engine shutdown.</p><ul class="list-disc space-y-3 pl-6"><li class="ie-markdown-paragraph">Budget and source gate: retain the model revision, per-device weight/cache plan, actual EP map and backend trace.</li><li class="ie-markdown-paragraph">Correctness gate: all ten request/response pairs have verdicts against the unchanged rubric, with any differences explained.</li><li class="ie-markdown-paragraph">Measurement gate: preserve uninstrumented repeats and denominators, one-caller latency, worker profiles and an explicit list of unavailable diagnostics.</li><li class="ie-markdown-paragraph">Decision gate: defend the chosen layout or inconclusive result on both workload shapes and state when that conclusion expires.</li><li class="ie-markdown-paragraph">Cleanup gate: verify the lab's GPU workers are gone and every retained artifact is readable; analysis-only work leaves hardware gates unchecked.</li></ul><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The gate checklist</strong></div><div class="ie-plate-body"><div class="ie-gates" role="group" aria-label="Lab gates"><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Budget and source</strong><small>Retain revision, weight/cache plan, actual EP map and backend source trace.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Correctness</strong><small>Grade all ten baseline and candidate responses against the same task rubric.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Measurement</strong><small>Keep real uninstrumented repeats, denominators, one-caller latency and worker profiles.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Decision</strong><small>Defend a winner or inconclusive result for both shapes, with an expiry condition.</small></button><button type="button" data-done="false" aria-pressed="false"><i aria-hidden="true"></i><strong>Cleanup</strong><small>Verify device release and readable artifacts; analysis alone leaves hardware gates open.</small></button></div></div><figcaption>Record hardware gates only after your own runs; CPU analysis alone leaves those gates open.</figcaption></figure></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: reject a misleading winner</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Constructed transfer case, chosen for arithmetic rather than hardware prediction: baseline completes 240/240 with 232 good in 62.5 seconds; candidate completes 236/240 with 234 good in 60 seconds. Both pass all ten task checks. Calculate both good fractions, name the failed gate, and decide which layout qualifies even though the candidate reports greater goodput.</li><li class="ie-markdown-paragraph">Change the condition: both layouts now complete all requests and pass quality, but the candidate improves the short workload while failing the 2,048-token workload's latency gate. What should the memo say if the requirement includes both shapes?</li><li class="ie-markdown-paragraph">You have completed the CPU fixture and annotated the supplied assignment examples but have no GPU trace or real result JSON. Which completion claims can your record support?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Failure answer.</strong> Baseline qualifies: all requests succeed and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">232/240 ≈ 96.67%</code> meet the latency limits. Candidate goodput is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">234/60 = 3.9</code> requests/s versus 3.712, but four unsuccessful requests violate the all-completed requirement. The good fraction <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">234/240 = 97.5%</code> alone would conceal that failed gate. Retain the candidate's failure reasons before deciding the next intervention.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Workload answer.</strong> Reject the candidate as a solution to the combined requirement. If the baseline passes both shapes, retain it; if it also fails the long shape, neither qualifies. Report the short-workload benefit as bounded evidence and investigate the long-prefill path before claiming a general optimization.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Evidence answer.</strong> The record supports shape accounting, source inspection and CPU correctness analysis. It cannot claim hardware profiling, measured goodput, successful service operation or a deployed optimization. File the proposed GPU comparison and its missing evidence; leave hardware gates open.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="19-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">All-to-All Communication &amp; Grouped GEMM</div></a>
+          <a class="nav-card" href="20-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Measure Long-Context Scaling</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

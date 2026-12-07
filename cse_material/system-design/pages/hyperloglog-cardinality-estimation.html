@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HyperLogLog cardinality estimation — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="hyperloglog-cardinality-estimation" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>10 Analytics and sketches</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1275 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>HyperLogLog cardinality estimation</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">probabilistic-structures</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Repeated arrivals can increase an event counter without increasing the number of distinct identities. An exact set handles that distinction by keeping the identities and counting its entries. When we only need an approximate distinct total, we can retain a small collection of hash observations instead of every original ID.</p>
+<p>We&#x27;ll follow one hash into a register, compare the estimate with an exact set, and choose where this loss of detail is acceptable.</p>
+<h2>What the sketch answers</h2>
+<p>HLL fits approximate distinct-ID dashboards: daily active accounts, viewers per item or distinct source IPs. Define the identifier first. Shared accounts, changing cookies and shared IP addresses make those different populations from people.</p>
+<p>Use an exact set when callers need to list IDs, test membership or delete an individual contribution. HLL registers do not retain that evidence. Exact decision records, including billing ledgers, need their own representation.</p>
+<h2>Evidence from leading zeros</h2>
+<p>Cardinality means the number of distinct values in a collection. The collection in this lesson contains document IDs, so its cardinality counts distinct document IDs. Calling the result “people” would require a separate, justified mapping between those IDs and people.</p>
+<p>HyperLogLog, or HLL, hashes each identity, splits the hash into parts, and retains a maximum observation in each register. A register is a small integer storage location. Long leading-zero runs are rare under uniform hashing; observing a longer run gives evidence consistent with a larger distinct population, although chance makes any single observation noisy.</p>
+<p>Our bounded replay implements a small HLL variant with explicit choices. It takes the first thirty-two bits of SHA-256 over a string&#x27;s UTF-8 bytes. The high four bits (p = 4) choose a zero-based register index, giving sixteen registers. The remaining twenty-eight bits determine the observation stored there.</p>
+<p>Count leading zeros in that remainder and add one; we call this value rho. If every remaining bit is zero, rho is twenty-nine. Update the chosen register with the larger of its current value and rho. The full hash is unnecessary after that update, and the original identity is not recoverable from the register.</p>
+<p>These details belong to the representation contract. A different hash width, byte encoding, or index convention could produce a valid but incompatible sketch. The <a href="https://fanout.sh/course-assets/system-design/m18-sketches.py" target="_blank" rel="noopener noreferrer">replay</a> supports this chosen layout only, so the lesson can compare every register directly.</p>
+<h2>The chosen stream</h2>
+<p>We insert twelve occurrences: <code>d1</code>, <code>d2</code>, <code>d3</code>, <code>d1</code>, <code>d4</code>, <code>d5</code>, <code>d2</code>, <code>d6</code>, <code>d7</code>, <code>d8</code>, <code>d3</code>, <code>d9</code>. Exact string equality gives nine distinct IDs. The repeated IDs hash identically on every appearance, so their observations cannot increase an already updated register.</p>
+<h2>From registers to an estimate</h2>
+<p>Let m be the register count and R[j] the value of register j. The raw estimate is <code>alpha * m * m / sum(2**(-R[j]))</code>. The sum combines evidence across registers; larger retained observations reduce their contribution to the denominator and can raise the raw estimate. For this sixteen-register variant, the paper&#x27;s alpha constant is 0.673.</p>
+<p>Empty registers create a problem at small populations. Even a completely empty sketch has a positive raw estimate under that expression. When the raw estimate is at most 2.5 times m and at least one register is zero, the replay instead uses <code>m * ln(m / V)</code>, where V is the number of zero registers and ln is the natural logarithm.</p>
+<p>For an empty sketch, V equals m, the logarithm is zero, and the corrected estimate is zero. After our stream, V is nine. Substituting sixteen and nine produces the corrected value shown below, rather than presenting the larger raw value as the answer.</p>
+<p>The common sizing approximation for relative standard error is <code>1.04 / sqrt(m)</code>. It gives 0.26 for sixteen registers. This is not a per-query error bound or a precise small-register calibration: the original analysis has a different coefficient at m = 16. Do not read the fixture&#x27;s close answer as a guarantee.</p>
+<h2>Register updates</h2>
+<p>The interaction exposes the hash prefix, register index, rho, retained registers, and estimate at each arrival. Its exact count comes from a separate teaching set. Advance through the first repeated <code>d1</code> and compare the event count with the unchanged distinct count and register state.</p>
+<div class="interactive-widget" data-interactive="HyperLogLog"></div>
+<p>A new ID need not change the displayed estimate either. At <code>d7</code>, register eight rises, but the small-range estimate we use still depends on how many registers remain zero. A later new ID, <code>d9</code>, changes an occupied register again without changing that zero count. New identity, changed internal evidence, and changed estimate are different events.</p>
+<p>Save the replay linked above as <code>m18-sketches.py</code> and run its HLL mode. Python computes the hashes afresh; the interaction uses recorded prefixes for this same stream.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m18-sketches.py hll</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">p=4 registers=16 hash=SHA-256 first32; alpha=0.673
+ 1 d1 hash=8b53639f j=8 rho=1 exact=1 estimate=1.032616
+ 2 d2 hash=e788103e j=14 rho=2 exact=2 estimate=2.136502
+ 3 d3 hash=f451a617 j=15 rho=2 exact=3 estimate=3.322230
+ 4 d1 hash=8b53639f j=8 rho=1 exact=3 estimate=3.322230
+ 5 d4 hash=af327a64 j=10 rho=1 exact=4 estimate=4.602913
+ 6 d5 hash=25f68204 j=2 rho=2 exact=5 estimate=5.995095
+ 7 d2 hash=e788103e j=14 rho=2 exact=5 estimate=5.995095
+ 8 d6 hash=79b98f27 j=7 rho=1 exact=6 estimate=7.520058
+ 9 d7 hash=82396aa3 j=8 rho=3 exact=7 estimate=7.520058
+10 d8 hash=56f89215 j=5 rho=2 exact=8 estimate=9.205826
+11 d3 hash=f451a617 j=15 rho=2 exact=8 estimate=9.205826
+12 d9 hash=f0b8e894 j=15 rho=5 exact=9 estimate=9.205826
+registers: [0, 0, 2, 0, 0, 2, 0, 1, 3, 0, 1, 0, 0, 0, 2, 5]
+raw=15.797181 zero_registers=9 corrected=9.205826
+register_payload_bytes=16; asymptotic_RSE_approx= 0.26</code></pre>
+</figure>
+<p>The final estimate is approximately 9.205826 for nine exact distinct IDs. The difference is about 0.205826 on this chosen population, derived by subtraction. Another collection of nine IDs can produce different hash observations and a different estimate; the printed agreement does not define a universal error bound.</p>
+<h2>The supported range</h2>
+<p>The original algorithm also treats large populations relative to the finite hash space. This replay deliberately refuses a raw estimate above the thirty-two-bit hash space divided by thirty, instead of silently applying a large-range formula from another HLL variant. It is a bounded teaching implementation with a stated unsupported range.</p>
+<p>Hash collisions matter because different identities can share the same retained hash. Registers also discard many distinct observations even when full hashes differ. Increasing precision can reduce aggregate estimation noise, but it does not restore membership records or fix a mismatched identity definition.</p>
+<h2>Retention and the decision</h2>
+<p>The replay encodes each register as a byte, so the register payload occupies sixteen bytes. That measurement excludes Python objects and configuration metadata. We have not measured the memory of an exact set for this fixture, so the payload count alone cannot establish an end-to-end memory saving on nine short strings.</p>
+<p>Increasing the register count trades storage for lower typical error. Under the common sizing approximation, halving the error requires four times as many registers. Production implementations also differ in hash width, compression, small-population handling and estimation rules; sixteen Python bytes are not a Redis or DataSketches memory measurement.</p>
+<p>Redis offers <code>PFADD</code> for updates, <code>PFCOUNT</code> for estimates and <code>PFMERGE</code> for unions. DataSketches exposes configurable HLL precision, compressed register formats and bounds with its estimate. Choose and measure a specific implementation rather than treating every HLL as the same file format.</p>
+<h2>Combine projections without losing the population</h2>
+<p>An entity/region/hour can own one sketch. A report merges the requested sketches, then estimates the union. For our compatible layout, each merged register is the maximum at that position across inputs. Adding regional estimates would double-count overlapping IDs.</p>
+<p>Keep the identity encoding, hash version, precision and time/rule metadata with each stored summary. A change from account IDs to installation IDs requires a new population definition, even if the byte payload still fits. Rebuild or use a documented conversion path when representations change.</p>
+<p>Many small projections can make total storage substantial even when each sketch is compact. Estimate the number of entities, dimensions and retained buckets, plus keys, metadata and replicas. A warehouse distinct query or a small exact set can be a better starting point when the query rate and retained population permit it.</p>
+<p>Union does not provide exact intersection or difference. Subtracting two estimates to recover a small overlap can amplify their errors. Choose a structure supporting the required set operations, or retain exact IDs when those questions matter.</p>
+<p>Retain eligible source data if the product promises audits, backfills or per-ID corrections that the sketch cannot perform. A standard HLL has no per-ID delete and cannot undo an expired hour inside an already merged total. Keep buckets separate and rebuild the requested union as its range changes.</p>
+<p>The <a href="mergeable-sketches-for-analytics.html">next lesson</a> compares merge rules and shows why a repeated partition is harmless to HLL registers but changes a frequency summary.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="impression-counting-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Impression counting</div></a>
+          <a class="nav-card" href="mergeable-sketches-for-analytics.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Mergeable sketches for analytics</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

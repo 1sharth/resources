@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Llama 4 From Scratch — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="llm-from-scratch-llama-4" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>LLMs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 08</span>
+            <span class="meta-pill">~4 min read · 745 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Llama 4 From Scratch</h1>
+        </header>
+
+        <div class="prose">
+          <p>A large model can store many feed-forward networks without running all of them for every token. Llama 4 uses this idea: a <strong>router</strong> selects a network, called an expert, for the token being processed.</p>
+<p>There is also a shared expert that processes every token. That gives us a small piece of the architecture we can build and inspect: one shared path plus one selected path.</p>
+<h2>Follow one token through an expert block</h2>
+<p>Suppose a token is represented by the vector x = [1, 0]. A learned router produces a score for each available expert. We will use two experts and scores [0, −1], so expert 0 wins.</p>
+<p>Llama 4 applies sigmoid to the winning score. Sigmoid maps a number into the range 0 to 1; sigmoid(0) is 0.5. The selected expert receives <strong>0.5x</strong>, while the shared expert receives <strong>x</strong>.</p>
+<div class="table-wrap"><table><thead><tr><th>Branch</th><th>Input to expert</th><th>Contribution to the result</th></tr></thead><tbody><tr><td>Shared</td><td>x = [1, 0]</td><td>Shared expert&#x27;s output</td></tr><tr><td>Routed</td><td>0.5x = [0.5, 0]</td><td>Expert 0&#x27;s output on the scaled input</td></tr><tr><td>Combination</td><td>Both branch outputs</td><td>Add the two vectors</td></tr></tbody></table></div>
+<p>Writing S for the shared network and E for the selected network:</p>
+<aside class="callout"><div class="callout-title">Equation</div><pre style="margin:0;font:13.5px/1.6 var(--font-mono);white-space:pre-wrap">\begin{aligned}
+s&amp;=\operatorname{sigmoid}(r_j)\\
+y&amp;=S(x)+E_j(sx)
+\end{aligned}</pre></aside>
+<p>Here r_j is the winning router score. This y is the feed-forward branch&#x27;s output; a full decoder block also has normalization, attention and residual additions.</p>
+<p>It is tempting to write the second term as sE_j(x). Would that give the same answer? For a linear expert, yes. For this SwiGLU expert, generally no: the position of that multiplication matters.</p>
+<h2>Build the nonlinear part</h2>
+<p>A Llama 4 expert uses <strong>SwiGLU</strong>: make two projections of the input, apply SiLU to one, multiply their entries, then project back. In PyTorch notation that is <code>down(silu(gate(x)) * up(x))</code>.</p>
+<p>SiLU(z) = z × sigmoid(z), applied separately to each coordinate.</p>
+<p>For a transparent example, make the first two projections identity matrices. The expert becomes <code>scale * silu(x) * x</code>, with <code>scale</code> representing a simple output projection. For an input coordinate of 1 and output scale 1, E(0.5) = SiLU(0.5) × 0.5 ≈ 0.1556. But 0.5E(1) = 0.5 × SiLU(1) × 1 ≈ 0.3655. The shared path adds the same value to both, so it cannot remove the difference. These hand-picked weights let us examine routing; they have not learned language.</p>
+<p>The program also adds a second token, [0, 1], so we can inspect both experts. Its printed diagonal entries are the active coordinate from each token.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import torch
+import torch.nn.functional as F
+
+x = torch.tensor([[1., 0.], [0., 1.]])
+router_weight = torch.tensor([[0., -1.], [-1., 0.]])
+logits = x @ router_weight.T
+best_score, chosen = logits.max(dim=-1)
+gate = best_score.sigmoid()
+
+def expert(tokens, scale=1.):
+    return scale * F.silu(tokens) * tokens
+
+shared = expert(x)
+routed = torch.zeros_like(x)
+output_scaled = torch.zeros_like(x)
+for j in range(2):
+    rows = torch.where(chosen == j)[0]
+    s = gate[rows, None]
+    routed[rows] = expert(s * x[rows], scale=j + 1)
+    output_scaled[rows] = s * expert(x[rows], scale=j + 1)
+
+print(&quot;chosen:&quot;, chosen.tolist())
+print(&quot;gates:&quot;, gate.tolist())
+print(&quot;input gate:&quot;, (shared + routed).diag().tolist())
+print(&quot;output gate:&quot;, (shared + output_scaled).diag().tolist())
+print(&quot;same:&quot;, torch.allclose(routed, output_scaled))</code></pre>
+</figure>
+<p>The tokens choose experts <code>[0, 1]</code>, both with gate 0.5. The active output coordinates are approximately <code>[0.8867, 1.0423]</code>. Moving the gate after the expert changes them to <code>[1.0966, 1.4621]</code>. The final check is <code>False</code>.</p>
+<p>Now add 2 to <strong>every router score</strong> before selecting the winner. Predict which expert IDs change and whether the outputs change.</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">The expert IDs stay [0, 1]: adding the same number preserves their ordering. The selected scores become 2, so their sigmoid gates rise from 0.5 to about 0.8808. The expert inputs and outputs change. Selection depends on relative scores, but this sigmoid gate also depends on the winning score&#x27;s absolute value.</p></details>
+<h2>Put the block in the model</h2>
+<p>The released Scout model has 16 routed experts; Maverick has 128. Each MoE block selects one routed expert and also uses a shared expert. Their layer layouts differ: Scout uses MoE feed-forward sublayers throughout its decoder, while Maverick alternates dense and MoE feed-forward sublayers. A dense sublayer uses its one feed-forward network for every token. The <a href="https://github.com/meta-pytorch/torchtune/blob/bd2a0fc7c31430972728494fa01aaeeb0ebf1ba1/torchtune/models/llama4/_model_builders.py" target="_blank" rel="noopener noreferrer">Meta model builders</a> make this distinction explicit.</p>
+<p>Llama 4 also accepts images. A vision encoder turns image patches into vectors, which are projected and placed alongside text embeddings before the language decoder processes the sequence. This early combination is called <strong>early fusion</strong>. Native multimodality still involves a vision encoder; our expert program implements neither that encoder nor attention.</p>
+<p>The <a href="https://github.com/meta-llama/llama-models/blob/main/models/llama4/MODEL_CARD.md" target="_blank" rel="noopener noreferrer">model card</a> describes the released models and their training context. Implementing this block reproduces a mechanism, not their trained capabilities or benchmark scores.</p>
+<p><strong>Inspect the implementation:</strong> open <a href="https://github.com/meta-llama/llama-models/blob/0e0b8c519242d5833d8c11bffc1232b77ad7f301/models/llama4/moe.py#L175" target="_blank" rel="noopener noreferrer">Meta&#x27;s  PH0 </a>. Locate top-k selection, sigmoid, multiplication of the routed input, and addition of the shared expert. Then find <code>batched_swiglu</code> and identify the two projections. That tracing exercise is a useful check before translating a model diagram into code.</p>
+<h2>Key notes</h2>
+<ul><li>A Llama 4 MoE branch adds a shared expert to one selected routed expert.</li><li>The selected sigmoid gate scales the expert input: S(x) + E(sx). Moving it after SwiGLU generally changes the result.</li><li>SwiGLU multiplies a SiLU-activated projection by a second projection, then projects back.</li><li>Scout uses MoE feed-forward sublayers throughout; Maverick alternates dense and MoE sublayers.</li><li>Image features join text embeddings before the decoder. Our tiny block does not reproduce trained model capabilities.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="reinforcement-learning-qwen-deepseek-grpo.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Qwen 3 GSPO &amp; DeepSeek GRPO — LLM Reasoning</div></a>
+          <a class="nav-card" href="llm-from-scratch-deepseek-v3.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">DeepSeek V3 From Scratch</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

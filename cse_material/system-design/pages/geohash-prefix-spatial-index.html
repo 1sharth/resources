@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Geohash prefix cells — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="geohash-prefix-spatial-index" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>12 Geo, matching and recs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~7 min read · 1454 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Geohash prefix cells</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">geospatial</span><span class="tag-chip">geohash</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Geohash turns a location into a string that identifies a rectangular cell. Objects in the same cell can be grouped under one lookup key, so a nearby search can fetch candidate IDs without scanning every stored point.</p>
+<p>We will build one of these keys, see why the query&#x27;s own cell misses nearby objects, and use a complete cover to repair the search. Then we will connect those cells to the records and updates a service actually stores.</p>
+<h2>The address made of bits</h2>
+<p>A geohash is a string formed from interleaved longitude and latitude bits. Start with the longitude interval from minus 180 to 180 degrees and latitude from minus 90 to 90. Bisect longitude first, recording which half contains the point. Bisect latitude next, then keep alternating.</p>
+<p>Our convention assigns a coordinate exactly on a midpoint to the upper half. Each group of five bits selects one character from the geohash alphabet. For the chosen query, longitude 0.0005 and latitude 0.001, the first five decisions are 11000. That binary value is 24, whose character in the alphabet is <code>s</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>Decision</th><th>Axis</th><th>Midpoint</th><th>Chosen bit</th></tr></thead><tbody><tr><td>1</td><td>Longitude</td><td>0°</td><td>1</td></tr><tr><td>2</td><td>Latitude</td><td>0°</td><td>1</td></tr><tr><td>3</td><td>Longitude</td><td>90°</td><td>0</td></tr><tr><td>4</td><td>Latitude</td><td>45°</td><td>0</td></tr><tr><td>5</td><td>Longitude</td><td>45°</td><td>0</td></tr></tbody></table></div>
+<p>The table describes the query&#x27;s path through repeated bisection. It is not a hash collision calculation. Every point whose path begins with those decisions belongs to that prefix region, including many points far from our query.</p>
+<p>Appending a character adds five decisions. Removing a final character therefore moves to a parent cell with 32 possible character children. This is a hierarchy of angular rectangles. Adjacent rectangles need not have similar-looking strings, especially where a high-order bit changes.</p>
+<h2>Decoding the region</h2>
+<p>The <a href="nearby-geospatial-search-system-design.html">distance lesson</a> established our six-point population and 300-metre spherical query. This replay uses exactly those inputs, the same radius of the sphere and the same numerical inclusion tolerance. All query coordinates remain in the explicitly bounded local area; this cover makes no global wrapping or polar claim.</p>
+<p>Precision means the number of characters. At precision six, 30 bits have been allocated: 15 to longitude and 15 to latitude. The angular width is 360 divided by 2¹⁵ degrees; the height is 180 divided by 2¹⁵. Equal bit counts therefore do not make an angular square.</p>
+<p>Decoding <code>s00000</code> gives longitude bounds 0 to 0.010986328125 and latitude bounds 0 to 0.0054931640625. The decoded center is longitude 0.0054931640625, latitude 0.00274658203125. It represents the cell, not the original coordinate. Storing only that string cannot recover the point&#x27;s lost within-cell position.</p>
+<p>The measured width below is the spherical distance between the west and east edge midpoints. Height is measured along the west edge. Longitude degrees cover different distances at different latitudes, so these metre dimensions describe this particular cell. They are not globally constant geohash sizes.</p>
+<h2>The missing neighbor</h2>
+<p>p1 lies east of the query, while p2 lies equally far west. p2 has negative longitude and crosses the zero-longitude cell edge. Searching only the query&#x27;s prefix misses p2 at all three displayed precisions, even though its distance is about 111.319 metres.</p>
+<p>At precision five, p5 shares the query prefix even though it is about 2170.730 metres away. A shared prefix therefore neither proves closeness nor captures every nearby point. Exact filtering can remove p5 after candidate selection; it cannot recover p2 if the candidate selection omitted p2 entirely.</p>
+<p>A tempting repair is to add neighboring cells by a fixed count. That count must actually cover the query shape at the selected resolution. At precision seven, this fixture&#x27;s enclosing rectangle intersects 25 cells. A recipe that always reads the center and its eight immediate neighbors does not establish this rectangle&#x27;s coverage.</p>
+<p>The implementation instead derives the rectangle enclosing the spherical radius and enumerates every grid interval it intersects. Its longitude and latitude grid steps come from the allocated bit counts. It encodes each intersecting cell&#x27;s center to obtain the lookup key. At an exact upper-grid boundary, including one extra interval is harmless over-admission; omitting an intersecting interval could lose a match.</p>
+<p>The chosen cover routine accepts precisions five through seven, radii up to 1000 metres and at most 400 enumerated cells. That cap is an explicit refusal boundary for this teaching implementation. It is not a recommended query budget, and the six-state interaction stays well inside it.</p>
+<h2>The precision experiment</h2>
+<p>Change precision while keeping the points and query fixed. Compare the center-only mode with the complete bounding cover. The exact answer remains p6, p1, p2, p3 whenever the complete cover is selected; the missing-match indicator reveals what the smaller candidate set failed to contain.</p>
+<div class="interactive-widget" data-interactive="GeohashZoom"></div>
+<p>Notice two different effects. Finer cells remove the distant p5 candidate, but the exact query still needs neighboring cells. The complete cover visits four cells at precision five, four at six, and 25 at seven. The candidate populations are six, five and five respectively. More cells have not improved this fixture&#x27;s candidate count beyond precision six.</p>
+<p>Those counts say nothing about elapsed time. Cell lookups, index maintenance, candidate hydration and exact checks have separate costs. The replay also computes a full scan to verify the answer, so it is a correctness experiment rather than an index benchmark.</p>
+<h2>The library replay</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m23-geo.py" target="_blank" rel="noopener noreferrer">geometry program</a> and <a href="https://fanout.sh/course-assets/system-design/m23-requirements.txt" target="_blank" rel="noopener noreferrer">requirements</a> into one directory. The requirements pin pygeohash 3.3.1 and the reference geometry packages. Encoding and decoded bounds come from that installed implementation; a separate bisection encoder checks the chosen bit convention.</p>
+<p>Run the program to inspect each decoded region and compare its candidates with the full-scan answer.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">uv venv --quiet --allow-existing --python 3.12.12 /tmp/fanout-m23-geo
+uv pip install --quiet --python /tmp/fanout-m23-geo/bin/python -r m23-requirements.txt
+/tmp/fanout-m23-geo/bin/python m23-geo.py geohash</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">pygeohash=3.3.1; midpoint ties choose upper interval; longitude bit first
+p=5 key=s0000 bounds=[0.0, 0.0, 0.0439453125, 0.0439453125]
+  decoded center longitude/latitude=[0.02197265625, 0.02197265625]
+  width=4891.969 m height=4891.970 m; bits=13/12
+  center candidates=p1,p3,p4,p5,p6 missing=p2
+  cover cells=4 candidates=p1,p2,p3,p4,p5,p6 exact=p6,p1,p2,p3
+p=6 key=s00000 bounds=[0.0, 0.0, 0.010986328125, 0.0054931640625]
+  decoded center longitude/latitude=[0.0054931640625, 0.00274658203125]
+  width=1222.992 m height=611.496 m; bits=15/15
+  center candidates=p1,p3,p4,p6 missing=p2
+  cover cells=4 candidates=p1,p2,p3,p4,p6 exact=p6,p1,p2,p3
+p=7 key=s000000 bounds=[0.0, 0.0, 0.001373291015625, 0.001373291015625]
+  decoded center longitude/latitude=[0.0006866455078125, 0.0006866455078125]
+  width=152.874 m height=152.874 m; bits=18/17
+  center candidates=p6 missing=p1,p2,p3
+  cover cells=25 candidates=p1,p2,p3,p4,p6 exact=p6,p1,p2,p3
+query first character bits=11000 -&gt; s</code></pre>
+</figure>
+<h2>Store the point as well as its cell</h2>
+<p>A service needs both the derived lookup and the original position. For example, we could keep:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · proposed location records</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="proposed location records" tabindex="0"><code class="language-text">geo_cell:{precision}:{cell}:{shard} -&gt; set(object_id)
+location:{object_id} -&gt; longitude, latitude, accuracy,
+                        observed_at, version</code></pre>
+</figure>
+<p>The first record finds candidate IDs. The second lets the query check location age and calculate distance from the actual point. A decoded cell center is not an adequate replacement: every object in that cell would appear at the same position.</p>
+<p>Read every cell in the cover, union and deduplicate its IDs, then load current records. Reject stale or ineligible objects and apply any product-specific seen-item filter before taking the final result limit. Compute distance from the retained coordinates and rank the survivors.</p>
+<p>Geohash strings can also live in an ordinary indexed database column. A prefix or range query retrieves a cell&#x27;s candidates; several ranges can cover a larger search area. Check the database&#x27;s query plan and collation rather than assuming any <code>LIKE &#x27;s0000%&#x27;</code> expression uses an index. Regardless of the access method, one matching prefix is not proof that a point satisfies the radius.</p>
+<h2>Keep the index useful as objects move</h2>
+<p>A location update can move an object from one cell to another. If coordinates and cell fields share a database transaction, update them together. A separate cell service has a gap between accepting the source update and applying its derived memberships.</p>
+<p>For that asynchronous design, include the location version in each update. Apply updates in order per object, or reject older versions, so a delayed event cannot move an object back to its previous cell. Changes need a durable delivery/retry path; index repair must be able to reconstruct membership from current source records.</p>
+<p>Adding the new membership before removing the old one creates a period with duplicates. Deduplication and a current-record distance check can handle that over-admission. They do not make the whole search atomic: until the new membership is visible, a search near the new position can still miss the object. State the allowed index lag, or use a storage/query design that provides the stronger consistency the product requires.</p>
+<p>Expired locations have the same distinction. Checking <code>observed_at</code> prevents stale candidates from being returned. Cleaning their cell memberships later prevents the index from filling with useless IDs. Neither timestamps nor cell names replace permission checks.</p>
+<h2>Pick precision with the query workload</h2>
+<p>Finer precision trades smaller candidate groups for more cell reads. Sparse areas may benefit from coarser grouping, while a crowded area may justify finer cells. Measure both cell fan-out and candidate counts for the actual radii and density; the six-point interaction demonstrates why “more precise” does not automatically mean less work.</p>
+<p>A hot cell can be split into shard keys, for example by a stable hash of object ID. Read all its shards when completeness matters. Adaptive precision also needs a shared rule or directory: the reader must know whether an area is stored in a parent cell, child cells, or both during a migration. Otherwise it can query the right geography at the wrong storage level.</p>
+<p>Before leaving the interaction, select precision seven and the center cell. It returns only p6. Switch to the full cover: p1, p2 and p3 return too, while the circle stays fixed. The additional reads repair coverage; the distance predicate decides which candidates survive.</p>
+<p>The next <a href="geospatial-grid-systems-h3-s2-geohash.html">grid comparison</a> examines two other ways to represent cells. Their resolution numbers are not interchangeable with geohash character counts.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="nearby-geospatial-search-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Nearby geospatial search</div></a>
+          <a class="nav-card" href="geospatial-grid-systems-h3-s2-geohash.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Grid systems: H3, S2, geohash</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

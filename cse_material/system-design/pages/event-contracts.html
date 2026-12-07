@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Event contracts — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="event-contracts" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>02 APIs, services and protocols</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 686 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Event contracts</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">events</span><span class="tag-chip">contracts</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A report rebuilt tomorrow may read a redirect record written before today&#x27;s application update. The old program is gone, but its record still has to make sense. An event contract preserves the meaning of that record as well as its fields.</p>
+<p>It names the fact being recorded, the producer responsible for it, and what consumers may assume about identity, time, delivery and change. Those promises can outlive several versions of the application.</p>
+<h2>Say what happened</h2>
+<p>Our shortener records <code>redirect_request_accepted</code>: one accepted HTTP request for an existing code. That includes bots and browser retries. It does not mean one person clicked, the visitor received the response, or the destination page loaded.</p>
+<p>A request to calculate a report is different. It asks for work that can still fail. Naming both messages <code>click</code> would leave consumers guessing which one is evidence of an occurrence.</p>
+<div class="table-wrap"><table><thead><tr><th>Message</th><th>Meaning</th><th>Consumer obligation</th></tr></thead><tbody><tr><td><code>OrderPlaced</code></td><td>A recorded business fact</td><td>Preserve its identity and historical meaning</td></tr><tr><td><code>UserEmailChanged</code></td><td>A fact about a state transition</td><td>Define duplicate and out-of-order handling</td></tr><tr><td><code>SendReceiptEmail</code></td><td>A command requesting an action</td><td>Report or recover failed attempts</td></tr><tr><td>An event sent to a partner</td><td>An integration across an ownership boundary</td><td>Define authenticity, redelivery and delivery history</td></tr></tbody></table></div>
+<p>These categories overlap. A state change is also a fact, and an integration may carry either a fact or a command. A message called <code>WebhookDeliveryRequested</code> does not prove that a webhook was delivered.</p>
+<h2>Give the occurrence a stable identity</h2>
+<p>Here is a proposed envelope for the shortener&#x27;s stored click record. The values are illustrative, and these are our field names rather than the CloudEvents wire format.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json · redirect-event.json</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="redirect-event.json" tabindex="0"><code class="language-json">{
+  &quot;event_id&quot;: &quot;fixture-request-a&quot;,
+  &quot;event_type&quot;: &quot;redirect_request_accepted&quot;,
+  &quot;schema_version&quot;: 1,
+  &quot;occurred_at&quot;: &quot;2026-09-11T12:00:00Z&quot;,
+  &quot;link_id&quot;: &quot;1&quot;
+}</code></pre>
+</figure>
+<p>Allocate the event ID once and preserve it across copies and redeliveries. Define its uniqueness scope: the shortener&#x27;s stored click ID works within that source; combining producers requires a source identifier or another agreed way to avoid collisions. CloudEvents formalizes identity using the combination of source and ID.</p>
+<p>Define <code>occurred_at</code> precisely. Here it is the application&#x27;s observed request-arrival time; commit and consumer-processing times are separate. The existing table&#x27;s database-generated timestamp represents transaction time. It cannot be relabelled as arrival time for old rows.</p>
+<p>A timestamp also cannot establish total order across machines. If a consumer applies successive email changes, define an entity version or another ordering rule so a delayed older message cannot overwrite newer state.</p>
+<h2>Include the history consumers need</h2>
+<p>The report counts requests per link, so <code>link_id</code> is sufficient. Copying full destination URLs, IP addresses and user details into every event would spread data the report does not need.</p>
+<p>A reference does create a dependency: the mapping must remain available for as long as consumers need to resolve it. Our mappings are immutable. For mutable data, a current lookup may describe today&#x27;s value rather than the value at the event&#x27;s time; use a versioned reference or a minimal historical snapshot when that distinction matters.</p>
+<p>Specify event retention and access separately from link retention. The link&#x27;s five-year requirement does not automatically apply to personal data in an event.</p>
+<h2>New readers meet old records</h2>
+<p>Suppose new events optionally include <code>country</code>. Redeploying the producer does not add that field to retained records.</p>
+<div class="table-wrap"><table><thead><tr><th>Reader behavior</th><th>Old event without country</th><th>New event with <code>&quot;IN&quot;</code></th></tr></thead><tbody><tr><td>Missing or null means unknown</td><td>Counts under unknown</td><td>Counts under IN</td></tr><tr><td>Requires country unconditionally</td><td>Rejects the old record</td><td>Counts under IN</td></tr></tbody></table></div>
+<p>The first rule preserves what we know; inventing a country would alter history. Keep examples of the oldest retained shapes in consumer checks. Compatibility with only the immediately preceding schema may be insufficient for a full replay.</p>
+<p>Changing a field&#x27;s meaning can break a consumer even when its parser succeeds. Give incompatible meanings a distinct type or version, and define how consumers handle unsupported versions. A schema registry helps check structure; it cannot decide what “accepted” means for your product.</p>
+<h2>Own replay and retirement</h2>
+<p>An ID alone does not prevent double counting. The consumer must coordinate “already processed” tracking with the report update, or make that update naturally idempotent. Otherwise, a crash between those steps can lose or repeat work.</p>
+<p>Name the team that owns each event type. Before retiring a field or version, identify consumers, provide a transition, and account for retained history. Rebuilding a report should not accidentally resend customer emails. Replay policy must distinguish reconstructing derived state from repeating external effects.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="consistent-hashing-load-balancing.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Consistent-hashing load balancing</div></a>
+          <a class="nav-card" href="retries-timeouts-idempotency.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Retries, timeouts, and idempotency</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compression and quantization — AI Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-engineering" data-slug="compression-quantization---scaling-vectors-efficiently" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Engineering</a>
+          <span>/</span>
+          <span>Embeddings and retrieval</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">reading</span>
+            <span class="meta-pill">Module 02</span>
+            <span class="meta-pill">~4 min read · 830 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Compression and quantization</h1>
+        </header>
+
+        <div class="prose">
+          <p>Quantization saves storage by representing a coordinate or a group of coordinates with a small code. Decoding the code gives an approximation of the original values.</p>
+<p>The previous lesson counted the memory cost. Here you&#x27;ll round individual coordinates, replace pairs with codebook entries, and check how those approximations change a distance calculation.</p>
+<h2>Give one coordinate a small ruler</h2>
+<p>Start with a deliberately coarse example. All values lie between zero and one, and we allow only five levels: 0, 0.25, 0.5, 0.75, and 1.</p>
+<p>To encode 0.62, divide by 0.25 and round to the nearest integer. The stored code is 2. To reconstruct it, multiply by 0.25: 0.5. The reconstruction error has magnitude 0.12.</p>
+<p>For 0.88, the code is 4 and reconstruction is 1. The error again has magnitude 0.12. These are invented values, chosen away from exact halfway cases.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · five_levels.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="five_levels.py" tabindex="0"><code class="language-python">step = 0.25
+for value in [0.12, 0.62, 0.88]:
+    code = round(value / step)
+    restored = code * step
+    print(f&quot;{value:.2f} -&gt; code {code} -&gt; {restored:.2f}&quot;)</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">0.12 -&gt; code 0 -&gt; 0.00
+0.62 -&gt; code 2 -&gt; 0.50
+0.88 -&gt; code 4 -&gt; 1.00</code></pre>
+</figure>
+<p>This is a toy <strong>scalar quantizer</strong>: it treats one numeric coordinate at a time. It is not an implementation of a database&#x27;s int8 format.</p>
+<p>An int8 coordinate has 256 possible codes, so its ruler can be much finer. During calibration, the system uses representative embeddings to choose the range those codes cover. Scale and offset information map the codes back to approximate numeric values.</p>
+<p><strong>Check the boundary:</strong> a calibration range ends at 1, but tomorrow&#x27;s data contains 1.4. What must the encoder decide?</p>
+<p>It must handle the out-of-range value, often by clipping it to the allowed range or using another documented policy. Clipping loses the difference between 1.0 and 1.4. Poorly chosen ranges can waste precision or damage useful distinctions.</p>
+<h2>Share a dictionary of short vectors</h2>
+<p><strong>Product quantization</strong>, usually shortened to PQ, works on groups of coordinates. Split a four-coordinate vector into two pairs. For each pair position, learn a small dictionary, called a <strong>codebook</strong>, of representative pairs.</p>
+<p>Take the vector <code>[0.1, 0.2, 0.9, 0.8]</code>. Suppose the first codebook contains ID 0 → <code>[0, 0]</code> and ID 1 → <code>[1, 1]</code>. The second contains the same representatives for this toy example.</p>
+<p>The first pair is closest to ID 0. The second is closest to ID 1. We store two IDs, <code>[0, 1]</code>, and reconstruct <code>[0, 0, 1, 1]</code> when needed.</p>
+<aside class="callout"><div class="callout-title">Figure</div><p>A four-coordinate vector splits into two pairs, each selecting one representative from its own codebook.</p></aside>
+<p>The codebooks are shared across many vectors. Each stored vector needs its selected IDs, rather than a private copy of every representative.</p>
+<p>In a more realistic size calculation, split a 128-dimensional vector into 16 groups and give each group a 256-entry codebook. Each selected ID fits in one byte. The per-vector code is then 16 bytes, compared with 512 bytes for 128 float32 coordinates.</p>
+<p>That is a 32-fold reduction in the coordinate code alone. It excludes codebooks, IDs, and index structures. It also says nothing by itself about retrieval quality.</p>
+<h2>Search without reconstructing everything</h2>
+<p>A query can remain in full precision. For each query group, calculate distances to that group&#x27;s codebook representatives. Store those small distance tables temporarily.</p>
+<p>To estimate the query&#x27;s squared Euclidean distance to a coded vector, look up its selected entry in each table and add the contributions. This works because squared Euclidean distance is the sum of the coordinate-wise squared differences, which can be grouped.</p>
+<p>The approximation comes from replacing each stored group with a representative. The query need not suffer the same replacement. This setup is often called <strong>asymmetric distance computation</strong>.</p>
+<p>For query <code>[0, 0, 1, 1]</code>, the selected first representative is <code>[0, 0]</code>, contributing zero squared distance. The selected second representative is <code>[1, 1]</code>, also contributing zero. The two table lookups therefore sum to zero.</p>
+<p>Against the original vector, the squared distance is <code>0.01 + 0.04 + 0.01 + 0.04 = 0.10</code>.</p>
+<p><strong>What did zero prove?</strong> Only that the reconstruction matches the query. It did not prove the original vector matched it.</p>
+<h2>Pick a test before a format</h2>
+<p>Scalar quantization is a relatively direct first experiment: fewer bytes per coordinate, with calibration choices to inspect. PQ can make the codes much smaller, but introduces codebook training and its own approximation behaviour.</p>
+<p>Neither deserves a blanket “safe” label. Representative calibration data, the embedding distribution, and query difficulty affect the result. A changed corpus can also make old codebooks less suitable.</p>
+<p>Compare the same queries against the original full-precision baseline. Inspect recall, relevant answers, memory, and latency. If you retrieve a larger compressed shortlist and rescore originals, include the extra storage and reads in that measurement.</p>
+<p>To test your understanding, explain why a 16-byte code doesn&#x27;t mean the database needs only 16 bytes per document. Your answer should include the shared codebooks, document identity, metadata, and whatever search structure locates the candidate in the first place.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="vector-compression.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Vector compression</div></a>
+          <a class="nav-card" href="vector-search.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Vector search</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

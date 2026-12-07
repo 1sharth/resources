@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sliding window rate limiter — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="sliding-window-rate-limiter" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>14 Reliability and operations</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1051 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/sliding-window-rate-limiter.html" style="text-decoration:none">Build: Sliding Window Rate Limiter ↗</a>
+          </div>
+          <h1>Sliding window rate limiter</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">rate-limiting</span><span class="tag-chip">algorithms</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A sliding-window limiter checks how much a caller has been admitted during the most recent period. The window moves with each decision. This avoids the reset boundary of a fixed counter, where a caller can spend one allowance just before reset and another immediately afterward.</p>
+<p>We&#x27;ll follow an exact timestamp history, try its expiry boundary, then compare it with smaller per-second counters. The <a href="rate-limiter-placement-and-keys.html">placement lesson</a> supplies the identity: one authenticated account and operation, counting admitted attempts.</p>
+<h2>What belongs inside the window</h2>
+<p>Choose a teaching limit of three admissions in the preceding 10,000 milliseconds. A fixed counter could allow three at time 9,999 and three at 10,000: six across a one-millisecond gap. It obeys its bucket rule, but not a promise about every recent ten seconds.</p>
+<p>At time t, retain admissions in <code>(t-W, t]</code>, where W is the window width. The old endpoint is excluded: an admission exactly W milliseconds old has expired. This equality rule matters when implementations compare timestamps.</p>
+<p>Keep one entry per admission. Three accepted requests at the same millisecond still count as three; a set containing only their timestamp would collapse them into one. The exact algorithm removes expired entries, checks the remaining count and records the new admission only if there is room.</p>
+<p>A moving window does not space requests evenly. All three can arrive together when the history is empty. It removes the fixed-reset loophole; it does not replace a concurrency cap or a scheduler that spaces work out.</p>
+<h2>Try the expiry boundary</h2>
+<p>Admit account A at times 0, 1,000 and 2,000. At 9,999 all three remain. At 10,000 the entry at zero expires, leaving room for one new admission. Account B has an independent history.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/admission-demo.py" target="_blank" rel="noopener noreferrer">SQLite admission experiment</a> runs this sequence in a temporary database. Its times are supplied logical inputs, not SQL latency measurements. <code>retained</code> is the count after the decision; <code>retry_ms</code> is the earliest wait for space if another request does not take it first.</p>
+<p>The first six output lines were freshly verified on 18 September 2026 with Python 3.14.6 and SQLite 3.53.4. The script also compares two concurrent callers, discussed below.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 admission-demo.py | sed -n &#x27;1,6p&#x27;</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">{&quot;allowed&quot;: true, &quot;at_ms&quot;: 0, &quot;retained&quot;: 1, &quot;retry_ms&quot;: 0, &quot;subject&quot;: &quot;A&quot;}
+{&quot;allowed&quot;: true, &quot;at_ms&quot;: 1000, &quot;retained&quot;: 2, &quot;retry_ms&quot;: 0, &quot;subject&quot;: &quot;A&quot;}
+{&quot;allowed&quot;: true, &quot;at_ms&quot;: 2000, &quot;retained&quot;: 3, &quot;retry_ms&quot;: 0, &quot;subject&quot;: &quot;A&quot;}
+{&quot;allowed&quot;: false, &quot;at_ms&quot;: 9999, &quot;retained&quot;: 3, &quot;retry_ms&quot;: 1, &quot;subject&quot;: &quot;A&quot;}
+{&quot;allowed&quot;: true, &quot;at_ms&quot;: 9999, &quot;retained&quot;: 1, &quot;retry_ms&quot;: 0, &quot;subject&quot;: &quot;B&quot;}
+{&quot;allowed&quot;: true, &quot;at_ms&quot;: 10000, &quot;retained&quot;: 3, &quot;retry_ms&quot;: 0, &quot;subject&quot;: &quot;A&quot;}</code></pre>
+</figure>
+<p>The refusal leaves A&#x27;s history unchanged. Expiry removes one old entry; it does not reset the other two. B&#x27;s request consumes none of A&#x27;s allowance.</p>
+<p>In the model, send at zero, advance by 1,000 and send, then repeat. Advance by 7,999 to reach 9,999 and try again. After the refusal, advance to the first expiration and send once more.</p>
+<div class="interactive-widget" data-interactive="SlidingWindowLimiter"></div>
+<p>Switching accounts preserves both histories. Reset clears them and returns time to zero. This is a browser-local accounting model, with no requests to a server or capacity prediction.</p>
+<h2>Make the decision atomic</h2>
+<p>If checking and recording are separate, two callers can both see the final empty place and both use it. Expire, count and conditional insert must form one decision over the shared state.</p>
+<p>The SQLite fixture uses <code>BEGIN IMMEDIATE</code> and commits after that sequence. Its two-connection race admits two callers in the deliberately unsafe control and one with the transaction. SQLite permits one writer at a time; contention can also cause a busy error. This demonstrates local serialization, not distributed availability or throughput.</p>
+<p>The <a href="https://fanout.sh/system/implementations/sliding-window-rate-limiter" target="_blank" rel="noopener noreferrer">TypeScript build</a> makes the decision synchronously over an array in one process. Its expiry comparison is:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · src/limiter.ts</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="src/limiter.ts" tabindex="0"><code class="language-text">const recentHits = (this.hitsByKey.get(key) ?? [])
+  .filter((hit) =&gt; hit &gt; windowStart);</code></pre>
+</figure>
+<p>Separate processes have separate arrays. The class assumes positive valid policy inputs and nondecreasing decision times. Its default <code>Date.now()</code> can move with wall-clock corrections; it is not a distributed clock policy. Choose the enforcement owner and handle clock changes there, rather than trusting arbitrary request timestamps.</p>
+<h2>Compressing the history into seconds</h2>
+<p>The original bucketed design keeps a count per second, a rolling total and the last observed time. Several admissions in one second then share a counter. That saves entries but loses their positions within that second.</p>
+<p>One conservative choice retains a bucket until its entire second is outside the window. This Python version operates on one key&#x27;s state; callers must serialize the whole function. <code>state</code> starts as <code>{&quot;counts&quot;: {}, &quot;total&quot;: 0, &quot;last_ms&quot;: 0}</code>. Policy inputs are positive integers and time is nonnegative integer milliseconds.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · bucketed-window.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="bucketed-window.py" tabindex="0"><code class="language-python">def allow_bucketed(state, now_ms, limit=3, window_ms=10_000):
+    if now_ms &lt; state[&quot;last_ms&quot;]:
+        raise ValueError(&quot;clock moved backwards&quot;)
+    state[&quot;last_ms&quot;] = now_ms
+    cutoff = now_ms - window_ms
+    counts = state[&quot;counts&quot;]
+    for second in list(counts):
+        if (second + 1) * 1000 &lt;= cutoff:
+            state[&quot;total&quot;] -= counts.pop(second)
+    if state[&quot;total&quot;] &gt;= limit:
+        return False
+    second = now_ms // 1000
+    counts[second] = counts.get(second, 0) + 1
+    state[&quot;total&quot;] += 1
+    return True</code></pre>
+</figure>
+<p>For a limit of one, an admission at 100 ms expires exactly at 10,100 in the timestamp log. Its second-zero bucket is retained until 11,000 here, so the bucketed version may refuse for an extra 900 ms. Dropping that partial bucket early would make the opposite mistake: forgetting admissions still inside the exact window.</p>
+<p>This ten-second policy retains at most eleven one-second buckets after pruning, including the partially overlapping oldest second. A long idle jump removes expired buckets before the next decision. Empty keys still need eventual reclamation.</p>
+<p>Another approximation weights the previous fixed-window count and adds the current count. It cannot know whether arrivals clustered at the beginning or end of the previous window. Choose its error tolerance explicitly; two counters are not an exact timestamp log.</p>
+<h2>Redis and the response contract</h2>
+<p>Redis sorted sets can represent an exact log with time as the score and a distinct member for every admission. A short Lua script can combine pruning, counting and conditional insertion without another command interleaving. Key expiry cleans idle state, but must not remove admissions still relevant to the policy.</p>
+<p>Atomic execution on one owner does not establish a global multi-region limit or preserve state through every failure. The placement lesson&#x27;s scope and failure choices still apply. Bound both live entries per key and the number of keys.</p>
+<p>Other algorithms answer different needs. A token bucket accumulates credits up to a cap and permits that burst before replenishment. A leaky-bucket shaper spaces queued work; a meter can instead reject excess immediately. Neither name alone tells you that accepted requests are delayed.</p>
+<p>For a full exact log, the next possible space is <code>oldest + W</code>. Subtract now, then round a positive millisecond delay upward for HTTP&#x27;s whole-second <code>Retry-After</code> form. At 9,999 in our example, the one-millisecond wait becomes this proposed HTTP response:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>http · quota-refusal.http</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="quota-refusal.http" tabindex="0"><code class="language-http">HTTP/1.1 429 Too Many Requests
+Retry-After: 1</code></pre>
+</figure>
+<p>The Python experiment returns a decision object, not this HTTP response. A header describes when to try again; it reserves no place. Clients should avoid immediate retry loops and use bounded backoff when contention continues.</p>
+<p>GitHub&#x27;s API exposes limit, remaining, used, reset and resource headers for its primary allowance. Those names and meanings belong to that API; an exact moving log does not have one instant when its entire history resets. Describe your own policy&#x27;s remaining allowance and next recovery time accurately.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="rate-limiter-placement-and-keys.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Rate limiter placement and keys</div></a>
+          <a class="nav-card" href="multi-tenant-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Multi-tenant design</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

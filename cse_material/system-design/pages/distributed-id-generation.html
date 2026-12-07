@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Distributed ID generation — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="distributed-id-generation" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>04 NoSQL, partitioning and IDs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 698 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/snowflake-id-generator.html" style="text-decoration:none">Build: Snowflake ID Generator ↗</a>
+          </div>
+          <h1>Distributed ID generation</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">identifiers</span><span class="tag-chip">correctness</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Distributed ID generation lets several writers create records that can later be distinguished in one shared system. The writers need an allocation rule even if they store their records on separate shards.</p>
+<p>Start with the required scope of uniqueness. Then decide whether writers ask an authority, receive disjoint allocations, or generate random candidates. Ordering and representation are separate choices.</p>
+<h2>Decide where the name must be unique</h2>
+<p>Two stores can each have a product numbered <code>1</code>. An export that keeps only that number loses the distinction. Keeping <code>(store_id, product_id)</code> preserves it, provided store identities and their local counters are not reused.</p>
+<p>That scope is the namespace. An order&#x27;s line number may only need to be unique inside the order; a shared product catalog may require a catalog-wide ID. Flickr&#x27;s historical ticket system used separate sequences for different object types, illustrating that not every object needs to share one sequence.</p>
+<p>Identity should also survive movement. A record can move from shard A to B without becoming a different record. If its ID contains an origin prefix, keep that prefix; use routing metadata to find its current owner.</p>
+<h2>Choose where allocation happens</h2>
+<div class="table-wrap"><table><thead><tr><th>Approach</th><th>What writers can do locally</th><th>Coordination or failure to handle</th></tr></thead><tbody><tr><td>Database sequence or ticket service</td><td>Use a returned value</td><td>Allocation depends on the authority and its recovery</td></tr><tr><td>Reserved ranges</td><td>Spend a committed, exclusive range</td><td>Refill, ownership and unused values after failure</td></tr><tr><td>Worker prefix plus local fields</td><td>Generate within the worker&#x27;s allocation</td><td>Distinct workers and safe reuse after restart</td></tr><tr><td>Random candidates</td><td>Generate without contacting an allocator</td><td>Randomness quality and collision handling</td></tr></tbody></table></div>
+<p>A replicated allocator can improve availability, but its replicas still need agreement about issued values. Reserving ranges reduces calls to that authority; it does not remove the need to assign nonoverlapping ranges.</p>
+<p>PostgreSQL&#x27;s <code>nextval</code> allocates distinct values atomically to concurrent callers. A transaction can then abort, leaving a gap, or finish after another transaction with a larger allocated number. Allocation order is not commit order. If a sequence value will be used durably outside the database, commit its allocation before exposing it there.</p>
+<p>For a service already writing through one database, its existing key allocator may be sufficient. Independent authoritative writers create the need to revisit that decision; adding more application processes alone does not.</p>
+<h2>Make collision risk concrete</h2>
+<p>Suppose a deliberately tiny random space contains sixteen values. For five independent uniform draws, the probability of avoiding every collision is:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">(16/16) × (15/16) × (14/16) × (13/16) × (12/16)</code></pre>
+</figure>
+<p>Each factor is conditional on the earlier draws being distinct. Subtract the product from one to get the chance of any collision in the history. A different question asks whether one new draw hits five already occupied values: that probability is just <code>5/16</code>.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m09-id-allocation.py" target="_blank" rel="noopener noreferrer">allocation exercise</a> computes both with exact fractions. It also inserts chosen repeated candidates into an in-memory SQLite table with a primary key. Download it and run the command; Python 3.14.6 / SQLite 3.53.4 reproduced this output on September 17.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m09-id-allocation.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">local counters: 6 issued, 3 distinct
+owner/counter pairs: 6 issued, 6 distinct
+any collision in 5 uniform draws from 16: 4097/8192
+decimal probability: 0.500122
+next draw hits one of 5 distinct occupied values: 5/16
+chosen candidates: 2, 7, 2, 9, 7, 12
+stored ids: 2, 7, 9, 12
+constraint conflicts: 2</code></pre>
+</figure>
+<p>The selected list contains two repeats, so two inserts fail. It demonstrates conflict enforcement, not an estimate of random collision frequency. A production candidate generator needs appropriate randomness and an explicit response to conflicts; it must not silently overwrite the existing object.</p>
+<h2>Preserve the allocation through replacement</h2>
+<p>A private counter that restarts at one repeats its old names. Adding a worker prefix only helps if the prefix and remaining fields cannot repeat together. Two processes using the same worker identity can collide even when each process is internally correct.</p>
+<p>Preserve allocation history, reserve a fresh range, or assign a fresh identity under a defined protocol. Also account for an old process that pauses and resumes after its replacement starts. The successful start of a new process does not prove the previous one stopped.</p>
+<p>Deleting a record does not remove its ID from exports, bookmarks or delayed jobs. Leave unused values unused rather than assigning an issued identity to a different object.</p>
+<h2>Keep the other requirements separate</h2>
+<p>An ID distinguishes records; an idempotency key distinguishes repeated attempts at one operation. A retry that creates a fresh ID can produce two valid records unless the operation has its own deduplication rule.</p>
+<p>Compactness affects storage and indexes. Time locality can help ordered access. Exact client representation prevents rounding. Unguessable public names make enumeration harder, but private records still need authorization checks. Choose those properties deliberately in the <a href="uuid-objectid-and-snowflake.html">format comparison</a>; none follows from uniqueness alone.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="consistent-hashing.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Consistent hashing</div></a>
+          <a class="nav-card" href="uuid-objectid-and-snowflake.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">UUID, ObjectId, and Snowflake</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

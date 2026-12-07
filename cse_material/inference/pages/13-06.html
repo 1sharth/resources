@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Write RoPE &amp; Fused Operators — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="13-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>13 Triton &amp; Kernel Engineering</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 6 · Runtime &amp; kernel engineering</span>
+            <span class="meta-pill">~13 min read · 2642 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <span class="meta-pill">13.06</span>
+          </div>
+          <h1>Write RoPE &amp; Fused Operators</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Each kernel to this point has replaced exactly one PyTorch operator: <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-04.html" data-discover="true">the vector and reduction kernels lesson</a> swapped in elementwise and reduction passes, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-05.html" data-discover="true">the softmax and RMSNorm kernels lesson</a> rebuilt softmax and RMSNorm, the transformer's non-matmul rows. This lesson writes the last two kinds: the operator that carries position into attention, and the kind that is not an operator from the model's math at all, a fused kernel, which exists only because two neighbours were cheaper as one program.</p><p class="ie-markdown-paragraph">The price fusion works on is already on the books. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="12-06.html" data-discover="true">The GPU execution and memory lesson</a> put the cost of starting a kernel at single-digit microseconds when exposed and under one when hidden, quoting NVIDIA's published demonstration, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="15-01.html" data-discover="true">the eager execution overhead lesson</a> counted at least <code class="ie-inline-data">387</code> operations in one decode step, each of them at least one launch. This page takes both as given and works on the count.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What RoPE computes</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">The transformer architecture lesson</a> settled where position lives in this model: the attention arithmetic treats its rows as a set, so before the dot products each query and key row is rotated by angles that depend on its position, and the scores become position-aware. That page named the mechanism, RoPE, and read its settings out of the config. What it left unopened is the memory operation behind the word “rotated”.</p><p class="ie-markdown-paragraph">The head's <code class="ie-inline-data">128</code> values are treated as <code class="ie-inline-data">64</code> pairs, and each pair turns like a point in a plane. For the pair at ladder index <code class="ie-inline-data">i</code> of a token at position <code class="ie-inline-data">p</code>, the kernel computes <code class="ie-inline-data">o1 = x1·cos(p·θi) − x2·sin(p·θi)</code> and <code class="ie-inline-data">o2 = x2·cos(p·θi) + x1·sin(p·θi)</code>. The angles fall on a ladder the pinned engine builds in one line, <code class="ie-inline-code">inv_freq = 1.0 / (base ** (arange(0, rotary_dim, 2) / rotary_dim))</code>, where <code class="ie-inline-code">base</code> is the config's <code class="ie-inline-code">rope_theta</code> of <code class="ie-inline-data">500000.0</code>: pair <code class="ie-inline-data">0</code> turns fast and pair <code class="ie-inline-data">63</code> barely moves. No trigonometry survives to runtime, because the engine evaluates every cosine and sine once into a cache of shape <code class="ie-inline-data">[max_position, 128]</code>, one row per position, cosines in the left half and sines in the right. The kernel gathers a row and multiplies.</p><p class="ie-markdown-paragraph">One more thing rides on that ladder and nothing else. The <code class="ie-inline-code">rope_scaling</code> block <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-06.html" data-discover="true">the transformer architecture lesson</a> read from the config is, at the pin, a subclass whose single override is the frequency ladder; the rotation is untouched. A kernel written against the pairs serves the scaled model unchanged.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Interleaved and half-split</h2><p class="ie-markdown-paragraph">Which two values make a pair is a convention about how a checkpoint laid out the head, not mathematics, and the engine ships both. <code class="ie-inline-code">rotate_gptj</code> pairs neighbours, element <code class="ie-inline-data">2i</code> with <code class="ie-inline-data">2i+1</code>. <code class="ie-inline-code">rotate_neox</code> splits the head in half and pairs element <code class="ie-inline-data">i</code> with element <code class="ie-inline-data">i+64</code>. The rotation formula is identical either way; only the addresses differ.</p><figure class="ie-plate" data-kind="static"><div class="ie-plate-heading"><strong>Two pairings of one head</strong></div><div class="ie-plate-body"><svg viewBox="0 0 640 156" role="img" aria-label="Two rows of eight cells. In the half-split layout, arcs pair each cell with the cell half the row away; in the interleaved layout, arcs pair neighbouring cells." style="width: 100%; height: auto; display: block;"><g><g><rect x="26" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="41" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">0</text></g><g><rect x="62" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="77" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">1</text></g><g><rect x="98" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="113" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">2</text></g><g><rect x="134" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="149" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">3</text></g><g><rect x="170" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="185" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">4</text></g><g><rect x="206" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="221" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">5</text></g><g><rect x="242" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="257" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">6</text></g><g><rect x="278" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="293" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">7</text></g><path d="M 41 92 Q 113 58 185 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><path d="M 77 92 Q 149 46 221 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><path d="M 113 92 Q 185 34 257 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><path d="M 149 92 Q 221 22 293 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><text x="167" y="144" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">half-split (the course model)</text></g><g><g><rect x="332" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="347" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">0</text></g><g><rect x="368" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="383" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">1</text></g><g><rect x="404" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="419" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">2</text></g><g><rect x="440" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="455" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">3</text></g><g><rect x="476" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="491" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">4</text></g><g><rect x="512" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="527" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">5</text></g><g><rect x="548" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="563" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">6</text></g><g><rect x="584" y="96" width="30" height="26" fill="none" stroke="#00986A" stroke-width="1.2"></rect><text x="599" y="113" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">7</text></g><path d="M 347 92 Q 365 68 383 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><path d="M 419 92 Q 437 68 455 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><path d="M 491 92 Q 509 68 527 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><path d="M 563 92 Q 581 68 599 92" fill="none" stroke="#00986A" stroke-width="1.2"></path><text x="473" y="144" text-anchor="middle" font-size="11" font-family="'IBM Plex Mono', monospace" fill="#00986A">interleaved</text></g></svg></div><figcaption>Same rotation, different partners; the checkpoint decides which layout the kernel must honour.</figcaption></figure><p class="ie-markdown-paragraph">The course model takes the half-split convention, and the evidence is one assignment: for Llama checkpoints the engine sets <code class="ie-inline-code">is_neox_style = True</code>. The exception two lines below proves what kind of fact this is, because the same model arriving as a GGUF file flips it to <code class="ie-inline-code">False</code>. Same architecture, same formula, different container, different partner for every element. A RoPE kernel that pairs by the wrong convention is wrong in the quietest possible way: nothing crashes, and every score drifts.</p><p class="ie-markdown-paragraph">Before writing the kernel, read one address fact off the layout. In the half-split layout <code class="ie-inline-data">x1</code> and <code class="ie-inline-data">x2</code> sit <code class="ie-inline-data">64</code> elements apart, <code class="ie-inline-data">128</code> bytes in BF16, and each side of every pair belongs to one of two contiguous <code class="ie-inline-data">64</code>-wide spans, the kind of adjacency <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-01.html" data-discover="true">the GPU threads and warps lesson</a> taught you to read before any technique.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One kernel for queries and keys</h2><p class="ie-markdown-paragraph">At the pin, the production rotation is one launch for everything: a grid with one block per token, each block rotating every query head and every key head of its token, in place. The CUDA kernel's first comment states the shape, “Each thread block is responsible for one token.” In-place matters here: rotation has no output tensor to allocate or copy, so a pass over <code class="ie-inline-data">Q</code> and <code class="ie-inline-data">K</code> is all the traffic there is.</p><p class="ie-markdown-paragraph">The Triton mirror keeps that shape, one program per token in the vocabulary from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a>:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>rope_kernel.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># rope_kernel.py</span>
+<span class="ie-syntax-keyword">import</span> triton
+<span class="ie-syntax-keyword">import</span> triton.language <span class="ie-syntax-keyword">as</span> tl
+
+
+@triton.jit
+<span class="ie-syntax-keyword">def</span> rope_neox_kernel(
+    positions_ptr,   <span class="ie-syntax-comment"># [num_tokens] int64, each token's position</span>
+    q_ptr,           <span class="ie-syntax-comment"># [num_tokens, num_q_heads * head_size], rotated in place</span>
+    k_ptr,           <span class="ie-syntax-comment"># [num_tokens, num_kv_heads * head_size], rotated in place</span>
+    cache_ptr,       <span class="ie-syntax-comment"># [max_position, head_size], each row: cosines | sines</span>
+    q_stride,
+    k_stride,
+    NUM_Q_PAIRS: tl.constexpr,   <span class="ie-syntax-comment"># num_q_heads * (head_size // 2)</span>
+    NUM_K_PAIRS: tl.constexpr,   <span class="ie-syntax-comment"># num_kv_heads * (head_size // 2)</span>
+    HEAD_SIZE: tl.constexpr,
+    HALF: tl.constexpr,          <span class="ie-syntax-comment"># head_size // 2</span>
+    BLOCK: tl.constexpr,         <span class="ie-syntax-comment"># power of two &gt;= NUM_Q_PAIRS</span>
+):
+    token = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    pos = tl.load(positions_ptr + token)
+    cache_row = cache_ptr + pos * HEAD_SIZE
+
+    offsets = tl.arange(<span class="ie-syntax-number">0</span>, BLOCK)    <span class="ie-syntax-comment"># one lane per (head, pair) coordinate</span>
+    head = offsets // HALF
+    rot = offsets % HALF
+
+    q_mask = offsets &lt; NUM_Q_PAIRS
+    cos = tl.load(cache_row + rot, mask=q_mask, other=<span class="ie-syntax-number">0.0</span>)
+    sin = tl.load(cache_row + HALF + rot, mask=q_mask, other=<span class="ie-syntax-number">0.0</span>)
+
+    q_base = q_ptr + token * q_stride + head * HEAD_SIZE
+    x1 = tl.load(q_base + rot, mask=q_mask, other=<span class="ie-syntax-number">0.0</span>)
+    x2 = tl.load(q_base + HALF + rot, mask=q_mask, other=<span class="ie-syntax-number">0.0</span>)
+    tl.store(q_base + rot, x1 * cos - x2 * sin, mask=q_mask)
+    tl.store(q_base + HALF + rot, x2 * cos + x1 * sin, mask=q_mask)
+
+    k_mask = offsets &lt; NUM_K_PAIRS
+    k_base = k_ptr + token * k_stride + head * HEAD_SIZE
+    y1 = tl.load(k_base + rot, mask=k_mask, other=<span class="ie-syntax-number">0.0</span>)
+    y2 = tl.load(k_base + HALF + rot, mask=k_mask, other=<span class="ie-syntax-number">0.0</span>)
+    tl.store(k_base + rot, y1 * cos - y2 * sin, mask=k_mask)
+    tl.store(k_base + HALF + rot, y2 * cos + y1 * sin, mask=k_mask)</code></pre></figure><p class="ie-markdown-paragraph">The pair coordinates come from one <code class="ie-inline-code">tl.arange</code> over head-and-pair space, split with a division and a modulo, the same flattening the CUDA original uses. And the key side reuses the cosines and sines already sitting in registers, which is the first fusion on this page, small enough to miss: queries and keys are two operators in the model's math and one kernel here, exactly as in the engine.</p><p class="ie-markdown-paragraph">The harness pins the kernel to the engine rather than to anyone's memory of the paper:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>rope_check.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># rope_check.py</span>
+<span class="ie-syntax-keyword">import</span> torch
+<span class="ie-syntax-keyword">import</span> triton
+
+<span class="ie-syntax-keyword">from</span> rope_kernel <span class="ie-syntax-keyword">import</span> rope_neox_kernel
+
+
+<span class="ie-syntax-comment"># The eager reference, copied verbatim from the pinned engine:</span>
+<span class="ie-syntax-comment"># vllm/model_executor/layers/rotary_embedding/common.py:29-47 at v0.11.0.</span>
+<span class="ie-syntax-keyword">def</span> apply_rotary_emb_torch(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    is_neox_style: bool,
+) -&gt; torch.Tensor:
+    cos = cos.unsqueeze(-<span class="ie-syntax-number">2</span>).to(x.dtype)
+    sin = sin.unsqueeze(-<span class="ie-syntax-number">2</span>).to(x.dtype)
+    <span class="ie-syntax-keyword">if</span> is_neox_style:
+        x1, x2 = torch.chunk(x, <span class="ie-syntax-number">2</span>, dim=-<span class="ie-syntax-number">1</span>)
+    <span class="ie-syntax-keyword">else</span>:
+        x1 = x[..., ::<span class="ie-syntax-number">2</span>]
+        x2 = x[..., <span class="ie-syntax-number">1</span>::<span class="ie-syntax-number">2</span>]
+    o1 = x1 * cos - x2 * sin
+    o2 = x2 * cos + x1 * sin
+    <span class="ie-syntax-keyword">if</span> is_neox_style:
+        <span class="ie-syntax-keyword">return</span> torch.cat((o1, o2), dim=-<span class="ie-syntax-number">1</span>)
+    <span class="ie-syntax-keyword">else</span>:
+        <span class="ie-syntax-keyword">return</span> torch.stack((o1, o2), dim=-<span class="ie-syntax-number">1</span>).flatten(-<span class="ie-syntax-number">2</span>)
+
+
+NUM_Q_HEADS, NUM_KV_HEADS, HEAD_SIZE = <span class="ie-syntax-number">32</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">128</span>   <span class="ie-syntax-comment"># the course model's attention</span>
+HALF = HEAD_SIZE // <span class="ie-syntax-number">2</span>
+ROPE_THETA = <span class="ie-syntax-number">500000.0</span>                               <span class="ie-syntax-comment"># config.json rope_theta</span>
+MAX_POSITION = <span class="ie-syntax-number">4096</span>
+NUM_TOKENS = <span class="ie-syntax-number">6</span>                                      <span class="ie-syntax-comment"># BOS + the canonical prompt</span>
+
+<span class="ie-syntax-comment"># The cache, built the way the engine builds it (base.py:59-72).</span>
+inv_freq = <span class="ie-syntax-number">1.0</span> / (ROPE_THETA ** (
+    torch.arange(<span class="ie-syntax-number">0</span>, HEAD_SIZE, <span class="ie-syntax-number">2</span>, dtype=torch.float) / HEAD_SIZE))
+t = torch.arange(MAX_POSITION, dtype=torch.float)
+freqs = torch.einsum(<span class="ie-syntax-string">"i,j -&gt; ij"</span>, t, inv_freq)
+cache = torch.cat((freqs.cos(), freqs.sin()), dim=-<span class="ie-syntax-number">1</span>)
+
+device, dtype = <span class="ie-syntax-string">"cuda"</span>, torch.bfloat16
+torch.manual_seed(<span class="ie-syntax-number">0</span>)
+positions = torch.arange(NUM_TOKENS, device=device)
+q = torch.randn(NUM_TOKENS, NUM_Q_HEADS * HEAD_SIZE, device=device, dtype=dtype)
+k = torch.randn(NUM_TOKENS, NUM_KV_HEADS * HEAD_SIZE, device=device, dtype=dtype)
+cache = cache.to(device, dtype)
+
+cos, sin = cache.index_select(<span class="ie-syntax-number">0</span>, positions).chunk(<span class="ie-syntax-number">2</span>, dim=-<span class="ie-syntax-number">1</span>)
+ref_q = apply_rotary_emb_torch(
+    q.view(NUM_TOKENS, NUM_Q_HEADS, HEAD_SIZE).clone(), cos, sin, <span class="ie-syntax-constant">True</span>,
+).reshape_as(q)
+ref_k = apply_rotary_emb_torch(
+    k.view(NUM_TOKENS, NUM_KV_HEADS, HEAD_SIZE).clone(), cos, sin, <span class="ie-syntax-constant">True</span>,
+).reshape_as(k)
+
+grid = (NUM_TOKENS,)
+rope_neox_kernel[grid](
+    positions, q, k, cache,
+    q.stride(<span class="ie-syntax-number">0</span>), k.stride(<span class="ie-syntax-number">0</span>),
+    NUM_Q_PAIRS=NUM_Q_HEADS * HALF,
+    NUM_K_PAIRS=NUM_KV_HEADS * HALF,
+    HEAD_SIZE=HEAD_SIZE,
+    HALF=HALF,
+    BLOCK=triton.next_power_of_2(NUM_Q_HEADS * HALF),
+)
+
+torch.testing.assert_close(q, ref_q)   <span class="ie-syntax-comment"># bfloat16 defaults: rtol 1.6e-2, atol 1e-5</span>
+torch.testing.assert_close(k, ref_k)
+print(<span class="ie-syntax-string">"kernel matches the engine's eager reference on"</span>, NUM_TOKENS, <span class="ie-syntax-string">"tokens"</span>)</code></pre></figure><p class="ie-markdown-paragraph">The reference is copied verbatim from the engine's eager fallback at the pin, and the shapes are the course model's attention: <code class="ie-inline-data">32</code> query heads, <code class="ie-inline-data">8</code> key heads, head size <code class="ie-inline-data">128</code>, six positions for the canonical prompt with its BOS token. The tolerance is torch 2.8's documented default for <code class="ie-inline-code">bfloat16</code>, <code class="ie-inline-data">rtol 1.6e-2</code> with <code class="ie-inline-data">atol 1e-5</code>: kernel and reference perform the same two multiplies and one add per output in the same precision, so the defaults leave room only for reordering. The harness has not run here. This box has no NVIDIA GPU, and the module pin's wheels are Linux-only, a limit <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-02.html" data-discover="true">the Triton programming model lesson</a> recorded; every block on this page compiles, and compiling is all this machine can check.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What staying separate costs</h2><p class="ie-markdown-paragraph">Run the reference eagerly instead and count launches from its own lines: one gather for the cache rows, then per tensor three kernels for <code class="ie-inline-data">o1</code> (two multiplies and a subtraction), three for <code class="ie-inline-data">o2</code>, and one for the <code class="ie-inline-code">cat</code>, so at least fifteen for the pair, against one. Across <code class="ie-inline-data">32</code> layers the rotations alone would take at least <code class="ie-inline-data">480</code> launches, more than the entire <code class="ie-inline-data">387</code>-launch floor <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="15-01.html" data-discover="true">the eager execution overhead lesson</a> counted for the step, for about half a million floating-point operations against the step's roughly <code class="ie-inline-data">16</code> billion. That floor excluded the rotations deliberately; this is the parenthesis it left, now priced in launches. The fused version runs <code class="ie-inline-data">32</code>.</p><p class="ie-markdown-paragraph">That is fusion's general shape, and it has two halves. Launches: two programs become one, and the price <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="12-06.html" data-discover="true">the GPU execution and memory lesson</a> quoted applies to the one removed. Bytes: an intermediate that used to be materialized in global memory, written by the first kernel and read back by the second, now lives in registers. The next kernel counts both halves exactly.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The everyday fusion</h2><p class="ie-markdown-paragraph">The engine's most repeated fusion is the least exotic thing in it. Every entry to a sublayer adds the residual stream and normalizes the result, and the model file hands the residual into the norm; on the CUDA path that call routes to <code class="ie-inline-code">fused_add_rms_norm</code>, one launch, in place on both tensors, so the updated stream and the normed row come back together. In the canon step that is <code class="ie-inline-data">64</code> fused launches where the floor listed <code class="ie-inline-data">64</code> adds and <code class="ie-inline-data">65</code> norms as <code class="ie-inline-data">129</code> separate operations: only the first block's entry norm still runs plain, because no stream exists yet, and the final norm rides the last residual.</p><p class="ie-markdown-paragraph">The Triton version is the RMSNorm kernel <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-05.html" data-discover="true">the softmax and RMSNorm kernels lesson</a> built, with the addition folded in, and the fold is the lesson:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fused_add_rmsnorm.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># fused_add_rmsnorm.py</span>
+<span class="ie-syntax-keyword">import</span> triton
+<span class="ie-syntax-keyword">import</span> triton.language <span class="ie-syntax-keyword">as</span> tl
+
+
+@triton.jit
+<span class="ie-syntax-keyword">def</span> fused_add_rmsnorm_kernel(
+    x_ptr,          <span class="ie-syntax-comment"># [num_tokens, hidden] in: sublayer output; out: normed row</span>
+    residual_ptr,   <span class="ie-syntax-comment"># [num_tokens, hidden] in: the stream; out: stream + x</span>
+    weight_ptr,     <span class="ie-syntax-comment"># [hidden] the learned scale</span>
+    x_stride,
+    eps,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,     <span class="ie-syntax-comment"># power of two &gt;= HIDDEN</span>
+):
+    row = tl.program_id(axis=<span class="ie-syntax-number">0</span>)
+    cols = tl.arange(<span class="ie-syntax-number">0</span>, BLOCK)
+    mask = cols &lt; HIDDEN
+
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=<span class="ie-syntax-number">0.0</span>)
+    res = tl.load(residual_ptr + row * HIDDEN + cols, mask=mask, other=<span class="ie-syntax-number">0.0</span>)
+
+    <span class="ie-syntax-comment"># One read of each operand; the sum lives in registers from here on.</span>
+    summed = x.to(tl.float32) + res.to(tl.float32)
+    tl.store(residual_ptr + row * HIDDEN + cols,
+             summed.to(res.dtype), mask=mask)
+
+    variance = tl.sum(summed * summed, axis=<span class="ie-syntax-number">0</span>) / HIDDEN
+    rstd = <span class="ie-syntax-number">1.0</span> / tl.sqrt(variance + eps)
+    weight = tl.load(weight_ptr + cols, mask=mask, other=<span class="ie-syntax-number">0.0</span>)
+    normed = (summed * rstd).to(x.dtype) * weight
+    tl.store(x_ptr + row * x_stride + cols, normed, mask=mask)</code></pre></figure><p class="ie-markdown-paragraph">The float32 promotion order is the engine's: cast, then add, so the variance is computed on the unrounded sum, and the stream stores the rounded copy. The formula itself, division by the root mean square with <code class="ie-inline-code">rms_norm_eps</code> at <code class="ie-inline-data">1e-05</code> and a learned scale, comes from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="02-03.html" data-discover="true">the MLP and RMSNorm lesson</a> and is not re-derived here.</p><p class="ie-markdown-paragraph">Now the byte count, at the decode row <code class="ie-inline-data">[1, 4096]</code> in BF16, where every pass over the row moves <code class="ie-inline-data">8,192</code> bytes. Separate add and norm: the add reads two rows and writes the sum, the norm reads the sum and the weight and writes the result, <code class="ie-inline-data">49,152</code> bytes across two launches. Fused: three reads, two writes, <code class="ie-inline-data">40,960</code> bytes in one. The eight kilobytes saved are the sum's read-back and only the read-back, because the write survives either way: the next sublayer needs the stream. At <code class="ie-inline-data">3.35 TB/s</code> those bytes are worth about <code class="ie-inline-data">2.4</code> nanoseconds, and the launch they came bundled with is worth microseconds exposed and most of one hidden. At decode shapes this fusion is a launch play by around three orders of magnitude, and anyone selling it as a bandwidth win has not counted.</p><p class="ie-markdown-paragraph">Prefill redistributes the weights: over <code class="ie-inline-data">2,048</code> prompt positions the saved read-back is about <code class="ie-inline-data">16.8</code> MB, five microseconds at the published rate, the same scale as the launch. The count decides, which is why counting is the discipline.</p><p class="ie-markdown-paragraph">The MLP has the same move with a better ending. <code class="ie-inline-code">silu_and_mul</code> computes <code class="ie-inline-data">silu(x[:d]) * x[d:]</code> in one program, so the activated gate, <code class="ie-inline-data">28,672</code> bytes at this row, is never materialized at all: fusion deletes its write and its read, <code class="ie-inline-data">57,344</code> bytes and a launch per site, <code class="ie-inline-data">32</code> sites a step. When the intermediate dies the moment the second operator consumes it, fusion collects both halves of the round trip; the residual stream only ever gives up the read half.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">When two kernels beat one</h2><p class="ie-markdown-paragraph">A fused program holds more at once. The sum has to live somewhere between the add and the normalize, and registers per thread and shared memory per block are two of the fixed budgets <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-01.html" data-discover="true">the GPU threads and warps lesson</a> laid out: ask for more of either and fewer blocks fit on a multiprocessor, occupancy falls, and low occupancy always costs, by the finding that page quoted. The engine's fused launcher carries the tension in its comments, calling the kernel “memory-latency bound in many scenarios” and shrinking its block when tokens are plentiful because “a smaller block size allows for increased block occupancy on CUs and better latency hiding on global mem ops”. Fuse enough into one program and the budgets bite; where that happens for a particular kernel is a measurement, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="12-04.html" data-discover="true">the Nsight Compute lesson</a> named the counters that return the verdict, <code class="ie-inline-code">launch__occupancy_limit_registers</code> and its siblings.</p><p class="ie-markdown-paragraph">Two boundaries mark where this lesson's kind of fusion ends. Fusing across the attention arithmetic itself, carrying the softmax through the matrix multiplies so the score matrix is never materialized, is the same idea at a scale that changes the algorithm, and it has its own lesson in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-03.html" data-discover="true">the FlashAttention lesson</a>. And chains of elementwise operators like the two on this page are exactly what a compiler can fuse without a human, which is the opening case for <code class="ie-inline-code">torch.compile</code>, the subject of <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the compilation and CUDA graphs module</a>.</p><p class="ie-markdown-paragraph">Nothing on this page carries a time of its own, and that is deliberate: launches and bytes were counted because counts are checkable on a machine with no GPU, and the microseconds beside them are quoted from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="12-06.html" data-discover="true">the GPU execution and memory lesson</a>. Whether the fused kernel actually beats the pair it replaced, on your card and at your shapes, is the question a count cannot answer, and measuring it against the PyTorch operators these kernels replace is the work from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="13-07.html" data-discover="true">the kernel benchmarking lesson</a>.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="13-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Write Softmax &amp; RMSNorm</div></a>
+          <a class="nav-card" href="13-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Benchmark &amp; Profile Against PyTorch</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

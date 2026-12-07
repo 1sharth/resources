@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live streaming, WebRTC, and latency — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="live-streaming-webrtc-and-latency" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>13 Media, files and CDN</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 1081 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Live streaming, WebRTC, and latency</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">media</span><span class="tag-chip">realtime</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Live delivery sends media while it is being produced. A broadcast viewer may tolerate being a few seconds behind the camera; people talking to each other need a much shorter feedback loop. The latency requirement changes how much packaging and buffering the system can afford.</p>
+<p>We&#x27;ll separate broadcast from conversation, follow WebRTC&#x27;s connection setup, and see how an SFU distributes a publisher&#x27;s media. Then two local peers will exchange a message and decode generated video. That experiment has no camera or display, so it cannot measure camera-to-screen latency.</p>
+<h2>Decide which delay matters</h2>
+<p><a href="adaptive-bitrate-and-cdn-decider.html">Video on demand</a> serves completed media. Its startup delay matters, but there is no live moment to fall behind. Live broadcast continually produces new media, and every processing or buffering stage can increase the viewer&#x27;s distance from capture.</p>
+<div class="table-wrap"><table><thead><tr><th>Product need</th><th>A delivery option</th><th>Main delay concern</th></tr></thead><tbody><tr><td>Watch a recording</td><td>HLS/DASH through a CDN</td><td>Startup, seeking and stalls</td></tr><tr><td>Watch a live event</td><td>Live or low-latency segmented HTTP</td><td>Distance behind the live moment</td></tr><tr><td>Talk or teach interactively</td><td>WebRTC, often with an SFU</td><td>Delay before another participant can respond</td></tr></tbody></table></div>
+<p>For a live HTTP path, follow capture → encode → package → CDN delivery → player buffer → decode/display. Reducing only the network transfer time leaves the other stages intact. Start with a product-specific budget and measure the whole path on supported devices.</p>
+<p>Low-Latency HLS reduces waiting within segmented delivery. Apple&#x27;s WWDC20 explanation describes requesting the next part before it is ready, with the server holding the request until it can respond. This requires cooperation between packager, delivery service and player; shortening a segment setting alone does not establish an end-to-end latency result.</p>
+<p>For a conversation, a newer frame may be more useful than a late old one. WebRTC supports negotiated media and data transport without requiring each application to invent those protocols.</p>
+<h2>Signaling describes the session; ICE finds a path</h2>
+<p>A sender creates a Session Description Protocol (SDP) offer describing media and transport capabilities. The receiver applies it and returns an answer. The application transports those descriptions and connectivity candidates through its signaling service, perhaps over HTTP or WebSocket. WebRTC does not prescribe that service or decide who is allowed to join.</p>
+<p>Interactive Connectivity Establishment (ICE) gathers candidate addresses and tests candidate pairs for connectivity. A host candidate comes from a local interface. A STUN server can reveal an address and port seen through a network translation; that observation alone does not guarantee that another peer can reach it.</p>
+<p>TURN provides a relay allocation when a usable direct path is unavailable or policy requires relaying. Media then consumes relay bandwidth. Provision capacity and authentication for that path instead of assuming every participant can connect directly. A TURN relay and an SFU have different jobs: reachability versus distributing selected media streams.</p>
+<p>In the negotiated transport, DTLS establishes security material, SRTP protects the media, and a data channel carries SCTP over DTLS. Encryption protects transport; it does not prevent a permitted participant from retaining decoded media. The application still checks room membership and session authority.</p>
+<h2>Why interactive media usually prefers UDP</h2>
+<p>An ordered reliable byte stream can hold newer bytes behind a lost part until recovery. For interactive video, recovering every old packet may consume the time when the picture would still be useful. UDP lets the media protocol make its own deadline and recovery choices.</p>
+<p>That does not mean WebRTC ignores loss. Feedback can trigger bitrate changes or selective retransmission when a packet can still arrive in time. A jitter buffer absorbs variable arrival times, trading delay for smoother playback. Neither mechanism guarantees a fixed delay on an overloaded path.</p>
+<p>Some networks block UDP. TURN can carry its client-to-relay leg over TCP or TLS over TCP, with corresponding transport tradeoffs. Test those fallback paths and the actual codec/device combinations. If the product offers a receive-only HTTP stream as a fallback, make clear that it changes the interaction and latency experience.</p>
+<h2>Distribute a stream without encoding it for every viewer</h2>
+<p>A peer sending separately to several recipients takes on several delivery paths. A selective forwarding unit, or SFU, receives publishers&#x27; media and forwards selected streams to subscribers. It ordinarily avoids decoding and re-encoding a separate composite picture for every viewer.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 234.0" role="img" aria-label="One publisher through an SFU">
+  <defs>
+    <marker id="livestreamin-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="livestreamin-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M148.4 52.2 L148.4 62.3 L148.4 75.4 L148.4 87.1 L148.4 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#livestreamin-m-1-solid)"/><path d="M133.4 134.4 L123.0 145.7 L109.1 161.0 L97.3 173.9 L89.6 182.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#livestreamin-m-1-solid)"/><path d="M163.6 134.4 L174.1 145.7 L188.2 161.0 L200.2 173.9 L208.0 182.4" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#livestreamin-m-1-solid)"/><rect x="101.1" y="16.0" width="94.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="148.4" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Publisher</text><rect x="102.4" y="99.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="148.4" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">SFU</text><rect x="16.0" y="182.0" width="116.8" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="74.4" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Subscriber A</text><rect x="165.0" y="182.0" width="116.8" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="223.4" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Subscriber B</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>One publisher through an SFU</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>The selection matters. A small participant tile may not need the same representation as a full-screen speaker. When the sender supplies multiple encodings or scalable layers, the SFU can select among them according to subscription and receiver conditions. Forwarding cannot create a missing lower-resolution encoding by itself.</p>
+<p>Janus&#x27;s VideoRoom plugin implements this publish/subscribe model: participants publish feeds and subscribe to others. It is one available implementation, not the server running our example. The diagram also omits room authorization, signaling and any TURN path needed to reach the SFU.</p>
+<p>Server forwarding reduces the publisher&#x27;s fan-out burden but still consumes server egress and receiver decoding capacity. A large audience that only watches may fit cacheable HTTP delivery better than a conference topology. Choose from the interaction requirement, not a claim that one protocol is always faster.</p>
+<h2>Run an actual local peer session</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m24-webrtc.py" target="_blank" rel="noopener noreferrer">WebRTC replay</a> and <a href="https://fanout.sh/course-assets/system-design/m24-requirements.txt" target="_blank" rel="noopener noreferrer">pinned requirements</a>, using the environment from the <a href="direct-to-object-storage-upload.html">upload lesson</a>. Two Python aiortc peers negotiate VP8 video and an ordered data channel. One generates changing gray frames; the other decodes five of them.</p>
+<p>The pinned aioice implementation normally excludes loopback interfaces. For this private test, the script temporarily changes interface discovery to return only <code>127.0.0.1</code>, then restores it. ICE connectivity checks and the installed transport and codec implementations still run. No external signaling, STUN or TURN server is used.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">/tmp/fanout-m24/bin/python m24-webrtc.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">pins: aiortc=1.14.0, aioice=0.10.2, av=16.1.0
+ICE candidates: loopback host only; external servers=0
+peer states: connected/connected
+data channel: hello-local -&gt; ack:hello-local
+decoded video: frames=5 width=64 height=48 codec=VP8
+decoded timestamps: strictly increasing
+closed states: closed/closed
+send after close: refused</code></pre>
+</figure>
+<p>Offer and answer are handed directly between the local peer objects. The frames themselves travel through the established transports and codec pipeline; the receiver does not receive the sender&#x27;s raw Python frame object. The message and reply exercise the separate data-channel path.</p>
+<p>The replay checks the candidate addresses, decoded dimensions, increasing timestamps, exact message exchange and peer states. Closing both peers also makes a later data-channel send fail. These checks remain active with optimized Python.</p>
+<p>Increasing media timestamps establish ordering, not elapsed capture-to-display time. There is no display stage, and a quiet loopback connection tells us nothing about Internet traversal, TURN capacity or congestion under loss. Those require additional network and device tests.</p>
+<h2>Recover toward the right point in time</h2>
+<p>After a conversation reconnects, replaying every missed frame can leave participants permanently behind. Resume current media while recovering durable chat or other application state separately. A recorded stream has a different goal: its history should remain seekable.</p>
+<p>Recheck joining authority when re-establishing a session. Observe setup failures, relay use, packet loss, stalls and actual end-to-end delay rather than treating “connected” as proof of a good call. The <a href="video-platform-system-design.html">video platform design</a> returns to retained uploads; the following file-sync lessons consider content that users keep editing across devices.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="signed-urls-drm-and-video-security.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Signed URLs, DRM, and video security</div></a>
+          <a class="nav-card" href="remote-file-sync-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Remote file sync design</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

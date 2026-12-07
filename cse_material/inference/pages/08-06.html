@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Visual Lab — Build a Paged KV Allocator — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="08-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>08 PagedAttention &amp; KV Memory Management</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 4 · Serving engine fundamentals</span>
+            <span class="meta-pill">~20 min read · 4296 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">08.06</span>
+          </div>
+          <h1>Visual Lab — Build a Paged KV Allocator</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The pool's rules are all on the record now. The proof available without a GPU is a program that implements them and lands on the engine's own printed line. It takes four pieces: a fixed-size block, a doubly linked list of the free ones, a pool that never grows, and one table per request mapping that request's positions onto physical block ids. The file is then handed the numbers this course's capture box gave its engine, and what it prints is set beside what the engine printed.</p><p class="ie-markdown-paragraph">No number on this page is a timing. Block counts, byte counts, and one float that is a division: that is the part of this module a program can hold exactly, and holding it exactly is the only claim being made. Every printed block below is a real run of the file above it.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The pool's size, before anything runs</h2><p class="ie-markdown-paragraph">Start where the engine starts, which is before any request exists. The model contributes four facts and the deployment three, and together they fix how many blocks there will ever be.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kvalloc.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># kvalloc.py: fixed-size blocks, a list of the free ones, one block table per</span>
+<span class="ie-syntax-comment"># request, and the arithmetic that sizes the pool they all come from.</span>
+<span class="ie-syntax-comment"># Standard library only. Nothing is downloaded and no engine is started.</span>
+<span class="ie-syntax-keyword">import</span> sys
+<span class="ie-syntax-keyword">from</span> dataclasses <span class="ie-syntax-keyword">import</span> dataclass
+
+GIB = <span class="ie-syntax-number">1024</span> ** <span class="ie-syntax-number">3</span>
+
+
+<span class="ie-syntax-keyword">def</span> cdiv(a, b):
+    <span class="ie-syntax-string">"""Ceiling division. The engine's own helper, and it appears three times below."""</span>
+    <span class="ie-syntax-keyword">return</span> -(-a // b)
+
+
+@dataclass
+<span class="ie-syntax-keyword">class</span> Layout:
+    <span class="ie-syntax-string">"""A byte budget plus the model's shape. Every default is the capture's:
+    Llama 3.1 8B, BF16, 2 GiB of KV space, block size 16, a 2,048-token ceiling."""</span>
+    budget: int = <span class="ie-syntax-number">2</span> * GIB
+    layers: int = <span class="ie-syntax-number">32</span>
+    kv_heads: int = <span class="ie-syntax-number">8</span>
+    head_dim: int = <span class="ie-syntax-number">128</span>
+    dtype_bytes: int = <span class="ie-syntax-number">2</span>
+    block_size: int = <span class="ie-syntax-number">16</span>
+    max_model_len: int = <span class="ie-syntax-number">2048</span>
+
+    @property
+    <span class="ie-syntax-keyword">def</span> page_size(self):
+        <span class="ie-syntax-string">"""One block of keys and values, for one layer."""</span>
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-number">2</span> * self.block_size * self.kv_heads * self.head_dim * self.dtype_bytes
+
+    @property
+    <span class="ie-syntax-keyword">def</span> num_blocks(self):
+        <span class="ie-syntax-keyword">return</span> max(self.budget // self.page_size // self.layers, <span class="ie-syntax-number">0</span>)
+
+    @property
+    <span class="ie-syntax-keyword">def</span> num_tokens(self):
+        <span class="ie-syntax-keyword">return</span> self.num_blocks * self.block_size
+
+    @property
+    <span class="ie-syntax-keyword">def</span> bytes_per_token(self):
+        <span class="ie-syntax-keyword">return</span> self.page_size // self.block_size * self.layers
+
+    @property
+    <span class="ie-syntax-keyword">def</span> block_bytes(self):
+        <span class="ie-syntax-string">"""One block across every layer, which is what a request actually spends."""</span>
+        <span class="ie-syntax-keyword">return</span> self.page_size * self.layers
+
+    @property
+    <span class="ie-syntax-keyword">def</span> request_bytes(self):
+        <span class="ie-syntax-string">"""What one request costs if it runs to the ceiling and never stops early."""</span>
+        <span class="ie-syntax-keyword">return</span> cdiv(self.max_model_len, self.block_size) * self.page_size * self.layers
+
+    @property
+    <span class="ie-syntax-keyword">def</span> blocks_per_request(self):
+        <span class="ie-syntax-keyword">return</span> cdiv(self.request_bytes, self.block_bytes)
+
+    @property
+    <span class="ie-syntax-keyword">def</span> max_concurrency(self):
+        <span class="ie-syntax-keyword">return</span> self.num_blocks / self.blocks_per_request</code></pre></figure><p class="ie-markdown-paragraph"><code class="ie-inline-code">page_size</code> is the price of one block for one layer, and the leading <code class="ie-inline-data">2</code> is keys and values. Multiplying by <code class="ie-inline-code">layers</code> gives what a block actually costs, since a block exists at every layer at once. The block size is <code class="ie-inline-data">16</code> here because the capture box resolved it that way. vLLM has no static default for it and each platform chooses, with <code class="ie-inline-data">16</code> on CUDA and <code class="ie-inline-data">16</code> required on a CPU backend without IPEX (<a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-02.html" data-discover="true">the KV blocks and block tables lesson</a> has the menu).</p><p class="ie-markdown-paragraph">A request is priced twice over in bytes, and that shape is deliberate. <code class="ie-inline-code">request_bytes</code> is what one request costs if it runs all the way to the ceiling and never stops early; <code class="ie-inline-code">block_bytes</code> is what one block costs. Both carry the same factor of <code class="ie-inline-code">layers</code>, so the factor cancels and <code class="ie-inline-code">blocks_per_request</code> comes out as pure block bookkeeping. Writing the division in bytes keeps it recognizable as the engine's, and cancelling it is what makes the answer independent of how the model is shaped.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Three lines to hit</h2><p class="ie-markdown-paragraph">That is already enough arithmetic to print what an engine prints at startup. The three lines checked against below are real. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="06-02.html" data-discover="true">The vLLM startup lesson</a> watched a vLLM <code class="ie-inline-data">0.11.0</code> engine log the first two before it answered anything, on the real Llama 3.1 8B base checkpoint in BF16, running on this course's CPU capture box with <code class="ie-inline-code">--max-model-len 2048</code> and <code class="ie-inline-code">VLLM_CPU_KVCACHE_SPACE=2</code>.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kvalloc.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># The three lines a real vLLM 0.11.0 engine printed on this course's capture box</span>
+<span class="ie-syntax-comment"># before it answered anything: server-startup.log:26 and :27, plus the block count</span>
+<span class="ie-syntax-comment"># the front process logged separately at :32.</span>
+CAPTURED = [
+    <span class="ie-syntax-string">"GPU KV cache size: 16,384 tokens"</span>,
+    <span class="ie-syntax-string">"Maximum concurrency for 2,048 tokens per request: 8.00x"</span>,
+    <span class="ie-syntax-string">"num_gpu_blocks is: 1024"</span>,
+]
+
+
+<span class="ie-syntax-keyword">def</span> engine_lines(layout):
+    <span class="ie-syntax-string">"""The same three lines, rendered from this file's arithmetic alone."""</span>
+    <span class="ie-syntax-keyword">return</span> [
+        f<span class="ie-syntax-string">"GPU KV cache size: {layout.num_tokens:,} tokens"</span>,
+        f<span class="ie-syntax-string">"Maximum concurrency for {layout.max_model_len:,} tokens per request:"</span>
+        f<span class="ie-syntax-string">" {layout.max_concurrency:.2f}x"</span>,
+        f<span class="ie-syntax-string">"num_gpu_blocks is: {layout.num_blocks}"</span>,
+    ]
+
+
+<span class="ie-syntax-keyword">def</span> sizing():
+    layout = Layout()
+    rows = [
+        (<span class="ie-syntax-string">"page_size"</span>, f<span class="ie-syntax-string">"2 x {layout.block_size} x {layout.kv_heads} x"</span>
+                      f<span class="ie-syntax-string">" {layout.head_dim} x {layout.dtype_bytes}"</span>,
+         f<span class="ie-syntax-string">"{layout.page_size:,} B per layer"</span>),
+        (<span class="ie-syntax-string">"num_blocks"</span>, f<span class="ie-syntax-string">"{layout.budget:,} // {layout.page_size:,} // {layout.layers}"</span>,
+         f<span class="ie-syntax-string">"{layout.num_blocks:,} blocks"</span>),
+        (<span class="ie-syntax-string">"tokens"</span>, f<span class="ie-syntax-string">"{layout.num_blocks:,} x {layout.block_size}"</span>,
+         f<span class="ie-syntax-string">"{layout.num_tokens:,} tokens"</span>),
+        (<span class="ie-syntax-string">"bytes/token"</span>, f<span class="ie-syntax-string">"{layout.page_size:,} // {layout.block_size} x {layout.layers}"</span>,
+         f<span class="ie-syntax-string">"{layout.bytes_per_token:,} B"</span>),
+        (<span class="ie-syntax-string">"request_bytes"</span>, f<span class="ie-syntax-string">"ceil({layout.max_model_len}/{layout.block_size}) x"</span>
+                          f<span class="ie-syntax-string">" {layout.page_size:,} x {layout.layers}"</span>,
+         f<span class="ie-syntax-string">"{layout.request_bytes:,} B"</span>),
+        (<span class="ie-syntax-string">"block_bytes"</span>, f<span class="ie-syntax-string">"{layout.page_size:,} x {layout.layers}"</span>,
+         f<span class="ie-syntax-string">"{layout.block_bytes:,} B"</span>),
+        (<span class="ie-syntax-string">"blocks/request"</span>, f<span class="ie-syntax-string">"{layout.request_bytes:,} // {layout.block_bytes:,}"</span>,
+         f<span class="ie-syntax-string">"{layout.blocks_per_request} blocks"</span>),
+        (<span class="ie-syntax-string">"concurrency"</span>, f<span class="ie-syntax-string">"{layout.num_blocks:,} / {layout.blocks_per_request}"</span>,
+         f<span class="ie-syntax-string">"{layout.max_concurrency:.2f}x"</span>),
+    ]
+    <span class="ie-syntax-keyword">for</span> name, work, result <span class="ie-syntax-keyword">in</span> rows:
+        print(f<span class="ie-syntax-string">"{name:&lt;15}{work:&lt;40}{result}"</span>)
+    print()
+    mine = engine_lines(layout)
+    <span class="ie-syntax-keyword">for</span> computed, captured <span class="ie-syntax-keyword">in</span> zip(mine, CAPTURED):
+        print(f<span class="ie-syntax-string">"{computed:&lt;56}{'match' if computed == captured else 'DIFFERS'}"</span>)
+    agree = sum(a == b <span class="ie-syntax-keyword">for</span> a, b <span class="ie-syntax-keyword">in</span> zip(mine, CAPTURED))
+    print(f<span class="ie-syntax-string">"{agree} of {len(CAPTURED)} against server-startup.log:26, :27 and :32"</span>)</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>sizing.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 kvalloc.py sizing</code></pre><pre class="ie-code-output">page_size      2 x 16 x 8 x 128 x 2                    65,536 B per layer
+num_blocks     2,147,483,648 // 65,536 // 32           1,024 blocks
+tokens         1,024 x 16                              16,384 tokens
+bytes/token    65,536 // 16 x 32                       131,072 B
+request_bytes  ceil(2048/16) x 65,536 x 32             268,435,456 B
+block_bytes    65,536 x 32                             2,097,152 B
+blocks/request 268,435,456 // 2,097,152                128 blocks
+concurrency    1,024 / 128                             8.00x
+
+GPU KV cache size: 16,384 tokens                        match
+Maximum concurrency for 2,048 tokens per request: 8.00x match
+num_gpu_blocks is: 1024                                 match
+3 of 3 against server-startup.log:26, :27 and :32</pre></figure><p class="ie-markdown-paragraph">Every row is arithmetic small enough to redo by hand, and the three lines beneath them match a production engine's log character for character. The <code class="ie-inline-code">bytes/token</code> row is the one to sit with: <code class="ie-inline-data">131,072</code> bytes per token is the number <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="03-06.html" data-discover="true">the KV memory sizing lesson</a> derived from the model's config file, arrived at here from the opposite direction, by taking one block's cost apart. The two <code class="ie-inline-code">//</code> in <code class="ie-inline-code">num_blocks</code> are floor divisions and they do discard a remainder; this budget happens to divide evenly, and one that does not would simply lose the tail of it.</p><p class="ie-markdown-paragraph">The label on the first of those lines names hardware that was not involved, and it does that on every backend. The engine writes <code class="ie-inline-code">GPU KV cache size</code> from a logger with no platform branch, so a CPU run says GPU too, which <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="06-04.html" data-discover="true">the engine metrics lesson</a> flagged when this same box printed the same word. The file reproduces the label because reproducing it is the check.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A block and the order of the free ones</h2><p class="ie-markdown-paragraph">A block is an id and a count, plus two links that let it belong to a list.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kvalloc.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python">@dataclass
+<span class="ie-syntax-keyword">class</span> Block:
+    <span class="ie-syntax-string">"""One physical block: an id, a count, and its two links in the free list."""</span>
+    block_id: int
+    ref_cnt: int = <span class="ie-syntax-number">0</span>
+    prev_free: <span class="ie-syntax-string">"Block | None"</span> = <span class="ie-syntax-constant">None</span>
+    next_free: <span class="ie-syntax-string">"Block | None"</span> = <span class="ie-syntax-constant">None</span>
+    is_null: bool = <span class="ie-syntax-constant">False</span>
+
+
+<span class="ie-syntax-keyword">class</span> FreeList:
+    <span class="ie-syntax-string">"""Free blocks as a doubly linked list, least recently used at the front.
+    Doubly linked so a block can leave the middle in constant time, which is
+    what happens when a free block is claimed by a second request."""</span>
+
+    <span class="ie-syntax-keyword">def</span> __init__(self, blocks):
+        self.front = self.back = <span class="ie-syntax-constant">None</span>
+        self.num_free = <span class="ie-syntax-number">0</span>
+        <span class="ie-syntax-keyword">for</span> block <span class="ie-syntax-keyword">in</span> blocks:
+            self.append(block)
+
+    <span class="ie-syntax-keyword">def</span> append(self, block):
+        block.prev_free, block.next_free = self.back, <span class="ie-syntax-constant">None</span>
+        <span class="ie-syntax-keyword">if</span> self.back <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+            self.front = block
+        <span class="ie-syntax-keyword">else</span>:
+            self.back.next_free = block
+        self.back = block
+        self.num_free += <span class="ie-syntax-number">1</span>
+
+    <span class="ie-syntax-keyword">def</span> popleft(self):
+        block = self.front
+        self.remove(block)
+        <span class="ie-syntax-keyword">return</span> block
+
+    <span class="ie-syntax-keyword">def</span> remove(self, block):
+        <span class="ie-syntax-keyword">if</span> block.prev_free <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+            self.front = block.next_free
+        <span class="ie-syntax-keyword">else</span>:
+            block.prev_free.next_free = block.next_free
+        <span class="ie-syntax-keyword">if</span> block.next_free <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+            self.back = block.prev_free
+        <span class="ie-syntax-keyword">else</span>:
+            block.next_free.prev_free = block.prev_free
+        block.prev_free = block.next_free = <span class="ie-syntax-constant">None</span>
+        self.num_free -= <span class="ie-syntax-number">1</span>
+
+    <span class="ie-syntax-keyword">def</span> ids(self):
+        out, block = [], self.front
+        <span class="ie-syntax-keyword">while</span> block <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-constant">None</span>:
+            out.append(block.block_id)
+            block = block.next_free
+        <span class="ie-syntax-keyword">return</span> out</code></pre></figure><p class="ie-markdown-paragraph">The list is doubly linked for one reason, and it is the engine's reason. A free block can be claimed directly, by a request that wants that particular block rather than any block. Pulling such a block out of the middle of a singly linked list would mean walking the list to find what precedes it, and with both links the claim costs the same wherever the block sits. That removal lives in <code class="ie-inline-code">touch</code>, in the next listing, and none of the runs below take that branch, because sharing on this page always finds the block already held.</p><p class="ie-markdown-paragraph">The engine's block carries one field this one does not, a hash of the block's contents. Leaving it out is a decision, and the last section says what it costs.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The pool and the block nobody gets</h2><p class="ie-markdown-paragraph">The pool is built once, at the size the first section computed, and it is never grown. Block <code class="ie-inline-data">0</code> leaves immediately and does not come back.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kvalloc.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">class</span> BlockPool:
+    <span class="ie-syntax-string">"""Every block the engine will ever have."""</span>
+
+    <span class="ie-syntax-keyword">def</span> __init__(self, num_blocks):
+        self.num_blocks = num_blocks
+        self.blocks = [Block(i) <span class="ie-syntax-keyword">for</span> i <span class="ie-syntax-keyword">in</span> range(num_blocks)]
+        self.free_list = FreeList(self.blocks)
+        self.null_block = self.free_list.popleft()   <span class="ie-syntax-comment"># block 0, out for good</span>
+        self.null_block.is_null = <span class="ie-syntax-constant">True</span>
+
+    <span class="ie-syntax-keyword">def</span> num_free(self):
+        <span class="ie-syntax-keyword">return</span> self.free_list.num_free
+
+    <span class="ie-syntax-keyword">def</span> usage(self):
+        total = self.num_blocks - <span class="ie-syntax-number">1</span>                  <span class="ie-syntax-comment"># subtract 1 for the null block</span>
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-number">0.0</span> <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> total <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-number">1.0</span> - self.num_free() / total
+
+    <span class="ie-syntax-keyword">def</span> take(self, count):
+        <span class="ie-syntax-keyword">if</span> count &gt; self.num_free():
+            <span class="ie-syntax-keyword">raise</span> ValueError(f<span class="ie-syntax-string">"cannot take {count} blocks from the pool"</span>)
+        taken = [self.free_list.popleft() <span class="ie-syntax-keyword">for</span> _ <span class="ie-syntax-keyword">in</span> range(count)]
+        <span class="ie-syntax-keyword">for</span> block <span class="ie-syntax-keyword">in</span> taken:
+            block.ref_cnt += <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">return</span> taken
+
+    <span class="ie-syntax-keyword">def</span> touch(self, blocks):
+        <span class="ie-syntax-string">"""A second holder for blocks that already exist: raise the count, and
+        pull the block out of the free list if nobody was holding it."""</span>
+        <span class="ie-syntax-keyword">for</span> block <span class="ie-syntax-keyword">in</span> blocks:
+            <span class="ie-syntax-keyword">if</span> block.ref_cnt == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> block.is_null:
+                self.free_list.remove(block)
+            block.ref_cnt += <span class="ie-syntax-number">1</span>
+
+    <span class="ie-syntax-keyword">def</span> give_back(self, ordered_blocks):
+        <span class="ie-syntax-string">"""Lower every count, and return to the free list only what reached zero."""</span>
+        blocks = list(ordered_blocks)
+        <span class="ie-syntax-keyword">for</span> block <span class="ie-syntax-keyword">in</span> blocks:
+            block.ref_cnt -= <span class="ie-syntax-number">1</span>
+        returned = [b <span class="ie-syntax-keyword">for</span> b <span class="ie-syntax-keyword">in</span> blocks <span class="ie-syntax-keyword">if</span> b.ref_cnt == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> <span class="ie-syntax-keyword">not</span> b.is_null]
+        <span class="ie-syntax-keyword">for</span> block <span class="ie-syntax-keyword">in</span> returned:
+            self.free_list.append(block)
+        <span class="ie-syntax-keyword">return</span> [b.block_id <span class="ie-syntax-keyword">for</span> b <span class="ie-syntax-keyword">in</span> returned]
+
+
+<span class="ie-syntax-keyword">def</span> gauge():
+    pool = BlockPool(Layout().num_blocks)
+    print(f<span class="ie-syntax-string">"pool {pool.num_blocks} blocks; block"</span>
+          f<span class="ie-syntax-string">" {pool.null_block.block_id} held out as the null block"</span>)
+    print(f<span class="ie-syntax-string">"usable {pool.num_blocks - 1}; free {pool.num_free()}; usage {pool.usage()}"</span>)
+    held = pool.take(<span class="ie-syntax-number">1</span>)
+    print(f<span class="ie-syntax-string">"one block taken: id {held[0].block_id}; free {pool.num_free()}"</span>)
+    print(f<span class="ie-syntax-string">"usage = 1 - {pool.num_free()}/{pool.num_blocks - 1} = {pool.usage()}"</span>)</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>gauge.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 kvalloc.py gauge</code></pre><pre class="ie-code-output">pool 1024 blocks; block 0 held out as the null block
+usable 1023; free 1023; usage 0.0
+one block taken: id 1; free 1022
+usage = 1 - 1022/1023 = 0.0009775171065493637</pre></figure><p class="ie-markdown-paragraph">Block <code class="ie-inline-data">0</code> is popped at construction and marked, which is why <code class="ie-inline-code">usage</code> divides by <code class="ie-inline-code">num_blocks - 1</code> rather than by <code class="ie-inline-code">num_blocks</code>. A pool of <code class="ie-inline-data">1024</code> has <code class="ie-inline-data">1023</code> blocks a request can hold, and one block held out of <code class="ie-inline-data">1023</code> gives <code class="ie-inline-data">0.0009775171065493637</code>.</p><p class="ie-markdown-paragraph">That float has a provenance. It is the value the <code class="ie-inline-code">vllm:kv_cache_usage_perc</code> gauge carried in the <code class="ie-inline-code">/metrics</code> snapshot <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="06-04.html" data-discover="true">the engine metrics lesson</a> read off this same engine, and this file arrives at it from the definition rather than by copying the capture. A number that arrived as a reading on an instrument panel is now a division you can run.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One table per request</h2><p class="ie-markdown-paragraph">The manager holds the pool and one list per request. List position is the logical index, the number stored there is the physical block id, and that pair is the whole of the indirection <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-03.html" data-discover="true">the PagedAttention lesson</a> named.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kvalloc.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">class</span> Manager:
+    <span class="ie-syntax-string">"""The pool plus one block table per request. List position is the logical
+    block index; the number stored there is the physical block id."""</span>
+
+    <span class="ie-syntax-keyword">def</span> __init__(self, layout):
+        self.layout = layout
+        self.pool = BlockPool(layout.num_blocks)
+        self.blocks = {}          <span class="ie-syntax-comment"># request id -&gt; list of Block, in logical order</span>
+        self.computed = {}        <span class="ie-syntax-comment"># request id -&gt; tokens whose state is in the pool</span>
+
+    <span class="ie-syntax-keyword">def</span> blocks_needed(self, rid, num_tokens):
+        <span class="ie-syntax-keyword">return</span> cdiv(num_tokens, self.layout.block_size) - len(self.blocks.get(rid, []))
+
+    <span class="ie-syntax-keyword">def</span> allocate(self, rid, num_tokens):
+        <span class="ie-syntax-string">"""Room for this request's first num_tokens tokens, or None for no room."""</span>
+        needed = self.blocks_needed(rid, num_tokens)
+        <span class="ie-syntax-keyword">if</span> needed &gt; self.pool.num_free():
+            <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-constant">None</span>
+        new = self.pool.take(needed) <span class="ie-syntax-keyword">if</span> needed &gt; <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">else</span> []
+        self.blocks.setdefault(rid, []).extend(new)
+        self.computed[rid] = num_tokens
+        <span class="ie-syntax-keyword">return</span> new
+
+    <span class="ie-syntax-keyword">def</span> share(self, rid, donor, count):
+        <span class="ie-syntax-string">"""Give one request the first count blocks another request already holds."""</span>
+        shared = self.blocks[donor][:count]
+        self.pool.touch(shared)
+        self.blocks.setdefault(rid, []).extend(shared)
+        self.computed[rid] = count * self.layout.block_size
+        <span class="ie-syntax-keyword">return</span> shared
+
+    <span class="ie-syntax-keyword">def</span> free(self, rid):
+        <span class="ie-syntax-string">"""Reverse order, so the tail of the chain lands nearest the front of the
+        free list and is the first of this request's blocks to be reused."""</span>
+        held = self.blocks.pop(rid, [])
+        self.computed.pop(rid, <span class="ie-syntax-constant">None</span>)
+        <span class="ie-syntax-keyword">return</span> self.pool.give_back(reversed(held))
+
+    <span class="ie-syntax-keyword">def</span> preempt(self, rid):
+        <span class="ie-syntax-string">"""The three lines a scheduler runs together: every block goes back, the
+        progress is erased, and the request is offered again from the start."""</span>
+        returned = self.free(rid)
+        self.computed[rid] = <span class="ie-syntax-number">0</span>
+        <span class="ie-syntax-keyword">return</span> returned
+
+    <span class="ie-syntax-keyword">def</span> ids(self, rid):
+        <span class="ie-syntax-keyword">return</span> [b.block_id <span class="ie-syntax-keyword">for</span> b <span class="ie-syntax-keyword">in</span> self.blocks.get(rid, [])]</code></pre></figure><p class="ie-markdown-paragraph">The manager's four methods are the module's rules, one each. <code class="ie-inline-code">allocate</code> divides tokens into blocks, compares the shortfall against the free count, and returns <code class="ie-inline-code">None</code> when the pool cannot cover it, which is the single decision <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-04.html" data-discover="true">the KV block allocation lesson</a> traced to one line of source. <code class="ie-inline-code">share</code> raises counts instead of moving bytes. <code class="ie-inline-code">free</code> walks the request's blocks backwards. <code class="ie-inline-code">preempt</code> calls <code class="ie-inline-code">free</code> and then sets the request's computed tokens to zero, and the ordering of those two statements is the thing <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-05.html" data-discover="true">the KV pressure and recomputation lesson</a> is about: the memory returns and the progress does not survive.</p><p class="ie-markdown-paragraph">Note what <code class="ie-inline-code">allocate</code> does not do. It never chooses which request to serve, never looks at a queue, and never decides who is preempted; it answers one question about room, and everything else in this file is a caller.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Eight requests against eight</h2><p class="ie-markdown-paragraph">The startup line said <code class="ie-inline-data">8.00x</code>, so the obvious experiment is to offer the pool eight requests at the full <code class="ie-inline-data">2,048</code>-token ceiling and see what happens to the eighth.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>kvalloc.py (continued)</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-keyword">def</span> fill():
+    layout = Layout()
+    mgr = Manager(layout)
+    print(f<span class="ie-syntax-string">"admitting {layout.max_model_len:,}-token requests against"</span>
+          f<span class="ie-syntax-string">" {layout.num_blocks:,} blocks, {layout.num_blocks - 1} of them usable"</span>)
+    <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">9</span>):
+        rid = f<span class="ie-syntax-string">"r{k:02d}"</span>
+        got = mgr.allocate(rid, layout.max_model_len)
+        <span class="ie-syntax-keyword">if</span> got <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+            print(f<span class="ie-syntax-string">"{rid}  refused: needs {mgr.blocks_needed(rid, layout.max_model_len)}"</span>
+                  f<span class="ie-syntax-string">" blocks, {mgr.pool.num_free()} free"</span>)
+            <span class="ie-syntax-keyword">break</span>
+        print(f<span class="ie-syntax-string">"{rid}  {len(got):&gt;3} blocks   free {mgr.pool.num_free():&gt;4}"</span>
+              f<span class="ie-syntax-string">"   usage {mgr.pool.usage():.4f}"</span>)
+    short = layout.max_model_len - layout.block_size
+    got = mgr.allocate(<span class="ie-syntax-string">"r08"</span>, short)
+    print(f<span class="ie-syntax-string">"r08  {len(got):&gt;3} blocks at {short:,} tokens   free"</span>
+          f<span class="ie-syntax-string">" {mgr.pool.num_free():&gt;4}   usage {mgr.pool.usage():.4f}"</span>)
+    held = sum(len(v) <span class="ie-syntax-keyword">for</span> v <span class="ie-syntax-keyword">in</span> mgr.blocks.values()) * layout.block_size
+    print(f<span class="ie-syntax-string">"{len(mgr.blocks)} requests hold {held:,} of the {layout.num_tokens:,}"</span>
+          f<span class="ie-syntax-string">" tokens the startup line promised; {layout.num_tokens - held} remain,"</span>
+          f<span class="ie-syntax-string">" which is the null block"</span>)
+
+
+<span class="ie-syntax-keyword">def</span> share():
+    mgr = Manager(Layout())
+    mgr.allocate(<span class="ie-syntax-string">"r01"</span>, <span class="ie-syntax-number">64</span>)
+    print(f<span class="ie-syntax-string">"r01 holds {mgr.ids('r01')}   free {mgr.pool.num_free()}"</span>)
+    mgr.share(<span class="ie-syntax-string">"r02"</span>, <span class="ie-syntax-string">"r01"</span>, <span class="ie-syntax-number">2</span>)
+    print(f<span class="ie-syntax-string">"r02 shares 2 of r01's blocks   free {mgr.pool.num_free()}"</span>)
+    mgr.allocate(<span class="ie-syntax-string">"r02"</span>, <span class="ie-syntax-number">48</span>)
+    print(f<span class="ie-syntax-string">"r02 holds {mgr.ids('r02')}   free {mgr.pool.num_free()}"</span>)
+    print(<span class="ie-syntax-string">"ref_cnt   "</span> + <span class="ie-syntax-string">" "</span>.join(f<span class="ie-syntax-string">"{b.block_id}:{b.ref_cnt}"</span> <span class="ie-syntax-keyword">for</span> b <span class="ie-syntax-keyword">in</span> mgr.blocks[<span class="ie-syntax-string">"r01"</span>]))
+    print(f<span class="ie-syntax-string">"free r01  returned {mgr.free('r01')}   free {mgr.pool.num_free()}"</span>)
+    print(f<span class="ie-syntax-string">"free r02  returned {mgr.free('r02')}   free {mgr.pool.num_free()}"</span>)
+    print(f<span class="ie-syntax-string">"free list ends {mgr.pool.free_list.ids()[-6:]}"</span>)
+
+
+<span class="ie-syntax-keyword">def</span> preempt():
+    layout = Layout(budget=<span class="ie-syntax-number">64</span> * <span class="ie-syntax-number">1024</span> * <span class="ie-syntax-number">1024</span>)
+    mgr = Manager(layout)
+    print(f<span class="ie-syntax-string">"pool {layout.num_blocks} blocks from {layout.budget // 1024 // 1024} MiB,"</span>
+          f<span class="ie-syntax-string">" {layout.num_blocks - 1} usable, {layout.num_tokens} tokens"</span>)
+    <span class="ie-syntax-keyword">for</span> k <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">4</span>):
+        got = mgr.allocate(f<span class="ie-syntax-string">"r{k:02d}"</span>, <span class="ie-syntax-number">128</span>)
+        print(f<span class="ie-syntax-string">"r{k:02d}  {len(got)} blocks   free {mgr.pool.num_free():&gt;2}"</span>
+              f<span class="ie-syntax-string">"   usage {mgr.pool.usage():.4f}"</span>)
+    <span class="ie-syntax-keyword">if</span> mgr.allocate(<span class="ie-syntax-string">"r04"</span>, <span class="ie-syntax-number">128</span>) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-constant">None</span>:
+        print(f<span class="ie-syntax-string">"r04  refused: needs {mgr.blocks_needed('r04', 128)} blocks,"</span>
+              f<span class="ie-syntax-string">" {mgr.pool.num_free()} free"</span>)
+    print(f<span class="ie-syntax-string">"preempt r03: returned {mgr.preempt('r03')}, computed tokens -&gt;"</span>
+          f<span class="ie-syntax-string">" {mgr.computed['r03']}"</span>)
+    got = mgr.allocate(<span class="ie-syntax-string">"r04"</span>, <span class="ie-syntax-number">128</span>)
+    print(f<span class="ie-syntax-string">"r04  {len(got)} blocks   free {mgr.pool.num_free():&gt;2}"</span>
+          f<span class="ie-syntax-string">"   usage {mgr.pool.usage():.4f}"</span>)
+    print(f<span class="ie-syntax-string">"r03 holds {mgr.ids('r03')} and owes {128 - mgr.computed['r03']}"</span>
+          f<span class="ie-syntax-string">" tokens of prefill again"</span>)
+
+
+PARTS = {<span class="ie-syntax-string">"sizing"</span>: sizing, <span class="ie-syntax-string">"gauge"</span>: gauge, <span class="ie-syntax-string">"fill"</span>: fill,
+         <span class="ie-syntax-string">"share"</span>: share, <span class="ie-syntax-string">"preempt"</span>: preempt}
+
+<span class="ie-syntax-keyword">if</span> __name__ == <span class="ie-syntax-string">"__main__"</span>:
+    PARTS[sys.argv[<span class="ie-syntax-number">1</span>] <span class="ie-syntax-keyword">if</span> len(sys.argv) &gt; <span class="ie-syntax-number">1</span> <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">"sizing"</span>]()</code></pre></figure><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>fill.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 kvalloc.py fill</code></pre><pre class="ie-code-output">admitting 2,048-token requests against 1,024 blocks, 1023 of them usable
+r01  128 blocks   free  895   usage 0.1251
+r02  128 blocks   free  767   usage 0.2502
+r03  128 blocks   free  639   usage 0.3754
+r04  128 blocks   free  511   usage 0.5005
+r05  128 blocks   free  383   usage 0.6256
+r06  128 blocks   free  255   usage 0.7507
+r07  128 blocks   free  127   usage 0.8759
+r08  refused: needs 128 blocks, 127 free
+r08  127 blocks at 2,032 tokens   free    0   usage 1.0000
+8 requests hold 16,368 of the 16,384 tokens the startup line promised; 16 remain, which is the null block</pre></figure><p class="ie-markdown-paragraph">Seven requests fit. The eighth needs <code class="ie-inline-data">128</code> blocks against <code class="ie-inline-data">127</code> free and is refused, and it is refused by exactly one block. Give it <code class="ie-inline-data">2,032</code> tokens instead of <code class="ie-inline-data">2,048</code> and it takes <code class="ie-inline-data">127</code> blocks: <code class="ie-inline-data">7 × 128 + 127</code> is <code class="ie-inline-data">1,023</code>, the usable count exactly, so the gauge reads <code class="ie-inline-data">1.0000</code>.</p><p class="ie-markdown-paragraph">Only a mixed set reaches that mark. The usable count <code class="ie-inline-data">1,023</code> factors as <code class="ie-inline-data">3 × 11 × 31</code>, and none of those divisors lands near <code class="ie-inline-data">128</code>. Requests that are all the same length at this ceiling therefore cannot empty the pool exactly, and the run gets there by making one of them shorter.</p><p class="ie-markdown-paragraph">Each number is right, and they disagree because they count different things. The concurrency line divides the pool's full block count, <code class="ie-inline-data">1,024 / 128</code>, while every refusal counts the free list, which block <code class="ie-inline-data">0</code> left at construction. So the printed <code class="ie-inline-data">8.00x</code> includes one block no request will ever be handed: an overstatement of one block in <code class="ie-inline-data">1,024</code>, sixteen tokens, about a tenth of a percent. It is a startup estimate, not a guarantee, and now it is possible to say by how much.</p><p class="ie-markdown-paragraph">A real engine does not meet that boundary the way this run does, because it grows a request one block at a time as tokens arrive rather than reserving its ceiling up front. The eighth request would take its first <code class="ie-inline-data">127</code> blocks without trouble and meet the refusal on the token that needs the <code class="ie-inline-data">128</code>th, its <code class="ie-inline-data">2,033</code>rd, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-05.html" data-discover="true">the KV pressure and recomputation lesson</a> is where that arrival is handled.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Two holders for one block</h2><p class="ie-markdown-paragraph">Nothing in the pool prevents two requests from listing the same physical block, and the count is what keeps that safe.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>share.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 kvalloc.py share</code></pre><pre class="ie-code-output">r01 holds [1, 2, 3, 4]   free 1019
+r02 shares 2 of r01's blocks   free 1019
+r02 holds [1, 2, 5]   free 1018
+ref_cnt   1:2 2:2 3:1 4:1
+free r01  returned [4, 3]   free 1020
+free r02  returned [5, 2, 1]   free 1023
+free list ends [1023, 4, 3, 5, 2, 1]</pre></figure><p class="ie-markdown-paragraph"><code class="ie-inline-code">r02</code> takes the first two blocks <code class="ie-inline-code">r01</code> holds, and the free count stays at <code class="ie-inline-data">1,019</code>: no bytes are copied and no block leaves the free list, because those two blocks were never in it. Both tables now index into one pool, and <code class="ie-inline-code">r02</code>'s logical positions <code class="ie-inline-data">0</code> and <code class="ie-inline-data">1</code> sit on the same physical blocks as <code class="ie-inline-code">r01</code>'s. The <code class="ie-inline-code">ref_cnt</code> row shows the two shared blocks at <code class="ie-inline-data">2</code> and the two private ones at <code class="ie-inline-data">1</code>.</p><p class="ie-markdown-paragraph">Freeing <code class="ie-inline-code">r01</code> returns <code class="ie-inline-data">[4, 3]</code> and stops there. Blocks <code class="ie-inline-data">1</code> and <code class="ie-inline-data">2</code> have a holder left, so they stay out of the free list, and freeing <code class="ie-inline-code">r02</code> afterwards is what finally returns them. Read the returned lists as pairs and the reverse rule is visible. <code class="ie-inline-code">r01</code> gave back <code class="ie-inline-data">4</code> before <code class="ie-inline-data">3</code>, and <code class="ie-inline-code">r02</code> gave back <code class="ie-inline-data">5</code> before <code class="ie-inline-data">2</code> before <code class="ie-inline-data">1</code>. Within one request's blocks the tail of the chain is appended first, so it lands nearest the front of the list, where the next request will be served from. The tail is the first of that request's blocks to be reused, which is the ordering <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-04.html" data-discover="true">the KV block allocation lesson</a> read out of the engine and this page reproduces by writing <code class="ie-inline-code">reversed</code>.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A refusal, and the three statements that answer it</h2><p class="ie-markdown-paragraph">The last run makes the pool small on purpose. The same division applied to a <code class="ie-inline-data">64</code> MiB budget gives <code class="ie-inline-data">32</code> blocks, so a refusal takes four requests instead of eight and the block ids stay short enough to read.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>preempt.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">python3 kvalloc.py preempt</code></pre><pre class="ie-code-output">pool 32 blocks from 64 MiB, 31 usable, 512 tokens
+r01  8 blocks   free 23   usage 0.2581
+r02  8 blocks   free 15   usage 0.5161
+r03  8 blocks   free  7   usage 0.7742
+r04  refused: needs 8 blocks, 7 free
+preempt r03: returned [24, 23, 22, 21, 20, 19, 18, 17], computed tokens -&gt; 0
+r04  8 blocks   free  7   usage 0.7742
+r03 holds [] and owes 128 tokens of prefill again</pre></figure><p class="ie-markdown-paragraph">Each of the first three requests asks for <code class="ie-inline-data">128</code> tokens and takes eight blocks. The fourth asks for eight against seven free and gets nothing back, and at that point the pool has no way to serve it and no way to make room by itself. The three statements that follow are the answer: every block <code class="ie-inline-code">r03</code> holds goes back, in reverse, its computed-token count is set to <code class="ie-inline-data">0</code>, and it is offered again from the beginning. <code class="ie-inline-code">r04</code> is admitted into the space that opened, and <code class="ie-inline-code">r03</code> now holds nothing and owes its whole prefill a second time.</p><p class="ie-markdown-paragraph">Which request is preempted is not this file's decision; <code class="ie-inline-code">preempt</code> is told the id. The rule that picks it belongs to the scheduler (<a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="07-05.html" data-discover="true">the queueing and preemption lesson</a>), and what the recomputation costs is the subject <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-05.html" data-discover="true">the KV pressure and recomputation lesson</a> opened.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One event at a time</h2><figure class="ie-plate" data-kind="interaction"><div class="ie-plate-heading"><strong>The pool, one event at a time</strong></div><div class="ie-plate-body"><div class="ie-alloc"><ul class="ie-alloc-log"><li><button type="button" class="ie-alloc-event" data-active="true" aria-pressed="true"><span>pool built</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>allocate r01, 128 tokens</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>allocate r02, 96 tokens</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>r03 shares four of r01's blocks</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>allocate r03, 128 tokens</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>allocate r04, 256 tokens: refused</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>preempt r01</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>allocate r04, 256 tokens</span></button></li><li><button type="button" class="ie-alloc-event" data-active="false" aria-pressed="false"><span>free r03</span></button></li></ul><div><div class="ie-alloc-grid"><div class="ie-alloc-block" data-state="null"><b>0</b><span>null</span><span></span></div><div class="ie-alloc-block" data-state="free"><b>1</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>2</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>3</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>4</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>5</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>6</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>7</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>8</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>9</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>10</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>11</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>12</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>13</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>14</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>15</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>16</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>17</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>18</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>19</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>20</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>21</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>22</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>23</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>24</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>25</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>26</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>27</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>28</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>29</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>30</b><span></span><span></span></div><div class="ie-alloc-block" data-state="free"><b>31</b><span></span><span></span></div></div><div class="ie-alloc-strip"><h4>free list, front to back</h4><div class="ie-alloc-order"><em>front</em><code data-returned="false">1</code><code data-returned="false">2</code><code data-returned="false">3</code><code data-returned="false">4</code><code data-returned="false">5</code><code data-returned="false">6</code><code data-returned="false">7</code><code data-returned="false">8</code><code data-returned="false">9</code><code data-returned="false">10</code><code data-returned="false">11</code><code data-returned="false">12</code><code data-returned="false">13</code><code data-returned="false">14</code><code data-returned="false">15</code><code data-returned="false">16</code><code data-returned="false">17</code><code data-returned="false">18</code><code data-returned="false">19</code><code data-returned="false">20</code><code data-returned="false">21</code><code data-returned="false">22</code><code data-returned="false">23</code><code data-returned="false">24</code><code data-returned="false">25</code><code data-returned="false">26</code><code data-returned="false">27</code><code data-returned="false">28</code><code data-returned="false">29</code><code data-returned="false">30</code><code data-returned="false">31</code><em>back</em></div></div><div class="ie-alloc-readout" aria-live="polite"><span>free <b>31</b> of 31</span><span>usage <b>0.0000</b></span><span>tables <b>0</b></span></div><p class="ie-alloc-note" data-refused="false">A pool of 32 blocks. Block 0 is popped at once and never returned, so 31 are usable.</p></div></div></div><figcaption>Thirty-two blocks, nine real events from the file above. A block carries the request holding it, and both ids when two requests hold it. The strip underneath is the free list in order, front on the left, which is the end blocks are taken from; ids marked on it are the ones that step returned.</figcaption></figure><p class="ie-markdown-paragraph">The lab is finished when the page stops being the source of the answer. Step from one event to the next and, before each step, name what will move: the free count, only a reference count, or nothing. Of the eight steps, six move the free count, one moves only a reference count, and one moves nothing at all. Eight correct calls in a row are the whole exit test.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">What the allocator leaves out</h2><p class="ie-markdown-paragraph">The largest omission is deliberate and structural. The engine's block carries a hash of the tokens inside it, and the pool carries a table from that hash to the block. A request arriving later can therefore find a block by what is in it rather than by who owns it. Add those two things to this file and it stops being an allocator: sharing would no longer need a donor named on the call, and a freed block would become a cache entry with a lifetime of its own. That is prefix caching. It is covered in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the prefill and prefix optimization module</a>, and leaving it out is what keeps the allocator small enough to read in one sitting.</p><p class="ie-markdown-paragraph">The other simplifications matter less and are still real. A request is allocated in one call for its whole length, where an engine allocates as tokens arrive. The <code class="ie-inline-code">computed</code> count is one integer per request, so the unfilled positions in a request's last block, the internal fragmentation <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="08-02.html" data-discover="true">the KV blocks and block tables lesson</a> bounded at one block, are invisible here. Sharing is instructed here, never discovered. And there is no worker side at all: nothing here builds the device tensor a kernel reads, so a block id is the end of the story rather than the middle of it.</p><p class="ie-markdown-paragraph">The file is a starting point in one other place. <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">The mini-engine project module</a> builds a mini engine across eight lessons and adds a paged KV allocator to it, at which point the block ids stop being printed and start being indexed into real memory.</p><p class="ie-markdown-paragraph">The byte budget is the only number that entered this file from outside. Everything else on this page was derived from it: <code class="ie-inline-data">1,024</code> blocks, <code class="ie-inline-data">1,023</code> of them reachable, <code class="ie-inline-data">16,384</code> tokens, eight requests at the ceiling less one block, and a float on a metrics panel. Change that one number and every other number here moves with it, which is why the pool's size is the first thing an engine settles and the last thing it can revisit.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="08-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Preemption, Recomputation &amp; KV Pressure</div></a>
+          <a class="nav-card" href="09-01.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Establish a Tunable vLLM Baseline</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

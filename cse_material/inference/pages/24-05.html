@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Timeouts, Cancellation, Retries &amp; Priorities — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="24-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>24 Observability, Reliability &amp; Security</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 883 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">24.05</span>
+          </div>
+          <h1>Timeouts, Cancellation, Retries &amp; Priorities</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The client times out and retries while the first attempt is still running. Both attempts consume resources, and a late first response can overlap with the retry's output. A timeout limits waiting at one boundary; it does not automatically cancel work everywhere.</p><p class="ie-markdown-paragraph">Write an attempt policy around one logical deadline, visible output and confirmed cleanup. Retain every attempt under the same logical request. The policy must explain when a retry is refused even though the failure might be transient.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">One deadline</h2><p class="ie-markdown-paragraph">Begin with the user's total latency budget. Deduct time already spent, any proposed backoff, the next attempt estimate and necessary cleanup or response margin. Passing a new full timeout to each layer can turn a one-second promise into several seconds of waiting.</p><p class="ie-markdown-paragraph">The following milliseconds are constructed. The probability calculation assumes independent failures and at most three attempts; correlated overload violates that assumption. Predict whether the remaining time can contain another attempt.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>retry_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># retry_budget.py: constructed deadline milliseconds and attempt probability</span>
+remaining = <span class="ie-syntax-number">1000</span> - <span class="ie-syntax-number">450</span>
+backoff, estimated_attempt, cleanup = <span class="ie-syntax-number">100</span>, <span class="ie-syntax-number">400</span>, <span class="ie-syntax-number">100</span>
+<span class="ie-syntax-keyword">for</span> emitted <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">2</span>):
+    can_retry = emitted == <span class="ie-syntax-number">0</span> <span class="ie-syntax-keyword">and</span> backoff + estimated_attempt + cleanup &lt;= remaining
+    print(<span class="ie-syntax-string">'visible_tokens'</span>, emitted, <span class="ie-syntax-string">'remaining_ms'</span>, remaining, <span class="ie-syntax-string">'retry'</span>, can_retry)
+p = <span class="ie-syntax-number">0.2</span>
+print(<span class="ie-syntax-string">'max_attempts_for_100_requests'</span>, <span class="ie-syntax-number">100</span> * <span class="ie-syntax-number">3</span>)
+print(<span class="ie-syntax-string">'expected_attempts_independent_p'</span>, <span class="ie-syntax-number">100</span> * (<span class="ie-syntax-number">1</span> + p + p*p))</code></pre><pre class="ie-code-output">visible_tokens 0 remaining_ms 550 retry False
+visible_tokens 2 remaining_ms 550 retry False
+max_attempts_for_100_requests 300
+expected_attempts_independent_p 124.0</pre></figure><p class="ie-markdown-paragraph">The required six hundred milliseconds exceeds the remaining 550. Even a pre-output failure should not be retried under that budget. A policy that retries solely because an error is on an allowlist can ignore the actual deadline.</p><p class="ie-markdown-paragraph">At a twenty-percent independent failure probability, bounded retries add expected work beyond the original hundred requests. During an outage, failures are often correlated and the worst-case attempt count is more relevant. Keep a retry budget in addition to the per-request attempt cap.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">The visible-output boundary</h2><p class="ie-markdown-paragraph">Before any output is visible, a retry may be acceptable if the request is repeatable, enough budget remains and the previous attempt is accounted for. An ambiguous timeout may mean the backend accepted work despite the client receiving no acknowledgement. Use explicit identity and reconciliation where the service supports them.</p><p class="ie-markdown-paragraph">After partial output, restarting generation can duplicate, contradict or splice text. The conservative default reports an interrupted response and lets the application choose an explicit recovery experience. A generic HTTP retry cannot resume an arbitrary generation stream from its last byte.</p><p class="ie-markdown-paragraph">Even deterministic sampling is not a guarantee of identical results across every configuration or execution schedule. Keep model, tokenizer and generation contract fixed when testing repeatability. Tools or external side effects require stronger application semantics than text-generation retry alone.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Cancellation ownership</h2><p class="ie-markdown-paragraph">At vLLM v0.11.0, the async generation path handles cancellation or generator exit by calling abort for the request. The engine-dead path is different because normal abort is no longer available. Trace the actual cleanup path used by the selected API and deployment.</p><p class="ie-markdown-paragraph">A server must propagate cancellation through its stream iterator and release local admission state exactly once. Measure the gap between client cancellation, backend acknowledgement and resource release. A client-side cancelled future proves only that the client stopped waiting.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Event</th><th>Client decision</th><th>Backend evidence still needed</th></tr></thead><tbody><tr><td>Deadline before output</td><td>Stop waiting; evaluate bounded retry</td><td>Was work accepted, and was it cancelled?</td></tr><tr><td>Deadline after partial output</td><td>Mark interrupted response</td><td>Abort/release or failure recovery</td></tr><tr><td>Explicit user cancellation</td><td>Preserve cancellation outcome</td><td>Owned work removed and slot released</td></tr><tr><td>Engine process death</td><td>Fail current attempt</td><td>New instance readiness and release validation</td></tr></tbody></table></div></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Backoff and priority</h2><p class="ie-markdown-paragraph">Backoff spreads repeated attempts over time, and jitter reduces synchronized retries by many clients. Neither creates capacity during sustained overload. Bound retries at the request, tenant and service levels, and retain rejected retry attempts in the evidence.</p><p class="ie-markdown-paragraph">Priority changes who waits under contention. A high-priority request still needs compatible capacity, and strict priority can starve lower classes. Test a sustained high-priority arrival stream against the lower class's stated guarantee before choosing the policy.</p><p class="ie-markdown-paragraph">Authenticate the source of priority and make its permitted range explicit. Include priority in workload comparisons rather than silently changing the mix between baseline and candidate. Admission and scheduling must agree on which class owns the capacity.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: decide another attempt</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Reduce the proposed backoff to twenty milliseconds. With the other example values unchanged, is a pre-output retry allowed, and is a retry after two visible tokens allowed?</li><li class="ie-markdown-paragraph">A client library and gateway each allow three attempts. What is the maximum number of backend attempts for one logical request if their retries nest?</li><li class="ie-markdown-paragraph">Cancellation returns to the caller, but the owned worker remains alive. Which project gate is still open?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The proposed total becomes 520 milliseconds, fitting the remaining 550. A pre-output retry can pass this arithmetic gate, subject to repeatability and accounting for the previous attempt. Two visible tokens still cross the conservative no-automatic-restart boundary.</p><p class="ie-markdown-paragraph">The nested policy can create nine backend attempts. Configure an end-to-end attempt budget and propagate attempt identity rather than multiplying independent layer budgets. Count the actual attempts when evaluating load.</p><p class="ie-markdown-paragraph">Backend cleanup remains unverified. The project must show the worker terminated and the reservation was released, not only that the client stopped reading. Real GPU cancellation requires separate engine and device evidence.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="24-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Admission Control, Backpressure &amp; Load Shedding</div></a>
+          <a class="nav-card" href="24-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">OOM, Worker, GPU &amp; Cache Failure Recovery</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

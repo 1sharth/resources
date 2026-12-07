@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Leader election — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="leader-election" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>06 Distributed coordination</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 910 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/lease-leader-election.html" style="text-decoration:none">Build: Lease Leader Election ↗</a>
+          </div>
+          <h1>Leader election</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">coordination</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Leader election chooses a node to coordinate work for a particular scope. That might mean assigning jobs, owning a partition, leading replication, or updating metadata. Other nodes can take over when the current owner becomes unavailable.</p>
+<p>The difficult part is making replacement safe. A coordinator that stops answering may still be running. We&#x27;ll follow a document-snapshot worker through lease expiry, distinguish permission from a completed write, and identify what to monitor during takeover.</p>
+<h2>One leader for what?</h2>
+<p>Suppose a worker publishes snapshots for document partition 12. Electing one publisher for that partition gives its workers a clear owner. Partition 13 can have a different owner; neither needs authority over the whole service.</p>
+<p>Name the scope in the ownership record and in the protected operation. A grant for partition 12 must not authorize publication elsewhere. Smaller scopes distribute coordination work, but each needs its own ownership and recovery state.</p>
+<p>The requirement is usually <strong>at most one effective owner per scope</strong>, rather than exactly one running process at every instant. During recovery there may be no usable leader, or two processes may believe they lead. The writes they are allowed to perform determine whether that overlap is safe.</p>
+<h2>Permission with a deadline</h2>
+<p>A permanent ownership flag survives its worker&#x27;s crash until someone clears it. A <strong>lease</strong> instead expires unless renewed. After expiry, another worker can acquire ownership without first proving that its predecessor has stopped.</p>
+<p>The lease authority decides which grant is live. A worker stops relying on its grant when it cannot establish continued validity. A renewal timeout creates uncertainty; it does not kill the process or cancel a request already travelling to storage.</p>
+<p>This differs from Raft&#x27;s election in <a href="consensus.html">Consensus</a>. Raft uses terms, durable votes and log-freshness rules. Its majority rule elects at most one leader <strong>in a term</strong>. An isolated former leader may not yet know about a later term. Election timeouts trigger attempts; randomized timeouts reduce repeated split votes.</p>
+<p>A replicated coordination service can expose application leases on top of its own consensus. For example, etcd&#x27;s <code>Campaign</code> returns a leadership key tied to a lease. Its key and creation revision can guard an etcd transaction. Writing to a separate snapshot store still requires that store&#x27;s own enforcement.</p>
+<h2>Watch a grant expire</h2>
+<p>The Code view contains <code>LeaseStore</code> and <code>ElectionNode</code>. This is one in-memory store with a caller-supplied clock. Every successful acquisition <strong>or renewal</strong> increments its counter. Each node remembers the returned number; <code>canWrite(now)</code> checks it against the current live lease.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m11-lease-replay.mjs" target="_blank" rel="noopener noreferrer">downloadable replay</a> contains the same classes with a chosen five-millisecond lifetime. These are logical times: no real waiting or distributed election occurs. This output was captured with Node 24.11.0.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">node m11-lease-replay.mjs</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">t=0 A is leader with token 1 expiry=5
+t=4 A precheck=true
+t=5 B is leader with token 2 expiry=10
+t=5 A fresh-check=false B fresh-check=true
+t=6 B is leader with token 3 expiry=11
+resource writes in this replay=0</code></pre>
+</figure>
+<p>Equality counts as expired: A loses its live grant at five, allowing B to acquire. At six, B&#x27;s renewal also changes its number. That is this implementation&#x27;s rule, not a universal lease rule; outstanding work may still carry B&#x27;s earlier number.</p>
+<p>No storage write occurs inside <code>canWrite</code>. The model also has no clock validation or persistence. Unrelated caller clocks cannot safely supply its shared timeline, and restarting the store reuses counter values. It demonstrates grant transitions, not a production token allocator.</p>
+<h2>A passed check can become stale</h2>
+<p>A passes its check at four, then pauses. B acquires at five and publishes a snapshot. A resumes with its earlier positive result and sends its old snapshot. Another check before sending narrows the gap, but the process can pause after that check too.</p>
+<p>A <strong>fencing token</strong> orders grants at the receiving resource. The receiver remembers the highest valid token it has accepted. Once B&#x27;s token-two write is accepted, A&#x27;s delayed token-one write must fail. Comparing the token and applying the effect must be one indivisible operation.</p>
+<p>The receiver does not automatically learn that a lease expired. Before observing token two, it could still accept token one. A successor that needs exclusion before starting work must establish its newer authority at the resource first. Tokens must come from the trusted authority and be scoped to the resource they protect.</p>
+<p>Advance the interaction one step at a time. After B acquires, notice that A&#x27;s saved check remains true. Then compare the two resources after B&#x27;s effect and A&#x27;s delayed effect arrive.</p>
+<div class="interactive-widget" data-interactive="LeaseFencing"></div>
+<h2>A leader must also make progress</h2>
+<p>A short lease can permit earlier replacement, but needs frequent renewals and is more sensitive to pauses. A long lease delays takeover. Choose durations using the provider&#x27;s timing rules and observed operating conditions; the five-millisecond replay is only arithmetic.</p>
+<p>Keep authority and useful work separately observable:</p>
+<div class="table-wrap"><table><thead><tr><th>Situation</th><th>What to inspect</th></tr></thead><tbody><tr><td>Leadership keeps changing</td><td>Renewal failures, network delays and process pauses; an overloaded node may repeatedly lose its grant.</td></tr><tr><td>A leader exists but work stalls</td><td>Last successful publication and dependency errors; a healthy renewal loop can outlive a stuck worker.</td></tr><tr><td>A replacement takes over</td><td>Previous and new owner, scope, grant number, transition reason and recovery position.</td></tr><tr><td>Old work arrives afterward</td><td>Rejected stale tokens and which resource accepted or refused each effect.</td></tr></tbody></table></div>
+<p>Replacing a worker cannot repair a snapshot store that every candidate is unable to reach. Recovery also needs durable progress: the successor must discover which publication completed before retrying unfinished work. Fencing rejects stale authority; it does not by itself deduplicate a repeated operation from the current owner.</p>
+<p>For a duplicate cache refresh, extra work may be tolerable and <a href="cache-concurrency-control.html">local coalescing</a> may suffice. For authoritative publication, follow the grant all the way to storage. <a href="distributed-locks-and-leases.html">Distributed locks and leases</a> implements that final check in a transactional resource and separates it from duplicate handling.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="consensus.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Consensus</div></a>
+          <a class="nav-card" href="distributed-locks-and-leases.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Distributed locks and leases</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

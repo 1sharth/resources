@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Redis GEO for changing candidates — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="redis-geo-spatial-hot-path" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>12 Geo, matching and recs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~6 min read · 1352 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Redis GEO for changing candidates</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">geospatial</span><span class="tag-chip">redis</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Redis GEO maintains an in-memory index of named locations and finds members within a radius or box. It can serve a nearby lookup for active couriers, rental bikes or stores when the working set fits in memory and the spatial queries are simple.</p>
+<p>We will follow a location update and radius query, then test what happens when a member moves or becomes stale. Finally, we will place Redis in a recoverable design: it finds candidates, while durable records supply location state, eligibility and recovery.</p>
+<h2>The mutable member</h2>
+<p>The previous <a href="geospatial-grid-systems-h3-s2-geohash.html">grid comparison</a> assigned cells to fixed points. Here the same six authored points enter a running Redis instance. <code>GEOADD</code> stores each identifier with longitude and latitude, and another addition of the same identifier updates its position rather than creating a second member.</p>
+<p>The command&#x27;s coordinate order is longitude first, latitude second. Redis documents longitude limits from minus 180 to 180 degrees and latitude limits from minus 85.05112878 to 85.05112878. Locations close to the poles fall outside this range. Our six points are well inside it.</p>
+<p>A GEO index uses a Redis sorted set internally. A member has one stored score representing its encoded location, not an arbitrary history of observations. Keep the original point and observation metadata elsewhere if the application needs their full meaning or needs to rebuild the index.</p>
+<p>By default, <code>GEOADD</code> returns the number of newly added members. Moving an existing p5 returns zero even though its position changes. The optional <code>CH</code> mode changes what the return count reports. Confusing a zero new-member count with “the update failed” would make a successful location replacement look like an error.</p>
+<h2>The radius operation</h2>
+<p><code>GEOSEARCH</code> accepts a query position through <code>FROMLONLAT</code>. This fixture uses <code>BYRADIUS 300 m</code>, explicitly selecting metres, followed by <code>ASC</code> and <code>WITHDIST</code>. Ascending order refers to Redis&#x27;s computed distances. The returned distance values use the same unit supplied with the query.</p>
+<p>We retrieve all Redis matches for this small radius, with no early count cutoff. If a later filter removes stale or disallowed members, cutting candidates to the desired result count first could prevent eligible replacements from being considered. A complete product must define that final ordering and eligibility separately.</p>
+<p>Redis&#x27;s distance calculation and encoded positions need not match the sphere used in our independent reference bit for bit. The script compares actual Redis results with GeographicLib using the earlier chosen radius of 6,378,137 metres and zero flattening. All four intended radius members are present in this fixture, but their returned distances differ.</p>
+<p>p6 was inserted at exactly the query coordinate. The reference distance is zero, while Redis returns 0.1751 metre in the captured run. <code>GEOPOS</code> shows the stored representative coordinate, making the encoding difference visible. That result is not evidence that the chosen point physically moved or that a sensor has a particular error.</p>
+<p>p1 and p2 have equal distance under our original model, yet Redis reports different values for them. An application requiring the original model and identifier tie rule must recompute those values from authoritative coordinates. It cannot adopt the Redis ordering and still claim the earlier exact tie agreement.</p>
+<p>The equal returned population here is a measured fixture result. It is not proof that querying Redis with the same numeric radius always covers another distance model&#x27;s boundary. Exact filtering removes false positives but cannot recover a member omitted by the candidate query. A stronger completeness promise requires an independently justified enclosing query or an exact source fallback.</p>
+<h2>The private replay</h2>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m23-redis.py" target="_blank" rel="noopener noreferrer">Redis program</a>, <a href="https://fanout.sh/course-assets/system-design/m23-geo.py" target="_blank" rel="noopener noreferrer">shared geometry program</a> and <a href="https://fanout.sh/course-assets/system-design/m23-requirements.txt" target="_blank" rel="noopener noreferrer">requirements</a> into one directory. Redis 8.4.0 must be installed with <code>redis-server</code> on the executable path; the program checks that version before running.</p>
+<p>The program starts its own process, Unix socket and temporary data directory. It exposes no TCP Redis listener, disables persistence for this disposable candidate experiment and cleans up its own process. It does not use an existing Redis database.</p>
+<p>The fixture gives each observation a logical timestamp. Current time is the chosen tick ten, and the eligibility rule is zero less than or equal to age and age less than five ticks. Observations from the future and observations aged exactly five ticks are ineligible. These values are controlled test inputs, not elapsed GPS measurements or production timing recommendations. p6 has observation tick five, placing it exactly on the stale boundary.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">uv venv --quiet --allow-existing --python 3.12.12 /tmp/fanout-m23-geo
+uv pip install --quiet --python /tmp/fanout-m23-geo/bin/python -r m23-requirements.txt
+/tmp/fanout-m23-geo/bin/python m23-redis.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">Redis=8.4.0; private Unix socket; GEOADD new members=6
+GEOSEARCH FROMLONLAT 0.0005 0.001 BYRADIUS 300 m ASC WITHDIST
+p6: Redis=0.1751 m; reference=0.0000 m
+p1: Redis=111.1545 m; reference=111.3195 m
+p2: Redis=111.4013 m; reference=111.3195 m
+p3: Redis=222.4351 m; reference=222.6390 m
+same radius population=true; Redis tie order is not the application tie policy
+GEOPOS p6 longitude/latitude=[&#x27;5.015730857849121e-4&#x27;, &#x27;9.99947497359216e-4&#x27;]
+GEOADD existing p5 moved to query: new members=0; members=6
+moved p5 in radius=true
+GEOPOS missing=[None]
+expired side key exists=0; p6 membership remains=true
+chosen freshness 0&lt;=age&lt;5 ticks; eligible=p1,p2,p3,p5
+ZREM stale p6=1; remove absent=0
+invalid Redis coordinates refused=3; final members=5</code></pre>
+</figure>
+<p>After the first search, the program moves p5 from its faraway fixture position to the query coordinate. Its identifier is unchanged and the total remains six members. A fresh search finds it inside the radius. Looking up an absent identifier returns a missing position instead of inventing coordinates at the origin.</p>
+<h2>Freshness outside the score</h2>
+<p>The script sets a timestamp key&#x27;s expiry time in the past. Redis immediately deletes that key, but p6 remains a member of the GEO sorted set. A member does not gain its own expiry just because a related key has one.</p>
+<p>The program&#x27;s timestamp map supplies the explicit freshness filter. It then issues <code>ZREM</code> to remove stale p6 from the candidate set. Removing an absent member returns zero. Filtering and cleanup have different purposes: filtering prevents use of a stale observation now, while cleanup reduces obsolete candidate work later.</p>
+<p>This small replay controls observation order directly. A real update path would also need a source version or another ordering rule so that a delayed older observation cannot replace a newer one. A timestamp key beside the GEO key does not make two independent writes atomic or provide that ordering agreement by itself.</p>
+<h2>Put a recoverable source behind Redis</h2>
+<p>Here is one proposed write path. Accept the location in durable storage together with an outbox record describing the change. A worker applies that change to Redis and records delivery progress. The outbox makes the source update and the intent to update Redis part of one database transaction; Redis can catch up after a worker failure.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 391.5 429.9" role="img" aria-label="A recoverable nearby index">
+  <defs>
+    <marker id="redisgeospat-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="redisgeospat-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M202.4 52.2 L202.4 62.2 L202.4 75.2 L202.4 87.2 L202.4 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#redisgeospat-m-1-solid)"/><path d="M172.4 141.9 L152.9 154.8 L127.6 171.6 L107.6 184.9 L98.2 191.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#redisgeospat-m-1-solid)"/><path d="M101.4 224.4 L124.5 237.6 L158.0 256.7 L184.1 271.6 L194.1 277.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#redisgeospat-m-1-solid)"/><path d="M223.4 226.2 L223.4 236.2 L223.4 249.2 L223.4 261.2 L223.4 272.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#redisgeospat-m-1-solid)"/><path d="M235.2 316.4 L241.6 327.5 L249.6 341.5 L256.9 354.2 L262.6 364.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#redisgeospat-m-1-solid)"/><path d="M230.4 142.0 L258.4 162.1 L297.4 190.0 L297.4 190.0 L297.4 190.0 L297.4 226.0 L297.4 226.0 L297.4 226.0 L286.4 317.0 L286.4 317.0 L286.4 317.0 L283.9 334.7 L281.4 352.4 L279.8 363.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#redisgeospat-m-1-solid)"/><rect x="144.0" y="16.0" width="116.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="202.4" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Location API</text><path d="M118.1 105.0 L118.1 137.0 A84.3 6.0 0 0 0 286.7 137.0 L286.7 105.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="202.4" cy="105.0" rx="84.3" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="202.4" y="128.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Location and outbox</text><rect x="16.0" y="190.0" width="116.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="74.4" y="212.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Index worker</text><path d="M176.1 279.0 L176.1 311.0 A47.3 6.0 0 0 0 270.7 311.0 L270.7 279.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="223.4" cy="279.0" rx="47.3" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="223.4" y="302.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Redis GEO</text><rect x="165.0" y="190.0" width="116.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="223.4" y="212.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Nearby query</text><rect x="177.3" y="364.0" width="198.2" height="50.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="276.4" y="385.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Validate current source</text><text x="276.4" y="400.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">records</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A recoverable nearby index</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Give accepted updates a per-object version. Retrying the same version should preserve the same state; receiving an older version must not overwrite a newer position. A source-side version does not enforce this inside Redis automatically. Apply the version comparison and the GEO/metadata update atomically, for example in a bounded Redis script with the relevant keys colocated.</p>
+<p>Queries must still account for index lag. Source validation can reject an obsolete candidate, but cannot discover one whose new position has not reached Redis yet. Define the allowed lag and monitor it. If the service promises a stronger answer, use a source query or another explicitly complete fallback when the index is behind.</p>
+<p>Cleanup needs the same care. A worker might read “p6 is stale,” then pause while a fresh ping updates p6. An unconditional later <code>ZREM</code> would erase the fresh membership. Recheck the observed version/freshness atomically with removal. The replay has no concurrent writer; its direct <code>ZREM</code> demonstrates the command, not a safe concurrent cleanup protocol.</p>
+<p>If Redis loses its data, rebuild from current durable locations and consume changes after the rebuild&#x27;s starting checkpoint. Keep serving a declared fallback, or wait until the new index catches up before switching reads. An empty rebuilt index must not look like evidence that nobody is nearby.</p>
+<h2>Size the active view</h2>
+<p>The memory budget includes more than coordinates: member identifiers, sorted-set structures, versions and freshness metadata also occupy space. Measure with representative active populations and leave room for growth and rebuilds. The six-point replay gives no capacity or throughput result.</p>
+<p>One crowded geography can also overload one GEO key. Partitioning by region spreads work, but a query near a region boundary must read every intersecting partition and deduplicate its candidates. If the region itself is split into shard keys, a complete query needs those shards too. Measure this read fan-out alongside update load.</p>
+<p>Use the basic GEO commands for mutable point lookup. Complex polygon predicates, large historical spatial joins and projection-specific calculations may fit a spatial database or geometry library better. Redis also has separate search capabilities; those are not what this GEO sorted-set example exercises.</p>
+<p>When a nearby action needs exclusive ownership, such as assigning one courier to one order, claim it in the authoritative assignment store. Removing a member from Redis does not make the assignment exclusive. The <a href="ride-matching-system-design.html">ride-matching design</a> follows that next decision, while the <a href="geospatial-nearby-search-case-study.html">nearby service</a> develops candidate recovery and fallback further.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="geospatial-grid-systems-h3-s2-geohash.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Grid systems: H3, S2, geohash</div></a>
+          <a class="nav-card" href="geofencing-point-in-polygon.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Geofencing: point in polygon</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

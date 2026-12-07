@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OOM, Worker, GPU &amp; Cache Failure Recovery — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="24-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>24 Observability, Reliability &amp; Security</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 887 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">24.06</span>
+          </div>
+          <h1>OOM, Worker, GPU &amp; Cache Failure Recovery</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A request stalls under memory pressure, and an operator restarts every replica. The restart removes useful capacity and cache state, yet the original workload can trigger the same problem again. Classify the failure before choosing the recovery action.</p><p class="ie-markdown-paragraph">Produce an incident table containing the failed boundary, affected request IDs, suspected resource, recovery action and verification result. The action should restore the original service contract or explicitly record a changed one. A process returning to Running is only an intermediate observation.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Different failure mechanisms</h2><p class="ie-markdown-paragraph">Logical KV allocation pressure can make an engine defer or preempt work. A device allocator OOM, worker exception, device-health fault and corrupted artifact need different evidence. The same user-visible timeout can arise from any of them.</p><p class="ie-markdown-paragraph">At the vLLM pin, the scheduler can respond to unavailable KV slots by freeing a selected request's cache, marking it preempted and returning it to the waiting queue. That path does not prove a CUDA allocator threw an exception. Inspect logs, counters and the source branch before naming the incident.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Observed boundary</th><th>Candidate diagnosis</th><th>Evidence before action</th></tr></thead><tbody><tr><td>KV allocation cannot admit work</td><td>Logical pool pressure</td><td>Occupancy, waiting and preemption</td></tr><tr><td>Device allocation raises OOM</td><td>Peak memory exceeds available allocation</td><td>Allocator error, configuration and simultaneous work</td></tr><tr><td>Worker exits unexpectedly</td><td>Process-level failure</td><td>Exit/error record and affected request set</td></tr><tr><td>Device reports health errors</td><td>Hardware/driver fault</td><td>Device-specific health evidence and supported runbook</td></tr><tr><td>Restart loads wrong assets</td><td>Release/provenance failure</td><td>Asset/config identity and functional validation</td></tr></tbody></table></div><p class="ie-markdown-paragraph">An OOM may require lower admitted demand or a different memory configuration, not repeated blind restart. A device fault may require isolation of the affected hardware. Do not present a CPU exception as evidence that a GPU reset procedure works.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Recovery eligibility</h2><p class="ie-markdown-paragraph">Re-establish release identity, loaded state and a meaningful functional check before routing new requests. The earlier readiness lessons own how to construct that check. Here the question is whether the replacement satisfies the same contract as the failed instance.</p><p class="ie-markdown-paragraph">This constructed state table shows why a new process is insufficient. Predict which row is eligible and whether old cache evidence survives replacement under the same public release name.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>recovery_gate.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># recovery_gate.py: constructed eligibility state, not an engine implementation</span>
+expected_release=<span class="ie-syntax-string">'r1'</span>
+cases=[(<span class="ie-syntax-string">'new_process'</span>,<span class="ie-syntax-string">'r1'</span>,<span class="ie-syntax-constant">False</span>,<span class="ie-syntax-constant">False</span>), (<span class="ie-syntax-string">'loaded'</span>,<span class="ie-syntax-string">'r1'</span>,<span class="ie-syntax-constant">True</span>,<span class="ie-syntax-constant">False</span>),
+       (<span class="ie-syntax-string">'validated'</span>,<span class="ie-syntax-string">'r1'</span>,<span class="ie-syntax-constant">True</span>,<span class="ie-syntax-constant">True</span>), (<span class="ie-syntax-string">'wrong_release'</span>,<span class="ie-syntax-string">'r2'</span>,<span class="ie-syntax-constant">True</span>,<span class="ie-syntax-constant">True</span>)]
+<span class="ie-syntax-keyword">for</span> name, release, loaded, functional <span class="ie-syntax-keyword">in</span> cases:
+    ready = release == expected_release <span class="ie-syntax-keyword">and</span> loaded <span class="ie-syntax-keyword">and</span> functional
+    print(name, <span class="ie-syntax-string">'eligible'</span>, ready)
+old_cache=(<span class="ie-syntax-string">'r1'</span>,<span class="ie-syntax-string">'instance-1'</span>,<span class="ie-syntax-string">'prefix-7'</span>)
+new_instance=(<span class="ie-syntax-string">'r1'</span>,<span class="ie-syntax-string">'instance-2'</span>,<span class="ie-syntax-string">'prefix-7'</span>)
+print(<span class="ie-syntax-string">'old_cache_evidence_reusable'</span>, old_cache == new_instance)</code></pre><pre class="ie-code-output">new_process eligible False
+loaded eligible False
+validated eligible True
+wrong_release eligible False
+old_cache_evidence_reusable False</pre></figure><p class="ie-markdown-paragraph">Only the validated row satisfies all three conditions. A wrong-release process can be responsive and still be an invalid destination. Record the new instance identity even when the public alias stays unchanged.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Request recovery</h2><p class="ie-markdown-paragraph">Mark each affected attempt as failed, cancelled, partial or unresolved. Do not convert a recovered service into retroactive success for those attempts. A new valid request establishes later availability while the earlier failures remain in the reliability population.</p><p class="ie-markdown-paragraph">A replacement may start with no useful prefix locality. Preserve that condition in post-recovery performance checks rather than comparing it with a cache-warm baseline. Routing history must be invalidated or revalidated for the new instance.</p><p class="ie-markdown-paragraph">In a multi-worker engine, one failed worker may invalidate the larger execution group. Follow the engine's failure propagation and restart contract instead of assuming an individual rank can be replaced transparently. This module inspects the boundary but performs no distributed-engine recovery.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Containment and return to service</h2><p class="ie-markdown-paragraph">Remove failed capacity from new-request eligibility, bound the affected queue and preserve diagnostic evidence. Use the smallest recovery scope supported by the system. Repeated automatic restarts need a cap and an escalation path so they do not become an endless traffic-amplifying loop.</p><p class="ie-markdown-paragraph">After startup validation, run a bounded same-contract probe and inspect complete output, latency and cleanup. Then observe the intended workload before declaring the service objective restored. A single successful probe is weaker evidence than recovery under load.</p><p class="ie-markdown-paragraph">Keep release, dependency and resource changes in the incident record. If a fix lowers output limits or changes the model, the post-recovery result belongs to a changed service contract. It should not be silently compared with the old objective.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: classify the recovery</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">The replacement has correct assets and reports healthy, but its functional output check fails. Which readiness row does it resemble?</li><li class="ie-markdown-paragraph">A restart stops the errors at low traffic, while the original burst immediately reproduces them. What hypothesis remains unresolved?</li><li class="ie-markdown-paragraph">A prefix-affinity router retains an old instance's history after replacement. What can go wrong even if the release digest matches?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">It resembles the loaded-but-not-validated row and remains ineligible for the original contract. Investigate the failing output check before admitting ordinary traffic. Liveness and correct filenames do not replace functional evidence.</p><p class="ie-markdown-paragraph">The original capacity or peak-resource failure may still exist. Reproduce the bounded workload and compare its resource demand with admission and execution limits. A quiet success does not establish burst recovery.</p><p class="ie-markdown-paragraph">The router can credit cache state that no longer exists, concentrating work on a cold replacement. Revalidate locality against the new instance and retain cache conditions in the recovery comparison. A matching release identifies software/assets, not resident request state.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="24-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Timeouts, Cancellation, Retries &amp; Priorities</div></a>
+          <a class="nav-card" href="24-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Chaos Testing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

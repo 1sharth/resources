@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Warm Capacity &amp; GPU Startup Time — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-05" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 889 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.05</span>
+          </div>
+          <h1>Warm Capacity &amp; GPU Startup Time</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A traffic burst ends before the new GPU replica becomes ready. The autoscaler eventually reaches its requested count, but every request affected by the burst has already experienced the shortage. The useful deadline is when capacity can serve, not when the controller asks for it.</p><p class="ie-markdown-paragraph">Build a startup timeline and estimate the demand exposed during that delay. Use the result to choose a warm reserve or declare that the service cannot promise immediate burst absorption. Keep startup variability and failure headroom visible.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Time until useful capacity</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-02.html" data-discover="true">the cold starts lesson</a> separated asset acquisition and loading; <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="22-03.html" data-discover="true">the readiness lesson</a> established functional readiness. Fleet startup also includes demand detection, placement and possibly node provisioning. A scheduled Pod or allocated actor can still be unable to serve.</p><p class="ie-markdown-paragraph">Measure the timeline from the decision-relevant boundary, such as the first excess arrival, through successful readiness. Record intervals for detection, scheduling, image/assets, device loading, compilation and routing propagation where observable. Overlapping intervals must not be blindly summed.</p><p class="ie-markdown-paragraph">The following example deliberately treats its listed startup stages as serial. It uses constructed request-equivalent rates, meaning each request represents the same service demand. Predict whether new capacity can help during a ten-second burst when startup takes fifteen seconds.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>reserve.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># reserve.py: constructed request-equivalent rates, serial startup stages</span>
+<span class="ie-syntax-keyword">from</span> math <span class="ie-syntax-keyword">import</span> ceil
+arrival, capacity, existing, delay, duration = <span class="ie-syntax-number">40</span>, <span class="ie-syntax-number">12</span>, <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">15</span>, <span class="ie-syntax-number">10</span>
+<span class="ie-syntax-keyword">for</span> warm <span class="ie-syntax-keyword">in</span> (existing, <span class="ie-syntax-number">4</span>):
+    backlog = max(<span class="ie-syntax-number">0</span>, arrival - warm * capacity) * min(delay, duration)
+    print(<span class="ie-syntax-string">'warm'</span>, warm, <span class="ie-syntax-string">'backlog_before_new_ready'</span>, backlog)
+print(<span class="ie-syntax-string">'survive_one_replica_loss'</span>, ceil(arrival / capacity) + <span class="ie-syntax-number">1</span>)
+print(<span class="ie-syntax-string">'serial_startup_seconds'</span>, sum([<span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">4</span>, <span class="ie-syntax-number">6</span>, <span class="ie-syntax-number">3</span>]))</code></pre><pre class="ie-code-output">warm 2 backlog_before_new_ready 160
+warm 4 backlog_before_new_ready 0
+survive_one_replica_loss 5
+serial_startup_seconds 15</pre></figure><p class="ie-markdown-paragraph">With two warm replicas, the shortfall is sixteen request equivalents per second for ten seconds. The resulting 160 units describe accumulated demand before extra capacity arrives under this fluid approximation. They do not predict an exact latency percentile in a batched engine.</p><p class="ie-markdown-paragraph">Four warm replicas provide forty-eight units per second against forty offered. If losing one replica is part of the objective, five are required under the same simplified capacity assumption. Both conclusions depend on that assumed per-replica operating point.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reserve and replacement</h2><p class="ie-markdown-paragraph">Warm reserve can mean additional fully ready model replicas or provisioned hardware that still needs model loading. Those reserves have different response times. Label the resource state so a spare node is not counted as an already warm engine.</p><p class="ie-markdown-paragraph">A cache-warm replica can also differ from a merely functionally ready replica. Following scale-out, common-prefix traffic may initially pay extra prefill. The reserve experiment should retain cache conditions as well as model readiness.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Reserve</th><th>Work still required before serving</th><th>Main uncertainty</th></tr></thead><tbody><tr><td>No node allocated</td><td>Provision, place, acquire, load, warm</td><td>Capacity availability and full startup</td></tr><tr><td>GPU node available</td><td>Place, acquire/load, warm</td><td>Asset state and device startup</td></tr><tr><td>Model ready</td><td>Route/admit under current contract</td><td>Actual spare service capacity</td></tr><tr><td>Popular prefixes resident</td><td>Admit with possible reusable prefill</td><td>Compatibility, eviction and queueing</td></tr></tbody></table></div></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Variability and correlated startup</h2><p class="ie-markdown-paragraph">A mean startup time can understate burst exposure. Compare distributions across warm-file and cold-file conditions, and across the number of replicas started together. Concurrent image or model downloads can contend for the same bottleneck.</p><p class="ie-markdown-paragraph">Choose the reserve against the service's tolerated risk, then validate with workload replays. A selected startup percentile is a planning input, not proof that all future starts fit it. Node scarcity can produce a delay far beyond the measured loading time.</p><p class="ie-markdown-paragraph">Proactive scaling is useful when an arrival increase is known early enough. Retain the forecast time and error as inputs so the result does not quietly use future knowledge. Unexpected bursts still need bounded admission and a clear degraded-service policy.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Scale-down cost</h2><p class="ie-markdown-paragraph">Removing idle replicas reduces allocated time but also discards their readiness and locality. If traffic oscillates faster than the replacement delay, repeated scale-down can create recurring cold starts. Compare a longer low-demand hold with the same trace and allocation accounting.</p><p class="ie-markdown-paragraph">Drain old requests before treating a replica as removed. Include draining and starting time in the resource budget. Otherwise a controller can appear inexpensive simply because its accounting omits transitional instances.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: plan for a different burst</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">The burst lasts thirty seconds and two extra replicas become ready after fifteen. Using the constructed rates, how much backlog exists at readiness, and can four replicas clear it before the burst ends?</li><li class="ie-markdown-paragraph">An idle GPU node needs twelve seconds to load and warm the model. Can it replace a ready-replica reserve for a one-second response objective?</li><li class="ie-markdown-paragraph">A reserve policy works only when the trace announces the burst twenty seconds early. How should the result be labeled?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Backlog reaches 240 request equivalents at fifteen seconds. Four replicas then have eight units per second of spare capacity, so clearing it takes thirty more seconds if forty per second continues. It remains positive when this thirty-second burst ends; the subsequent arrival rate determines later recovery.</p><p class="ie-markdown-paragraph">Its twelve-second startup exceeds the one-second budget before queueing or generation is considered. It may reduce provisioning exposure, but it is a different reserve state. The current objective needs already usable capacity or an explicitly different admission promise.</p><p class="ie-markdown-paragraph">Label it a forecast-assisted policy with twenty seconds of notice. Replay missed and late forecasts before judging robustness. Comparing it with a purely reactive policy should disclose that additional information.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="23-04.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Autoscale From Requests, Tokens &amp; Queue Pressure</div></a>
+          <a class="nav-card" href="23-06.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Ray Serve LLM</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raw events vs derived analytics — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="raw-events-vs-derived-analytics" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>10 Analytics and sketches</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~5 min read · 996 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            
+          </div>
+          <h1>Raw events vs derived analytics</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">analytics</span><span class="tag-chip">recovery</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A dashboard says an ad received four impressions. Tomorrow, a fraud rule excludes two of them. If we saved only the number four, we cannot identify those contributions or calculate the corrected result.</p>
+<p>Raw events retain individual observations. Projections turn them into useful answers: counters, distinct-user estimates, rankings and alerts. We&#x27;ll follow that separation through three questions:</p>
+<ul><li>What must an event preserve for later analysis?</li><li>How does a report recover without counting a replay twice?</li><li>How can we replace a report while readers keep using it?</li></ul>
+<h2>Keep enough to answer another question</h2>
+<p>An impression event might carry this information. This is a proposed event envelope; the smaller executable example later stores only an event ID and item.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>json · impression event</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="impression event" tabindex="0"><code class="language-json">{
+  &quot;event_id&quot;: &quot;imp-72&quot;,
+  &quot;schema_version&quot;: 1,
+  &quot;kind&quot;: &quot;impression&quot;,
+  &quot;account_id&quot;: &quot;account-8&quot;,
+  &quot;ad_id&quot;: &quot;ad-19&quot;,
+  &quot;display_id&quot;: &quot;display-11&quot;,
+  &quot;occurred_at&quot;: &quot;2026-09-17T09:42:00Z&quot;,
+  &quot;qualification_rule&quot;: &quot;visible-half-for-two-seconds-v1&quot;
+}</code></pre>
+</figure>
+<p>The stable event ID recognizes a retry. The display and ad IDs identify the exposure. The timestamp places it in a reporting window; the schema and qualification versions explain how to interpret it.</p>
+<p>Raw does not mean infallible. This event records what the collector accepted, not independent proof that a person saw an ad. It also cannot answer a later question about device type if we never retained that information.</p>
+<p>Retained events let us inspect suspicious traffic, explain a charge and build new metrics. A derived view serves the frequent query cheaply. An exact daily counter and an approximate daily distinct-account count can both come from the same events; neither replaces the evidence behind them.</p>
+<div class="table-wrap"><table><thead><tr><th>Need</th><th>Useful retained data</th></tr></thead><tbody><tr><td>Fast dashboard, ranking or alert</td><td>A projection with its metric definition and processed boundary</td></tr><tr><td>Changed fraud rule or disputed contribution</td><td>Relevant events and the context needed to interpret them</td></tr><tr><td>New metric</td><td>Events containing its required fields, plus compatible schema readers</td></tr><tr><td>Account deletion</td><td>A way to find affected records and rebuild or remove affected projections</td></tr></tbody></table></div>
+<p>That last row is work the system must implement. Storing raw events does not automatically make deletion possible, and an HLL cannot subtract an account. Collect only needed fields, define retention periods and access, and make rebuilds respect completed deletions.</p>
+<h2>Accept once, derive separately</h2>
+<p>The local example uses one SQLite file for source events and another for projections. A source append assigns a position and commits the body. The same ID and body returns the original position; reusing an ID with a different body is refused.</p>
+<p>A report builder reads those records later. Source acceptance therefore does not mean the dashboard is current. A counter may be exact for positions one through three while position four still waits to be processed.</p>
+<p>The projection file holds named generations: independently built versions of a report. Each contains per-item counts, contribution receipts and its last processed position. An active-generation pointer selects the version readers use.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 390.3 256.0" role="img" aria-label="Source events and report generations">
+  <defs>
+    <marker id="raweventsvsd-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="raweventsvsd-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M113.2 60.4 L114.0 71.0 L115.1 83.9 L116.0 95.4 L117.0 106.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#raweventsvsd-m-1-solid)"/><path d="M134.8 142.5 L145.8 153.8 L160.8 168.9 L174.2 182.4 L182.2 190.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#raweventsvsd-m-1-solid)"/><path d="M300.6 56.2 L300.1 67.4 L299.4 82.3 L298.8 95.3 L298.2 106.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#raweventsvsd-m-1-solid)"/><path d="M279.7 143.0 L267.8 154.3 L251.8 169.6 L237.7 183.1 L229.7 190.7" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#raweventsvsd-m-1-solid)"/><path d="M16.0 22.0 L16.0 54.0 A95.4 6.0 0 0 0 206.8 54.0 L206.8 22.0 Z" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><ellipse cx="111.4" cy="22.0" rx="95.4" ry="6.0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="111.4" y="45.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Accepted source events</text><rect x="52.6" y="107.0" width="131.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="118.4" y="129.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Report builder</text><rect x="121.1" y="190.0" width="168.6" height="50.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="205.4" y="211.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Generation: counts,</text><text x="205.4" y="226.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">receipts, position</text><rect x="239.3" y="20.0" width="124.2" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="301.4" y="42.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Report reader</text><rect x="220.5" y="107.0" width="153.8" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="297.4" y="129.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Active generation</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Source events and report generations</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Both files are on one machine. Their separate transactions demonstrate independent acceptance and report progress, not protection against losing that machine. A larger design could feed builders from a durable log and retain longer history in an archive or warehouse.</p>
+<h2>Commit the answer and its progress together</h2>
+<p>Suppose a builder increments the total, then crashes before saving its position. Restart reads the same event and increments again. Saving the position first has the opposite failure: restart skips an event whose count never committed.</p>
+<p>The example writes the receipt, count and processed position in one projection transaction. Either all commit or all roll back. A repeated batch finds matching receipts and adds nothing.</p>
+<p>New records must continue the saved prefix without a gap. A changed contribution is refused. This relies on source positions and bodies being immutable; the receipt is not a substitute for an authentic source log.</p>
+<p>When an external service owns the effect, the projection&#x27;s transaction cannot cover it. That receiver needs an idempotent operation or durable contribution receipt, as in <a href="event-bus-for-product-events.html">the product-event design</a>. A saved consumer position alone does not prevent duplicate external effects.</p>
+<h2>Build the replacement beside the current report</h2>
+<p>Rebuilding the active counts in place exposes partial results. Instead, keep g1 available while building g2:</p>
+<ol><li>Select a source boundary and replay every required record through it.</li><li>Apply a continuous retained tail to a later boundary.</li><li>Check g2 against source truth for that same boundary and metric definition.</li><li>Switch the active pointer to g2.</li></ol>
+<p>The example first builds g2 through position three. It then appends e4, processes that tail and verifies the four-event count before publishing. These steps run sequentially; a live migration also needs coordination between continuing writers and the switch.</p>
+<p>Retaining g1 allows inspection or rollback to its earlier result. It does not make g1 current. For a private report that can go offline, an in-place rebuild may be simpler and use less temporary storage.</p>
+<h2>Run the recovery example</h2>
+<p>Save <a href="https://fanout.sh/course-assets/system-design/m19-analytics.py" target="_blank" rel="noopener noreferrer">the analytics replay</a> as <code>m19-analytics.py</code>. It uses private temporary SQLite files and the Python standard library. It deliberately interrupts a projection transaction, reopens the connection and retries.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m19-analytics.py rebuild</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">source accepted=3 duplicate=true
+changed event: refused
+delayed projection: through=0 total=0
+interrupted/reopened: through=0 total=0
+replayed batch: through=2 total=2
+published g2: boundary=4 exact_truth=4 total=4
+resnapshot needed: history expired
+resnapshot needed: gap</code></pre>
+</figure>
+<p>After interruption, both position and total remain zero. Applying the first two records twice still gives a total of two. The published g2 has processed all four events; g1 remains at its earlier boundary.</p>
+<p>The final probes remove required history. First the retained floor moves to three, making a replay from one impossible. Then position three disappears inside the advertised retained interval. Both reads refuse to pretend the remaining records are a complete source.</p>
+<h2>A rebuild has a retention boundary</h2>
+<p>A verified snapshot plus a continuous retained tail may be sufficient for repair. A counter plus an unexplained missing interval is not. Here, reading the floor, end and records in one SQLite read transaction gives a consistent view of retained coverage.</p>
+<p>The example stops appending after trimming. Its source recognizes duplicate IDs through the raw rows, so removing rows also removes that retry evidence. A longer retry promise needs separate retained receipts or an explicit boundary beyond which old operations are refused.</p>
+<p>Keep schemas readable and record the projection&#x27;s rule version as well as its progress. Replaying the same events under a changed fraud rule should produce a new report version, not silently change what an old result meant.</p>
+<p>If a metric affects money or access, retain sufficient evidence to explain it for the required period. An approximate dashboard can sit beside that evidence. It should not silently become the accounting record.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="bucketed-time-window-aggregation.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Bucketed time-window aggregation</div></a>
+          <a class="nav-card" href="count-min-sketch.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Count-min sketch</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

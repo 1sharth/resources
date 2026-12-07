@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen 3 From Scratch — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="llm-from-scratch-qwen-3" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>LLMs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 08</span>
+            <span class="meta-pill">~4 min read · 777 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Qwen 3 From Scratch</h1>
+        </header>
+
+        <div class="prose">
+          <p>Attention gives each token several ways to read the preceding tokens. Each attention head makes a query, compares it with saved keys, and uses the resulting weights to mix saved values.</p>
+<p>Do all those heads need their own keys and values? The original dense Qwen3 models let several query heads share a key/value head. This is <strong>grouped-query attention</strong>, or GQA. The queries remain different, so sharing the stored information does not force the heads to produce identical answers.</p>
+<p>We will build the small attention calculation and inspect exactly what is shared. This lesson concerns the original dense Qwen3 architecture, with Qwen3-8B as the configuration reference; the Qwen family also contains other architectures.</p>
+<h2>Four queries, two sets of records</h2>
+<p>Use four query heads but only two key/value heads:</p>
+<div class="table-wrap"><table><thead><tr><th>Query heads</th><th>Read keys and values from</th></tr></thead><tbody><tr><td>0 and 1</td><td>KV head 0</td></tr><tr><td>2 and 3</td><td>KV head 1</td></tr></tbody></table></div>
+<p>For three stored tokens with two numbers per head, keys occupy 2 × 3 × 2 = 12 numbers. Values occupy another 12. Four independent KV heads would need 48 numbers in total instead of 24.</p>
+<p>That is a cache comparison, not the memory of the entire model. We still store model weights, make four queries and compute four attention outputs.</p>
+<h2>Normalize, then add position information</h2>
+<p>Qwen3 projects the token representations into queries, keys and values. After splitting them into heads, it normalizes each query and key over its feature dimension using <strong>RMSNorm</strong>:</p>
+<aside class="callout"><div class="callout-title">Equation</div><pre style="margin:0;font:13.5px/1.6 var(--font-mono);white-space:pre-wrap">\operatorname{RMSNorm}(x)=
+\frac{x}{\sqrt{\operatorname{mean}(x^2)+\epsilon}}
+\odot\gamma</pre></aside>
+<p>The small epsilon keeps the denominator away from zero. Gamma is a learned scale for each feature; the same scale vector is shared across heads within the query norm, and a separate one belongs to the key norm. RMSNorm rescales values without subtracting their mean.</p>
+<p>For [3, 4] and [6, 8], the normalized vectors are almost the same when gamma is all ones. Their directions match, and normalization removes nearly all of the difference in magnitude. Different directions still produce different attention scores.</p>
+<p>Next, <strong>rotary position embeddings</strong>, or RoPE, rotate pairs of query/key features according to token position. Values receive neither this Q/K normalization nor this rotation. The order matters: projection → head reshape → Q/K normalization → Q/K rotation → attention.</p>
+<h2>Run the shared-head calculation</h2>
+<p>This program starts with already projected head vectors. It uses one two-dimensional rotation frequency to keep RoPE visible; a full model has many feature pairs and a configured frequency schedule. The input shape is <code>[batch, heads, tokens, features]</code>. Our norm uses unit scale values, so its gamma multiplication is omitted.</p>
+<p>A causal mask lets each position read itself and earlier positions. Softmax turns its scores over those permitted sources into weights that sum to 1. The lower-triangular <code>allowed</code> matrix enforces that rule.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="python snippet" tabindex="0"><code class="language-python">import math
+import torch
+import torch.nn.functional as F
+
+torch.manual_seed(3)
+q = torch.randn(1, 4, 3, 2)
+k = torch.randn(1, 2, 3, 2)
+v = torch.randn(1, 2, 3, 2)
+
+def rmsnorm(x):
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+
+def rotate(x):
+    angles = torch.arange(3, dtype=x.dtype) * 0.5
+    c, s = angles.cos(), angles.sin()
+    a, b = x[..., 0], x[..., 1]
+    return torch.stack((a * c - b * s, a * s + b * c), dim=-1)
+
+q, k = rotate(rmsnorm(q)), rotate(rmsnorm(k))
+expanded_k = k.repeat_interleave(2, dim=1)
+expanded_v = v.repeat_interleave(2, dim=1)
+scores = q @ expanded_k.transpose(-1, -2) / math.sqrt(2)
+allowed = torch.ones(3, 3, dtype=torch.bool).tril()
+weights = scores.masked_fill(~allowed, -torch.inf).softmax(-1)
+manual = weights @ expanded_v
+reference = F.scaled_dot_product_attention(
+    q, expanded_k, expanded_v, is_causal=True, dropout_p=0.0
+)
+print(&quot;output shape:&quot;, tuple(manual.shape))
+print(&quot;same attention:&quot;, torch.allclose(manual, reference, atol=1e-6))
+print(&quot;cache numbers:&quot;, k.numel() + v.numel())
+print(&quot;expanded numbers:&quot;, expanded_k.numel() + expanded_v.numel())
+print(&quot;first token, head 0:&quot;, manual[0, 0, 0].tolist())
+print(&quot;first token, head 1:&quot;, manual[0, 1, 0].tolist())</code></pre>
+</figure>
+<p>The output has shape <code>(1, 4, 3, 2)</code>, the comparison prints <code>True</code>, and the cache counts are 24 versus 48. We explicitly repeat K/V to make the sharing easy to inspect. An optimized implementation can avoid materializing these repeated tensors; the cache itself needs only the unexpanded heads.</p>
+<p>The first token&#x27;s outputs for heads 0 and 1 are identical. Does that contradict the claim that shared K/V heads can produce different outputs?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">No. The causal mask lets the first token read only itself, so its sole attention weight is 1 for every query. Heads 0 and 1 therefore return the same value vector. Inspect token index 2 instead: it can read three positions, and the different queries can form different mixtures of those same values.</p></details>
+<h2>Match the small model to the source</h2>
+<p>The real <a href="https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json" target="_blank" rel="noopener noreferrer">Qwen3-8B configuration</a> specifies 32 query heads, eight KV heads and a head dimension of 128. Four query heads share each KV head. At the same sequence length and dtype, that saves three quarters of the KV-cache elements relative to 32 independent KV heads. It does not imply a fourfold reduction in total memory or latency.</p>
+<p><strong>Read with a target:</strong> open <a href="https://github.com/huggingface/transformers/blob/2cba19507be799b7bef247ca6c1c4708bf881b5b/src/transformers/models/qwen3/modeling_qwen3.py" target="_blank" rel="noopener noreferrer"> PH0 </a>. Find <code>q_norm</code>, <code>k_norm</code>, rotary application and cache insertion in order. Then find <code>repeat_kv</code> in the eager attention function. Explain why the smaller K/V representation is cached before its use is expanded.</p>
+<p>The <a href="https://arxiv.org/html/2505.09388v1#S2" target="_blank" rel="noopener noreferrer">Qwen3 report, §2</a> places attention inside the complete decoder. Dense models use a SwiGLU feed-forward network; the original MoE variants instead select eight of 128 routed experts and have no shared expert. Thinking modes and strong answers also depend on training and prompting. Matching the attention code alone does not recreate those behaviors.</p>
+<h2>Key notes</h2>
+<ul><li>Original dense Qwen3 uses grouped-query attention: several query heads share a KV head.</li><li>Q/K RMSNorm acts over head features before RoPE. Values receive neither operation.</li><li>Cache K/V at their smaller head count; queries still produce separate attention mixtures.</li><li>Qwen3-8B has 32 query heads, eight KV heads and head dimension 128. The fourfold comparison concerns KV-cache elements, not total memory.</li><li>A causal first token has only one visible value; later tokens can form different mixtures of shared values.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="llm-from-scratch-deepseek-v3.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">DeepSeek V3 From Scratch</div></a>
+          <a class="nav-card" href="llm-from-scratch-self-study-llm.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Self-Study LLM</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

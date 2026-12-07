@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linux, SSH &amp; Remote GPU Machines — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="00-07" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>00 Inference Engineering Prerequisites</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 1 · Foundations &amp; setup</span>
+            <span class="meta-pill">~4 min read · 873 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">00.07</span>
+          </div>
+          <h1>Linux, SSH &amp; Remote GPU Machines</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The machine this course's model needs is probably not the one you are reading this on. Serious GPUs live in data centers, are rented by the hour, and run Linux; the working setup of this field is a laptop driving a remote Linux box over SSH. This lesson gets you onto such a box and comfortable enough on it that the next two lessons can make its GPU usable and verified.</p><p class="ie-markdown-paragraph">This is ordinary system administration, the same short list practitioners run daily: keys, sessions, transfers, readings. Each one below is the form the course will assume from the next module onward.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Renting a machine</h2><p class="ie-markdown-paragraph">GPU boxes are rented from cloud providers by the hour and stopped when idle: you pay for hours, not months. Three criteria matter when picking an instance: the GPU class (the H100 canon of this course sits near the expensive end of the menu; far smaller cards run the early modules), the disk size (weights are tens of gigabytes each by the table from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-01.html" data-discover="true">memory and throughput arithmetic</a>, and caches accumulate), and per-hour billing you can stop.</p><p class="ie-markdown-paragraph">Providers in this class include <a class="ie-link" href="https://lambda.ai" target="_blank" rel="noreferrer">Lambda</a>, <a class="ie-link" href="https://www.runpod.io" target="_blank" rel="noreferrer">RunPod</a>, and <a class="ie-link" href="https://vast.ai" target="_blank" rel="noreferrer">Vast.ai</a>; the interface is the same everywhere: pick an instance, receive an IP address and a user (sometimes with a port number, which a <code class="ie-inline-code">Port</code> line in the config below captures), connect with SSH. Resist the instinct to over-rent. Everything up to this point of the course needs no GPU at all, and <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">running your first LLM</a> needs one modest GPU for a few hours (24 GB of VRAM covers it), not a cluster. Renting small and stopping instances when done is the habit that keeps this field's utility bill survivable, at learning scale as at fleet scale.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Keys and the SSH config</h2><p class="ie-markdown-paragraph">SSH authenticates with a keypair: a private file that never leaves your laptop and a public line you hand to the remote machine.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>keys.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">ssh-keygen -t ed25519 -C "you@laptop"
+ssh-copy-id -i ~/.ssh/id_ed25519.pub user@203.0.113.7
+ssh user@203.0.113.7</code></pre></figure><p class="ie-markdown-paragraph">Cloud dashboards usually take the public key at instance creation instead of <code class="ie-inline-code">ssh-copy-id</code>; either way the private key stays home, and SSH itself enforces its permissions (if ssh refuses a key with a permissions warning, <code class="ie-inline-code">chmod 600</code> on the private key file fixes it). The <code class="ie-inline-code">~/.ssh/config</code> file then turns the address into a name:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>~/.ssh/config</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="text">Host gpubox
+    HostName 203.0.113.7
+    User user
+    IdentityFile ~/.ssh/id_ed25519</code></pre></figure><p class="ie-markdown-paragraph">From here on, <code class="ie-inline-code">ssh gpubox</code> connects, and everything below (scp, rsync, port forwarding) understands the same alias.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Sessions that survive</h2><p class="ie-markdown-paragraph">An SSH connection dies when your laptop sleeps, and by default everything it was running dies with it. A model download or a long job must not depend on your connection, so remote work runs inside tmux, a terminal that lives on the server:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>sessions.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">tmux new -s work      # start a session named work
+# ... run things; then detach with Ctrl-b d ...
+tmux attach -t work   # later, from any connection: everything still running</code></pre></figure><p class="ie-markdown-paragraph">Start tmux first and work inside it always; for a single command that must outlive the session, <code class="ie-inline-code">nohup command &amp;</code> is the one-line alternative.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Moving bytes</h2><p class="ie-markdown-paragraph">Files move over the same SSH channel. <code class="ie-inline-code">scp</code> copies; <code class="ie-inline-code">rsync</code> copies resumably, which matters at these file sizes:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>transfer.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">rsync -avP prompts/ gpubox:experiments/prompts/</code></pre></figure><p class="ie-markdown-paragraph">Run the napkin before any large transfer. The course's 16 GB weights file at a real-world 50 MB/s is 320 seconds, about five minutes; even a full 1 Gbps line needs about two (network lines are quoted in bits: 1 Gbps is 125 MB/s). That is why model weights are almost never pushed from a laptop: the box downloads them straight from the hub itself, which is the first thing the next module does, and your uploads stay small (code, configs, prompts).</p><p class="ie-markdown-paragraph">Disk is the constraint transfers run into. <code class="ie-inline-code">df -h</code> shows what the box has left; <code class="ie-inline-code">du -sh ~/.cache/huggingface</code> shows what downloads have accumulated, because that cache directory is where models land and it grows until you prune it.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Port forwarding</h2><p class="ie-markdown-paragraph"><a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">Running your first LLM</a> will run a model server on the box, listening on a port there, while your browser and scripts live on the laptop. The box's ports are not open to the internet, and you do not want them to be. One SSH flag closes that gap:</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>forward.sh</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="bash">ssh -L 8000:localhost:8000 gpubox</code></pre></figure><p class="ie-markdown-paragraph">While that connection is open, <code class="ie-inline-code">localhost:8000</code> on your laptop is port 8000 on the box, and the server the next module starts there will answer your local browser and scripts through exactly this line.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Reading the machine</h2><p class="ie-markdown-paragraph">Two readings cover the rest of daily needs: <code class="ie-inline-code">htop</code> for CPU and memory (and for confirming a process is actually running), and <code class="ie-inline-code">echo $PATH</code> when a tool cannot be found; installs on a fresh box often land outside the default search path. The GPU has its own reading, <code class="ie-inline-code">nvidia-smi</code>, and it deserves more than a glance: reading it correctly is where the <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="00-08.html" data-discover="true">next lesson</a> begins.</p><p class="ie-markdown-paragraph">The box now answers to a name, survives disconnects, moves files, and forwards ports. What it cannot do yet is prove that PyTorch can see its GPU: that is a four-layer software stack with its own failure modes, and it is the last prerequisite before the lab.</p></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="00-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Transformer Architecture Refresher</div></a>
+          <a class="nav-card" href="00-08.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">CUDA, Drivers, PyTorch &amp; GPU Compatibility</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

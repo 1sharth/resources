@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Custom binary file format — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="custom-binary-file-format" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 786 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Custom binary file format</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">storage-engines</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A file format is an agreement between a writer and a reader about what each byte means. For the dictionary, that agreement must let a reader find the index, locate a definition and reject bytes it cannot interpret safely.</p>
+<p>We&#x27;ll separate the file&#x27;s sections from individual record boundaries, inspect a small executable format, then see how compression and future versions affect those boundaries.</p>
+<h2>One artifact with discoverable sections</h2>
+<p>The <a href="file-backed-dictionary-storage-engine.html">dictionary design</a> builds an index and data file together. We can package them into one artifact:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">fixed header | index section | data section</code></pre>
+</figure>
+<p>A proposed header identifies the format and describes the sections. Its fields might include:</p>
+<div class="table-wrap"><table><thead><tr><th>Field group</th><th>Purpose</th></tr></thead><tbody><tr><td>Magic bytes and format version</td><td>Recognize the file and choose a supported parser</td></tr><tr><td>Flags</td><td>Declare features such as a compression codec</td></tr><tr><td>Index offset and length</td><td>Locate the index to load</td></tr><tr><td>Data offset and length</td><td>Bound value locations</td></tr><tr><td>Key count and creation time</td><td>Describe this build; time alone does not identify its contents</td></tr><tr><td>Header checksum</td><td>Detect covered header damage</td></tr></tbody></table></div>
+<p>Fix the widths and byte order in the specification. Validate offsets and lengths against the actual file size before reading sections. Unknown required features must cause rejection; a length alone cannot make an unfamiliar interpretation safe.</p>
+<p>The reader first opens the header, loads the index, and then reads selected values from the data section. An index entry must say whether its offset is absolute or relative to that section. For a relative offset, the file position is <code>data_offset + value_offset</code>.</p>
+<p>A header is not the only option. LevelDB tables keep a fixed-size footer that locates the index and metadata. Either arrangement gives readers a known place to start. Our small exercise below is simpler: it stores a file prefix followed by records, with no embedded index section.</p>
+<h2>Frame a record explicitly</h2>
+<p>Text can describe boundaries too. JSON escapes characters that would otherwise interfere with parsing. A home-made delimiter format needs equally clear escaping rules. Binary fields are useful here because their widths and encoded lengths make record positions explicit; binary is not automatically smaller or faster for every dataset.</p>
+<p>The exercise starts with four bytes: ASCII <code>F12</code> followed by version byte 1. Each record then stores:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">sequence (4 bytes) | operation (1) | key length (2) | value length (2)
+key bytes | value bytes</code></pre>
+</figure>
+<p>Python&#x27;s <code>struct.Struct(&#x27;&gt;IBHH&#x27;)</code> selects unsigned integer fields in big-endian order, with no alignment padding. Their header is nine bytes. Operation 1 is a put; 0 is a delete with no value bytes. This keeps an empty-string put distinct from a deletion.</p>
+<p>Lengths count UTF-8 bytes. The key é takes two bytes and tea takes three, so the record needs <code>9 + 2 + 3 = 14</code> bytes. Add the four-byte file prefix and the whole file is 18 bytes.</p>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Inclusive range and width</th></tr></thead><tbody><tr><td>File prefix</td><td>0–3: 4 bytes</td></tr><tr><td>Sequence</td><td>4–7: 4 bytes</td></tr><tr><td>Operation</td><td>8: 1 byte</td></tr><tr><td>Key length</td><td>9–10: 2 bytes</td></tr><tr><td>Value length</td><td>11–12: 2 bytes</td></tr><tr><td>Key é</td><td>13–14: 2 bytes</td></tr><tr><td>Value tea</td><td>15–17: 3 bytes</td></tr></tbody></table></div>
+<p>These offsets start at zero; a following record would start at 18. Fixed-width records permit multiplication to find a position. Variable records instead need measured lengths or an index.</p>
+<h2>Read the actual bytes</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m12-storage-engine.py" target="_blank" rel="noopener noreferrer">storage-engine replay</a> writes this record, reopens it and prints its hexadecimal bytes. Each pair of hex digits represents one byte. It then tries four damaged copies:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m12-storage-engine.py format</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">hex: 46313201000000010100020003c3a9746561
+file header bytes: 4; record header bytes: 9
+key UTF-8 bytes: 2 ; value bytes: 3 ; file bytes: 18
+decoded: {&quot;key&quot;:&quot;é&quot;,&quot;offset&quot;:4,&quot;record_bytes&quot;:14,&quot;seq&quot;:1,&quot;value&quot;:&quot;tea&quot;}
+short_header -&gt; incomplete header at 4
+short_value -&gt; incomplete payload at 4
+invalid_length -&gt; invalid header at 4
+unknown_version -&gt; unsupported file header</code></pre>
+</figure>
+<p>The decoder rejects unsupported versions, incomplete headers or payloads, invalid operations, invalid UTF-8 and lengths outside the chosen API limits. Two-byte length fields can represent more than our 64-byte key and 256-byte value limits; representability does not override those limits. The local operation sequence must be nonzero.</p>
+<p>The parser returns the measured start and record length for an index builder. Recomputing them from character counts would break the agreement for keys such as é. It reports an incomplete tail; <a href="log-structured-storage.html">log recovery</a> decides whether that tail can safely be discarded.</p>
+<p>Structural checks cannot detect every wrong value. A changed byte can leave the length and UTF-8 valid. <a href="end-to-end-checksums.html">Checksums</a> address covered byte changes; they do not replace version selection or repair lost data.</p>
+<h2>Compression changes the address space</h2>
+<p>An offset into uncompressed text is not generally an offset into its compressed representation. Choose the unit you can decode independently:</p>
+<div class="table-wrap"><table><thead><tr><th>Compression unit</th><th>Access consequence</th></tr></thead><tbody><tr><td>Whole file</td><td>A single stream may require decoding earlier data to reach one value</td></tr><tr><td>Section</td><td>Convenient when loading the entire index section</td></tr><tr><td>Independent block</td><td>Fetch and decode the block containing the requested record</td></tr><tr><td>Record</td><td>Decode one value, with per-record overhead and less shared context</td></tr></tbody></table></div>
+<p>No row guarantees the best compression ratio. With blocks, the index needs compressed block locations plus a way to find the record after decompression. Bound decoded sizes too. The replay stays uncompressed so its offsets remain inspectable.</p>
+<p>Finally, version the meaning of the bytes as well as their shape. A future parser may skip explicitly optional, length-delimited metadata, but must understand features that change how values are decoded. This exercise rejects every unknown format version. Test compatibility with old files before changing that rule.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="file-backed-dictionary-storage-engine.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">A file-backed dictionary</div></a>
+          <a class="nav-card" href="byte-range-indexed-object-storage.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Byte-range indexed object storage</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

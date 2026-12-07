@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Building ML App with FastAPI — AI Research</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="ai-research" data-slug="mlops-fastapi-ml-app" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="AI Research modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">AI Research</a>
+          <span>/</span>
+          <span>MLOps</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Module 11</span>
+            <span class="meta-pill">~3 min read · 676 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Building ML App with FastAPI</h1>
+        </header>
+
+        <div class="prose">
+          <p>A Python model accepts a number and returns a prediction. A web application must also decide which requests are valid, when to load the model, and what to return when input is missing.</p>
+<p>FastAPI helps define that request boundary. We will serve a tiny fitted delivery-time model, send it a valid request, then inspect rejected requests. Training happens in a separate script; the request handler only predicts.</p>
+<h2>Prepare one saved model</h2>
+<p>Use a fresh directory and a Python environment with <code>fastapi</code>, <code>uvicorn</code>, <code>scikit-learn</code>, <code>joblib</code> and <code>httpx2</code>. This example was checked with FastAPI 0.141.1, scikit-learn 1.9.1 and httpx2 2.13.0. The last package supports the current test client.</p>
+<p>Save this as <code>train_model.py</code> and run <code>python train_model.py</code> once:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · train_model.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="train_model.py" tabindex="0"><code class="language-python">import joblib
+from sklearn.linear_model import LinearRegression
+
+model = LinearRegression().fit([[0], [1], [2]], [5, 7, 9])
+joblib.dump({&quot;version&quot;: &quot;delivery-v1&quot;, &quot;model&quot;: model}, &quot;delivery.joblib&quot;)</code></pre>
+</figure>
+<p>The three invented examples describe the rule “five minutes plus two minutes per kilometre.” They make serving behavior easy to check; they do not establish real delivery-time accuracy. Load only this artifact you created yourself, since pickle-based joblib loading can execute untrusted code.</p>
+<h2>Load once, predict for each request</h2>
+<p>For this practice API, accept finite distances from 0 to 1000 kilometres. That is an explicit request limit, not a range whose accuracy our three training examples established. Save this as <code>app.py</code> beside the model file:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · app.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="app.py" tabindex="0"><code class="language-python">from contextlib import asynccontextmanager
+from pathlib import Path
+import joblib
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+class DeliveryInput(BaseModel):
+    model_config = ConfigDict(extra=&quot;forbid&quot;)
+    distance_km: float = Field(ge=0, le=1000, allow_inf_nan=False, strict=True)
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.bundle = joblib.load(Path(__file__).with_name(&quot;delivery.joblib&quot;))
+    try:
+        yield
+    finally:
+        del app.state.bundle
+
+app = FastAPI(lifespan=lifespan)
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(_request, error):
+    details = [
+        {&quot;loc&quot;: item[&quot;loc&quot;], &quot;msg&quot;: item[&quot;msg&quot;], &quot;type&quot;: item[&quot;type&quot;]}
+        for item in error.errors()
+    ]
+    return JSONResponse(status_code=422, content={&quot;detail&quot;: details})
+
+@app.get(&quot;/ready&quot;)
+def ready():
+    return {&quot;model_version&quot;: app.state.bundle[&quot;version&quot;]}
+
+@app.post(&quot;/predict&quot;)
+def predict(data: DeliveryInput):
+    bundle = app.state.bundle
+    minutes = float(bundle[&quot;model&quot;].predict([[data.distance_km]])[0])
+    return {&quot;model_version&quot;: bundle[&quot;version&quot;], &quot;prediction_minutes&quot;: round(minutes, 3)}</code></pre>
+</figure>
+<p>The code before <code>yield</code> runs during application startup. It loads the artifact before the application accepts requests. The code after <code>yield</code> releases this reference during shutdown. This is a <strong>lifespan</strong> handler. Each worker process has its own memory and startup; “load once” here means once per application lifespan, not one shared copy across all workers.</p>
+<p>For each request, <code>DeliveryInput</code> checks the input contract. The error handler returns the field location, message and error type without echoing raw input values. This also keeps an overflowing number from breaking JSON error serialization. Valid requests reach the route, which builds one row, predicts, and returns JSON containing the model version and minutes.</p>
+<p>A normal <code>def</code> route lets FastAPI run this synchronous prediction work in its thread pool. Merely changing it to <code>async def</code> would not offload synchronous CPU work or provide unlimited inference capacity.</p>
+<h2>Inspect success and rejection</h2>
+<p>Save this as <code>check_app.py</code> in the same directory and run it:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · check_app.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="check_app.py" tabindex="0"><code class="language-python">from fastapi.testclient import TestClient
+from app import app
+
+with TestClient(app) as client:
+    print(&quot;ready:&quot;, client.get(&quot;/ready&quot;).json())
+    good = client.post(&quot;/predict&quot;, json={&quot;distance_km&quot;: 1})
+    print(good.status_code, good.json())
+    for bad in [{}, {&quot;distance_km&quot;: -1}, {&quot;distance_km&quot;: 1001}, {&quot;distance_km&quot;: 1, &quot;units&quot;: &quot;metres&quot;}]:
+        response = client.post(&quot;/predict&quot;, json=bad)
+        print(&quot;rejected:&quot;, response.status_code)
+print(&quot;model reference released:&quot;, not hasattr(app.state, &quot;bundle&quot;))</code></pre>
+</figure>
+<p>The valid request returns 200 with <code>delivery-v1</code> and 7.0 minutes. Each of the four invalid requests returns 422. The final line prints <code>True</code>. Using the test client as a context manager starts and closes the lifespan, so this check also exercises loading and cleanup.</p>
+<p>Why reject an extra <code>units</code> field instead of silently accepting it?</p>
+<details class="callout" style="padding:10px 14px"><summary style="cursor:pointer;font:600 12px var(--font-mono);color:var(--accent)">Check answer</summary><p style="margin-top:8px">The endpoint&#x27;s field is specifically distance_km. Accepting an ignored units=&quot;metres&quot; field could make the caller think a conversion happened. Forbidding unknown fields exposes that disagreement. It does not detect every semantic mistake: a caller can still put a value measured in metres into a field named distance_km.</p></details>
+<h2>Try the actual local HTTP service</h2>
+<p>Run this from the same directory and leave it running:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="bash snippet" tabindex="0"><code class="language-bash">python -m uvicorn app:app --host 127.0.0.1 --port 8089</code></pre>
+</figure>
+<p>Open <code>http://127.0.0.1:8089/docs</code>. Expand <code>POST /predict</code>, choose <strong>Try it out</strong>, submit <code>{&quot;distance_km&quot;: 1}</code>, then try −1 and read the error location. Stop the local server with Ctrl+C when finished. The test client checked the application in-process; this step uses an actual HTTP server.</p>
+<p>This page defines a prediction API, not a complete public deployment. Authentication, capacity, timeouts and outcome monitoring depend on the application. Keep expensive training jobs outside this prediction handler. CORS controls which browser origins may read responses; it is not authentication.</p>
+<p><strong>Read the lifecycle:</strong> <a href="https://fastapi.tiangolo.com/advanced/events/" target="_blank" rel="noopener noreferrer">FastAPI&#x27;s lifespan guide</a> shows the before/after-<code>yield</code> boundary. Point to the matching lines in our app, then explain why loading the artifact inside <code>/predict</code> would repeat work for every request. <a href="https://starlette.dev/testclient/" target="_blank" rel="noopener noreferrer">Starlette&#x27;s test-client guide</a> explains why the context manager matters.</p>
+<h2>Key notes</h2>
+<ul><li>Define a request contract before calling the model. This practice API accepts a finite distance_km from 0 to 1000 and rejects invalid or unknown fields with 422.</li><li>Load the saved artifact before lifespan yield; release the reference afterward. Each worker process has its own model state.</li><li>A normal def route runs synchronous work in FastAPI&#x27;s thread pool. async def does not automatically offload CPU inference.</li><li>Use TestClient as a context manager to exercise startup and cleanup. An in-process test differs from a real HTTP server check.</li><li>Return the model version with predictions. Keep expensive training outside the introductory prediction handler.</li><li>Joblib artifacts must be trusted. CORS is a browser-origin policy, not authentication.</li></ul>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="mlops-model-eval-aws-s3.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Model Evaluation &amp; AWS S3</div></a>
+          <a class="nav-card" href="mlops-cicd-aws.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Complete CI/CD on AWS</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

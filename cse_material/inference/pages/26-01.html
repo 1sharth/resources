@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Structured Output &amp; Tool-Calling Inference — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="26-01" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>26 Specialized Inference Workloads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~5 min read · 1052 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">26.01</span>
+          </div>
+          <h1>Structured Output &amp; Tool-Calling Inference</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">An extraction request returns valid JSON containing a customer ID that the caller cannot access. Parsing succeeds, but dispatching the proposed lookup would cross an authorization boundary. A serving system needs separate checks for the shape of a response, its meaning and the action it proposes.</p><p class="ie-markdown-paragraph">Build a small proposal gate, then trace where a constrained decoder helps it. Your artifact is a decision for each proposed call, including a syntactically valid call that must be refused. The program performs no tool calls and needs only Python's standard library.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Generation constraints</h2><p class="ie-markdown-paragraph">A decoder normally samples from the model's vocabulary after applying its configured sampling transformations. A grammar backend tracks the generated prefix and masks tokens that cannot continue an allowed output. The sampler still chooses among allowed tokens, so a structural constraint leaves many semantic choices to the model.</p><p class="ie-markdown-paragraph">At the pinned vLLM v0.11.0 revision, structured-output requests use the <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">structured_outputs</code> field. Documented constraint kinds include choices, regular expressions, JSON schemas and grammars. Backend support differs, so test the exact schema and backend instead of assuming every JSON Schema keyword has identical support. Accepting the schema field alone does not establish that each constraint is enforced.</p><p class="ie-markdown-paragraph">Follow <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_async_create_grammar</code> in the structured-output manager to the backend's <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">compile_grammar</code> call. Then inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_fill_bitmasks</code>, where request grammar state contributes a token mask. Compilation readiness and mask production are separate work in the request lifecycle; neither performs a tenant-authorized database lookup.</p><p class="ie-markdown-paragraph">A schema can require an integer and enumerate allowed labels. It cannot establish that an extracted amount matches an invoice or that the caller owns a referenced record. Keep a held-out task-quality check alongside structural acceptance, and treat incomplete generation as a separate outcome even when its prefix was grammar-valid.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Application validation</h2><p class="ie-markdown-paragraph">The following constructed proposals target a single read-only lookup. Predict which layer refuses each one before execution. The allowlist represents an application decision derived from the authenticated caller; it must never come from a model-authored argument.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>proposal_gate.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># proposal_gate.py: validates proposals; performs no tool calls</span>
+<span class="ie-syntax-keyword">import</span> json
+
+<span class="ie-syntax-keyword">def</span> gate(text, allowed_keys):
+    <span class="ie-syntax-keyword">try</span>:
+        value = json.loads(text)
+    <span class="ie-syntax-keyword">except</span> json.JSONDecodeError:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'invalid_json'</span>
+    <span class="ie-syntax-keyword">if</span> type(value) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> dict <span class="ie-syntax-keyword">or</span> set(value) != {<span class="ie-syntax-string">'tool'</span>, <span class="ie-syntax-string">'arguments'</span>}:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'invalid_shape'</span>
+    <span class="ie-syntax-keyword">if</span> value[<span class="ie-syntax-string">'tool'</span>] != <span class="ie-syntax-string">'lookup'</span>:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'unknown_tool'</span>
+    args = value[<span class="ie-syntax-string">'arguments'</span>]
+    <span class="ie-syntax-keyword">if</span> type(args) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> dict <span class="ie-syntax-keyword">or</span> set(args) != {<span class="ie-syntax-string">'key'</span>, <span class="ie-syntax-string">'limit'</span>}:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'invalid_arguments'</span>
+    <span class="ie-syntax-keyword">if</span> type(args[<span class="ie-syntax-string">'key'</span>]) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> str <span class="ie-syntax-keyword">or</span> type(args[<span class="ie-syntax-string">'limit'</span>]) <span class="ie-syntax-keyword">is</span> <span class="ie-syntax-keyword">not</span> int:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'invalid_types'</span>
+    <span class="ie-syntax-keyword">if</span> <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-number">1</span> &lt;= args[<span class="ie-syntax-string">'limit'</span>] &lt;= <span class="ie-syntax-number">3</span>:
+        <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'budget_exceeded'</span>
+    <span class="ie-syntax-keyword">return</span> <span class="ie-syntax-string">'ready_for_read_only_dispatch'</span> <span class="ie-syntax-keyword">if</span> args[<span class="ie-syntax-string">'key'</span>] <span class="ie-syntax-keyword">in</span> allowed_keys <span class="ie-syntax-keyword">else</span> <span class="ie-syntax-string">'forbidden'</span>
+
+samples = [
+    <span class="ie-syntax-string">'{"tool":"lookup","arguments":{"key":"manual","limit":1}}'</span>,
+    <span class="ie-syntax-string">'{"tool":"lookup","arguments":{"key":"payroll","limit":1}}'</span>,
+    <span class="ie-syntax-string">'{"tool":"lookup","arguments":{"key":"manual","limit":true}}'</span>,
+    <span class="ie-syntax-string">'{"tool":"lookup","arguments":'</span>,
+]
+<span class="ie-syntax-keyword">for</span> text <span class="ie-syntax-keyword">in</span> samples:
+    print(gate(text, {<span class="ie-syntax-string">'manual'</span>}))</code></pre><pre class="ie-code-output">ready_for_read_only_dispatch
+forbidden
+invalid_types
+invalid_json</pre></figure><p class="ie-markdown-paragraph">The payroll proposal has the required fields and types, yet fails the caller's allowlist. Python treats booleans as a subclass of integers, which is why the gate checks the exact type before accepting a limit. The final proposal ends before its object is complete and never reaches argument validation.</p><p class="ie-markdown-paragraph">This compact gate assumes a bounded string supplied by its caller and Python's JSON duplicate-key behavior. A production ingress must define size limits and a duplicate-key policy before this stage. The verdict is permission to reach a read-only dispatcher; downstream resource authorization and response filtering still belong to the application.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Layer</th><th>What it can establish</th><th>What it leaves open</th></tr></thead><tbody><tr><td>Grammar or schema constraint</td><td>An allowed structural continuation under the selected backend</td><td>Truth, caller authority and complete delivery</td></tr><tr><td>Application validation</td><td>Expected fields, types, ranges and resource policy</td><td>Whether the source fact was extracted correctly</td></tr><tr><td>Dispatcher</td><td>A permitted operation against an authorized resource</td><td>Model quality and the usefulness of its result</td></tr><tr><td>Task evaluation</td><td>Agreement with a retained task rubric</td><td>Permission to execute an unrelated action</td></tr></tbody></table></div></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Tool-call transport</h2><p class="ie-markdown-paragraph">A tool call is a structured proposal carried in the model's response format. The pinned tool-calling documentation distinguishes named selection, automatic selection, required selection and disabling tools. A named choice can use the structured-output backend; automatic selection also depends on a compatible model, chat template and tool parser.</p><p class="ie-markdown-paragraph">Record those three identities with the serving release. A base language model does not acquire reliable tool behavior merely because the API accepts a tools field. Test refusal, malformed arguments, multiple calls, truncation and ordinary text using the actual template and parser you intend to deploy.</p><p class="ie-markdown-paragraph">Streaming adds a completion boundary. Accumulate a complete tool proposal before validating and dispatching it; a partial argument string can change with later chunks. If the client disconnects after a side effect begins, application idempotency and reconciliation determine recovery, which a grammar cannot supply.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Evaluation record</h2><p class="ie-markdown-paragraph">For each logical request, retain structural validity, semantic task success, authorization outcome and terminal delivery status. A rejected unauthorized proposal is a correct gate outcome, while it may still indicate poor model behavior for the task. Combining those categories into a single JSON-valid percentage hides the failure you need to diagnose.</p><p class="ie-markdown-paragraph">Measure first-use grammar preparation separately from repeated-schema traffic when comparing latency. Keep prompt, output budget, model, parser and cache state fixed while changing the constraint. Report complete valid results over all offered requests, including schema errors and output-budget exhaustion.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: inspect a proposal boundary</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">A proposal passes the gate with <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">limit</code> equal to three, but the source document only justifies one result. Which additional check can detect the mistake?</li><li class="ie-markdown-paragraph">A streamed proposal currently contains the prefix of an allowed key. Why is dispatching before the final argument object unsafe?</li><li class="ie-markdown-paragraph">You move from a named tool choice to automatic tool choice with the same schema. Which release inputs and failure cases need another evaluation?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">A semantic task check must compare the requested result with the source evidence and rubric. Shape and range checks accept three by design. Tighten the task contract or validate the source-dependent bound without treating schema validity as proof of correctness.</p><p class="ie-markdown-paragraph">Later chunks can alter or invalidate the argument, and the response can terminate before a complete proposal exists. Wait for the complete call, then validate and authorize it. For side effects, retain the logical action identity across retries and reconcile ambiguous outcomes.</p><p class="ie-markdown-paragraph">Recheck the model revision, chat template and automatic tool parser together with backend behavior. Include text-only responses, incorrect tool selection, malformed or truncated arguments and multiple calls. A named-choice result does not establish automatic-selection reliability.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="25-06.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Project — Build the Cheapest System That Meets the SLO</div></a>
+          <a class="nav-card" href="26-02.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Multi-LoRA Serving</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

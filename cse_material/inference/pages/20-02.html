@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Long-Context Prefill &amp; Attention Bottlenecks — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="20-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>20 Long-Context &amp; Tiered KV Systems</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 7 · Multi-GPU &amp; distributed inference</span>
+            <span class="meta-pill">~6 min read · 1165 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">20.02</span>
+          </div>
+          <h1>Long-Context Prefill &amp; Attention Bottlenecks</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A prompt can fit comfortably in memory and still take too long to process. To choose a useful intervention, separate the cost of processing many query positions from the cost of repeatedly attending to a long retained history. The artifact for this lesson is a diagnosis note that connects a phase, a scaling pattern and a source or profiler observation to one controlled change.</p><p class="ie-markdown-paragraph">The sweep in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="20-01.html" data-discover="true">the context scaling lesson</a> supplies client timings. Reuse the distinction between prefill and decode from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-04.html" data-discover="true">the prefill and decode attention lesson</a>, but make the context length the variable rather than the kernel name.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">How query-key pairs grow</h2><p class="ie-markdown-paragraph">For a causal prompt of N tokens, query one sees one key, query two sees two, and query N sees N. The number of valid pairs is <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">N(N + 1) / 2</code>. The score dot product and value-weighted sum together cost roughly four operations per head dimension per valid pair when a multiply and an addition count separately.</p><p class="ie-markdown-paragraph">For the course model, multiply by 32 layers, 32 query heads and head dimension 128. Grouped-query attention reduces stored KV heads to eight; it still computes attention outputs for 32 distinct query heads. The calculation below excludes projections, softmax, normalization, masking and kernel padding, so it describes useful attention arithmetic rather than total model FLOPs.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>attention_work.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># attention_work.py: exact pair counting, not runtime prediction</span>
+layers, query_heads, head_dim = <span class="ie-syntax-number">32</span>, <span class="ie-syntax-number">32</span>, <span class="ie-syntax-number">128</span>
+print(<span class="ie-syntax-string">"tokens causal_pairs attention_TFLOPs pairs_vs_4096"</span>)
+base = <span class="ie-syntax-number">4096</span> * <span class="ie-syntax-number">4097</span> // <span class="ie-syntax-number">2</span>
+<span class="ie-syntax-keyword">for</span> n <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">8192</span>, <span class="ie-syntax-number">16384</span>, <span class="ie-syntax-number">32768</span>):
+    pairs = n * (n + <span class="ie-syntax-number">1</span>) // <span class="ie-syntax-number">2</span>
+    flops = <span class="ie-syntax-number">4</span> * layers * query_heads * head_dim * pairs
+    print(n, pairs, f<span class="ie-syntax-string">"{flops / 1e12:.3f}"</span>, f<span class="ie-syntax-string">"{pairs / base:.3f}"</span>)
+n, chunk = <span class="ie-syntax-number">16384</span>, <span class="ie-syntax-number">1024</span>
+chunks = sum(sum(range(start + <span class="ie-syntax-number">1</span>, min(n, start + chunk) + <span class="ie-syntax-number">1</span>))
+             <span class="ie-syntax-keyword">for</span> start <span class="ie-syntax-keyword">in</span> range(<span class="ie-syntax-number">0</span>, n, chunk))
+<span class="ie-syntax-keyword">assert</span> chunks == n * (n + <span class="ie-syntax-number">1</span>) // <span class="ie-syntax-number">2</span>
+print(<span class="ie-syntax-string">"chunked causal pairs:"</span>, chunks)</code></pre><pre class="ie-code-output">tokens causal_pairs attention_TFLOPs pairs_vs_4096
+4096 8390656 4.399 1.000
+8192 33558528 17.594 4.000
+16384 134225920 70.373 15.997
+32768 536887296 281.484 63.986
+chunked causal pairs: 134225920</pre></figure><p class="ie-markdown-paragraph">Doubling a long prompt approximately quadruples this pair count. Tokenwise projections grow approximately in proportion to prompt length. Their relative importance therefore changes across the sweep, even when weights, hardware and batch size stay fixed. These arithmetic trends suggest what to inspect; they do not predict a fourfold wall-clock slowdown.</p><p class="ie-markdown-paragraph">An implementation can avoid materializing the full score matrix while still processing the required pairs. Tiling and online softmax from <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="14-02.html" data-discover="true">the tiled attention lesson</a> reduce intermediate memory movement. They preserve the attention calculation rather than deleting distant positions.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Chunk size and retained context</h2><p class="ie-markdown-paragraph">A prefill chunk limits how many new queries enter a scheduler step. Later chunks still attend to the earlier cached positions. The assertion in the program adds the causal pairs across 1,024-query chunks and gets the same total as the whole 16,384-token prompt.</p><p class="ie-markdown-paragraph">At the vLLM pin, trace the scheduled token budget in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">Scheduler.schedule</code>, then inspect the new-token count and the accumulated computed-token count passed toward model execution. The scheduler controls how much new work enters the step; the cache manager maintains previously computed positions. A smaller chunk can reduce a long uninterrupted step and let decode work run sooner, while adding scheduling and launch overhead.</p><p class="ie-markdown-paragraph">Changing <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">--max-num-batched-tokens</code> therefore does not give full attention a shorter history. It is a scheduling experiment. Changing which positions the model can attend to is a separate quality-affecting intervention.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">A diagnostic comparison</h2><p class="ie-markdown-paragraph">Use these constructed, non-overlapping device-time categories to practice attribution. The milliseconds are chosen for arithmetic and do not describe a named GPU. They refer to one isolated prefill interval, so they cannot be added directly to a production server's overlapping per-request timelines.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Constructed prefill category</th><th>8K input, ms</th><th>16K input, ms</th></tr></thead><tbody><tr><td>Projections and tokenwise operations</td><td>40</td><td>80</td></tr><tr><td>Attention kernels</td><td>20</td><td>78</td></tr><tr><td>Other work within the interval</td><td>10</td><td>12</td></tr><tr><td>Whole interval</td><td>70</td><td>170</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The attention interval grew faster than the projection interval. That supports investigating attention shapes and backend behavior at the larger context. It does not show that attention caused every additional millisecond: projections account for 40 of the 100 ms increase too.</p><p class="ie-markdown-paragraph">Match these categories to the actual profile rather than trusting a kernel-name substring. Confirm query lengths, KV lengths, attention backend, dtype and whether the timeline includes warmup or graph capture. Collect the scored client comparison again with profiling disabled; profiling overhead and device synchronization can change the result.</p><p class="ie-markdown-paragraph">For decode, each request normally contributes one new query position per step. The amount of history consumed grows with context, while the model weights stay the same size. Under the course's ideal one-read-per-KV-element accounting, a 32,768-position BF16 cache is 4 GiB across layers; at 65,536 it is 8 GiB. Actual HBM transactions depend on reuse, layout, kernels and concurrency.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Choosing an intervention</h2><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Symptom with supporting evidence</th><th>One useful experiment</th><th>Boundary to preserve</th></tr></thead><tbody><tr><td>Attention dominates isolated long prefill</td><td>Compare a supported efficient attention backend</td><td>Same tokens, dtype and output checks</td></tr><tr><td>Decode stalls while long prefills enter</td><td>Lower the new-token scheduling budget</td><td>Same offered workload and latency contract</td></tr><tr><td>Isolated decode grows with retained history</td><td>Compare a supported narrower KV representation</td><td>Quality, scale provenance and actual backend</td></tr><tr><td>CPU preparation dominates before any GPU kernel</td><td>Inspect tokenization and request construction</td><td>Do not credit a GPU kernel change for client work</td></tr></tbody></table></div><p class="ie-markdown-paragraph">If a smaller prefill chunk improves decode tail latency but worsens the long request's TTFT, report both. A serving policy may accept that trade, but it has not made every request faster. Record the intended beneficiary and the constraint it spends.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: identify the expensive work</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change the CPU pair-count script to N=24,576. How many causal pairs are there, and does splitting the query work into 512-token chunks change that count?</li><li class="ie-markdown-paragraph">In a new constructed profile, projections fall from 80 to 40 ms, attention stays at 78 ms, and other work stays at 12 ms. Calculate whole-interval speedup against the 170 ms baseline. Is a claimed 2× prefill speedup supported?</li><li class="ie-markdown-paragraph">A server's decode p95 improves after reducing the prefill chunk, but isolated single-request decode time is unchanged. Which cause fits both observations, and what workload should the follow-up benchmark preserve?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Pair answer.</strong> There are 302,002,176 causal pairs. Query chunking partitions those useful attention pairs and leaves their sum unchanged; kernel padding and other model operations are excluded. It can change execution efficiency and when other requests run, but it does not remove the earlier keys that each query attends to.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Interval answer.</strong> The new interval is 130 ms, giving <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">170 / 130 = 1.308</code> times the baseline speed. Halving one category saves 40 ms. The untouched 90 ms prevents the whole interval from halving.</p><p class="ie-markdown-paragraph"><strong class="ie-markdown-strong">Scheduling answer.</strong> Shorter uninterrupted prefill steps reduced interference experienced by concurrent decoders. Preserve the mixed arrival process, prompt/output distributions, concurrency and cache state. An isolated decode benchmark would remove the contention that the change addresses.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="20-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Measure Long-Context Scaling</div></a>
+          <a class="nav-card" href="20-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">KV Quantization &amp; Context-Saving Techniques</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

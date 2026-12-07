@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ray Serve LLM — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="23-06" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>23 Routing, Autoscaling &amp; Orchestration</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~5 min read · 975 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">23.06</span>
+          </div>
+          <h1>Ray Serve LLM</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">A Ray Serve deployment wants three replicas, yet only two accept requests. The missing replica may be waiting for a GPU allocation, while another queue exists in front of the two running engines. Diagnose these layers before tuning the model scheduler.</p><p class="ie-markdown-paragraph">This is a pinned source-inspection lesson. Produce a request path and a scaling trace for Ray 2.49.2 at commit <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">479fa716904109d9df4b56b98ca3c3350e1ec13c</code>. The CPU arithmetic runs locally; no Ray service or model is started on this page.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Application and engine boundaries</h2><p class="ie-markdown-paragraph">The public <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">ray.serve.llm</code> API exposes <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">LLMConfig</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">build_openai_app</code>. The configuration separates model loading, engine arguments and Serve deployment options. The builder connects an ingress to model-serving deployments.</p><p class="ie-markdown-paragraph">Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">model_loading_config</code>, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">engine_kwargs</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">deployment_config</code> in the pinned configuration source. Decide where model identity, engine sequence limits and replica autoscaling belong before checking the table below. These are different controls even when their values are all small integers.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Concern</th><th>Configuration boundary</th><th>What it does not establish</th></tr></thead><tbody><tr><td>Public model and source assets</td><td>model_loading_config</td><td>Verified asset provenance by itself</td></tr><tr><td>Engine execution limits</td><td>engine_kwargs</td><td>A fleet replica count</td></tr><tr><td>Request admission per Serve replica</td><td>max_ongoing_requests in deployment_config</td><td>Exact active GPU sequences</td></tr><tr><td>Minimum, target and maximum replicas</td><td>autoscaling_config</td><td>GPUs already available and warm</td></tr></tbody></table></div><p class="ie-markdown-paragraph">The course's vLLM v0.11.0 package is a separate pinned artifact. This Ray source inspection does not establish that combining those versions is a tested installation. Before a learner-owned deployment, resolve and record the actual dependency/image matrix and repeat quality/readiness checks.</p><p class="ie-markdown-paragraph">The canonical course model is the base NousResearch/Meta-Llama-3.1-8B revision already recorded in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="../index.html" data-discover="true">the production serving module</a>. A framework quickstart using an instruct model and chat template has a different request contract. Preserve raw completion semantics or explicitly establish and re-evaluate a new chat contract.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Request selection</h2><p class="ie-markdown-paragraph">Start at <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">PowerOfTwoChoicesRequestRouter.choose_replicas</code>. It applies locality or multiplexing preference, then samples at most two candidates. Follow those candidates into <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_select_from_candidate_replicas</code> in the shared request router.</p><p class="ie-markdown-paragraph">Inspect the cache branch, then <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_probe_queue_lens</code>. A missing or saturated cached entry can trigger an observation, and probes have bounded response waits. Successful observations update the cache; a dead actor can be removed from consideration.</p><p class="ie-markdown-paragraph">Continue to <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">on_new_queue_len_info</code> and <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">on_send_request</code>. When queue caching is enabled, the latter increments the cached count, using zero if no value is available. That is the same between-samples problem practiced in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="23-02.html" data-discover="true">the queue-aware routing lesson</a>, now expressed as production router state.</p><p class="ie-markdown-paragraph">Retain a trace with request ID, candidate IDs, sample freshness, selected target and acceptance result. If source-reading alone is available, label this as a branch trace rather than a captured live request. The evidence should name the state mutation that supports each conclusion.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Autoscaling arithmetic</h2><p class="ie-markdown-paragraph">The pinned <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_calculate_desired_num_replicas</code> computes a request-pressure ratio, applies a scaling factor, rounds upward and clamps to bounds. The surrounding policy maintains delay state and handles the zero-running-replica case separately. Do not divide by zero when reproducing the positive-replica branch.</p><p class="ie-markdown-paragraph">This complete CPU calculation isolates that branch with constructed inputs. Predict whether halving the gain changes the integer replica decision in this example.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>serve_target.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># serve_target.py: isolated arithmetic from the pinned controller</span>
+<span class="ie-syntax-keyword">from</span> math <span class="ie-syntax-keyword">import</span> ceil
+running, total, target, minimum, maximum = <span class="ie-syntax-number">2</span>, <span class="ie-syntax-number">9</span>, <span class="ie-syntax-number">3</span>, <span class="ie-syntax-number">1</span>, <span class="ie-syntax-number">4</span>
+ratio = total / (target * running)
+<span class="ie-syntax-keyword">for</span> gain <span class="ie-syntax-keyword">in</span> (<span class="ie-syntax-number">1.0</span>, <span class="ie-syntax-number">0.5</span>):
+    desired = max(minimum, min(maximum, ceil(running * (<span class="ie-syntax-number">1</span> + (ratio - <span class="ie-syntax-number">1</span>) * gain))))
+    print(<span class="ie-syntax-string">'gain'</span>, gain, <span class="ie-syntax-string">'ratio'</span>, ratio, <span class="ie-syntax-string">'desired'</span>, desired)
+print(<span class="ie-syntax-string">'pending_gpu_bundles'</span>, max(<span class="ie-syntax-number">0</span>, <span class="ie-syntax-number">3</span> - <span class="ie-syntax-number">2</span>))</code></pre><pre class="ie-code-output">gain 1.0 ratio 1.5 desired 3
+gain 0.5 ratio 1.5 desired 3
+pending_gpu_bundles 1</pre></figure><p class="ie-markdown-paragraph">Both gains request three replicas because upward rounding removes the difference at this small scale. The example does not reproduce the complete Ray controller, including metric collection and consecutive-decision timing. Read the surrounding function before interpreting the result as an immediate scale event.</p><p class="ie-markdown-paragraph">If only two worker GPU bundles can be placed, requesting three replicas leaves one pending in the simplified one-GPU-per-replica case. Engine-worker placement and the Serve replica actor can use separate resource bundles. Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">get_serve_options</code> rather than adding a GPU request to every layer by guesswork.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Inspection worksheet</h2><p class="ie-markdown-paragraph">Retain the commit and these four rows: ingress-to-deployment mapping, router cache mutation, desired-count calculation and required placement bundles. Add the model/release and measurement boundary for any later runtime evidence. A directory list without the state transitions does not complete the exercise.</p><p class="ie-markdown-paragraph">The pinned API also exposes an alpha prefix-affinity router. Its prefix history is a routing hint, as discussed in <a class="ie-course-reference" data-state="closed" data-slot="tooltip-trigger" href="23-03.html" data-discover="true">the cache-aware routing lesson</a>. Validate engine hits, admission and quality before crediting that hint with an inference improvement.</p><p class="ie-markdown-paragraph">If a later learner-owned run leaves actors pending, first compare requested bundles with available resources. If replicas are allocated but warming, investigate startup separately. Increasing an engine concurrency limit cannot create a missing GPU.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: trace the missing replica</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Change total ongoing requests from nine to twelve. With two running replicas, target three and maximum four, what do gains one and one-half request?</li><li class="ie-markdown-paragraph">A new request is sent when the router has a cached count of five. Which source mutation accounts for the dispatch before another probe?</li><li class="ie-markdown-paragraph">Desired is four, two replicas are ready and two are pending GPU placement. Which layer should be investigated before changing max_num_seqs?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">The pressure ratio becomes two. Gain one asks for four replicas, while gain one-half asks for three after upward rounding. The surrounding delay policy still determines when the target changes.</p><p class="ie-markdown-paragraph">With queue caching enabled, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">on_send_request</code> increments the cached count from five to six. A missing value uses zero and becomes one. Later queue information reconciles observations through <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">on_new_queue_len_info</code>. Inspect those methods at the pin; do not assume a request count is an exact remaining-work estimate.</p><p class="ie-markdown-paragraph">Inspect placement bundles, available GPU resources and pending actor/worker state. The engine's sequence limit belongs inside already placed capacity. Record desired, pending and ready separately before diagnosing serving throughput.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="23-05.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Warm Capacity &amp; GPU Startup Time</div></a>
+          <a class="nav-card" href="23-07.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Kubernetes, GPU Scheduling &amp; KServe</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

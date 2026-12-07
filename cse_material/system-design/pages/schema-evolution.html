@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Schema evolution — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="schema-evolution" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>03 Data modeling and SQL</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 687 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Schema evolution</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">relational-databases</span><span class="tag-chip">migrations</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A column rename can work in a test and break the running application. Old processes still send the old name while new processes expect its replacement. Schema evolution keeps those readers and writers compatible while the change rolls out.</p>
+<p>The same problem exists in API bodies, queue jobs, cached values, search documents and analytics tables. Deploying today&#x27;s code does not rewrite yesterday&#x27;s stored event.</p>
+<h2>Compatibility depends on both sides</h2>
+<div class="table-wrap"><table><thead><tr><th>Change</th><th>What must remain compatible?</th></tr></thead><tbody><tr><td>Add an optional field</td><td>Old readers must tolerate it; new readers must handle its absence</td></tr><tr><td>Require a field</td><td>Old writers and stored records need a valid value or an explicit migration</td></tr><tr><td>Rename a field</td><td>Keep the old name usable until dependent readers and writers have moved</td></tr><tr><td>Change a type or meaning</td><td>Old and new values need agreed interpretation; a new field/version may be clearer</td></tr><tr><td>Remove a field</td><td>Every remaining reader, including replay and reporting jobs, must stop depending on it</td></tr></tbody></table></div>
+<p>A permissive JSON reader and a strict validator may react differently to the same added field. Test the actual clients and serialization rules. <a href="event-contracts.html">Event contracts</a> covers retained messages and reader strategies in more detail.</p>
+<h2>One authority while two columns coexist</h2>
+<p>Our product-card table has <code>label</code>. We want to call the same text <code>display_name</code>. A direct rename breaks old SQL. Adding a second column avoids that break, but existing rows have no new value and old writers do not populate it.</p>
+<p>For the overlap period, keep <strong><code>label</code> authoritative</strong>. Both application versions write it. New readers use <code>COALESCE(display_name, label)</code> while historical rows are being filled. A temporary database trigger copies incoming labels into the new column.</p>
+<div class="table-wrap"><table><thead><tr><th>Participant</th><th>Reads during overlap</th><th>Writes during overlap</th></tr></thead><tbody><tr><td>Old application</td><td><code>label</code></td><td><code>label</code></td></tr><tr><td>New application</td><td><code>display_name</code>, with <code>label</code> fallback</td><td><code>label</code></td></tr><tr><td>Trigger</td><td>Incoming <code>label</code></td><td>Copies it to <code>display_name</code></td></tr><tr><td>Backfill</td><td>Current stored <code>label</code></td><td>Fills missing <code>display_name</code></td></tr></tbody></table></div>
+<p>After adding the nullable column, the fixture installs this trigger:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · temporary compatibility trigger</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="temporary compatibility trigger" tabindex="0"><code class="language-sql">CREATE FUNCTION mirror_label() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.display_name := NEW.label;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER mirror_label
+BEFORE INSERT OR UPDATE OF label ON cards
+FOR EACH ROW EXECUTE FUNCTION mirror_label();</code></pre>
+</figure>
+<p>This covers old writers using that database path. It is not bidirectional synchronization: code that independently edits only <code>display_name</code> would violate the overlap contract. An application dual write is another option when every writer already supports it; simply updating the newest application version is not enough.</p>
+<h2>Fill old rows in bounded batches</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m07-postgres.py" target="_blank" rel="noopener noreferrer">PostgreSQL replay</a> creates three cards. Before backfilling, an old-style writer changes Trail Mug to Trail Cup by updating only <code>label</code>. Then the worker visits at most two identifiers per batch and fills missing new values from the current label.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m07-postgres.py migration</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">old writer mirrored: 1|Trail Cup|Trail Cup
+backfill (0,2]: 1,2
+backfill (2,3]: 3
+missing or mismatched: 0
+new reader:
+1|Trail Cup
+2|Field Mug
+3|Camp Cup</code></pre>
+</figure>
+<p>Rechecked on PostgreSQL 16.10 on September 17, 2026. The mirror preserves the old writer&#x27;s edit. The two batches fill the remaining rows, and the parity check finds no missing or different values.</p>
+<p>Read the source value inside the update statement. Fetching labels into application memory and writing them back later could overwrite a more recent edit. The trigger handles subsequent label changes; the backfill handles historical gaps.</p>
+<p>A resumable worker records its last completed boundary after the corresponding update commits. If it stops before recording that boundary, repeating the range must be safe. This fixture uses a repeatable conditional fill and an in-memory cursor; a production job needs durable progress and recovery. Bound batch work and watch locks, WAL volume and replica lag.</p>
+<h2>Switch readers, then remove the old shape</h2>
+<p>Check completeness and meaning before new readers stop falling back. For this rename, equality with <code>label</code> is the rule. A genuine transformation needs its own validation, including values it cannot convert.</p>
+<p>Exercise old-writer/new-reader and new-writer/old-reader pairs, plus interrupted backfill recovery. The replay proves the chosen old-writer update and completed three-row pass, not compatibility with every client deployed in a real product.</p>
+<p>Once old writers are retired, switch authority deliberately. New writers take over <code>display_name</code>; the temporary copying rule and old constraints must change with that switch. Remove <code>label</code> only when old readers and the intended rollback path no longer need it.</p>
+<p>Include background workers, scripts, old mobile clients and reporting jobs in that inventory. For durable events, keep a reader for the old shape or translate it on read. A service deployment cannot make those historical payloads disappear.</p>
+<p>Adding and validating columns can acquire locks or scan data. Expand, migrate and contract describes a compatibility sequence, not a zero-blocking guarantee. <a href="database-migration-safety.html">Database migration safety</a> covers the operational rollout and the point beyond which rolling back code is no longer sufficient.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="online-indexing.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Online indexing</div></a>
+          <a class="nav-card" href="soft-delete.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Soft delete</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

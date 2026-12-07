@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admission Control, Backpressure &amp; Load Shedding — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="24-04" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>24 Observability, Reliability &amp; Security</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 8 · Production inference</span>
+            <span class="meta-pill">~4 min read · 909 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">24.04</span>
+          </div>
+          <h1>Admission Control, Backpressure &amp; Load Shedding</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">The engine cannot serve another request within its budget, but the API keeps accepting work. The queue grows until timeouts consume memory and retries add more traffic. Admission is the point where the service decides which work it can responsibly own.</p><p class="ie-markdown-paragraph">Implement a bounded admission rule and retain its rejection reasons. The rule should reserve capacity atomically, release it once and keep one tenant from taking every slot. Use the constructed token budget to reason about the contract before translating it into measured engine capacity.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Capacity reservations</h2><p class="ie-markdown-paragraph">A request consumes more than one request-count slot. Prompt length, output cap and execution settings affect the resources it may need. A conservative reservation can protect a bounded service, while an overly pessimistic estimate rejects work that could have fit.</p><p class="ie-markdown-paragraph">Choose a reservation unit supported by the operating model. Token reservations are useful for logical KV planning, but they are not a universal prediction of latency or physical allocation. Include engine overhead and the actual cache/block policy before treating the number as a GPU limit.</p><p class="ie-markdown-paragraph">This CPU example has a six-thousand-token budget, three total slots and two slots per tenant. Predict the rejection reason for each arrival. Rejections leave the existing reservations unchanged.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>admission.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># admission.py: constructed token reservations, no GPU execution</span>
+budget, slots, tenant_limit = <span class="ie-syntax-number">6000</span>, <span class="ie-syntax-number">3</span>, <span class="ie-syntax-number">2</span>
+active=[]
+<span class="ie-syntax-keyword">for</span> tenant, reservation <span class="ie-syntax-keyword">in</span> [(<span class="ie-syntax-string">'a'</span>,<span class="ie-syntax-number">3000</span>),(<span class="ie-syntax-string">'a'</span>,<span class="ie-syntax-number">2500</span>),(<span class="ie-syntax-string">'a'</span>,<span class="ie-syntax-number">100</span>),(<span class="ie-syntax-string">'b'</span>,<span class="ie-syntax-number">1000</span>),(<span class="ie-syntax-string">'b'</span>,<span class="ie-syntax-number">400</span>)]:
+    <span class="ie-syntax-keyword">if</span> sum(t == tenant <span class="ie-syntax-keyword">for</span> t, _ <span class="ie-syntax-keyword">in</span> active) &gt;= tenant_limit:
+        result=<span class="ie-syntax-string">'tenant_limit'</span>
+    <span class="ie-syntax-keyword">elif</span> len(active) &gt;= slots <span class="ie-syntax-keyword">or</span> sum(n <span class="ie-syntax-keyword">for</span> _, n <span class="ie-syntax-keyword">in</span> active) + reservation &gt; budget:
+        result=<span class="ie-syntax-string">'capacity_limit'</span>
+    <span class="ie-syntax-keyword">else</span>:
+        active.append((tenant,reservation)); result=<span class="ie-syntax-string">'admitted'</span>
+    print(tenant, reservation, result, <span class="ie-syntax-string">'reserved'</span>, sum(n <span class="ie-syntax-keyword">for</span> _, n <span class="ie-syntax-keyword">in</span> active))</code></pre><pre class="ie-code-output">a 3000 admitted reserved 3000
+a 2500 admitted reserved 5500
+a 100 tenant_limit reserved 5500
+b 1000 capacity_limit reserved 5500
+b 400 admitted reserved 5900</pre></figure><p class="ie-markdown-paragraph">The third request from tenant a hits its tenant limit even though its own reservation is small. Tenant b's larger request exceeds the remaining budget, while the smaller request fits. A single global request-count cap would miss the resource distinction.</p><p class="ie-markdown-paragraph">The example executes admissions serially. A concurrent server must test the bounds and add the reservation under the same ownership boundary, such as one lock in a single process. Separate processes need a design that prevents them from independently spending the same capacity.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Waiting and backpressure</h2><p class="ie-markdown-paragraph">A bounded queue gives accepted waiting work an explicit limit. Include queue time in the end-to-end deadline; do not start a fresh timeout when the request finally reaches the engine. A job whose predicted completion already misses its deadline should not wait indefinitely by default.</p><p class="ie-markdown-paragraph">Backpressure communicates that upstream must slow or stop sending. It only works if the producer respects the signal and its own queue is bounded. Moving an unbounded queue from the engine to a gateway preserves the overload problem.</p><p class="ie-markdown-paragraph">Load shedding rejects selected work when the service cannot maintain the declared operating contract. Return a clear outcome and retain it in the offered-request population. Fast rejection can protect admitted work while still representing an availability loss for the rejected request.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Decision</th><th>Owned resource</th><th>Required terminal evidence</th></tr></thead><tbody><tr><td>Reject before admission</td><td>No engine reservation</td><td>Reason and logical request outcome</td></tr><tr><td>Admit into bounded wait</td><td>Queue slot and any reservation</td><td>Dispatch, expiry or cancellation</td></tr><tr><td>Dispatch to engine</td><td>Engine admission and request state</td><td>Complete, fail or confirmed abort</td></tr><tr><td>Cancel waiting work</td><td>Existing queue ownership</td><td>Reservation removed exactly once</td></tr></tbody></table></div></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Tenant isolation</h2><p class="ie-markdown-paragraph">Derive tenant identity from authentication rather than a caller-controlled body field. Apply tenant limits before allowing one client to exhaust the shared service. A tenant slot cap is only one policy: resource budgets and fairness across long and short jobs may also matter.</p><p class="ie-markdown-paragraph">Reserved capacity for an important class can improve that class's reliability while reducing shared utilization. State the class and its admission rule explicitly. Do not accept arbitrary priority values from an untrusted client and assume they represent a legitimate service tier.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Cleanup and observability</h2><p class="ie-markdown-paragraph">Keep an idempotent cleanup path for completion, errors, deadline expiry and disconnect. The reservation remains owned until its corresponding work is removed or an explicit handoff transfers responsibility. A client socket closing does not establish that a GPU kernel or worker stopped.</p><p class="ie-markdown-paragraph">Instrument active reservations, bounded queue size, rejection reason and cleanup outcome. Test simultaneous admissions rather than only sequential happy paths. The loopback project checks both per-tenant and global slot limits and verifies owned child-process cleanup.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: change the admission budget</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">Raise the token budget to seven thousand while leaving slot and tenant limits unchanged. Which request outcomes change in the printed sequence?</li><li class="ie-markdown-paragraph">Two handlers both observe one free slot and then reserve it without synchronization. Which invariant can fail?</li><li class="ie-markdown-paragraph">The client disconnects after admission, but the engine still reports the request active. Should the global reservation immediately disappear?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">Tenant b's thousand-token request now fits, bringing the reservation total to 6500. The later four-hundred-token request then hits the three-slot limit. The third request from tenant a remains rejected by its tenant limit.</p><p class="ie-markdown-paragraph">Both handlers can admit against the same free slot, exceeding the cap. Check and reserve atomically within the actual shared ownership domain. A per-process lock cannot coordinate several independent processes by itself.</p><p class="ie-markdown-paragraph">Retain or explicitly transfer ownership until the engine abort/release boundary is confirmed. Removing it immediately can admit replacement work while the old work still consumes resources. Track cleanup latency separately from client-visible cancellation.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="24-03.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Distributed Request Tracing</div></a>
+          <a class="nav-card" href="24-05.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Timeouts, Cancellation, Retries &amp; Priorities</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

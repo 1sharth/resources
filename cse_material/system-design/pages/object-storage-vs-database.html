@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Object storage vs database — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="object-storage-vs-database" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>07 Storage engines</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~3 min read · 578 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Object storage vs database</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">object-storage</span></div>
+        </header>
+
+        <div class="prose">
+          <p>Object storage gives callers named byte sequences to upload and retrieve from a bucket. A database can give them indexed queries and transactions over related records.</p>
+<p>The useful question is what the application needs to do with the data. An image download, a list of invoices and a change to an account balance ask for different operations.</p>
+<h2>Start with the access pattern</h2>
+<div class="table-wrap"><table><thead><tr><th>Application needs</th><th>Usual starting point</th></tr></thead><tbody><tr><td>Store images, videos, exports or backup artifacts</td><td>Object storage, with an appropriate retention and retrieval policy.</td></tr><tr><td>Find records by owner, date or status</td><td>A database with indexes for those queries.</td></tr><tr><td>Change related business records together</td><td>A database transaction covering the changes.</td></tr><tr><td>Deliver a named file through a CDN</td><td>Object storage as the origin, with the required access controls.</td></tr></tbody></table></div>
+<p>An <strong>object</strong> consists of bytes and descriptive metadata such as content type and length. A <strong>bucket</strong> groups objects; a <strong>key</strong> names one within the bucket. In a flat namespace, <code>notes/fruit</code> is one key. The slash need not create a real directory.</p>
+<p>Listing keys beginning with <code>notes/</code> differs from finding every document whose contents mention apples. The second request needs a content scan or a maintained search index. Basic object operations do not supply that index. Products built around objects can add query services, but someone must maintain them.</p>
+<h2>Whole values and versions</h2>
+<p>Our local example stores <code>apple</code> followed by a newline: six bytes. Replacing it with <code>pear</code> and a newline supplies a complete five-byte value. A version identifies the selected value; length alone cannot do that.</p>
+<p>Download the <a href="https://fanout.sh/course-assets/system-design/m13-object-store.py" target="_blank" rel="noopener noreferrer">object-storage replay</a> and run:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m13-object-store.py interface</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">put notes/fruit: status=201 version=1 length=6
+get: b&#x27;apple\n&#x27;
+list: [&quot;notes/fruit&quot;]
+replace whole value: status=200 version=2 bytes=b&#x27;pear\n&#x27;
+delete: status=204 version=3 list=[]
+get deleted: 404 missing object
+retained object rows: 1 ; operation receipts: 3</code></pre>
+</figure>
+<p>This calls Python methods over private files and SQLite. The status numbers are local results, not HTTP responses. Its integer versions, operation receipts and refusal to reuse deleted names are exercise rules, not Amazon S3&#x27;s API.</p>
+<p>Deletion hides the name from reads and listing, while old byte files remain. Logical deletion and reclaiming storage are separate jobs. The retained row records the deletion; receipts remember the outcomes of the three mutations for retries.</p>
+<p>An unknown name returns missing. If a published name exists but neither byte copy can be verified, the store reports a storage failure instead. Losing stored bytes must not silently become a successful deletion.</p>
+<h2>When the bytes belong in the database</h2>
+<p>Databases can store binary values too. PostgreSQL&#x27;s <code>bytea</code>, for example, stores raw bytes in a row. If an invoice and its small rendered document must be inserted atomically, keeping them in the same database can make that one transaction.</p>
+<p>Those bytes also become part of the database&#x27;s replication, backups and restores. Large or frequently served media can make that expensive relative to a dedicated object-delivery path. Measure document sizes and traffic; there is no universal byte threshold that decides the architecture.</p>
+<h2>When to use both</h2>
+<p>A common arrangement puts file bytes in object storage and queryable business metadata in a database. The database records ownership, permissions, status and a reference to the selected object version. Finding an invoice uses indexed fields; downloading its document uses the object reference.</p>
+<p>The split creates a publication problem. An upload can succeed while the database transaction fails, leaving unreferenced bytes. Publishing the reference first can instead expose a document that never finished uploading.</p>
+<p>Prepare the private object, verify it, then publish its reference in the business transaction. Retain enough state to retry or clean up abandoned uploads safely. Neither an object key containing an account name nor possession of its plain URL establishes permission to read it.</p>
+<p><a href="s3-object-storage-architecture.html">The next lesson</a> assigns these responsibilities to an object service&#x27;s layers. The later metadata lesson works through the transaction and retry boundary in detail.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="compaction-and-amplification.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Compaction and amplification</div></a>
+          <a class="nav-card" href="s3-object-storage-architecture.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">S3 object storage architecture</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

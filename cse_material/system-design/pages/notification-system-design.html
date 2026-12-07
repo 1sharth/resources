@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a notification system — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="notification-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>16 Product designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~11 min read · 2284 words</span>
+            <span class="meta-pill">3 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a notification system</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">notifications</span><span class="tag-chip">delivery</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A notification service turns a product event into messages for particular people. When a report finishes, Ada might need an inbox item and an email. Those are two separate pieces of work: the inbox can appear while the email is still waiting at a provider.</p>
+<p>We&#x27;ll follow that report from the product database to its recipients, then handle preference changes, lost send replies and a large announcement. The design starts with email and an in-app inbox. Push and SMS share the routing machinery, but need their own delivery rules.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Provider 202 Accepted vs downstream inbox delivery">
+  <defs>
+    <marker id="notif-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="notif-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="notif-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Mail Provider API</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">202 Accepted · queued</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Recipient Inbox</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">delivery unconfirmed</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--status-warn)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#notif-warn)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--status-warn)" font-family="var(--font-mono)" font-size="10.5">async SMTP / bounce lag</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Provider acceptance confirms handoff, not terminal delivery or render.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Provider queue acceptance vs inbox delivery</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<h2>Decide what the service promises</h2>
+<p>Accepting work means retaining enough information to finish or explain it after a restart. It does not mean every selected channel has delivered a message. We call the retained decision for one recipient and channel an <strong>intent</strong>.</p>
+<p>For our report product, the useful contract is:</p>
+<ul><li>A committed report event can be retried without creating another intent for the same recipient and channel.</li><li>Pending email work observes opt-outs before its dispatch decision. Once a send may be in flight, withdrawal requires a different recovery decision.</li><li>A provider outage leaves recoverable work and visible uncertainty. It does not prevent the report itself from finishing.</li><li>Support can distinguish suppression, local inbox visibility, provider acceptance and subsequent delivery evidence.</li></ul>
+<p>How late a message may be is a <a href="non-functional-requirements.html">non-functional requirement</a>, and the product should give it a number. A report-ready message can remain useful after a short outage; an expired invitation cannot. Store an expiry time where needed and check it before starting a send. A queue retry budget should not outlive the message&#x27;s usefulness.</p>
+<p>The inbox is durable history, while a badge is a projection of what the user has acknowledged. Keep that distinction from <a href="newly-unread-indicator.html">the unread-indicator design</a>. Opening the inbox need not assert that every email was read.</p>
+<h2>Separate routing from delivery</h2>
+<p>The product commits the report change and an outbox entry together. A relay publishes the event. This is the <a href="event-bus-for-product-events.html">transactional outbox</a> boundary: losing a process after the report commits must leave the notification work discoverable.</p>
+<p>A router consumes the event, selects recipients and channels, and records their intents. Channel workers perform those intents later. The <a href="task-queue-vs-event-stream.html">event stream carries a fact; the work queue assigns an action</a>. Rebuilding an analytics projection from old events should not silently resend old notifications.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 320.0 483.0" role="img" aria-label="From product fact to channel work">
+  <defs>
+    <marker id="notification-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="notification-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M89.2 52.2 L89.2 62.3 L89.2 75.4 L89.2 87.1 L89.2 98.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="48.4" y="66.9" width="81.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="89.2" y="78.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Relay event</text><path d="M89.2 135.2 L89.2 145.3 L89.2 158.4 L89.2 170.1 L89.2 181.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="38.7" y="149.9" width="101.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="89.2" y="161.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Retain intents</text><path d="M79.2 218.2 L77.2 228.5 L76.7 241.9 L77.7 253.7 L79.2 264.9" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="32.7" y="233.4" width="88.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="76.7" y="245.4" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Pending work</text><path d="M99.2 264.9 L101.2 254.5 L101.7 241.2 L100.7 229.3 L99.2 218.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="41.4" y="232.7" width="120.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="101.7" y="244.7" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Commit inbox item</text><path d="M90.0 301.2 L90.5 311.3 L91.2 324.4 L91.8 336.1 L92.3 347.6" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="73.2" y="315.9" width="36.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="91.2" y="327.9" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Send</text><path d="M105.3 384.2 L112.9 395.0 L122.9 409.3 L131.6 421.5 L138.1 430.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="95.2" y="400.8" width="55.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="122.9" y="412.8" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Webhook</text><path d="M156.9 430.8 L164.3 411.9 L175.2 384.0 L175.2 384.0 L175.2 384.0 L178.2 301.0 L178.2 301.0 L178.2 301.0 L178.2 265.0 L178.2 265.0 L178.2 265.0 L146.3 242.1 L120.7 223.7 L111.6 217.2" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-2-solid)"/><rect x="117.9" y="292.5" width="120.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="178.2" y="304.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Verified evidence</text><rect x="16.0" y="16.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="89.2" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Product + outbox</text><rect x="43.2" y="99.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="89.2" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Router</text><rect x="19.7" y="182.0" width="139.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="89.2" y="204.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Notification DB</text><rect x="16.0" y="265.0" width="146.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="89.2" y="287.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Dispatch workers</text><rect x="27.4" y="348.0" width="131.6" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="93.2" y="370.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Email provider</text><rect x="80.7" y="431.0" width="139.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="150.2" y="453.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Receipt handler</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>From product fact to channel work</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>The database owns intents, preferences, inbox rows and delivery history. A queue can carry intent IDs to wake workers quickly, but a scan of pending work must recover a lost wake-up. Otherwise the gap between saving an intent and publishing its queue message can strand it forever.</p>
+<p>These are responsibilities, not a demand for six independently deployed services. One application and database can provide the first version. Split workers and queues when a slow provider or bulk workload needs isolation. Waiting on a slow provider is a <a href="concurrency-vs-parallelism.html">concurrency vs parallelism</a> question. More calls in flight help; more cores do not.</p>
+<p>Uber&#x27;s historical RAMEN account makes a related separation between deciding when to generate an update, constructing its payload and delivering it. Its foreground app transport is a different system from our email adapter; the useful architectural idea is keeping product decisions separate from transport behavior.</p>
+<h2>Retain the decision, then record attempts</h2>
+<p>Use <code>(tenant, event, recipient, channel)</code> as the intent&#x27;s unique identity. The small single-tenant download omits tenant. A template version is an attribute, not part of that identity: deploying a new template must not turn a retry into a second notification.</p>
+<p>An intent stores the chosen template version, locale and rendering inputs. Before its first external call, freeze the exact provider payload and destination. Re-reading a mutable display name or template during a retry can change the request even when its key stays the same.</p>
+<div class="table-wrap"><table><thead><tr><th>Stored record</th><th>What it lets us answer</th></tr></thead><tbody><tr><td>Event and routing progress</td><td>Did we retain this fact, and finish enumerating its audience?</td></tr><tr><td>Recipient-channel intent</td><td>What message do we owe, when is it due, and may it expire?</td></tr><tr><td>Attempt</td><td>Which provider call ran, under which preference decision, and what did it return?</td></tr><tr><td>Provider message and evidence</td><td>Which external message do later callbacks describe?</td></tr><tr><td>Inbox item</td><td>What can this account read locally?</td></tr></tbody></table></div>
+<p>Store the event receipt and a small event&#x27;s intents in one transaction. Saving the receipt first and crashing halfway through routing would make the replay skip missing recipients. For a large audience, retain a fanout job and advance its progress only with the corresponding inserted intents.</p>
+<p>An internal API might accept <code>POST /notification-events</code> with an event ID, event type, subject and audience reference. Authenticate the producing service and authorize that audience; callers should not acquire permission to email arbitrary users merely by knowing an ID. Return accepted only after the routing job is durable. Reuse with incompatible input is an error.</p>
+<p>For readers, <code>GET /notifications?before=...</code> selects the authenticated account&#x27;s inbox using a stable <code>(created_at, id)</code> cursor. Support lookup joins the event&#x27;s intents and attempts. Index these two access paths rather than expecting one global delivery-status scan to serve both.</p>
+<p>At larger volume, partition recipient state by tenant and user so an inbox read and its uniqueness check stay together. Routing spans those partitions: retain the fanout job separately and replay idempotent recipient inserts instead of assuming a cross-shard transaction. Keep an event-to-intent index for support lookups.</p>
+<h2>Apply preferences at a precise boundary</h2>
+<p>Routing is too early to make the final email preference decision. Ada can disable email while a backlog is draining. For a pending intent, read her current settings and record the dispatch decision atomically with claiming that work. In our design, an opt-out committed before this decision suppresses it.</p>
+<p>Do not hold the transaction open during the provider call. It would occupy database resources without making the remote provider participate in the transaction. An opt-out committed after the local decision can still race with the send.</p>
+<p>Record the preference version that authorized dispatch. That gives support a concrete explanation instead of a current settings screen that disagrees with yesterday&#x27;s decision. Category and tenant policy need similarly explicit precedence; a report update should not inherit an unrelated marketing preference.</p>
+<p>Quiet hours introduce a due time, computed in the user&#x27;s timezone, rather than a sleeping worker. A digest also needs membership: retain which events belong to which digest occurrence so rebuilding it cannot notify the same events again. The <a href="distributed-task-scheduler.html">scheduler</a> supplies due-work recovery; it cannot decide those product rules for us.</p>
+<h2>Recover an uncertain send</h2>
+<p>A successful provider reply gives us a message ID. A timeout may give us nothing, even if the provider already accepted the email. Generating a fresh ID on the next attempt risks a second message.</p>
+<p>Instead, generate a stable operation key from the intent and send the frozen payload under that key. The adapter must rely on a documented provider contract. Resend, for example, retains idempotency keys for 24 hours, returns the previous result for a repeated request and rejects a changed payload under the same key. Our retry window must fit that contract.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 688.0 480.0" role="img" aria-label="A lost reply does not require a second email">
+  <defs>
+    <marker id="notification-m-3-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="notification-m-3-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="426.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Intent store</text><rect x="42.0" y="426.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="447.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Intent store</text><line x1="266.0" y1="54.0" x2="266.0" y2="426.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker</text><rect x="198.0" y="426.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="447.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Worker</text><line x1="422.0" y1="54.0" x2="422.0" y2="426.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Provider</text><rect x="354.0" y="426.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="447.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Provider</text><line x1="578.0" y1="54.0" x2="578.0" y2="426.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">P-</text><rect x="510.0" y="426.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="447.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">P-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Claim and record preference</text><text x="188.0" y="107.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">decision</text><line x1="263.0" y1="116.0" x2="114.0" y2="116.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/><text x="344.0" y="149.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Send key K, frozen payload</text><line x1="269.0" y1="158.0" x2="418.0" y2="158.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/><text x="432.0" y="191.0" text-anchor="start" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retain acceptance for K</text><path d="M422.0 200.0 L456.0 200.0 L456.0 218.0 L425.0 218.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/><text x="188.0" y="255.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Record unknown outcome</text><line x1="263.0" y1="264.0" x2="114.0" y2="264.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/><text x="344.0" y="297.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Retry K, same payload</text><line x1="269.0" y1="306.0" x2="418.0" y2="306.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/><text x="422.0" y="339.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Original message ID</text><line x1="575.0" y1="348.0" x2="270.0" y2="348.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/><text x="188.0" y="381.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Record accepted message</text><line x1="263.0" y1="390.0" x2="114.0" y2="390.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#notification-m-3-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A lost reply does not require a second email</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>This is the external version of <a href="retries-timeouts-idempotency.html">retry identity</a>. Our database can prevent duplicate intents; it cannot unilaterally prevent duplicate effects at another company&#x27;s API.</p>
+<p>A worker can also disappear before it records <code>unknown</code>, leaving <code>sending</code> behind. Production workers need expiring claims and guarded completion. On reclaim, treat the prior call as uncertain, even if it might never have left the machine. A stale worker must not overwrite newer local evidence, and concurrent provider attempts must still use the same identity.</p>
+<p>If the provider window expires, look up the original operation where supported or retain the unknown state for an explicit decision. A circuit breaker stops more calls during an outage; it does not explain earlier calls. Moving uncertain work from provider A to provider B also loses A&#x27;s deduplication protection.</p>
+<p>There is a preference consequence too. Retrying an unknown operation under its original decision may create its first acceptance after a later opt-out if the earlier call never arrived. Our fixture permits that. A stricter withdrawal policy needs lookup or cancellation support, or must leave the outcome unresolved rather than risk starting a send.</p>
+<p>Distinguish this uncertainty from a definite refusal. Invalid input should not retry unchanged. A documented throttle can schedule a later attempt with backoff and jitter. Bound retries by provider limits, message expiry and the acceptable duplicate-versus-miss policy.</p>
+<h2>Let evidence describe delivery</h2>
+<p>The inbox writer can insert the item and mark its intent visible in one database transaction. A unique event-recipient key makes repetition harmless. Reads still require current authorization; a link inside an old message must not grant continuing access to a report.</p>
+<p>Email crosses another owner&#x27;s boundary. Amazon SES distinguishes a successful send request from delivery to the recipient&#x27;s mail server. Neither proves that the person read it. Name the status accordingly rather than showing one ambiguous green “sent” flag.</p>
+<p>Provider webhooks form another retried input stream. Resend documents duplicate and out-of-order delivery. Verify the signature over the raw request body, bind the provider account and message to our intent, then durably store the receipt before acknowledging it. Applying the evidence can happen in that transaction or through recoverable pending work.</p>
+<p>A delivery event might arrive before the send response has been saved. Keep that unmatched evidence for reconciliation; do not discard it because the intent currently lacks the message ID. Once delivery evidence exists, a delayed send response must not replace it with a weaker accepted-only status. Complaints and bounces are additional facts worth retaining, not merely numbers in one increasing status sequence.</p>
+<p>Receipt retention must cover the intended replay window. Removing all deduplication records while old events can still return may recreate messages. Retain minimal identities where possible and expire sensitive bodies according to the product&#x27;s <a href="data-retention-and-deletion.html">retention policy</a>.</p>
+<h3>Add push without hiding its differences</h3>
+<p>FCM returning a message ID means acceptance for delivery, not arrival at the device. Its message lifespan bounds how long unavailable-device work remains useful. An expired meeting invitation should not appear when a phone reconnects days later.</p>
+<p>A push collapse key can replace an older pending update with a newer one. That is useful for “refresh this report,” but it is not the same as deduplicating a particular send, nor does it preserve every distinct report event. Keep durable history in the inbox when each event matters.</p>
+<p>Track device tokens separately from users, remove tokens on definitive invalid-token feedback, and preserve per-device outcomes. SMS would add its own provider error mapping, expiry, cost budget and delivery evidence. A shared adapter interface should expose these differences rather than promise universal exactly-once delivery.</p>
+<h2>Keep a large audience from blocking small work</h2>
+<p>Suppose a chosen load has 40 report events per second, five recipients per event, and email plus inbox for each recipient. That creates 400 intents per second. If 25% of email intents are suppressed, the email lane receives 150 first attempts per second; the inbox still receives 200 writes per second. Retries add provider calls, not new intents.</p>
+<p>Now add an announcement with 120,000 eligible email recipients. Routing it creates one email intent per recipient, which is <a href="https://fanout.sh/blog/fan-out" target="_blank" rel="noopener noreferrer">fan-out on write</a>. At a hypothetical bulk allowance of 200 first attempts per second, the best-case drain time is ten minutes, before retries or throttling. These are planning assumptions, not measured throughput or a provider quota.</p>
+<p>A single FIFO queue can put report messages behind that announcement. Allocate a separate bulk budget and retain capacity for transactional work. Separate queues alone are insufficient if both workers exhaust the same provider account quota or database pool. <a href="rate-limiter-placement-and-keys.html">Rate-limit placement</a> determines which shared resource is actually protected.</p>
+<p>Enumerate the announcement&#x27;s audience in recoverable chunks, using a frozen audience version or an explicit membership cutoff. Advance the cursor with the chunk&#x27;s durable intents; replay can then reuse their unique keys. Re-querying a changing audience without a membership rule can skip or unexpectedly add recipients. This is the <a href="fanout-patterns.html">fanout progress problem</a> at notification scale.</p>
+<p>Per-user limits solve a different problem: protecting attention. A mention storm might create several durable inbox items but only one push or digest. Record that coalescing decision so a retry cannot consume another attention allowance or send another summary. Provider quotas alone cannot express it.</p>
+<p>A <a href="batching.html">batch adapter</a> can reduce calls where the provider supports it, but must record each recipient&#x27;s result. Retry the failed subset with the appropriate stable identities. Share template work only for identical locale and content; personalization must remain bound to the right recipient.</p>
+<p>Measure oldest eligible intent age per lane, provider throttles, unknown-attempt age and suppression reasons. Count provider acceptance and delivery evidence separately. A provider&#x27;s temporary outage can delay callbacks, so “no delivery event yet” is not a measured permanent failure.</p>
+<h2>Run the smaller recovery experiment</h2>
+<p>The <a href="https://fanout.sh/course-assets/system-design/m14-notifications.py" target="_blank" rel="noopener noreferrer">notification example</a> isolates four intents in private SQLite files. Ada gets email and an inbox item. Bo starts with email disabled; Cy opts out after routing. A separate fake provider accepts Ada&#x27;s email and deliberately loses the reply.</p>
+<p>It makes local Python calls and sends no email. Its provider keys never expire. It implements neither a worker pool nor automatic recovery from abandoned <code>sending</code> claims; those remain production requirements described above.</p>
+<p>Run with Python 3. This capture was checked on 18 September 2026 with Python 3.14.6 and SQLite 3.53.4, including optimized Python:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">python3 m14-notifications.py</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">route new event: True
+route duplicate: False
+retained intents: 4
+Bo email: suppressed
+Cy email: suppressed
+Ada in-app: visible
+Ada email: unknown
+fake state after timeout: accepted=1, delivered=0
+Ada email after reopen: accepted
+provider calls=2, accepted records=1
+delivery callback: True
+duplicate callback: False
+changed retry: changed provider payload
+user | channel | final state | preference version
+Ada | email | delivered | 1
+Ada | in-app | visible | 1
+Bo | email | suppressed | 1
+Cy | email | suppressed | 2</code></pre>
+</figure>
+<p>Ada&#x27;s two provider calls leave one acceptance record. Reopening the files preserves that identity. Only the later trusted callback marks delivery; it is a direct function call, not a verified public webhook. Bo and Cy never reach the provider, and Cy&#x27;s version-two preference explains why.</p>
+<p>To test the subtle boundary, repeat the experiment with a provider that times out <strong>before</strong> accepting. Disable Ada&#x27;s email, then retry the unknown intent. Under this fixture&#x27;s stated rule, the retry still uses the original decision and can create the message. Compare that with Cy, whose still-pending intent is suppressed. Both outcomes follow from where the service recorded permission to begin sending.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="partitioned-log-system-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Design: a Kafka-style log</div></a>
+          <a class="nav-card" href="ticket-booking-system-design.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: a ticket booking system</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

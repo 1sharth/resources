@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Multi-LoRA Serving — Inference Engineering</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-course-id="inference" data-slug="26-02" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="Inference Engineering modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">Inference Engineering</a>
+          <span>/</span>
+          <span>26 Specialized Inference Workloads</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Space 9 · Specializations &amp; engine building</span>
+            <span class="meta-pill">~5 min read · 1124 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            <span class="meta-pill">26.02</span>
+          </div>
+          <h1>Multi-LoRA Serving</h1>
+        </header>
+
+        <div class="prose">
+          <div><p class="ie-chapter-lede">Two tenants share a base model but require different adapters. Loading both adapters can save duplicating the base weights, yet a request for a third adapter may trigger loading or eviction. The service now schedules model identity as well as token work.</p><p class="ie-markdown-paragraph">Calculate a small adapter budget and trace its cache behavior. Then inspect the pinned engine's admission limits so you can distinguish a storage problem from a batch-diversity problem. The calculation uses invented square projection dimensions, not the course model's actual attention projection shapes.</p><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Adapter storage</h2><p class="ie-markdown-paragraph">LoRA represents a weight update with two low-rank factors. For a projection from <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">d_in</code> to <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">d_out</code> at rank <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">r</code>, the factors contain <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">r × (d_in + d_out)</code> elements. The base projection still contains <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">d_in × d_out</code> elements, and its original weights remain part of the serving footprint.</p><p class="ie-markdown-paragraph">At BF16, multiply the factor count by two bytes. That gives payload storage for this pair of factors, excluding alignment, metadata, scaling values, kernel workspaces and any padded rank allocation. Sum over every adapted projection and layer when estimating a real adapter. The LoRA scaling coefficient changes update values without multiplying the factor element count.</p><p class="ie-markdown-paragraph">A single adapter can sometimes be merged into a compatible base weight for inference. Serving several adapters concurrently requires preserving their distinct updates or separate merged model copies. A merged single-adapter latency observation therefore does not establish the cost of dynamic multi-adapter serving.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Cache pressure</h2><p class="ie-markdown-paragraph">The constructed example has one square 4096-by-4096 projection, rank eight and two CPU cache slots. Before running it, predict whether revisiting A prevents B from being evicted when C arrives. The program tracks a simple least-recently-used cache and counts loads, without allocating tensors.</p><figure class="ie-code-panel"><figcaption class="flex items-center justify-between gap-3"><span>adapter_budget.py</span><div class="flex items-center gap-2"><button type="button" class="copy-btn">Copy</button></div></figcaption><pre tabindex="0"><code data-language="python"><span class="ie-syntax-comment"># adapter_budget.py: one constructed square projection, not a full Llama adapter</span>
+<span class="ie-syntax-keyword">from</span> collections <span class="ie-syntax-keyword">import</span> OrderedDict
+input_dim, output_dim, rank, bytes_per_value = <span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">4096</span>, <span class="ie-syntax-number">8</span>, <span class="ie-syntax-number">2</span>
+one_adapter = rank * (input_dim + output_dim) * bytes_per_value
+print(<span class="ie-syntax-string">'projection_adapter_bytes'</span>, one_adapter, <span class="ie-syntax-string">'KiB'</span>, one_adapter / <span class="ie-syntax-number">1024</span>)
+print(<span class="ie-syntax-string">'three_projection_adapters_KiB'</span>, <span class="ie-syntax-number">3</span> * one_adapter / <span class="ie-syntax-number">1024</span>)
+cache, loads = OrderedDict(), <span class="ie-syntax-number">0</span>
+<span class="ie-syntax-keyword">for</span> adapter <span class="ie-syntax-keyword">in</span> [<span class="ie-syntax-string">'A'</span>, <span class="ie-syntax-string">'B'</span>, <span class="ie-syntax-string">'A'</span>, <span class="ie-syntax-string">'C'</span>, <span class="ie-syntax-string">'B'</span>]:
+    <span class="ie-syntax-keyword">if</span> adapter <span class="ie-syntax-keyword">not</span> <span class="ie-syntax-keyword">in</span> cache:
+        loads += <span class="ie-syntax-number">1</span>
+        <span class="ie-syntax-keyword">if</span> len(cache) == <span class="ie-syntax-number">2</span>:
+            cache.popitem(last=<span class="ie-syntax-constant">False</span>)
+    cache[adapter] = <span class="ie-syntax-constant">True</span>
+    cache.move_to_end(adapter)
+    print(adapter, <span class="ie-syntax-string">'resident'</span>, <span class="ie-syntax-string">''</span>.join(cache))
+print(<span class="ie-syntax-string">'loads'</span>, loads, <span class="ie-syntax-string">'distinct_in_batch_AAB'</span>, len(set(<span class="ie-syntax-string">'AAB'</span>)))</code></pre><pre class="ie-code-output">projection_adapter_bytes 131072 KiB 128.0
+three_projection_adapters_KiB 384.0
+A resident A
+B resident AB
+A resident BA
+C resident AC
+B resident CB
+loads 4 distinct_in_batch_AAB 2</pre></figure><p class="ie-markdown-paragraph">Each factor pair contains 65,536 elements, or 131,072 bytes at BF16. Three such projection adapters total 384 KiB. These are three adapters for one projection, so multiplying by a model's layer count alone would still miss other adapted projections and runtime overhead.</p><p class="ie-markdown-paragraph">After A, B and A, the cache order is BA, with A most recently used. C evicts B, so the final B requires another load. The program counts four loads even though only three unique adapter names occur in the workload.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Engine admission</h2><p class="ie-markdown-paragraph">In vLLM v0.11.0, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">max_loras</code> bounds the number of LoRAs in a batch. <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">max_cpu_loras</code> bounds the CPU adapter store and must be at least <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">max_loras</code>. Increasing CPU storage can reduce repeated loads while leaving the batch's distinct-adapter limit unchanged.</p><p class="ie-markdown-paragraph">Trace <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_apply_adapters</code> in <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">LRUCacheWorkerLoRAManager</code>. It deduplicates requested adapters by <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">lora_int_id</code> and rejects a set larger than the available adapter slots. The constructed AAB batch therefore has two distinct adapters, although three requests are present.</p><p class="ie-markdown-paragraph">The real manager loads and validates a new adapter before evicting the oldest CPU entry. That ordering avoids removing a valid resident adapter merely because a replacement fails to load. It also means a steady-state slot count does not describe every transient allocation during loading; the toy cache omits that transition.</p><div class="ie-table-scroll"><table class="ie-markdown-table"><thead><tr><th>Decision</th><th>State to retain</th><th>Failure to distinguish</th></tr></thead><tbody><tr><td>Admit a mixed batch</td><td>Distinct adapter identities and GPU slot budget</td><td>Too many adapters versus too many requests</td></tr><tr><td>Load an adapter</td><td>Artifact identity, rank and compatible base revision</td><td>Invalid artifact versus cache pressure</td></tr><tr><td>Reuse cached prefix state</td><td>Base, adapter and formatted input compatibility</td><td>Same text under different weights</td></tr><tr><td>Compare routing policies</td><td>Per-adapter demand, load time and queue delay</td><td>Higher hit rate with worse tail latency</td></tr></tbody></table></div></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Identity and isolation</h2><p class="ie-markdown-paragraph">An integer adapter ID is a runtime key. Bind it to an immutable, verified artifact and compatible base-model release in the application. Reusing an ID for different weights while dependent state remains live can make the name ambiguous even if the file path looks familiar.</p><p class="ie-markdown-paragraph">The pinned KV-cache hashing code includes LoRA information among its extra hash keys. Inspect <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">_gen_lora_extra_hash_keys</code> to see how the request's adapter contributes to prefix identity. Application release discipline must keep that runtime identity meaningful across loads and routing changes.</p><p class="ie-markdown-paragraph">Adapter paths and artifact retrieval are deployment inputs, not arbitrary model-proposed file access. Authenticate the tenant before selecting its permitted adapter, then enforce the same identity through routing and response accounting. Sharing a base model does not grant tenants access to one another's adapters or cached outputs.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Comparison workload</h2><p class="ie-markdown-paragraph">Retain the actual adapter popularity distribution when evaluating a cache or routing change. A uniform three-adapter loop and a workload dominated by one adapter create different eviction patterns. Report load count, load latency, queue delay, complete task quality and per-tenant tail latency together.</p><p class="ie-markdown-paragraph">Change one limit at a time, and include the cold-load period in a separate result. Adapter locality can improve hits while concentrating traffic on one replica. The earlier routing lessons supply that trade-off; this chapter adds adapter identity and loading state to the decision.</p></section><section class="ie-chapter-section"><h2 class="ie-markdown-heading">Practice: diagnose adapter pressure</h2><ol class="list-decimal space-y-3 pl-6"><li class="ie-markdown-paragraph">The batch contains A, A and B, <code class="ie-inline-data" style="white-space: normal; overflow-wrap: anywhere;">max_loras</code> is one, and the CPU store holds all three configured adapters. Does the larger CPU store make the batch admissible?</li><li class="ie-markdown-paragraph">Increase the toy CPU cache from two slots to three. How many loads remain for A, B, A, C, B, and what omitted real-engine cost must still be measured?</li><li class="ie-markdown-paragraph">An artifact at the same path changes while its adapter ID stays fixed. Which identity contract should the deployment repair before accepting more requests?</li></ol><details class="mt-4"><summary class="cursor-pointer font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4">Check your reasoning</summary><p class="ie-markdown-paragraph">No. The batch has two distinct adapters and exceeds the one-adapter batch limit. CPU residency can avoid fetching weights again, but it does not create another active adapter slot. Split the batch or use a separately evaluated larger limit.</p><p class="ie-markdown-paragraph">Three loads remain, one each for A, B and C. All later accesses hit in the toy cache. Real loading, activation, memory allocation and mixed-adapter kernel behavior still require measurement with the selected model and engine.</p><p class="ie-markdown-paragraph">Bind a fresh runtime identity to the new immutable artifact and compatible base release, then retire or invalidate dependent state under the old identity. A stable path is insufficient evidence that the weight update stayed identical. Preserve the mapping in the release record.</p></details></section></div>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="26-01.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Structured Output &amp; Tool-Calling Inference</div></a>
+          <a class="nav-card" href="26-03.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Vision-Language &amp; Multimodal Inference</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Load balancers — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="load-balancers" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>02 APIs, services and protocols</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 892 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/load-balancer-from-scratch.html" style="text-decoration:none">Build: Load Balancer From Scratch ↗</a>
+          </div>
+          <h1>Load balancers</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">scaling</span><span class="tag-chip">load-balancing</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A visitor should be able to open a short link without knowing which application copy is running today. If app A stops taking new work, the next request needs somewhere else to go. A load balancer gives callers a shared entry point and chooses a destination for each new unit of work.</p>
+<p>The backends must be interchangeable for the route being served. Our shortener&#x27;s app copies share durable data in Postgres, so any eligible copy can handle a redirect. We need to choose between those copies, detect trouble, and remove one without losing track of accepted work.</p>
+<h2>What is being assigned?</h2>
+<div class="table-wrap"><table><thead><tr><th>Layer</th><th>Selection unit</th><th>Information available</th></tr></thead><tbody><tr><td>L4, transport</td><td>A TCP connection or a tracked UDP flow</td><td>Addresses, ports and transport metadata</td></tr><tr><td>L7, application</td><td>An application request or stream</td><td>Protocol fields such as HTTP method, path and headers</td></tr></tbody></table></div>
+<p>UDP has no connection handshake; a balancer can still group packets into flows. At L7, an HTTP reverse proxy accepts a request, makes a corresponding request to a backend and relays the response.</p>
+<p>One TCP connection can carry many requests. HTTP/2 can even interleave several exchanges on that connection. A balancer forwarding the TCP connection keeps those exchanges together; an HTTP-aware proxy can assign them separately.</p>
+<p>L4 avoids parsing application messages. L7 provides richer routing and policy, with parsing, buffering and possibly TLS work to operate. Compare implementations under your traffic before turning that difference into a performance claim.</p>
+<h2>Choosing a destination</h2>
+<p>Start with the backends <strong>eligible</strong> for new work, then apply a selection rule.</p>
+<div class="table-wrap"><table><thead><tr><th>Rule</th><th>Useful when</th><th>What it can miss</th></tr></thead><tbody><tr><td>Round-robin</td><td>Requests and backends have similar costs</td><td>Equal request counts are not equal work</td></tr><tr><td>Weighted round-robin</td><td>Backends have different capacities</td><td>Configured weights can become stale</td></tr><tr><td>Least connections</td><td>Active connections reflect backend work</td><td>Reuse and multiplexing break that approximation</td></tr><tr><td>Fewest outstanding requests</td><td>Request durations vary</td><td>Counts don&#x27;t measure the remaining cost of each request</td></tr><tr><td>Hash a stable key</td><td>Local state or cached work is valuable</td><td>A popular key can overload one backend</td></tr></tbody></table></div>
+<p>Path routing usually selects a <em>pool</em> first: <code>/payments/*</code> goes to payment servers. A balancing rule then chooses within that pool.</p>
+<p>Try the two request-based rules below. Send twice, complete B&#x27;s request, then send again. Reset and repeat with the other rule. Ties use the next round-robin position.</p>
+<div class="interactive-widget" data-interactive="LoadBalancerRouting"></div>
+<p>Round-robin assigns A, B, A. Fewest outstanding assigns A, B, B because B has finished its first request. This exercise counts unfinished requests, unlike nginx&#x27;s <code>least_conn</code>, which considers active connections and weights. Neither count reveals CPU cost or traffic observed only by another proxy.</p>
+<p>The downloadable <code>routing-demo.mjs</code> repeats this sequence with local HTTP backends. Run <code>node routing-demo.mjs</code> with Node 24. The following output was reproduced on September 17, 2026:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">node routing-demo.mjs</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">round-robin: requests 1, 2, 3 -&gt; A, B, A; pending A=2, B=0
+fewest outstanding: requests 1, 2, 3 -&gt; A, B, B; pending A=1, B=1
+A stops new work: request 4 stays on A; request 5 -&gt; B
+Both stop new work: request 6 -&gt; HTTP 503
+Previously accepted request 4 finishes: HTTP 200</code></pre>
+</figure>
+<p>Completion is controlled by the script, not a workload benchmark. It verifies assignments and HTTP outcomes, not server capacity.</p>
+<h2>Health and draining</h2>
+<p>Active checks send test requests. Passive checks learn from real traffic failures. Both provide observations, not certainty: an app may fail just after a check or answer a shallow probe while its required database is unavailable. A healthy process can also be overloaded.</p>
+<p>Use failure thresholds and recovery checks that fit the caller&#x27;s waiting budget. Repeatedly removing and restoring a backend can move traffic back and forth, especially with <a href="consistent-hashing-load-balancing.html">key-based routing</a>.</p>
+<p>For a planned shutdown, stop new assignments and let accepted work finish. This is <strong>draining</strong>.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 688.0 378.0" role="img" aria-label="Draining app A while app B accepts new work">
+  <defs>
+    <marker id="loadbalancer-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="loadbalancer-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="324.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Proxy</text><rect x="42.0" y="324.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Proxy</text><line x1="266.0" y1="54.0" x2="266.0" y2="324.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">App A</text><rect x="198.0" y="324.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">App A</text><line x1="422.0" y1="54.0" x2="422.0" y2="324.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">App B</text><rect x="354.0" y="324.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">App B</text><line x1="578.0" y1="54.0" x2="578.0" y2="324.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><rect x="510.0" y="324.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Assign request R</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#loadbalancer-m-1-solid)"/><rect x="52.0" y="124.0" width="272.0" height="26.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="188.0" y="140.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Stop new assignments to A</text><text x="266.0" y="179.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Assign next request</text><line x1="113.0" y1="188.0" x2="418.0" y2="188.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#loadbalancer-m-1-solid)"/><text x="344.0" y="221.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Finish R and return response</text><line x1="575.0" y1="230.0" x2="114.0" y2="230.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#loadbalancer-m-1-solid)"/><rect x="52.0" y="252.0" width="272.0" height="40.0" rx="4" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1"/><text x="188.0" y="268.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">A can stop after remaining</text><text x="188.0" y="282.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">work finishes</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Draining app A while app B accepts new work</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p><em>A must stay alive to finish R. A forced shutdown deadline can still interrupt it.</em></p>
+<p>Check the actual proxy&#x27;s behavior. HTTP/2 streams, long-lived connections and session affinity can change what a drain command permits. Nginx&#x27;s upstream <code>drain</code>, for example, still permits requests already bound to that server.</p>
+<h2>The machinery around selection</h2>
+<p>A production balancer needs a backend registry, health observations and a way to propagate configuration. Connection pools reuse backend connections. Metrics expose assignments, errors and unfinished work; trace IDs connect proxy observations to application requests. Health and configuration events can feed alerts or automation.</p>
+<p>A small TCP proxy has this shape:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="text snippet" tabindex="0"><code class="language-text">accept client connection
+choose eligible backend
+dial backend
+copy bytes in both directions concurrently
+close each direction according to EOF, error and timeout rules</code></pre>
+</figure>
+<p>Copying one direction to completion before starting the other can stall a full-duplex protocol. The pseudocode omits the controls that keep forwarding bounded: file-descriptor limits, connection and buffer limits, deadlines, and handling slow clients. Connection churn also consumes ports and TCP state such as TIME_WAIT; reuse helps where the protocol permits it.</p>
+<p>The balancer itself needs redundancy. DNS can return several entry-point addresses, but clients cache those answers and differ in how they try alternatives. Removing an address is not immediate failover for existing connections. Plan health handling and client retry behavior as well as multiple proxy instances.</p>
+<h2>State and retry safety</h2>
+<p>If A alone holds a user&#x27;s session, choosing B can lose that session. <strong>Affinity</strong> keeps returning the caller to A, but cannot recover A&#x27;s private state after failure. Prefer shared or recoverable state when app copies should be replaceable.</p>
+<p>A missing response also does not prove the backend did nothing. Our shortener may commit a click record before losing its response. Replaying a <code>GET</code> can therefore record another attempt. Until the product defines how those attempts should count, keep automatic cross-backend retries disabled for this path; nginx provides <code>proxy_next_upstream off</code>.</p>
+<p>The page&#x27;s smaller build-with-code model uses an <code>activeConnections</code> field that increments on routing calls. It does not measure sockets. Use the downloadable experiment for actual HTTP forwarding, and <a href="retries-timeouts-idempotency.html">the retry lesson</a> for deciding when another attempt is safe.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="api-gateway-vs-load-balancer.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">API gateway vs load balancer</div></a>
+          <a class="nav-card" href="consistent-hashing-load-balancing.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Consistent-hashing load balancing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  <script src="../../assets/interactive.js"></script>
+</body>
+</html>

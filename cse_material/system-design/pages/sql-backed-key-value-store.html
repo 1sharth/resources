@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SQL-backed key-value store — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="sql-backed-key-value-store" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>03 Data modeling and SQL</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">lesson</span>
+            <span class="meta-pill">Part 1 · Fundamentals</span>
+            <span class="meta-pill">~4 min read · 942 words</span>
+            <span class="meta-pill">1 diagrams</span>
+            
+            <a class="meta-pill is-accent" href="../builds/ttl-cache-reaper.html" style="text-decoration:none">Build: TTL Cache Reaper ↗</a>
+          </div>
+          <h1>SQL-backed key-value store</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">databases</span><span class="tag-chip">key-value</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A relational table can store values that callers retrieve by an exact key. Configuration, feature flags and small saved drafts often need that shape. Using the existing database can give them transactions and durable storage without introducing another service.</p>
+<p>The table is straightforward. The important decisions are what happens when writers disagree, when a key expires, and when an old client returns after a key has been deleted. We will define those operations for a small PostgreSQL store, without claiming a particular throughput or latency.</p>
+<h2>Give the key a namespace</h2>
+<p>Use <code>(scope, key)</code> as the name. Two scopes can have a key called <code>settings</code> without referring to the same record. The application must still authorize access to the scope; a namespace is not a permission check.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · key-value schema</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="key-value schema" tabindex="0"><code class="language-sql">CREATE SEQUENCE kv_versions;
+CREATE TABLE kv (
+ scope text NOT NULL,
+ key text NOT NULL,
+ value jsonb NOT NULL,
+ version bigint NOT NULL DEFAULT nextval(&#x27;kv_versions&#x27;),
+ expires_at timestamptz,
+ updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+ PRIMARY KEY (scope, key)
+);</code></pre>
+</figure>
+<p>The primary key enforces uniqueness and supplies the exact-lookup index. <code>jsonb</code> checks JSON syntax, but each caller owns the meaning and validation of its payload. Bytes or text would be reasonable alternatives for different callers.</p>
+<p><code>expires_at</code> is optional. <code>updated_at</code> helps diagnosis; it is neither a reliable ordering key nor a change-data-capture protocol. <code>version</code> is a revision token for conditional writes. We use one sequence so a deleted key&#x27;s old version will not be reused on recreation.</p>
+<p>Treat that token as opaque, preserving the full bigint value at the API boundary. Sequence values can have gaps and do not describe commit order. Do not reset or cycle this sequence; restoring older database state also requires invalidating clients&#x27; old tokens or adding a new store generation.</p>
+<h2>Define reads and replacements</h2>
+<p>Keep SQL behind one repository boundary. Callers need four operations:</p>
+<div class="table-wrap"><table><thead><tr><th>Operation</th><th>Contract</th></tr></thead><tbody><tr><td>Get</td><td>Return the value and revision, or no record when missing or expired</td></tr><tr><td>Put</td><td>Replace or create the value and expiry; return the new revision</td></tr><tr><td>Compare-and-put</td><td>Replace a live record only if its revision still matches</td></tr><tr><td>Delete</td><td>Remove the named record; an absent record needs no further deletion</td></tr></tbody></table></div>
+<p>The following queries use bound parameters. The read checks expiry itself:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · get</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="get" tabindex="0"><code class="language-sql">SELECT value, version, updated_at FROM kv
+WHERE scope = $1 AND key = $2
+  AND (expires_at IS NULL OR expires_at &gt; statement_timestamp());</code></pre>
+</figure>
+<p>Expiry is evaluated at the start of this statement, not when the response reaches the caller. PostgreSQL&#x27;s <code>now()</code> stays at transaction start, which could be much earlier in a long transaction. Keep these operations short and choose the boundary deliberately.</p>
+<p>A put combines creation and replacement in one statement. Here <code>$4</code> is the replacement expiry; null explicitly clears any previous expiry.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · put</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="put" tabindex="0"><code class="language-sql">INSERT INTO kv (scope, key, value, expires_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (scope, key) DO UPDATE SET
+ value = EXCLUDED.value,
+ version = EXCLUDED.version,
+ expires_at = EXCLUDED.expires_at,
+ updated_at = EXCLUDED.updated_at
+RETURNING version;</code></pre>
+</figure>
+<p>PostgreSQL resolves the insert/update conflict atomically. A separate “does it exist?” read followed by an unprotected write would leave a race. The upsert can still wait, fail or lose its reply; atomic conflict handling is not a guarantee that the caller receives an answer.</p>
+<p>Report a successful write and expose its new revision only after the transaction commits. A value returned by SQL inside an unfinished transaction is not yet a committed result.</p>
+<p>Unconditional replacement is appropriate only when overwriting a newer value is acceptable. Even a feature flag may need conflict detection if operators are editing the same setting. The data category alone cannot choose that policy.</p>
+<h2>Refuse an edit based on an old value</h2>
+<p>Two tabs read the same draft revision. After one saves, the other should not silently overwrite it. Put the expected revision in the update condition:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · compare-and-put</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="compare-and-put" tabindex="0"><code class="language-sql">UPDATE kv SET
+ value = $3,
+ version = nextval(&#x27;kv_versions&#x27;),
+ expires_at = $4,
+ updated_at = statement_timestamp()
+WHERE scope = $1 AND key = $2 AND version = $5
+  AND (expires_at IS NULL OR expires_at &gt; statement_timestamp())
+RETURNING version;</code></pre>
+</figure>
+<p>One returned row means the condition matched. No returned row means the revision is stale, the key is missing, or it has expired. Preserve the local edit and let the caller reload or merge; blindly retrying with the latest revision defeats the protection.</p>
+<p>At PostgreSQL&#x27;s Read Committed isolation, a competing updater waits and rechecks the condition against the updated row. At stronger isolation, callers must also handle serialization failures. A lost response remains an uncertain outcome; a revision check does not replay a saved response like an idempotency receipt.</p>
+<p>A per-key counter starting at one has another trap: delete the row, recreate it at one, and an old client holding one matches again. Our sequence gives the recreated record a fresh revision. All writers must follow that rule, including maintenance code.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 688.0 458.0" role="img" aria-label="A stale editor cannot overwrite a recreated draft">
+  <defs>
+    <marker id="sqlbackedkey-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="sqlbackedkey-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="110.0" y1="54.0" x2="110.0" y2="404.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="42.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Old tab</text><rect x="42.0" y="404.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="110.0" y="425.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Old tab</text><line x1="266.0" y1="54.0" x2="266.0" y2="404.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="198.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Store</text><rect x="198.0" y="404.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="266.0" y="425.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Store</text><line x1="422.0" y1="54.0" x2="422.0" y2="404.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="354.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="34.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Another</text><text x="422.0" y="48.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">operation</text><rect x="354.0" y="404.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="422.0" y="418.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Another</text><text x="422.0" y="432.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">operation</text><line x1="578.0" y1="54.0" x2="578.0" y2="404.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="510.0" y="20.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><rect x="510.0" y="404.0" width="136.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="578.0" y="425.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">S-</text><text x="188.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Get draft</text><line x1="113.0" y1="102.0" x2="262.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/><text x="344.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Value and revision 1</text><line x1="575.0" y1="144.0" x2="114.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/><text x="344.0" y="177.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Delete draft</text><line x1="419.0" y1="186.0" x2="270.0" y2="186.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/><text x="344.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Recreate draft</text><line x1="419.0" y1="228.0" x2="270.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/><text x="500.0" y="261.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Fresh revision 3</text><line x1="575.0" y1="270.0" x2="426.0" y2="270.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/><text x="188.0" y="303.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Save expecting revision 1</text><line x1="113.0" y1="312.0" x2="262.0" y2="312.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/><text x="344.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">No match, new draft</text><text x="344.0" y="359.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">preserved</text><line x1="575.0" y1="368.0" x2="114.0" y2="368.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#sqlbackedkey-m-1-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A stale editor cannot overwrite a recreated draft</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<h2>Expiry and cleanup have different jobs</h2>
+<p>A cleanup job can fall behind without making expired values visible through the get operation. It still matters for storage, index size and the load from retained rows. Deleting a row does not instantly erase its old versions or backup copies.</p>
+<p>An index beginning with <code>expires_at</code> can help find expired rows. Remove them in bounded transactions. Lock the selected rows through deletion so a concurrent renewal cannot slip between selection and removal; <code>SKIP LOCKED</code> can leave busy rows for a later pass.</p>
+<p>The <a href="https://fanout.sh/course-assets/system-design/sql-kv-replay.sql" target="_blank" rel="noopener noreferrer">SQL replay</a> includes a two-row cleanup batch, with its selection and deletion in one statement. Run <code>psql -X -v ON_ERROR_STOP=1 -f sql-kv-replay.sql</code> against a test database. It uses temporary objects and rolls back its fixture.</p>
+<p>The replay checks stale edits, deletion and recreation, expired reads, expiry removal on put, and bounded cleanup. These are semantic checks, not a capacity benchmark. A batch limit bounds deleted rows; it does not guarantee bounded scan work or wall time. Inspect the plan and set operational time limits for the real population.</p>
+<h2>Know when the table needs to change</h2>
+<p>This works well for small configuration and metadata values when the existing database has capacity. Measure value sizes, reads, writes, hot-key contention, cleanup backlog and shared database pressure. Its availability and recovery depend on that database&#x27;s configuration.</p>
+<p>If callers need to query inside values, consider typed columns or suitable JSON indexes. SQL can do that; it changes the interface and its maintenance obligations. Large objects may belong in object storage with a reference here, while a heavily updated key needs a contention strategy.</p>
+<p>Move to another store because a measured requirement needs different behavior, not because a table is an illegitimate key-value store. A generic processed-payment key also cannot coordinate an external charge by itself. That operation needs the transaction and recovery contract taught in <a href="retries-timeouts-idempotency.html">idempotency</a>, beyond get and put.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="relational-database-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Relational database design</div></a>
+          <a class="nav-card" href="database-indexing.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Database indexing</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

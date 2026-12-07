@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design: a URL shortener, one machine — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="url-shortener-system-design" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>15 Service and data designs</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">design</span>
+            <span class="meta-pill">Part 2 · Real-world systems</span>
+            <span class="meta-pill">~12 min read · 2473 words</span>
+            <span class="meta-pill">4 diagrams</span>
+            
+            
+          </div>
+          <h1>Design: a URL shortener, one machine</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">design</span><span class="tag-chip">ground-floor</span><span class="tag-chip">url-shortener</span></div>
+        </header>
+
+        <div class="prose">
+          <p>A URL shortener stores a destination behind a compact link. Creating a link writes that mapping; opening it returns a redirect so the browser can fetch the destination itself.</p>
+<p>This is our proposed design, not a reconstruction of a particular company&#x27;s service. We&#x27;ll begin with an application and Postgres on one machine, and follow both operations before deciding what needs to scale.</p>
+<p>The useful questions are:</p>
+<ul><li>How do two creators avoid claiming the same code?</li><li>When may the application send a successful redirect?</li><li>What does a database benchmark tell us about the complete service?</li></ul>
+<h2>The product boundary</h2>
+<h3>Can someone choose or change the code?</h3>
+<p>Following <a href="requirements-clarification.html">the requirements exercise</a>, we choose generated codes and immutable destinations. Custom aliases would introduce a separate conflict with the person&#x27;s chosen name, while destination editing would make every remembered redirect a potentially old answer. Neither behavior is in this first version.</p>
+<h3>Who can create a link?</h3>
+<p>Creation is restricted to approved callers; following an existing link is public. The application checks creation access, bounds input size and parses an absolute URL with a host and an <code>http</code> or <code>https</code> scheme.</p>
+<p>It rejects control characters before placing a destination in an HTTP header, and stores the URL without fetching it. Creation therefore does not make an arbitrary network request from our machine. It also does not certify that the destination is trustworthy.</p>
+<h3>What must survive a restart?</h3>
+<p>A created link is acknowledged after the database commits it, and links are retained for at least five years. We implement no early expiry or deletion endpoint here. A handed-out code must never silently acquire a different destination. Five years is the storage planning horizon, not permission to recycle old codes afterward.</p>
+<h3>What does the click count mean?</h3>
+<p>We count accepted redirect requests that reach this application. Each such request gets a durable event before its response is sent, and reports may be calculated later. This count includes bots and repeated requests. Unique people, guaranteed destination visits, and reports that update immediately would each require a different agreement.</p>
+<p>Use the exercise assumptions from <a href="back-of-the-envelope-capacity-planning.html">capacity planning</a>: 100 million redirects and a million new links per day, with a planned redirect peak around 11,574 per second.</p>
+<p>The provisional evaluation limit is one second at the application boundary. This is an input to the design, not a measured service guarantee; <a href="non-functional-requirements.html">setting targets</a> also requires defining failures and the observation window.</p>
+<h2>The application and its tables</h2>
+<p>The application owns the HTTP agreement and the decision to accept a request. Postgres owns the committed mapping and the click records. Keep the <a href="repository-pattern.html">repository boundary</a> inside the application so code generation, HTTP handling, and SQL can change without every caller writing its own lookup.</p>
+<p>Look at what crosses the database boundary: creation writes a mapping, and redirection reads a mapping and writes an event.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 353.1 258.0" role="img" aria-label="One-machine URL shortener">
+  <defs>
+    <marker id="urlshortener-m-1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="urlshortener-m-1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M71.9 51.8 L69.8 62.1 L69.3 75.7 L70.3 87.7 L71.8 99.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><rect x="2.5" y="67.2" width="133.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="69.3" y="79.2" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Create or open link</text><path d="M81.8 135.5 L81.8 145.3 L81.8 158.0 L81.8 170.1 L81.8 181.5" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><rect x="31.3" y="149.5" width="101.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="81.8" y="161.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Read and write</text><path d="M91.8 99.0 L93.8 88.5 L94.3 75.0 L93.3 63.0 L91.8 51.8" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><rect x="34.1" y="66.5" width="120.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="94.3" y="78.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Redirect response</text><path d="M110.4 48.6 L137.3 61.3 L178.0 80.6 L209.0 95.2 L219.1 100.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-1-solid)"/><rect x="114.5" y="72.1" width="127.0" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="178.0" y="84.1" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Follow destination</text><rect x="35.8" y="16.0" width="92.0" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="81.8" y="38.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Browser</text><rect x="27.1" y="99.0" width="109.4" height="36.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="81.8" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Application</text><path d="M16.0 188.0 L16.0 236.0 A65.8 6.0 0 0 0 147.6 236.0 L147.6 188.0 Z" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><ellipse cx="81.8" cy="188.0" rx="65.8" ry="6.0" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="81.8" y="211.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Postgres</text><text x="81.8" y="226.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Links + clicks</text><rect x="168.5" y="99.0" width="168.6" height="36.0" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/><text x="252.8" y="121.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="500">Destination website</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>One-machine URL shortener</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>Each link can have many click events. Keeping these records separate lets reporting group events without overwriting the link on every request.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 460.6 144.0" role="img" aria-label="A link and its request events">
+  <defs>
+    <marker id="urlshortener-m-2-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="urlshortener-m-2-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <path d="M207.3 72.0 L218.7 72.0 L230.4 72.0 L242.0 72.0 L253.5 72.0" fill="none" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-2-solid)"/><rect x="202.7" y="63.5" width="55.5" height="17.0" rx="3" fill="var(--bg-canvas)" stroke="var(--border-structural)" stroke-width="0.8"/><text x="230.4" y="75.5" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">records</text><rect x="16.0" y="16.0" width="190.8" height="112.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><line x1="16.0" y1="44.0" x2="206.8" y2="44.0" stroke="var(--border-structural)" stroke-width="1"/><text x="111.4" y="34.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">LINK</text><text x="26.0" y="60.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">bigint id PK</text><text x="26.0" y="77.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">text code UK</text><text x="26.0" y="94.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">text target_url</text><text x="26.0" y="111.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">timestamptz created_at</text><rect x="253.8" y="16.0" width="190.8" height="112.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><line x1="253.8" y1="44.0" x2="444.6" y2="44.0" stroke="var(--border-structural)" stroke-width="1"/><text x="349.2" y="34.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">CLICK</text><text x="263.8" y="60.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">bigint id PK</text><text x="263.8" y="77.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">bigint link_id FK</text><text x="263.8" y="94.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">timestamptz clicked_at</text><text x="263.8" y="111.0" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">text country</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>A link and its request events</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>Here is the corresponding PostgreSQL schema:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · schema.sql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="schema.sql" tabindex="0"><code class="language-sql">create table links (
+  id          bigserial primary key,
+  code        text        not null unique,
+  target_url  text        not null,
+  created_at  timestamptz not null default now(),
+  constraint target_is_http check (target_url like &#x27;http%&#x27;)
+);
+
+create table clicks (
+  id         bigserial   primary key,
+  link_id    bigint      not null references links(id),
+  clicked_at timestamptz not null default now(),
+  country    text
+);
+
+create index clicks_link_id_idx on clicks(link_id);</code></pre>
+</figure>
+<p>The numeric <code>id</code> gives click rows a stable reference. The separate unique <code>code</code> gives public lookups their index and prevents ambiguous redirects. <code>target_url</code> has no uniqueness rule: the same destination can have two independently counted links.</p>
+<p>A nullable <code>country</code> lets us omit unavailable geography. The <code>target_is_http</code> constraint is only a cheap prefix check, not URL validation; the application still parses the URL. The index on <code>clicks.link_id</code> supports reports for a link and adds work to each insert.</p>
+<p>Putting only a running count on the link is an alternative. It uses less retained event data, but gives up the times and attributes of individual requests and makes every click update the same popular row. We keep event rows for the reporting contract. Their retention needs a separate policy: 100 million daily events can outgrow the mapping table quickly.</p>
+<p>The outside agreement can now be small. These are interface decisions, not captured responses from a deployed shortener. A successful creation uses <code>201</code>, meaning created. For a redirect, <code>302</code> tells the browser to request another address, carried in the <code>Location</code> response header.</p>
+<div class="table-wrap"><table><thead><tr><th>Request</th><th>Contract</th></tr></thead><tbody><tr><td><code>POST /links</code></td><td>Approved caller submits a destination; <code>201</code> returns the committed code and short URL.</td></tr><tr><td><code>GET /:code</code></td><td><code>302</code> with <code>Location</code>, after the click event commits.</td></tr><tr><td>Absent code</td><td><code>404</code>, without a click event.</td></tr><tr><td>Required database work fails</td><td>An error, without a successful redirect. A full or unreachable event store is on the serving path.</td></tr></tbody></table></div>
+<p>The remaining decisions concern code allocation, the redirect response, and what the click write adds to the request. Each has an alternative worth considering before we select it.</p>
+<h2>The code space</h2>
+<p>A code must distinguish the links that coexist. With a million created each day and five years approximated as 365 days each, the envelope gives 1.825 billion links. We need an alphabet and a length before we can tell whether the names fit.</p>
+<p>Digits and lowercase and uppercase letters give an alphabet of 62 characters. A fixed-length code has 62 choices at every position.</p>
+<p>Five positions give 62 to the fifth power, or 916,132,832 possibilities, fewer than the retained links. Six give 56,800,235,584, enough to name every link if allocation never repeats a name.</p>
+<p>Allocation can follow the database&#x27;s increasing numeric id, encoded in that alphabet. It avoids random collisions and exposes a readily enumerable sequence. Alternatively, the application can draw each character independently and let the database refuse an occupied code. That keeps creation from depending on a public sequence, at the cost of retrying collisions. Neither option makes a public link private.</p>
+<p>For random allocation, choose seven characters. That gives 3,521,614,606,208 possibilities. With 1.825 billion occupied, the probability that the next uniform draw hits an existing code is the occupied count divided by that total, about 0.052%. At six characters it would be about 3.2%. The extra character multiplies the space by 62 and lowers the probability of a retry by the same factor at that occupancy.</p>
+<aside class="callout callout-warn">
+  <div class="callout-title">Common misconception</div>
+  <p>A code space larger than the table does not make random codes collision-free. The small probability for the next draw accumulates across all the creations. The database constraint, rather than confidence in the random generator, is what prevents an existing link from being reassigned.</p>
+</aside>
+<p>Python&#x27;s operating-system-backed generator can make a candidate this way. The alphabet stays case-sensitive through the application and the database lookup; folding case would change the arithmetic.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>python · codes.py</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="codes.py" tabindex="0"><code class="language-python">import secrets
+import string
+
+alphabet = string.digits + string.ascii_letters
+
+def new_code():
+    return &quot;&quot;.join(secrets.choice(alphabet) for _ in range(7))</code></pre>
+</figure>
+<p>The course&#x27;s million-row fixture used hexadecimal-looking codes for reproducibility. <code>00f4240</code> belongs to the chosen alphabet, but the fixture&#x27;s loader does not define how this product generates names. We choose random seven-character codes. Sequential allocation remains a simpler alternative when enumerable names are acceptable.</p>
+<h2>A collision during creation</h2>
+<p>Reading first to see whether a code is free leaves a gap: another creator can claim it before the insert. Ask the unique constraint to decide during the insert instead. The database can skip an insert whose code conflicts and return no row, which tells the application to generate another candidate.</p>
+<p>The following SQL captures were recorded on PostgreSQL 16.10 on September 11, 2026; the behavior was rechecked in a fresh private database on September 18. Start with <code>00f4240</code> pointing at <code>https://example.com/article/1000000</code>. The next insert deliberately tries to claim that code for another destination.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · psql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="psql" tabindex="0"><code class="language-sql">insert into links (code, target_url)
+values (&#x27;00f4240&#x27;, &#x27;https://example.com/another-article&#x27;)
+on conflict (code) do nothing
+returning code;</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output"> code
+------
+(0 rows)
+
+INSERT 0 0</code></pre>
+</figure>
+<p>No returned row means this attempt created nothing. A fresh candidate succeeds:</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · psql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="psql" tabindex="0"><code class="language-sql">insert into links (code, target_url)
+values (&#x27;T7qP2mA&#x27;, &#x27;https://example.com/another-article&#x27;)
+on conflict (code) do nothing
+returning code;</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">  code
+---------
+ T7qP2mA
+(1 row)
+
+INSERT 0 1</code></pre>
+</figure>
+<p>Using <code>do update</code> here would redirect someone else&#x27;s already-shared link to the new destination. The conflict branch must preserve the existing row, even if both creators race to insert the same candidate.</p>
+<p>The application gives retries a finite request budget and returns an error if allocation cannot finish. Connection failures and exhausted storage are different errors and must not turn into new random candidates. If the commit succeeds but the creation response is lost, a client&#x27;s repeated <code>POST</code> can create another link to the same destination; making that retry return the first result is the <a href="retries-timeouts-idempotency.html">request-identity problem</a>. This first version permits that duplicate creation; adding an idempotency key would require a persisted request/result record.</p>
+<h2>The redirect lookup</h2>
+<p>For an existing code, fetch the destination and the numeric id needed for its click row. This is the familiar indexed lookup from the database request path, now returning both fields. Against the canonical million-row table, the capture still touches four pages.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · psql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="psql" tabindex="0"><code class="language-sql">explain (analyze, buffers)
+select id, target_url from public.links where code = &#x27;00f4240&#x27;;</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output"> Index Scan using links_code_key on links  (cost=0.42..8.44 rows=1 width=42) (actual time=0.017..0.017 rows=1 loops=1)
+   Index Cond: (code = &#x27;00f4240&#x27;::text)
+   Buffers: shared hit=4
+ Planning Time: 0.022 ms
+ Execution Time: 0.022 ms
+(5 rows)</code></pre>
+</figure>
+<p>This retained September 11 capture is one warm run on a laptop. Its four shared-buffer hits describe that execution, not a fixed cost for every index lookup or a latency promise at the five-year table size.</p>
+<p>After recording the click, send <code>302</code> with the target in <code>Location</code>. A permanently reusable redirect would let a browser skip this server on later visits, which conflicts with counting requests here. We choose <code>Cache-Control: no-store</code> so conforming caches do not retain this response for another request.</p>
+<p><code>302</code> alone does not prohibit caching. The explicit cache directive supports our counting contract; it cannot force a person who saved the destination URL to pass through the shortener again.</p>
+<h2>The click before the response</h2>
+<p>Now comes the extra work that a lookup benchmark leaves out. The application has the destination in hand, but it has promised to retain the click event. It can respond immediately and risk losing the event on a crash, or wait for the database to commit the event and make that wait part of redirect latency. We chose the latter in the requirements.</p>
+<p>In the separate test schema, that same code has link id 1. The sequence below records a request with a fixed timestamp so the demonstration is repeatable; normal requests use the column&#x27;s current-time default.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · psql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="psql" tabindex="0"><code class="language-sql">begin;
+insert into clicks (link_id, clicked_at)
+values (1, &#x27;2026-09-11T12:00:00Z&#x27;);
+commit;</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">BEGIN
+INSERT 0 1
+COMMIT</code></pre>
+</figure>
+<p>The response belongs after <code>COMMIT</code>. A database error sends the caller an error instead of a successful redirect, so the durability choice can reduce availability. Computing totals can wait until later because the stored event contains what that computation needs. The durable write itself remains in the visitor&#x27;s wait, even if a future implementation sends it to a separate queue.</p>
+<p>Watch the acknowledgement in this trace. It separates a destination the application knows from a redirect it is allowed to send.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 868.0 444.0" role="img" aria-label="Record the request before redirecting">
+  <defs>
+    <marker id="urlshortener-m-3-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="urlshortener-m-3-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+  </defs>
+  <line x1="99.0" y1="54.0" x2="99.0" y2="390.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="41.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="99.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Browser</text><rect x="41.0" y="390.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="99.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Browser</text><line x1="233.0" y1="54.0" x2="233.0" y2="390.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="175.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Application</text><rect x="175.0" y="390.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="233.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Application</text><line x1="367.0" y1="54.0" x2="367.0" y2="390.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="309.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="367.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Postgres</text><rect x="309.0" y="390.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="367.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Postgres</text><line x1="501.0" y1="54.0" x2="501.0" y2="390.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="443.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="501.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Destination</text><rect x="443.0" y="390.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="501.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Destination</text><line x1="635.0" y1="54.0" x2="635.0" y2="390.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="577.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="635.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">P-</text><rect x="577.0" y="390.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="635.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">P-</text><line x1="769.0" y1="54.0" x2="769.0" y2="390.0" stroke="var(--border-structural)" stroke-width="1" stroke-dasharray="3 3"/><rect x="711.0" y="20.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="769.0" y="41.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><rect x="711.0" y="390.0" width="116.0" height="34.0" rx="5" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1"/><text x="769.0" y="411.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">A-</text><text x="166.0" y="93.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">GET /00f4240</text><line x1="102.0" y1="102.0" x2="229.0" y2="102.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="300.0" y="135.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Find link ID and target</text><line x1="236.0" y1="144.0" x2="363.0" y2="144.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="434.0" y="177.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Mapping</text><line x1="632.0" y1="186.0" x2="237.0" y2="186.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="300.0" y="219.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Insert click and commit</text><line x1="236.0" y1="228.0" x2="363.0" y2="228.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="434.0" y="261.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">Commit acknowledged</text><line x1="632.0" y1="270.0" x2="237.0" y2="270.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="434.0" y="303.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">302 + Location + no-store</text><line x1="766.0" y1="312.0" x2="103.0" y2="312.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/><text x="300.0" y="345.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11">GET /article/1000000</text><line x1="102.0" y1="354.0" x2="497.0" y2="354.0" stroke="var(--text-primary)" stroke-width="1.2" marker-end="url(#urlshortener-m-3-solid)"/>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Record the request before redirecting</span>
+    <span class="diagram-legend"><span>solid: primary flow</span></span>
+  </figcaption>
+</figure>
+<p>A crash after commit but before the response leaves a recorded request whose visitor may see an error. A retry can add another event. That is consistent with counting accepted requests, while a claim about unique visits or exactly one event per human click would be false. A successful redirect also says nothing about whether the destination later answers.</p>
+<figure class="diagram-figure">
+  <svg class="diagram-svg" viewBox="0 0 720 152" role="img" aria-label="Shortener 302 recorded vs upstream destination failure">
+  <defs>
+    <marker id="sh1-solid" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--text-primary)"/>
+    </marker>
+    <marker id="sh1-dash" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--accent)"/>
+    </marker>
+    <marker id="sh1-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0.5L6.5 3.5L0 6.5Z" fill="var(--status-warn)"/>
+    </marker>
+  </defs>
+  <rect x="40" y="32" width="230" height="68" rx="5" fill="var(--accent-tint)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="155.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Shortener Service</text>
+  <text x="155.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">302 issued · event logged</text>
+  <rect x="450" y="32" width="230" height="68" rx="5" fill="var(--bg-surface)" stroke="var(--status-warn)" stroke-width="1.3"/>
+  <text x="565.0" y="62.0" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-ui)" font-size="12" font-weight="600">Target Origin</text>
+  <text x="565.0" y="77.0" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">502 / unreachable</text>
+  <line x1="270" y1="66.0" x2="448" y2="66.0" stroke="var(--status-warn)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#sh1-warn)"/>
+  <text x="359.0" y="59.0" text-anchor="middle" fill="var(--status-warn)" font-family="var(--font-mono)" font-size="10.5">client follows redirect</text>
+  <text x="360" y="136" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="11">Logging a redirect emit confirms lookup success, not destination reachability.</text>
+</svg>
+  <figcaption class="diagram-caption">
+    <span>Redirect dispatch vs destination page availability</span>
+    <span class="diagram-legend"><span>solid: primary flow</span> · <span>dashed: secondary / async</span> · <span>highlighted: key boundary</span></span>
+  </figcaption>
+</figure>
+<p>If the commit wait prevents the agreed redirect target, revisit the requirement or measure another durable recording path. <a href="delegation-and-async-work.html">Delegating report computation</a> can remove that later work from the request, but the event must first reach its durable owner.</p>
+<h2>The measured limit</h2>
+<p>The assembled product adds a click insert for every accepted redirect. That is 100 million click inserts per day, compared with a million link inserts, and around 11,574 click inserts per second at the planned peak. A successful lookup-only benchmark leaves that write path untested, so the earlier course experiment measured the combined SQL transaction.</p>
+<p>The test used the same million-row links table, a local socket, and a separate, initially empty click table. This named area of the database keeps test writes separate from the existing course data. The second index supports later reports by link and means every insert maintains both indexes. Here <code>identity</code> generates row ids, as <code>bigserial</code> did in the earlier schema.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>sql · click-schema.sql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="click-schema.sql" tabindex="0"><code class="language-sql">create schema m03_verify_20260911;
+create table m03_verify_20260911.clicks (
+  id bigint generated always as identity primary key,
+  link_id bigint not null references public.links(id),
+  clicked_at timestamptz not null default now(),
+  country text
+);
+create index on m03_verify_20260911.clicks(link_id);</code></pre>
+</figure>
+<p>The load generator chooses an existing fixture code, fetches its mapping, inserts the click, and commits. Its <code>\gset link_</code> command saves returned fields with the <code>link_</code> prefix, so <code>:link_id</code> is the id the lookup just returned. <code>to_hex</code> and <code>lpad</code> reconstruct the fixture&#x27;s padded hexadecimal codes. This is a complete database transaction for our redirect, with the application and network still outside the test.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>text · redirect-with-click.sql</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="redirect-with-click.sql" tabindex="0"><code class="language-text">\set key random(1, 1000000)
+begin;
+select id, target_url from public.links where code = lpad(to_hex(:key), 7, &#x27;0&#x27;)
+\gset link_
+insert into m03_verify_20260911.clicks (link_id, country) values (:link_id, &#x27;IN&#x27;);
+commit;</code></pre>
+</figure>
+<p>With four client connections and four load-generator threads, the 20-second peak-rate test processed 232,178 transactions with none skipped, failed, or above the one-second limit. Twice the planned peak also kept up under that limit. Each run began with an empty event table, while links stayed at a million rows.</p>
+<p>At four times the planned peak, 46,296 requested transactions per second, the same setup fell behind. Here is the command and the relevant output from 2026-09-11; the tool&#x27;s version and configuration header are omitted.</p>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>bash · terminal</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="terminal" tabindex="0"><code class="language-bash">pgbench -h /tmp/sdcourse-pg -p 5444 -U course -n \
+  -f redirect-with-click.sql -c 4 -j 4 -T 20 -R 46296 -L 1000 shortener</code></pre>
+</figure>
+<figure class="code-figure">
+  <figcaption class="code-head"><span>output</span><button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre role="region" aria-label="output snippet" tabindex="0"><code class="language-output">number of transactions actually processed: 540558
+number of failed transactions: 0 (0.000%)
+number of transactions skipped: 339084 (38.548%)
+number of transactions above the 1000.0 ms latency limit: 303230/540558 (56.096%)
+latency average = 948.508 ms
+latency stddev = 169.032 ms
+rate limit schedule lag: avg 948.360 (max 1000.000) ms
+initial connection time = 2.562 ms
+tps = 27025.927107 (without initial connection time)</code></pre>
+</figure>
+<p><code>skipped</code> means the load generator abandoned a scheduled transaction because starting it was already too late. More than half the completed transactions also missed the limit. The database reported no statement errors, but the workload failed its timing condition: arrivals outpaced what these connections completed, and waiting grew. The latency includes waiting behind the planned arrival schedule; it is not a measurement of disk-write time alone.</p>
+<p>This configuration was overloaded at four times the planned peak. The run identifies a failing offered rate, not the exact first failing rate or a hardware-wide maximum. Vary the connection limit to find whether it is holding back useful work. Use <a href="backpressure.html">backpressure</a> to bound waiting while investigating the bottleneck. Adding a cache would remove some mapping reads, but not the event commits.</p>
+<p>Table growth needs its own test. Multiplying the measured 138.1 bytes per link by the five-year count projects about 0.25 terabytes for links with their indexes. That excludes clicks and backups, and multiplying bytes does not establish how the larger index behaves when its pages no longer stay warm. The projection determines a dataset to test and storage to budget.</p>
+<p>There is also a limit no throughput benchmark removes: the serving machine can fail. Keeping a commit on its disk protects against a process restart; losing that disk requires a recoverable copy elsewhere. This design accepts a serving interruption and supplies no measured recovery time. A product promise that forbids either interruption or loss must be matched to a tested recovery design before launch.</p>
+<h2>Before calling it ready</h2>
+<p>The SQL experiment does not test TLS, HTTP parsing, application queues, mixed traffic or a growing event history. Run the complete path with creation and reporting active, and measure failures alongside redirect latency. Repeat with the dataset larger than memory rather than extrapolating a warm lookup.</p>
+<p>A deployment needs recovery evidence too: restore mappings and retained events from a backup, measure the interruption and check what acknowledged data is missing. Monitoring should separate failed lookups, refused creations, event-commit errors and completed redirects. A single success-rate counter would make these different problems hard to diagnose.</p>
+<p>The public endpoint also needs an abuse policy. Restricted creation reduces who can add links, but it does not make destinations safe. Rate limits, takedowns and any destination-fetching scanner need their own authorization and operational rules; the simple schema above does not implement them.</p>
+<p>Try one failure before adding components: let a click insert commit, suppress its response, then repeat the redirect. Expect two accepted-request events, not one unique visitor. Next, fail the insert before commit and verify that the application never sends a successful redirect for that attempt.</p>
+<p><a href="url-shortener-at-scale.html">The scaled design</a> adds application instances and shared mapping copies. It inherits the same event-recording obligation. The reason to add a component must be a measured bottleneck or a required failure boundary, while keeping that contract intact.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="multi-tenant-design.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Multi-tenant design</div></a>
+          <a class="nav-card" href="rate-limiting-and-abuse-prevention-case-study.html" style="text-align:right"><div class="nav-card-dir">Next →</div><div class="nav-card-title">Design: rate limiting and abuse prevention</div></a>
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>

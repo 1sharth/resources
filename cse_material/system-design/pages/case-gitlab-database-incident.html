@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Case: GitLab&#x27;s database incident — System Design</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap">
+  <link rel="stylesheet" href="../../assets/brand.css">
+  <link rel="stylesheet" href="../../assets/reader.css">
+</head>
+<body data-slug="case-gitlab-database-incident" data-base-prefix="../">
+  <div class="reader-layout">
+    <aside class="reader-sidebar" id="sidebar-nav" aria-label="System Design modules"></aside>
+    <main class="reader-main">
+      <header class="reader-topbar">
+        <div class="breadcrumbs">
+          <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-expanded="false" aria-controls="sidebar-nav">Menu</button>
+          <a href="../../index.html">Index Map</a>
+          <span>/</span>
+          <a href="../index.html">System Design</a>
+          <span>/</span>
+          <span>18 Engineering case studies</span>
+        </div>
+        <div class="topbar-controls">
+          <button type="button" class="complete-btn" id="complete-btn" aria-pressed="false">Mark complete</button>
+          <label class="control-label" style="font-size:12px;color:var(--text-secondary)">
+            Appearance
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <article class="article-wrap">
+        <header class="article-header">
+          <div class="article-meta">
+            <span class="meta-pill is-accent">case</span>
+            <span class="meta-pill">Part 3 · Case studies</span>
+            <span class="meta-pill">~3 min read · 689 words</span>
+            <span class="meta-pill">0 diagrams</span>
+            
+            
+          </div>
+          <h1>Case: GitLab&#x27;s database incident</h1>
+          <div class="article-tags"><span class="tag-chip">system-design</span><span class="tag-chip">backups</span><span class="tag-chip">recovery</span><span class="tag-chip">incident</span></div>
+        </header>
+
+        <div class="prose">
+          <p>On January 31, 2017, GitLab lost production database data while repairing replication. Service returned the next day using an older copy, leaving about six hours of database changes unrecovered. Git repositories and wikis were stored separately and were not lost.</p>
+<p>Follow why the standby could not help, which recovery copy survived, and what a restore test must establish. This is the setup GitLab described in 2017.</p>
+<h2>What they had</h2>
+<p>GitLab ran PostgreSQL with one primary and one hot standby. It also copied production data into staging through disk snapshots. These copies served different purposes: failover, testing, and recovery were not interchangeable.</p>
+<p>A standby needs the primary&#x27;s write-ahead log, or WAL, to replay changes. If required records disappear before the standby receives them, it cannot simply resume from its old position.</p>
+<p>PostgreSQL&#x27;s continuous-archiving approach preserves those records separately. Recovery then needs a usable base backup and an unbroken WAL sequence. An ordinary SQL dump cannot substitute for that base backup in WAL replay.</p>
+<h2>What broke, or would not scale</h2>
+<p>The standby fell behind and needed WAL segments that the primary had already removed. GitLab had no WAL archive. During the rebuild, the standby&#x27;s data was cleared; a later removal intended for that machine ran on the primary instead.</p>
+<p>The initial report says the engineer stopped it after noticing the mistake, but only about 4.5 GB remained from roughly 300 GB. Neither database machine offered a usable failover copy.</p>
+<p>The later postmortem identified separate failures in the recovery arrangements:</p>
+<div class="table-wrap"><table><thead><tr><th>Recovery path</th><th>Why it did not solve the incident</th></tr></thead><tbody><tr><td>Hot standby</td><td>Already cleared for the replication rebuild</td></tr><tr><td>Scheduled database dumps</td><td>An older <code>pg_dump</code> failed against the newer server</td></tr><tr><td>Backup failure emails</td><td>Rejected by the receiving mail system</td></tr><tr><td>Azure database snapshots</td><td>Not enabled for those servers</td></tr></tbody></table></div>
+<p>The important dependency is between the backup job and its failure signal. When both fail, a schedule can keep running without producing a recoverable artifact.</p>
+<h2>The numbers they published</h2>
+<p>The contemporaneous account gives a lost-change interval of January 31, 17:20–23:25 UTC, and reports the service back online at 18:14 UTC on February 1. Those describe different things: missing database history and service restoration.</p>
+<p>The later postmortem uses 23:30 for the end of the loss interval in its impact section, while its introduction uses midnight. “About six hours” is a better description than treating the differing endpoints as precise measurements.</p>
+<p>A restore can succeed and still lose accepted writes. Recovery time tells you how long service was unavailable; the recovery point tells you how recent the restored state is.</p>
+<h2>The decision</h2>
+<p>An engineer had made a staging snapshot about six hours before the incident. GitLab chose it over an older copy. Staging preparation had removed webhooks, so those needed a separate recovery from the underlying snapshot.</p>
+<p>That detail matters whenever a test environment becomes a recovery candidate. A staging copy may intentionally remove callbacks, replace addresses, or disable integrations. Restoring its database does not automatically restore production behavior.</p>
+<p>For a recovery plan of your own, make the decision in this order:</p>
+<div class="table-wrap"><table><thead><tr><th>Question</th><th>Evidence needed</th></tr></thead><tbody><tr><td>Can this artifact be restored?</td><td>A completed restore with the actual tools and credentials</td></tr><tr><td>How recent is it?</td><td>A verified data boundary, plus any usable archived log</td></tr><tr><td>Can the application use it?</td><td>Reads and writes against the restored service</td></tr><tr><td>What is still missing?</td><td>Explicit data loss and any omitted configuration or integrations</td></tr></tbody></table></div>
+<p>These are our review questions, not a reconstruction of GitLab&#x27;s internal decision process.</p>
+<h2>What changed after</h2>
+<p>GitLab&#x27;s published follow-up work included backup monitoring, recovery testing, clearer host identification, and explicit ownership of recovery procedures. Those were reported actions and plans; this historical account does not establish their present-day operating state.</p>
+<p>A useful drill starts with the same artifacts and permissions an on-call engineer would have during an incident. Restore into an isolated environment, check meaningful application data, and record both elapsed time and the newest recovered change.</p>
+<p>Then test the alert path too. A failed restore should reach a person who owns the repair. A green backup schedule alone cannot establish that.</p>
+<h2>Fundamentals used</h2>
+<p><a href="database-backups-and-restore.html">Backups and restores</a> separates creating an artifact from proving it can recover the application.</p>
+<p><a href="disaster-recovery.html">Disaster recovery</a> separates tolerable data loss from tolerable downtime. For this incident, bringing the site back and recovering all accepted writes were different outcomes.</p>
+        </div>
+
+        <footer class="article-footer">
+          <a class="nav-card" href="case-amazon-dynamo.html"><div class="nav-card-dir">← Previous</div><div class="nav-card-title">Case: Amazon Dynamo, the paper</div></a>
+          
+        </footer>
+      </article>
+    </main>
+  </div>
+  <script src="../data/system-nav.js"></script>
+  <script src="../../assets/reader-ui.js"></script>
+  
+</body>
+</html>
